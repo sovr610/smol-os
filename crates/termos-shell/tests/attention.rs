@@ -704,8 +704,8 @@ async fn a_failed_command_goes_to_the_agent_that_works_there() {
         ));
         h.wait_for("the stand-in", |s, _| {
             // The echo of the command does not have the word in one piece.
-            // The tab has the name of what runs.
-            s.contains("ready") && s.contains(":cat")
+            // The active tab has the name of what runs.
+            s.contains("ready") && s.contains(":cat*")
         })
         .await;
         h.event(pane, EventKind::Started, "");
@@ -755,7 +755,7 @@ async fn a_failed_command_goes_to_the_agent_that_works_there() {
     };
     h.desktop.focus_pane(Some(shell)).expect("focus");
     let agent = start(&mut h, "agent");
-    h.wait_for("the agent", |s, _| agent.exists() && s.contains(":cat"))
+    h.wait_for("the agent", |s, _| agent.exists() && s.contains(":cat*"))
         .await;
     h.event(shell, EventKind::Started, "");
     h.key("C-d");
