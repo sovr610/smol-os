@@ -15,6 +15,7 @@ serde_json = "1.0.154"
 termos-ai = { path = "../crates/termos-ai", default-features = false }
 termos-apps = { path = "../crates/termos-apps" }
 termos-core = { path = "../crates/termos-core" }
+termos-devkit = { path = "../crates/termos-devkit" }
 termos-harness = { path = "../crates/termos-harness", default-features = false }
 termos-hw = { path = "../crates/termos-hw" }
 termos-image = { path = "../crates/termos-image" }
@@ -134,6 +135,20 @@ bench = false
 [[bin]]
 name = "cli_events"
 path = "fuzz_targets/cli_events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "command_line"
+path = "fuzz_targets/command_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "repo_text"
+path = "fuzz_targets/repo_text.rs"
 test = false
 doc = false
 bench = false

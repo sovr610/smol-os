@@ -499,7 +499,12 @@ fn run_to_end(h: &Harness, rx: &std::sync::mpsc::Receiver<()>) -> anyhow::Result
     println!("Hand-offs: `termos audit show harness-{}`", v.id);
     if let Some(w) = &v.worktree {
         println!(
-            "The result is on branch {} in {}: `termos worktree status {}`, then merge, pr or discard it.",
+            "{} on branch {} in {}: `termos worktree status {}`, then merge, pr or discard it.",
+            if failed == 0 {
+                "The result is"
+            } else {
+                "What was merged so far is"
+            },
             w.branch,
             w.path.display(),
             w.name

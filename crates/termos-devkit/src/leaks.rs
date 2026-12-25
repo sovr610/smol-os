@@ -99,6 +99,13 @@ fn search(wt: &Worktree, what: &[&str]) -> Result<Vec<Leak>, WorktreeError> {
     Ok(find(&diff, &env_values(&wt.repo)))
 }
 
+/// The names, files and lines found in `diff` with the text of a `.env`
+/// file: what [`staged`] does with git's output, for the fuzzer.
+#[doc(hidden)]
+pub fn in_text(diff: &str, env: &str) -> Vec<Leak> {
+    find(diff, &parse_env(env))
+}
+
 /// Credentials in the lines `diff` (`git diff -U0`) adds. A line `\0abc12`
 /// between files names the commit of what follows.
 fn find(diff: &str, env: &[(String, SecretString)]) -> Vec<Leak> {

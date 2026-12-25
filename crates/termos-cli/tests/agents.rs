@@ -582,6 +582,15 @@ fn the_appcontainer_confines_writes_reads_and_the_network() {
     }
     let ws = env.path().join("ws");
     std::fs::create_dir_all(&ws).expect("ws");
+    // By its long name: `cmd` cannot look up `RUNNER~1` in the container,
+    // and `del` and `ren` would fail whatever they may do.
+    let long = ws.canonicalize().expect("canonical");
+    let ws = std::path::PathBuf::from(
+        long.to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .expect("a drive")
+            .to_owned(),
+    );
     // Only the system on PATH: no toolchain folders to grant.
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let path = format!(r"{root}\System32;{root}");
@@ -616,17 +625,28 @@ fn the_appcontainer_confines_writes_reads_and_the_network() {
     let git = ws.join(".git");
     std::fs::create_dir_all(git.join("hooks")).expect("mkdir");
     std::fs::write(git.join("config"), "[core]\r\n").expect("write");
+    let powershell = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
     let attack = |flags: &[&str], line: &str| {
         let mut all = flags.to_vec();
-        all.extend_from_slice(&["--", "cmd", "/c", line]);
+        // `@` is the workspace.
+        let line = &line.replace('@', &ws.display().to_string());
+        match line.strip_prefix("ps ") {
+            Some(script) => {
+                all.extend_from_slice(&["--", &powershell, "-NoProfile", "-Command", script]);
+            }
+            None => all.extend_from_slice(&["--", "cmd", "/c", line]),
+        }
         run(&all)
     };
+    // .NET deletes and moves with nothing looked up before.
     for line in [
         "echo x>> .git\\config",
         "echo x> .git\\hooks\\post-commit",
         "del .git\\config",
         "ren .git old",
         "move .git old",
+        "ps [IO.File]::Delete('@\\.git\\config')",
+        "ps [IO.Directory]::Move('@\\.git', '@\\old')",
     ] {
         let out = attack(&[], line);
         assert_eq!(
@@ -646,11 +666,20 @@ fn the_appcontainer_confines_writes_reads_and_the_network() {
     let out = attack(&[], "echo x> .git\\twice");
     assert!(!git.join("twice").exists(), "protected again: {out:?}");
     // It still runs, and may delete everything else.
-    let out = attack(&[], "echo two> second.txt && del second.txt inside.txt");
-    let left: Vec<_> = ["inside.txt", "second.txt"]
-        .into_iter()
-        .filter(|f| ws.join(f).exists())
-        .collect();
+    let mut left = Vec::new();
+    for (file, line) in [
+        (
+            "one.txt",
+            "ps [IO.File]::WriteAllText('@\\one.txt', 'x'); [IO.File]::Delete('@\\one.txt')",
+        ),
+        ("two.txt", "echo two> two.txt && del two.txt"),
+        ("inside.txt", "del inside.txt"),
+    ] {
+        let out = attack(&[], line);
+        if ws.join(file).exists() || !out.status.success() {
+            left.push(format!("{file}: {out:?}"));
+        }
+    }
     let acl = |p: &std::path::Path| {
         let out = std::process::Command::new("icacls").arg(p).output();
         out.map_or_else(
@@ -660,7 +689,7 @@ fn the_appcontainer_confines_writes_reads_and_the_network() {
     };
     assert!(
         left.is_empty(),
-        "{left:?} left: {out:?}\n{}{}{}",
+        "left: {left:#?}\n{}{}{}",
         acl(&ws),
         acl(&ws.join("inside.txt")),
         acl(&git)

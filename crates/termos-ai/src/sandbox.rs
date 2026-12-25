@@ -235,13 +235,16 @@ fn protected(writable: &[PathBuf]) -> Vec<PathBuf> {
 /// The git folders a `.git` file or link leads to: the worktree's own and
 /// the one it shares with the main checkout. None for a `.git` folder.
 pub(crate) fn git_folders(git: &Path) -> Vec<PathBuf> {
+    // As the policy and the workspace spell paths: Windows' own canonical
+    // form (`\\?\C:`) would match neither.
+    let real = |p: PathBuf| p.exists().then(|| crate::policy::canonical(&p));
     let named = |file: &Path, prefix: &str| -> Option<PathBuf> {
         let text = std::fs::read_to_string(file).ok()?;
         let to = text.strip_prefix(prefix)?.trim();
-        std::fs::canonicalize(file.parent()?.join(to)).ok()
+        real(file.parent()?.join(to))
     };
     if git.is_dir() && git.is_symlink() {
-        return std::fs::canonicalize(git).into_iter().collect();
+        return real(git.to_owned()).into_iter().collect();
     }
     if !git.is_file() {
         return Vec::new();

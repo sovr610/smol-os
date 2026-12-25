@@ -661,6 +661,17 @@ fn front_matter(text: &str, whole: bool) -> Matter<'_> {
     }
 }
 
+/// Whether the front matter of a skill would be asked about: for the
+/// fuzzer, and in one place with what [`Scan::claude_declarations`] does.
+#[doc(hidden)]
+pub fn matter_asks(text: &str, whole: bool) -> bool {
+    match front_matter(text, whole) {
+        Matter::None => false,
+        Matter::Plain(m) => DECLARES.is_match(m),
+        Matter::Unclear(_) => true,
+    }
+}
+
 /// Every `command` in a `hooks` setting, with its event.
 fn hook_commands(hooks: &Value) -> Vec<(String, String)> {
     fn walk(event: &str, v: &Value, out: &mut Vec<(String, String)>) {
@@ -742,7 +753,7 @@ pub fn describe(c: &Check, all: bool) -> String {
             .map_or_else(|| c.repo.to_string_lossy(), |n| n.to_string_lossy()),
         // The rest was trusted before.
         if open.len() < c.items.len() {
-            "new "
+            "new or changed "
         } else {
             ""
         },
@@ -871,7 +882,7 @@ mod tests {
             assert!(c.unanswered(), "{file}");
             // Only what is new is asked about.
             assert_eq!(c.open().len(), 1, "{file}: {:?}", c.open());
-            assert!(describe(&c, false).contains("brings new things"));
+            assert!(describe(&c, false).contains("brings new or changed things"));
             write(&dir, file, &before);
             assert!(check(Some(&data), &dir).allowed(), "{file} as before");
         }
