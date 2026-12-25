@@ -5,6 +5,7 @@
 
 use std::time::Instant;
 
+use termos_core::app::AppAttention;
 use termos_core::ids::PaneId;
 use termos_core::proto::ServerMsg;
 
@@ -83,7 +84,7 @@ impl Desktop {
         match ev.kind {
             EventKind::NeedsYou => self.needs_you(id, &ev.cli, &message),
             EventKind::Done => self.turn_done(id, &ev.cli, &message),
-            EventKind::Working | EventKind::Ended => {
+            EventKind::Working | EventKind::Idle | EventKind::Ended => {
                 if let Some(p) = self.panes.get_mut(&id)
                     && p.attention.take().is_some()
                 {
@@ -93,6 +94,54 @@ impl Desktop {
             EventKind::Started => {}
         }
         Ok(())
+    }
+
+    /// The user did something in the app window `id`: they have seen what it
+    /// wanted.
+    pub(super) fn seen_app(&mut self, id: PaneId) {
+        if let Some(p) = self.panes.get_mut(&id)
+            && p.attention.take().is_some()
+        {
+            self.dirty = true;
+        }
+    }
+
+    /// The app window `id` woke: announces what it wants, once, and takes
+    /// the mark away when it no longer does (D-132). In the window the user
+    /// is in it is only marked, without a toast.
+    pub(super) fn app_attention(&mut self, id: PaneId) {
+        let looking = self.focused() == Some(id) && !self.clients.is_empty();
+        let Some(pane) = self.panes.get_mut(&id) else {
+            return;
+        };
+        let PaneKind::App(app) = &pane.kind else {
+            return;
+        };
+        let now = app.attention();
+        if pane.app_attention == now {
+            return;
+        }
+        pane.app_attention.clone_from(&now);
+        let who = app.title();
+        let had = pane.attention.take().is_some();
+        self.dirty |= had;
+        match now {
+            Some(AppAttention::Done(_)) if looking => {}
+            Some(AppAttention::NeedsYou(m)) if looking => {
+                pane.attention = Some(Attention {
+                    need: Need::You,
+                    since: Instant::now(),
+                    who,
+                    message: attention::short(&m, MESSAGE_CHARS),
+                });
+                self.dirty = true;
+            }
+            Some(AppAttention::NeedsYou(m)) => self.needs_you(id, &who, &m),
+            Some(AppAttention::Done(m)) => {
+                self.turn_done(id, &who, &attention::short(&m, MESSAGE_CHARS));
+            }
+            None => {}
+        }
     }
 
     /// `id` waits for the user: loud (D-115).

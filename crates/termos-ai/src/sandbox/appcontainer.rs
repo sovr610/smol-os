@@ -168,23 +168,25 @@ mod sys {
         WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, DENY_ACCESS, EXPLICIT_ACCESS_W, GetNamedSecurityInfoW,
-        NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
-        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+        ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
+        REVOKE_ACCESS, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW,
+        TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
         DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
     };
     use windows_sys::Win32::Security::{
-        ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, NO_INHERITANCE,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
-        SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinCapabilityInternetClientSid,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        AddAccessAllowedAceEx, AddAce, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid,
+        FreeSid, GetAce, GetAclInformation, GetLengthSid, INHERITED_ACE, InitializeAcl,
+        NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, UNPROTECTED_DACL_SECURITY_INFORMATION,
+        WinCapabilityInternetClientSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-        FILE_GENERIC_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC,
-        WRITE_OWNER,
+        DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
@@ -289,25 +291,12 @@ mod sys {
             // DELETE, which is enough for the rest.
             Access::Write => FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
             Access::Read => FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-            // Denied. Only what changes something: FILE_GENERIC_WRITE has
-            // rights that reading needs too.
-            Access::Protect => {
-                FILE_WRITE_DATA
-                    | FILE_APPEND_DATA
-                    | FILE_WRITE_EA
-                    | FILE_WRITE_ATTRIBUTES
-                    | FILE_DELETE_CHILD
-                    | DELETE
-                    | WRITE_DAC
-                    | WRITE_OWNER
-            }
+            Access::Protect => return set_protection(path, sid, !revoke),
         };
         let ea = EXPLICIT_ACCESS_W {
             grfAccessPermissions: if revoke { 0 } else { rights },
             grfAccessMode: if revoke {
                 REVOKE_ACCESS
-            } else if access == Access::Protect {
-                DENY_ACCESS
             } else {
                 // Replaces what an earlier TermOS granted here.
                 SET_ACCESS
@@ -354,6 +343,153 @@ mod sys {
             return Err(io::Error::from_raw_os_error(err as i32));
         }
         Ok(())
+    }
+
+    /// Takes `path` out of what its folder passes on: everyone keeps the
+    /// access they have, and the container only reads. (A deny entry does
+    /// nothing: Windows skips those for a container.) With `on` false, the
+    /// folder's access applies again.
+    #[allow(unsafe_code)]
+    fn set_protection(path: &Path, sid: &Sid, on: bool) -> io::Result<()> {
+        let wpath = wide(path.as_os_str());
+        let mut old: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: a valid path; the DACL points into `sd`, freed below.
+        let err = unsafe {
+            GetNamedSecurityInfoW(
+                wpath.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        let new = without_container(old, sid, on.then(|| path.is_dir()));
+        let done = new.and_then(|mut new| {
+            let inheritance = if on {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+            // SAFETY: a valid path and an ACL built below; Windows passes
+            // its entries on to everything inside.
+            let err = unsafe {
+                SetNamedSecurityInfoW(
+                    wpath.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | inheritance,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    new.as_mut_ptr().cast(),
+                    std::ptr::null(),
+                )
+            };
+            if err == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(err as i32))
+            }
+        });
+        // SAFETY: from GetNamedSecurityInfoW; `old` is not used after this.
+        unsafe { LocalFree(sd as HLOCAL) };
+        done
+    }
+
+    /// A copy of `old` without the container's entries, all of them the
+    /// file's own, each once; with `reads` (whether for a folder), the
+    /// container may read.
+    #[allow(unsafe_code)]
+    fn without_container(old: *const ACL, sid: &Sid, reads: Option<bool>) -> io::Result<Vec<u32>> {
+        if old.is_null() {
+            // No DACL: everyone has every access.
+            return Err(io::Error::other("the file has no access list"));
+        }
+        let mut info = ACL_SIZE_INFORMATION::default();
+        // SAFETY: a valid ACL and a buffer of the size given.
+        if unsafe {
+            GetAclInformation(
+                old,
+                (&raw mut info).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a valid SID.
+        let sid_len = unsafe { GetLengthSid(sid.0) } as usize;
+        let bytes =
+            info.AclBytesInUse as usize + std::mem::size_of::<ACCESS_ALLOWED_ACE>() + sid_len;
+        // Whole 32-bit words: an ACL is aligned to them.
+        let mut new = vec![0u32; bytes.div_ceil(4)];
+        let acl: *mut ACL = new.as_mut_ptr().cast();
+        // SAFETY: a valid ACL.
+        let revision = u32::from(unsafe { (*old).AclRevision });
+        // SAFETY: a zeroed, aligned buffer of the size given.
+        if unsafe { InitializeAcl(acl, (new.len() * 4) as u32, revision) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for i in 0..info.AceCount {
+            let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: an index below the count, and a place for the pointer.
+            if unsafe { GetAce(old, i, &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: every entry starts with a header that has its size.
+            let (kind, size) = unsafe {
+                let h = ace.cast::<ACE_HEADER>();
+                ((*h).AceType, usize::from((*h).AceSize))
+            };
+            // Allowed (0) and denied (1) entries: a header, the rights, the
+            // SID. Others are kept as they are.
+            // SAFETY: such an entry's SID starts at its ninth byte.
+            let is_container =
+                kind <= 1 && unsafe { EqualSid(ace.cast::<u8>().add(8).cast(), sid.0) } != 0;
+            if is_container {
+                continue;
+            }
+            // SAFETY: the entry's own size.
+            let mut copy = unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), size) }.to_vec();
+            // The second byte is the flags. Its own now, not passed on.
+            copy[1] &= !(INHERITED_ACE as u8);
+            if seen.contains(&copy) {
+                continue;
+            }
+            // SAFETY: a whole entry; the buffer has room for all of them.
+            if unsafe { AddAce(acl, revision, u32::MAX, copy.as_ptr().cast(), size as u32) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            seen.push(copy);
+        }
+        if let Some(folder) = reads {
+            let flags = if folder {
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT
+            } else {
+                NO_INHERITANCE
+            };
+            // SAFETY: a valid SID, and room for the entry (above).
+            if unsafe {
+                AddAccessAllowedAceEx(
+                    acl,
+                    revision,
+                    flags,
+                    FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+                    sid.0,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(new)
     }
 
     fn grants_file(state_dir: &Path) -> PathBuf {

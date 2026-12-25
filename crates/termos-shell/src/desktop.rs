@@ -85,6 +85,8 @@ pub struct Pane {
     pub attention: Option<Attention>,
     /// The agent CLI its hooks reported, for restoring it (D-116).
     pub hooked: Option<Hooked>,
+    /// What its app window last said it wants the user for (D-132).
+    app_attention: Option<termos_core::app::AppAttention>,
 }
 
 /// What runs in an agent CLI's window.
@@ -1158,9 +1160,19 @@ impl Desktop {
             None
         };
         spec.cwd = cwd.filter(|c| c.is_dir());
+        // The terminal around TermOS is not the one the pane is in.
+        spec.env_remove = termos_core::outer_terminal::inherited();
         spec.env = vec![
             ("TERM".into(), "xterm-256color".into()),
             ("COLORTERM".into(), "truecolor".into()),
+            (
+                "TERM_PROGRAM".into(),
+                termos_core::outer_terminal::PROGRAM.into(),
+            ),
+            (
+                "TERM_PROGRAM_VERSION".into(),
+                env!("CARGO_PKG_VERSION").into(),
+            ),
             ("TERMOS".into(), std::process::id().to_string()),
             ("TERMOS_PANE".into(), id.to_string()),
         ];
@@ -1197,6 +1209,7 @@ impl Desktop {
                 bell: false,
                 attention: None,
                 hooked: None,
+                app_attention: None,
             },
         );
         Ok(id)
@@ -1314,6 +1327,7 @@ impl Desktop {
                 bell: false,
                 attention: None,
                 hooked: None,
+                app_attention: None,
             },
         );
     }
@@ -2282,6 +2296,7 @@ impl Desktop {
             }) = self.panes.get_mut(&id)
             {
                 let effect = app.handle_paste(text);
+                self.seen_app(id);
                 self.app_effect(id, effect);
             }
         }
@@ -2402,6 +2417,7 @@ impl Desktop {
             None => None,
         };
         if let Some(e) = effect {
+            self.seen_app(id);
             self.app_effect(id, e);
         }
     }
@@ -3275,6 +3291,9 @@ impl Desktop {
                 ..
             }) => {
                 let e = app.handle_mouse(rel);
+                if matches!(rel.kind, MouseKind::Down(_)) {
+                    self.seen_app(id);
+                }
                 self.app_effect(id, e);
             }
             None => {}
@@ -3722,6 +3741,7 @@ impl Desktop {
                     self.wallpaper_woke();
                 } else if self.panes.contains_key(&id) {
                     self.dirty = true;
+                    self.app_attention(id);
                 }
             }
             PtyEvent::Exited(id, code) => {

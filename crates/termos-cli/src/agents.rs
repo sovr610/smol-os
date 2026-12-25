@@ -768,9 +768,9 @@ fn external_command(
     // is none (D-094).
     let mut preset = preset.clone();
     let mut chosen = None;
-    if let Some(program) = preset.command.first()
+    if let Some(program) = preset.command.first().cloned()
         && let Some(launch) =
-            crate::coding_agents::resolve_external(paths, config, program, account)?
+            crate::coding_agents::resolve_external(paths, config, &program, account)?
     {
         let here = std::env::current_dir()?;
         match resume {
@@ -785,6 +785,33 @@ fn external_command(
                     id.as_deref(),
                     &here,
                 )),
+        }
+        let mut launch = launch;
+        // The user just chose this account in TermOS: Claude Code would
+        // ask the same again, with ways to sign in as someone else (since
+        // 2.1.339, D-132). Not for restores, where nobody has.
+        if matches!(resume, Resume::From(_))
+            && program == termos_devkit::cli_agents::Tool::Claude.name()
+        {
+            launch
+                .env
+                .push(("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG".into(), "1".into()));
+        }
+        if let Some(tool) = termos_devkit::cli_agents::Tool::from_name(&program) {
+            let given: Vec<std::ffi::OsString> = preset.command[1..]
+                .iter()
+                .chain(args)
+                .map(Into::into)
+                .collect();
+            if let Some(flag) = crate::shim::codex_flag(
+                paths,
+                tool,
+                &launch.program,
+                &given,
+                config.agents.codex_daemon,
+            ) {
+                preset.command.insert(1, flag.to_owned());
+            }
         }
         preset.command[0] = launch.program.display().to_string();
         // Agent windows mark when they need you (D-116), also for

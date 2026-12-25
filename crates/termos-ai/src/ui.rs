@@ -10,7 +10,9 @@ use ratatui_core::layout::Rect as TuiRect;
 use ratatui_core::style::Style as TuiStyle;
 use ratatui_core::text::{Line, Span};
 use secrecy::SecretString;
-use termos_core::app::{App, AppEffect, AppWaker, LaunchContext, LaunchKind, Launcher, tui_style};
+use termos_core::app::{
+    App, AppAttention, AppEffect, AppWaker, LaunchContext, LaunchKind, Launcher, tui_style,
+};
 use termos_core::input::{KeyCode, KeyEvent, Mods, MouseEvent, MouseKind};
 use termos_render::cell::{Attrs, Style};
 use termos_render::grid::{Grid, Rect};
@@ -525,6 +527,10 @@ impl App for AgentWindow {
 
     fn busy(&self) -> bool {
         matches!(self.phase(), Some(Phase::Busy | Phase::Starting))
+    }
+
+    fn attention(&self) -> Option<AppAttention> {
+        self.handle.as_ref()?.view.lock().ok()?.attention()
     }
 
     fn title(&self) -> String {

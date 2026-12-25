@@ -7,9 +7,9 @@ name: Agent CLIs
 # TermOS's MCP server with it; a second account of each (M11a) is
 # separate, registered and followed by TermOS's shims. Each CLI then runs
 # and connects to the server (an MCP handshake, which TermOS's audit log
-# records): Claude Code through `claude mcp list`, Codex through `codex
-# exec` against a stand-in model server that refuses at once (Codex
-# starts its MCP servers first). TermOS's skills (M11b, D-098) are
+# records): Claude Code through `claude -p`, Codex through `codex exec`,
+# against a stand-in model server (Codex's refuses at once; it starts its
+# MCP servers first). Codex's window starts on a terminal too (D-132). TermOS's skills (M11b, D-098) are
 # installed with them, and each CLI lists them to the model: the
 # stand-in records what each sends (Claude Code gets a short answer, with
 # a fixture key, in each account). The harness (M11c, D-100) runs a plan
@@ -44,6 +44,7 @@ on:
       - ".github/scripts/refusing-model.py"
       - ".github/scripts/skills-listed.py"
       - ".github/scripts/claude-skills.sh"
+      - ".github/scripts/codex-window.py"
       - "crates/termos-harness/**"
       - "crates/termos-cli/src/harness_cmd.rs"
       - "crates/termos-devkit/src/worktrees.rs"
@@ -106,20 +107,19 @@ jobs:
           ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
           "$bin/claude$ext" --version
           "$bin/codex$ext" --version
-      - name: Claude Code connects to TermOS's MCP server
+      # `claude mcp list` connects only in folders somebody trusted (since
+      # December 2026), and TermOS trusts none for the user (D-131): a run
+      # shows that it connects, TermOS's audit log records it.
+      - name: Claude Code lists TermOS's skills and connects to its MCP server
         env:
           DISABLE_AUTOUPDATER: "1"
         run: |
           bin="$XDG_DATA_HOME/termos/bin"
           ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
           "$bin/claude$ext" mcp list | tee mcp.txt
-          grep -i "termos" mcp.txt | grep -qi "connected"
-          bash .github/scripts/mcp-audited.sh claude
-      - name: Claude Code lists TermOS's skills
-        run: |
-          bin="$XDG_DATA_HOME/termos/bin"
-          ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
+          grep -qi "termos" mcp.txt
           bash .github/scripts/claude-skills.sh "$bin/claude$ext" 8766
+          bash .github/scripts/mcp-audited.sh claude
       # TermOS's hooks (D-116): the real CLIs run them, with the JSON TermOS
       # reads (TERMOS_HOOK_LOG records what reached `termos agent event`).
       - name: Claude Code runs TermOS's hooks
@@ -176,8 +176,17 @@ jobs:
           fi
           cd "$GITHUB_WORKSPACE"
           bash .github/scripts/mcp-audited.sh codex
-          # Its request to the model lists TermOS's skills (~/.agents/skills).
-          "$py" .github/scripts/skills-listed.py "$RUNNER_TEMP/codex-requests.jsonl" v1/
+          # Its request to the model lists TermOS's skills (~/.agents/skills):
+          # by name, and TermOS's MCP server says what they are for.
+          "$py" .github/scripts/skills-listed.py "$RUNNER_TEMP/codex-requests.jsonl" v1/ names
+      # Its window, not only `codex exec` (D-132), with the settings from
+      # the step above.
+      - name: Codex CLI's window starts
+        if: runner.os != 'Windows'
+        run: |
+          test -f "$XDG_DATA_HOME"/termos/agents/codex/*/codex-package.json
+          cd "$RUNNER_TEMP/work"
+          python3 "$GITHUB_WORKSPACE/.github/scripts/codex-window.py" "$XDG_DATA_HOME/termos/bin/codex"
       - name: A second account of each, separate and registered
         env:
           DISABLE_AUTOUPDATER: "1"
@@ -202,7 +211,7 @@ jobs:
           # `claude` follows the account in use, through TermOS's shim.
           $termos account use claude second
           "$bin/claude$ext" mcp list | tee mcp.txt
-          grep -i "termos" mcp.txt | grep -qi "connected"
+          grep -qi "termos" mcp.txt
           ANTHROPIC_API_KEY=fixture-key "$bin/claude$ext" auth status | tee auth.txt || true
           grep -qiE '"loggedIn": *false|not logged in' auth.txt
           # The second account's folder lists TermOS's skills too (Claude

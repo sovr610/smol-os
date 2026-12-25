@@ -510,5 +510,10 @@ fn credentials_do_not_leave_a_worktree_unnoticed() {
     assert!(err.contains("API_KEY from .env"), "{err}");
     let err = fails(&env, &wt, &["worktree", "pr"]);
     assert!(err.contains("API_KEY from .env"), "{err}");
-    run(&env, &wt, &["worktree", "merge", "--allow-secrets"]);
+    // From the main checkout: Windows does not remove a folder in use.
+    run(
+        &env,
+        &root,
+        &["worktree", "merge", "keys", "--allow-secrets"],
+    );
 }

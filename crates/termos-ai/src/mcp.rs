@@ -189,11 +189,67 @@ async fn spawn_stdio(cfg: &McpServerConfig, launch: &Launch<'_>) -> Result<Clien
     for (k, v) in &cfg.env {
         cmd.env(k, v);
     }
-    let (transport, _stderr) = rmcp::transport::TokioChildProcess::builder(cmd)
-        .stderr(std::process::Stdio::null())
+    let (transport, stderr) = rmcp::transport::TokioChildProcess::builder(cmd)
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", cfg.command[0]))?;
-    ().serve(transport).await.map_err(|e| e.to_string())
+    // Read for as long as it runs, so it never waits for a full pipe; the
+    // last lines say why it did not start.
+    let said = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let reader = stderr.map(|s| tokio::spawn(last_lines(s, Arc::clone(&said))));
+    match ().serve(transport).await {
+        Ok(client) => Ok(client),
+        Err(e) => {
+            if let Some(r) = reader {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), r).await;
+            }
+            let said: Vec<String> = said
+                .lock()
+                .map(|l| l.iter().cloned().collect())
+                .unwrap_or_default();
+            Err(if said.is_empty() {
+                e.to_string()
+            } else {
+                let said = crate::redact::Redactor::new().text(&said.join(" / "));
+                format!("{e}; it said: {said}")
+            })
+        }
+    }
+}
+
+/// Keeps the last few lines of `from`, without control characters.
+async fn last_lines(
+    from: impl tokio::io::AsyncRead + Unpin,
+    into: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+    const LINES: usize = 3;
+    const LINE: u64 = 16 * 1024;
+    let mut reader = tokio::io::BufReader::new(from);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // A line without an end is taken in pieces, not all at once.
+        match (&mut reader).take(LINE).read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let text: String = crate::tools::plain_text(&line)
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(300)
+            .collect();
+        if text.is_empty() {
+            continue;
+        }
+        if let Ok(mut l) = into.lock() {
+            l.push_back(text);
+            while l.len() > LINES {
+                l.pop_front();
+            }
+        }
+    }
 }
 
 async fn connect_http(

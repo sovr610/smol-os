@@ -156,6 +156,8 @@ impl Caps {
             "direct",
         ];
         let truecolor_programs = [
+            // TermOS in a pane of another TermOS.
+            "TermOS",
             "iTerm.app",
             "WezTerm",
             "vscode",
@@ -319,7 +321,7 @@ impl Caps {
         let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
         if has(&["kitty"]) {
             Some(NotifyStyle::Osc99)
-        } else if has(&["iterm", "wezterm", "ghostty", "warp"]) {
+        } else if has(&["iterm", "wezterm", "ghostty", "warp", "termos"]) {
             Some(NotifyStyle::Osc9)
         } else if has(&["foot", "rxvt"]) {
             Some(NotifyStyle::Osc777)
@@ -607,6 +609,11 @@ mod tests {
         assert_eq!(
             caps(Some("XTerm(390)"), "xterm-256color").notify_style(None),
             None
+        );
+        assert_eq!(
+            caps(None, "xterm-256color").notify_style(Some("TermOS")),
+            Some(NotifyStyle::Osc9),
+            "TermOS in TermOS"
         );
         let mut tmux = caps(Some("kitty(0.39.1)"), "tmux-256color");
         tmux.in_tmux = true;

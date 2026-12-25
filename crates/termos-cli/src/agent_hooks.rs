@@ -29,7 +29,7 @@ const MAX_INPUT: u64 = 1024 * 1024;
 /// What a hook reported, for the server's `agent.event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Reported {
-    /// `needs-you`, `done`, `working`, `started` or `ended`.
+    /// `needs-you`, `done`, `working`, `idle`, `started` or `ended`.
     pub kind: &'static str,
     pub message: String,
     pub conversation: Option<String>,
@@ -53,6 +53,59 @@ fn first_line(s: Option<String>) -> String {
             .map(str::to_owned)
     })
     .unwrap_or_default()
+}
+
+/// Why Claude Code's turn ended (`StopFailure`), in words. It does not say
+/// whether a 429 was the plan's limit; its own message, which follows,
+/// often does.
+fn failure(v: &Value) -> String {
+    let what = match text(v, "error").as_deref() {
+        Some("rate_limit") => "stopped: too many requests, or a limit was reached",
+        Some("authentication_failed" | "oauth_org_not_allowed") => {
+            "stopped: signed out (/login signs in again)"
+        }
+        Some("billing_error" | "account_on_hold") => "stopped: a billing problem",
+        Some("server_error") => "stopped: the service is overloaded or failed",
+        Some("model_not_found") => "stopped: this account does not have that model",
+        Some("max_output_tokens") => "stopped: the answer was too long",
+        Some("cloud_credential_error") => "stopped: the cloud provider's credentials failed",
+        _ => "the turn stopped with an error",
+    };
+    match first_line(text(v, "last_assistant_message")) {
+        said if said.is_empty() => what.to_owned(),
+        said => format!("{what}: {said}"),
+    }
+}
+
+/// A finished turn (`Stop`), unless work goes on that will open the next
+/// one by itself. A command left running (a dev server, `tail -f`) may
+/// never end: the turn is done, and the message says so.
+fn finished(v: &Value) -> (&'static str, String) {
+    let tasks: Vec<String> = v
+        .get("background_tasks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| text(t, "type"))
+        .collect();
+    let commands = tasks
+        .iter()
+        .filter(|t| matches!(t.as_str(), "shell" | "monitor"))
+        .count();
+    if tasks.len() > commands {
+        return ("working", String::new());
+    }
+    let said = first_line(text(v, "last_assistant_message").or_else(|| text(v, "prompt_response")));
+    let still = match commands {
+        0 => return ("done", said),
+        1 => "1 command still runs".to_owned(),
+        n => format!("{n} commands still run"),
+    };
+    if said.is_empty() {
+        ("done", still)
+    } else {
+        ("done", format!("{said} ({still})"))
+    }
 }
 
 /// Reads a hook's JSON as a TermOS event (`None`: one TermOS ignores).
@@ -83,11 +136,9 @@ pub(crate) fn translate(cli: &str, v: &Value) -> Option<Reported> {
                 Some(_) => return None,
             }
         }
-        Some("Stop" | "AfterAgent") => (
-            "done",
-            first_line(text(v, "last_assistant_message").or_else(|| text(v, "prompt_response"))),
-        ),
-        Some("StopFailure") => ("needs-you", "the turn stopped with an error".to_owned()),
+        Some("Stop" | "AfterAgent") => finished(v),
+        Some("StopFailure") => ("needs-you", failure(v)),
+        Some("Interrupt") => ("idle", String::new()),
         Some("UserPromptSubmit" | "BeforeAgent") => ("working", String::new()),
         Some("SessionStart") => ("started", String::new()),
         Some("SessionEnd") => ("ended", String::new()),
@@ -214,16 +265,31 @@ fn write(file: &Path, text: &str) -> anyhow::Result<()> {
     std::fs::rename(&tmp, file).with_context(|| format!("cannot replace {}", file.display()))
 }
 
+/// Whether every Claude Code that reads `account`'s settings knows the
+/// `Interrupt` hook: an older one warns at each start about a hook it does
+/// not know. TermOS's own says its version; the default account's settings
+/// are also read by one the user installed.
+fn knows_interrupt(account: &Account) -> bool {
+    if account.tool != Tool::Claude {
+        return false;
+    }
+    let data = Paths::detect().data_dir;
+    let ours = ca::installed(&data, Tool::Claude);
+    ours.is_some_and(|i| ca::has_interrupt_hook(&i.version))
+        && !(account.is_default() && crate::shim::another_on_path(&data, Tool::Claude))
+}
+
 /// Adds TermOS's hooks to `account`'s settings (replacing older ones);
 /// what it did. `false` in the result: they were there already.
 pub(crate) fn register(account: &Account) -> anyhow::Result<(bool, String)> {
     let termos = crate::coding_agents::termos_exe()?;
     let file = file_of(account).context("cannot find your home folder")?;
     let before = read(&file)?;
-    if ca::hooks_registered(account.tool, &before, &termos) {
+    let interrupt = knows_interrupt(account);
+    if ca::hooks_registered(account.tool, &before, &termos, interrupt) {
         return Ok((false, format!("{} has TermOS's hooks", describe(account))));
     }
-    let after = ca::with_hooks(account.tool, &before, &termos)?;
+    let after = ca::with_hooks(account.tool, &before, &termos, interrupt)?;
     write(&file, &after)?;
     let mut how = format!(
         "added TermOS's hooks to {} (in {})",
@@ -370,6 +436,75 @@ mod tests {
             Some("working")
         );
         assert_eq!(kind("claude", r#"{"hook_event_name":"PreToolUse"}"#), None);
+        assert_eq!(
+            kind(
+                "claude",
+                r#"{"hook_event_name":"Interrupt","source":"user","reason":"stop","session_id":"s1"}"#
+            ),
+            Some(("idle", String::new(), Some("s1".into())))
+        );
+    }
+
+    #[test]
+    fn a_turn_that_failed_says_why() {
+        let said = |error: &str, message: &str| {
+            kind(
+                "claude",
+                &json!({"hook_event_name": "StopFailure", "error": error, "last_assistant_message": message})
+                    .to_string(),
+            )
+            .map(|k| (k.0, k.1))
+        };
+        assert_eq!(
+            said("authentication_failed", ""),
+            Some((
+                "needs-you",
+                "stopped: signed out (/login signs in again)".into()
+            ))
+        );
+        assert_eq!(
+            said("rate_limit", "You've hit your limit · resets 3am"),
+            Some((
+                "needs-you",
+                "stopped: too many requests, or a limit was reached: You've hit your limit · resets 3am".into()
+            ))
+        );
+        assert_eq!(
+            said("new_kind", ""),
+            Some(("needs-you", "the turn stopped with an error".into()))
+        );
+    }
+
+    #[test]
+    fn work_in_the_background() {
+        let stop = |types: &[&str]| {
+            let tasks: Vec<Value> = types
+                .iter()
+                .map(|t| json!({"id": "1", "type": t, "status": "running"}))
+                .collect();
+            kind(
+                "claude",
+                &json!({"hook_event_name": "Stop", "last_assistant_message": "Started it.", "background_tasks": tasks})
+                    .to_string(),
+            )
+            .map(|k| (k.0, k.1))
+        };
+        assert_eq!(stop(&[]), Some(("done", "Started it.".into())));
+        // It wakes the agent when it ends: the turn goes on.
+        assert_eq!(stop(&["subagent"]), Some(("working", String::new())));
+        assert_eq!(
+            stop(&["shell", "MCP task"]),
+            Some(("working", String::new()))
+        );
+        // A dev server never does.
+        assert_eq!(
+            stop(&["shell"]),
+            Some(("done", "Started it. (1 command still runs)".into()))
+        );
+        assert_eq!(
+            stop(&["shell", "monitor"]),
+            Some(("done", "Started it. (2 commands still run)".into()))
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@
 //! - [`local`]: local IPC endpoints (Unix sockets, Windows named pipes)
 //!   with peer identity.
 //! - [`paths`]: XDG directories. [`log`]: file logging.
+//! - [`outer_terminal`]: what the terminal around TermOS says of itself.
 //! - [`redact`]: keeping secrets out of logs, records and commits.
 //! - [`trust`]: which repositories may run their own commands.
 //! - [`app`]: the in-process [`app::App`] trait for windows drawn by Rust
@@ -32,6 +33,7 @@ pub mod journal;
 pub mod local;
 pub mod log;
 pub mod models_endpoint;
+pub mod outer_terminal;
 pub mod paths;
 pub mod proto;
 pub mod redact;

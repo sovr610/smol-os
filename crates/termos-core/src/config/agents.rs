@@ -35,6 +35,10 @@ pub struct AgentsConfig {
     pub skills: SkillsConfig,
     /// The coding CLIs' hooks that tell TermOS an agent needs you (D-116).
     pub hooks: HooksConfig,
+    /// Let Codex's window use its shared background server (`codex
+    /// agents`). Its hooks and MCP servers then report as the pane that
+    /// started the server (D-132).
+    pub codex_daemon: bool,
 }
 
 /// `[agents.hooks]`: TermOS's hooks in Claude Code, Codex and Gemini CLI,
@@ -81,6 +85,7 @@ impl Default for AgentsConfig {
             termos_mcp: TermosMcpConfig::default(),
             skills: SkillsConfig::default(),
             hooks: HooksConfig::default(),
+            codex_daemon: false,
         }
     }
 }

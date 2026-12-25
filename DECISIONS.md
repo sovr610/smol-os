@@ -1441,7 +1441,7 @@ rewrite history.
     - The harness checks in `attempt_all`, in the folder the attempt starts in. Not trusted: `--setting-sources user`, `CLAUDE.md` as text in the prompt, and only the tasks TermOS detects. Read-only tasks never get MCP tools. Codex needs nothing, and is never given `--trust`.
     - The question comes before planning and best-of-N, and before a worktree's setup and servers. `--trust` answers in scripts; without it and a terminal, the answer is no for that run.
   - **The sandbox:**
-    - `.git` (folder or worktree file) and the git folders it names stay read-only: `--ro-bind` over the writable workspace, and on Windows a deny entry for the container, whose write grant no longer includes deleting children.
+    - `.git` (folder or worktree file) and the git folders it names stay read-only: `--ro-bind` over the writable workspace, and on Windows `.git` leaves the workspace's inheritance and the container gets reading only. (A deny entry does nothing: Windows skips those for a container.) Its write grant no longer includes deleting children.
     - A command line that is only git and changes the repository runs with `.git` writable. It asks, unless `allow-commands` lists it.
     - Writing under `.git` with the file tools always asks.
     - A line that hides a command (`$(…)`, `sh -c`, `eval`, `xargs`) always asks, also with `command = "allow"`, as docs/agents.md already said.
@@ -1462,6 +1462,35 @@ rewrite history.
   - **Writing Claude Code's own trust record:** it would also trust the folder for the user's interactive sessions.
   - **`claude --bare`:** it still applies the project's `env` and helpers, and drops TermOS's own hooks.
   - **Running TermOS's git inside the sandbox:** it needs `.git` writable, and does not exist on macOS.
+
+---
+
+## D-132: The agent CLIs repaired, and marks for TermOS's own agents
+- **Status:** Accepted (lead; owner answers D-130) · 2026-12-25 · amends D-094, D-095, D-097, D-100, D-112, D-116
+- **Context:** The daily check with the real CLIs failed from 2026-12-11, first at Codex, then, from 2026-12-15, at Claude Code before it got there. Reading both CLIs' sources and documents showed more that had changed.
+- **Decision:**
+  - **Codex's window:**
+    - The shim and agent windows pass `--no-daemon` (0.156 or newer) unless the user chose otherwise. Since 0.157 the window starts a shared server whose hooks and MCP servers have the environment of the pane that started it. `[agents] codex-daemon` keeps the server.
+    - TermOS installs OpenAI's whole package with its folders kept. The bare program cannot start the server ("no complete local package"), which ends a signed-in start.
+    - That failure was read in Codex's source at 0.180.0, not seen. CI now starts the window on a terminal with another model provider, because a signed-out Codex would pass with the fault.
+  - **Codex's skills:** since 0.176 the model sees skills' names without their descriptions. What TermOS's skills are for is now in its MCP server's instructions, which Codex gives the model. The user's Codex settings are left alone.
+  - **Claude Code's hooks:**
+    - `StopFailure` says why, in words. A 429 is not called a plan limit, because the hook does not say.
+    - `Stop` with a subagent, workflow, teammate, cloud session or MCP task running is still working. With only commands running it is done and says so.
+    - `Interrupt` clears the marks. It is registered only when every Claude Code that reads those settings knows it.
+  - **Switching accounts:** `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` only when the user carries a conversation to another account in TermOS. The variable is only in Claude Code's changelog, and this has not been tried with two real accounts.
+  - **The harness:**
+    - A plan's limit is `rate_limit_event` with status `rejected`, or words that mean nothing else. The word list stays for CLIs that do not say what failed.
+    - Every result of a run is kept. The last one decides whether it worked.
+    - Codex's warnings (`severity: "warning"`) no longer fail a task.
+  - **App windows:** `App::attention` (needs you, done) is read when a window wakes and feeds M12b's marks. A key, a paste or a click in the window takes the mark away.
+  - **Panes** no longer inherit what the outer terminal says of itself (`termos_core::outer_terminal`), nor do the harness's CLIs. `TERM_PROGRAM` is `TermOS`.
+  - **Gemini CLI:** the sign-in says whom Google still serves with it. It stays for the licences.
+  - **The daily check** no longer reads `claude mcp list` for a connection: Claude Code connects there only in trusted folders, and TermOS trusts none for the user (D-131). TermOS's audit log shows the connection of a real run.
+- **Alternatives:**
+  - **`features.omit_skill_descriptions = false` in the user's Codex settings:** it would change all their skills.
+  - **The full package without `--no-daemon`:** the window would start, with the marks on the wrong pane and one more copy of Codex updating itself.
+  - **Waiting for a limit's reset time:** its unit is not documented; a real one has to be recorded first.
 
 ---
 

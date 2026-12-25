@@ -103,8 +103,23 @@ impl std::fmt::Debug for AppWaker {
     }
 }
 
+/// What a window wants the user for (D-115, D-132).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppAttention {
+    /// It waits for an answer.
+    NeedsYou(String),
+    /// Something it was doing finished.
+    Done(String),
+}
+
 /// An in-process window.
 pub trait App: Send {
+    /// Whether it wants the user, and what for. Read when it wakes; a
+    /// change is announced like an agent's in a terminal. `None` again
+    /// once the user has dealt with it.
+    fn attention(&self) -> Option<AppAttention> {
+        None
+    }
     /// Window title.
     fn title(&self) -> String;
     /// The icon before the title (D-088).

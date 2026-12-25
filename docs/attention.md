@@ -23,11 +23,24 @@ or a program sends a notification (OSC 9, 99 or 777, as `printf
   them off.
 
 Typing into the pane answers it, and the marks go. So does the agent
-moving on.
+moving on, or you stopping it with Esc (Claude Code 2.1.335 or newer).
+
+**TermOS's own agent and the harness** are marked the same way: an agent
+window that asks to run a command, a plan that waits for you, a run that
+finished or failed. In the window you are in there is only the mark, no
+toast.
+
+**When Claude Code's turn stops with an error**, the message says why:
+signed out, a billing problem, too many requests, the service failed, and
+what Claude Code itself said.
 
 When an agent **finishes a turn**, it is quieter: a **✓** on its tab
 (unless you are looking at that workspace) and an entry in the
-notification center. No toast, no system notification.
+notification center. No toast, no system notification. A turn with a
+subagent, a workflow or an MCP task still at work has not finished: that
+work opens the next turn. Commands left running, such as a dev server, may
+never end, so the turn counts as finished and the entry says "1 command
+still runs".
 
 **Prefix `j`** (`agent.waiting`, or the first item of ◆ Menu → AI agents
 while one waits) goes to the agent waiting longest: first those that
@@ -41,8 +54,8 @@ adds `termos agent event` to each account's settings:
 
 | CLI | File | Events |
 | --- | --- | --- |
-| Claude Code | `settings.json` in the account's folder (`~/.claude` for `default`) | a permission request, a question, the end of a turn, a prompt, the start and end of a conversation |
-| Codex | `hooks.json` in its folder (`~/.codex`) | the same |
+| Claude Code | `settings.json` in the account's folder (`~/.claude` for `default`) | a permission request, a question, the end of a turn, a turn you stopped, a prompt, the start and end of a conversation |
+| Codex | `hooks.json` in its folder (`~/.codex`) | the same, without a turn you stopped |
 | Gemini CLI | `.gemini/settings.json` | the same |
 
 - **When:** installing a CLI with TermOS, adding an account and opening
@@ -124,6 +137,10 @@ error[E0425]: cannot find value `x` in this scope
 - **The block of a command still running** ends at the cursor. A
   full-screen program (an editor, `less`) is not part of its output.
 - **Codex's hooks** run only after you trust them in Codex.
+- **A turn you stop with Esc** keeps its mark in Codex and Gemini CLI, and
+  in Claude Code when another, older one on your `PATH` shares its
+  settings: that one would show a warning at every start for a hook it
+  does not know.
 - **System notifications** need a terminal that shows them (above).
   TermOS cannot tell what the terminal around tmux is.
 - **An agent restored in a shell** is typed into it with `tos`, which

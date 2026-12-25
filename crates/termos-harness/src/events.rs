@@ -62,6 +62,35 @@ pub enum Event {
     },
     /// Codex's turn or stream failed.
     Failed(String),
+    /// Claude Code said what kind of problem it ran into.
+    Problem(Failure),
+}
+
+/// Why an attempt failed, as far as the CLI says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The plan's usage limit: that CLI is done for this plan.
+    Limit,
+    /// Too many requests, or the service is overloaded: later it may work.
+    Busy,
+    SignedOut,
+    Billing,
+    /// The task itself, or something the CLI does not name.
+    Task,
+}
+
+impl Failure {
+    /// Claude Code's `error` on an assistant line.
+    fn of_claude(error: &str) -> Self {
+        match error {
+            // Any 429, not only a plan's limit: that is a
+            // `rate_limit_event` with status `rejected`.
+            "rate_limit" | "server_error" => Self::Busy,
+            "authentication_failed" | "oauth_org_not_allowed" => Self::SignedOut,
+            "billing_error" | "account_on_hold" => Self::Billing,
+            _ => Self::Task,
+        }
+    }
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -115,8 +144,20 @@ pub fn claude_line(line: &str) -> Vec<Event> {
                 model: text(&v, "model"),
             }]
         }
+        Some("rate_limit_event") => {
+            let rejected =
+                v.pointer("/rate_limit_info/status").and_then(Value::as_str) == Some("rejected");
+            if rejected {
+                vec![Event::Problem(Failure::Limit)]
+            } else {
+                Vec::new()
+            }
+        }
         Some("assistant") => {
             let mut out = Vec::new();
+            if let Some(e) = text(&v, "error") {
+                out.push(Event::Problem(Failure::of_claude(&e)));
+            }
             let content = v
                 .pointer("/message/content")
                 .and_then(Value::as_array)
@@ -224,7 +265,17 @@ pub fn codex_line(line: &str) -> Vec<Event> {
                         .unwrap_or_default(),
                 }],
                 (Some("error"), _) => text(&item, "message")
-                    .map(|m| vec![Event::Failed(m)])
+                    .map(|m| {
+                        // Settings and deprecations: the task goes on.
+                        if text(&item, "severity").as_deref() == Some("warning") {
+                            vec![Event::Tool {
+                                name: "warning".into(),
+                                detail: one_line(&m, 200),
+                            }]
+                        } else {
+                            vec![Event::Failed(m)]
+                        }
+                    })
                     .unwrap_or_default(),
                 _ => Vec::new(),
             }
@@ -253,29 +304,80 @@ pub fn codex_line(line: &str) -> Vec<Event> {
     }
 }
 
-/// Whether a failure is a plan's usage or rate limit, so the harness
-/// stops using that CLI for the rest of the plan (and never moves to
-/// another account of it, D-096).
-pub fn is_limit(message: &str) -> bool {
+/// Whether a message says a plan's usage limit was reached, in words that
+/// mean nothing else.
+pub fn is_plan_limit(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     [
         "usage limit",
-        "rate limit",
         "limit reached",
         "hit your limit",
         "reached your limit",
-        "too many requests",
-        "429",
-        "quota",
-        "try again in",
     ]
     .iter()
     .any(|k| m.contains(k))
 }
 
+/// Whether a failure is a plan's usage or rate limit, so the harness
+/// stops using that CLI for the rest of the plan (and never moves to
+/// another account of it, D-096). By its words, for a CLI that does not
+/// say what kind of failure it was ([`Event::Problem`]).
+pub fn is_limit(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    is_plan_limit(message)
+        || [
+            "rate limit",
+            "too many requests",
+            "429",
+            "quota",
+            "try again in",
+        ]
+        .iter()
+        .any(|k| m.contains(k))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_kind_of_failure_it_was() {
+        let problem = |line: &str| match claude_line(line).first() {
+            Some(Event::Problem(f)) => Some(*f),
+            _ => None,
+        };
+        let limit = |status: &str| {
+            problem(&format!(
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"{status}","resetsAt":1}}}}"#
+            ))
+        };
+        assert_eq!(limit("rejected"), Some(Failure::Limit));
+        assert_eq!(limit("allowed_warning"), None);
+        let error = |e: &str| {
+            problem(&format!(
+                r#"{{"type":"assistant","error":"{e}","message":{{"content":[]}}}}"#
+            ))
+        };
+        assert_eq!(error("rate_limit"), Some(Failure::Busy));
+        assert_eq!(error("authentication_failed"), Some(Failure::SignedOut));
+        assert_eq!(error("billing_error"), Some(Failure::Billing));
+        assert_eq!(error("something_new"), Some(Failure::Task));
+
+        // Codex's warnings are not failures.
+        let item = |extra: &str| {
+            codex_line(&format!(
+                r#"{{"type":"item.completed","item":{{"type":"error","message":"`x` is deprecated"{extra}}}}}"#
+            ))
+        };
+        assert!(matches!(
+            &item(r#","severity":"warning""#)[..],
+            [Event::Tool { name, .. }] if name == "warning"
+        ));
+        assert!(matches!(&item("")[..], [Event::Failed(_)]));
+
+        assert!(is_plan_limit("You've hit your limit · resets 3am"));
+        assert!(!is_plan_limit("429 Too Many Requests"));
+    }
 
     // Lines as the CLIs print them, rebuilt from their documented formats.
     const CLAUDE: &str = r#"{"type":"system","subtype":"init","session_id":"s-1","model":"fixture-model","tools":["Read","Edit"]}

@@ -163,6 +163,11 @@ fn an_agent_session_leaves_no_key_behind() {
     t.wait_for("the agent", T, |s| s.contains("Enter sends"));
     t.send(b"show me the environment\r");
     t.wait_for("the command to ask", T, |s| s.contains("Allow?"));
+    // From another workspace, prefix `j` finds it (D-132).
+    t.send(b"\x02c");
+    t.wait_for("another workspace", T, |s| !s.contains("Allow?"));
+    t.send(b"\x02j");
+    t.wait_for("the agent that waits", T, |s| s.contains("Allow?"));
     t.send(b"y");
     t.wait_for("the answer", T, |s| s.contains("All done here."));
 

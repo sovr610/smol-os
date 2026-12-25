@@ -71,6 +71,123 @@ fn real_program(paths: &Paths, tool: Tool, path: Option<&OsString>) -> Option<(P
         .map(|p| (p, false))
 }
 
+/// Whether a `tool` that is not TermOS's is on `PATH`.
+pub(crate) fn another_on_path(data_dir: &Path, tool: Tool) -> bool {
+    let me = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.canonicalize().ok());
+    let ours = ca::bin_dir(data_dir);
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path)
+            .filter(|d| *d != ours)
+            .map(|d| d.join(crate::tos::file_name(tool.name())))
+            .any(|p| p.is_file() && (me.is_none() || p.canonicalize().ok() != me))
+    })
+}
+
+/// The first Codex with `--no-daemon`, and with a shared background server
+/// for its window.
+const CODEX_DAEMON: (u32, u32, u32) = (0, 156, 0);
+
+/// `--no-daemon` for an interactive start of Codex (D-132): in the shared
+/// server, hooks and MCP servers have the environment of the pane that
+/// started it, so what they report lands on the wrong pane. `None` for its
+/// other commands, a Codex without the flag, or when `args` choose.
+pub(crate) fn codex_flag(
+    paths: &Paths,
+    tool: Tool,
+    program: &Path,
+    args: &[OsString],
+    daemon: bool,
+) -> Option<&'static str> {
+    if tool != Tool::Codex || daemon {
+        return None;
+    }
+    let args: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if !interactive_codex(&args) {
+        return None;
+    }
+    codex_version(&paths.data_dir, program)
+        .is_some_and(|v| ca::at_least(&v, CODEX_DAEMON))
+        .then_some("--no-daemon")
+}
+
+/// Whether these arguments open Codex's window: none but options and a
+/// prompt, or `resume` or `fork`.
+fn interactive_codex(args: &[String]) -> bool {
+    const CHOOSES: &[&str] = &[
+        "--no-daemon",
+        "--remote",
+        "--cloud",
+        "--help",
+        "-h",
+        "--version",
+        "-V",
+    ];
+    // Every other command of Codex 0.180, its aliases included.
+    const COMMANDS: &[&str] = &[
+        "agents",
+        "app",
+        "app-server",
+        "archive",
+        "cloud",
+        "completion",
+        "debug",
+        "delete",
+        "doctor",
+        "e",
+        "exec",
+        "exec-server",
+        "execpolicy",
+        "features",
+        "git-credential",
+        "help",
+        "login",
+        "logout",
+        "mcp",
+        "mcp-server",
+        "migrate-nfs-db",
+        "migrate-rollouts",
+        "plugin",
+        "queue",
+        "remote-control",
+        "responses-api-proxy",
+        "review",
+        "sandbox",
+        "tcp-tunnel",
+        "unarchive",
+        "update",
+    ];
+    let options = args.iter().take_while(|a| *a != "--");
+    if options.clone().any(|a| {
+        let name = a.split('=').next().unwrap_or(a);
+        CHOOSES.contains(&name)
+    }) {
+        return false;
+    }
+    // An option's value may come first, so anywhere: without the flag
+    // Codex only does what it does by itself.
+    !options.into_iter().any(|a| COMMANDS.contains(&a.as_str()))
+}
+
+/// The version of the Codex at `program`: TermOS knows its own; another
+/// one is asked.
+fn codex_version(data_dir: &Path, program: &Path) -> Option<String> {
+    if let Some(i) = ca::installed(data_dir, Tool::Codex).filter(|i| i.path == program) {
+        return Some(i.version);
+    }
+    let mut cmd = std::process::Command::new(program);
+    cmd.arg("--version");
+    let out = crate::coding_agents::output_within(cmd, std::time::Duration::from_secs(5)).ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .last()
+        .map(str::to_owned)
+}
+
 /// How to run `tool` as `account` (`None`: the pinned one, else the one
 /// in use).
 pub(crate) fn plan(paths: &Paths, tool: Tool, account: Option<&str>) -> anyhow::Result<Launch> {
@@ -172,8 +289,15 @@ pub(crate) fn main(tool: Tool) -> ExitCode {
             return ExitCode::from(127);
         }
     };
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mut cmd = std::process::Command::new(&launch.program);
-    cmd.args(std::env::args_os().skip(1));
+    // Outside TermOS there is no pane to keep apart.
+    if crate::inside_termos().is_some() {
+        let daemon =
+            crate::agents::load_config(&paths.config_file()).is_ok_and(|c| c.agents.codex_daemon);
+        cmd.args(codex_flag(&paths, tool, &launch.program, &args, daemon));
+    }
+    cmd.args(args);
     launch.apply(&mut cmd);
     run(cmd, &launch.program)
 }
@@ -258,6 +382,60 @@ mod tests {
 
     fn no_key(name: &str) -> anyhow::Result<SecretString> {
         anyhow::bail!("no secret named {name}")
+    }
+
+    #[test]
+    fn codex_windows_start_without_the_shared_server() {
+        let i = |args: &str| {
+            let args: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+            interactive_codex(&args)
+        };
+        for yes in [
+            "",
+            "fix-it",
+            "--model x",
+            "resume --last",
+            "fork abc",
+            "-m x resume",
+            "-- exec",
+        ] {
+            assert!(i(yes), "{yes}");
+        }
+        for no in [
+            "exec hello",
+            "e hello",
+            "-m x exec hello",
+            "-c a=b -m x exec hello",
+            "mcp list",
+            "login status",
+            "--version",
+            "--no-daemon",
+            "resume --remote ws://x",
+            "--remote=ws://x",
+            "agents",
+        ] {
+            assert!(!i(no), "{no}");
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(dir.path());
+        let install = |version: &str| {
+            let root = ca::dir(&paths.data_dir, Tool::Codex);
+            let at = root.join(version);
+            std::fs::create_dir_all(&at).expect("mkdir");
+            std::fs::write(at.join(Tool::Codex.program()), b"x").expect("write");
+            std::fs::write(root.join("current"), version).expect("write");
+            ca::installed(&paths.data_dir, Tool::Codex)
+                .expect("installed")
+                .path
+        };
+        let new = install("0.180.0");
+        let flag = |program: &Path, daemon| codex_flag(&paths, Tool::Codex, program, &[], daemon);
+        assert_eq!(flag(&new, false), Some("--no-daemon"));
+        assert_eq!(flag(&new, true), None, "[agents] codex-daemon");
+        assert_eq!(codex_flag(&paths, Tool::Claude, &new, &[], false), None);
+        let old = install("0.155.0");
+        assert_eq!(flag(&old, false), None, "it does not know the flag");
     }
 
     #[test]

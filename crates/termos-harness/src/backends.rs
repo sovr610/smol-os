@@ -30,7 +30,7 @@ use termos_core::paths::Paths;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::watch;
 
-use crate::events::{self, Event, Tokens};
+use crate::events::{self, Event, Failure, Tokens};
 use crate::route::Choice;
 
 /// How to start a CLI as an account.
@@ -326,7 +326,10 @@ async fn run_cli(
         // Their hooks would report to the pane the harness was started
         // in, as if its own agent waited (D-116).
         .env_remove("TERMOS_PANE");
-    for v in &program.unset {
+    for v in termos_core::outer_terminal::inherited()
+        .iter()
+        .chain(&program.unset)
+    {
         cmd.env_remove(v);
     }
     // Its own process group (Unix) or job (Windows, started suspended
@@ -380,6 +383,7 @@ async fn run_cli(
     let mut out = Outcome::default();
     let mut last_text = String::new();
     let mut result: Option<(String, bool)> = None;
+    let mut problem: Option<Failure> = None;
     let mut failures: Vec<String> = Vec::new();
     let deadline = tokio::time::sleep(a.timeout);
     tokio::pin!(deadline);
@@ -401,11 +405,28 @@ async fn run_cli(
                             Event::Usage(t) => out.tokens.add(t),
                             Event::Result { text, error, cost, tokens, denied } => {
                                 out.tokens.add(tokens);
-                                out.estimate = cost;
-                                out.denied = denied;
+                                // Its estimate runs on; the rest is per turn.
+                                out.estimate = cost.or(out.estimate);
+                                out.denied.extend(denied);
+                                // Work left in the background opens another
+                                // turn, with an answer of its own: both count,
+                                // and how the last one ended.
+                                let text = match result.take() {
+                                    Some((before, _)) if text.is_empty() => before,
+                                    Some((before, false)) if before != text => {
+                                        format!("{before}\n\n{text}")
+                                    }
+                                    _ => text,
+                                };
                                 result = Some((text, error));
                             }
                             Event::Failed(m) => failures.push(m),
+                            Event::Problem(p) => {
+                                // A plan's limit explains the errors after it.
+                                if problem != Some(Failure::Limit) {
+                                    problem = Some(p);
+                                }
+                            }
                         }
                     }
                 }
@@ -466,7 +487,18 @@ async fn run_cli(
             };
         }
     }
-    out.limit = !out.ok && events::is_limit(&out.text);
+    if !out.ok {
+        out.limit = match problem {
+            Some(Failure::Limit) => true,
+            // It said what it was; the words only where they are clear.
+            Some(_) => events::is_plan_limit(&out.text),
+            None => events::is_limit(&out.text),
+        };
+        if problem == Some(Failure::SignedOut) {
+            out.text
+                .push_str(" (signed out: `termos account status` shows how to sign in)");
+        }
+    }
     out
 }
 

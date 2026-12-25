@@ -483,7 +483,14 @@ fn sign_in_how(paths: &Paths, a: &Account, how: How) -> anyhow::Result<ExitCode>
                 cmd.env("NO_BROWSER", "true");
             }
             println!(
-                "termos: Gemini CLI's sign-in for {}: it signs you in with your Google account (where no browser opens, it shows a link and asks for the code you get). Type /quit once it is done.",
+                "termos: Google sign-in in Gemini CLI is for Gemini Code Assist Standard and Enterprise licences and Code Assist for GitHub. Those need a Google Cloud project: set GOOGLE_CLOUD_PROJECT."
+            );
+            println!(
+                "termos: free, Google AI Pro and Ultra accounts moved to Google's Antigravity CLI on 2026-06-18, Google says. With a paid Gemini API key, use `termos account key gemini {}`.",
+                a.name
+            );
+            println!(
+                "termos: signing in {}: where no browser opens, it shows a link and asks for the code you get. Type /quit once it is done.",
                 describe(a)
             );
         }

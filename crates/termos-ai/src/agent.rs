@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use secrecy::SecretString;
-use termos_core::app::AppWaker;
+use termos_core::app::{AppAttention, AppWaker};
 use termos_core::config::agents::{AgentsConfig, Price, ProfileConfig, SecretStoreKind};
 use termos_core::journal::{self, Journal};
 use termos_core::paths::Paths;
@@ -63,6 +63,9 @@ pub struct View {
     pub cost: Option<f64>,
     pub sandbox: String,
     pub session_id: String,
+    /// The last turn finished in this window and nothing was asked since:
+    /// the first line of its answer (not of a conversation resumed).
+    pub finished: Option<String>,
     /// Bumped on every change.
     pub generation: u64,
 }
@@ -81,8 +84,31 @@ impl View {
             cost: None,
             sandbox: String::new(),
             session_id: String::new(),
+            finished: None,
             generation: 0,
         }
+    }
+
+    /// Whether the window wants the user (D-132).
+    pub fn attention(&self) -> Option<AppAttention> {
+        let you = |m: &str| Some(AppAttention::NeedsYou(m.to_owned()));
+        match &self.phase {
+            Phase::Confirm(p) => you(&format!("asks to run: {}", p.summary)),
+            Phase::NeedPassphrase { .. } => you("needs the secrets file's passphrase"),
+            Phase::PickProvider { .. } => you("asks which provider to use"),
+            Phase::PickModel { .. } => you("asks which model to use"),
+            Phase::Failed(why) => you(why.lines().next().unwrap_or_default()),
+            Phase::Ready => self.finished.clone().map(AppAttention::Done),
+            Phase::Starting | Phase::Busy => None,
+        }
+    }
+
+    fn turn_finished(&mut self) {
+        let answer = self.items.iter().rev().find_map(|i| match i {
+            Item::Assistant { text, .. } => text.lines().map(str::trim).find(|l| !l.is_empty()),
+            _ => None,
+        });
+        self.finished = Some(answer.unwrap_or_default().to_owned());
     }
 
     /// The text item being streamed, started if needed.
@@ -542,9 +568,13 @@ async fn run(launch: Launch, shared: Shared, mut rx: mpsc::UnboundedReceiver<Inp
     while let Some(input) = rx.recv().await {
         match input {
             Input::Send(text) => {
+                shared.update(|v| v.finished = None);
                 shared.phase(Phase::Busy, "thinking…");
                 match session.turn(text, &mut rx).await {
-                    Ok(()) => shared.phase(Phase::Ready, ""),
+                    Ok(()) => {
+                        shared.update(View::turn_finished);
+                        shared.phase(Phase::Ready, "");
+                    }
                     Err(Interrupt::Cancelled) => {
                         shared.notice("cancelled");
                         shared.phase(Phase::Ready, "");

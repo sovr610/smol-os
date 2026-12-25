@@ -339,6 +339,8 @@ when it is not installed, its window offers to install it.
   JavaScript bundle: TermOS has mise install Node.js 22 for it (without
   making it your default Node.js) and runs the bundle with it; its own
   updates are turned off, as TermOS updates it.
+  Codex comes as OpenAI's whole package, with the helper programs it looks
+  for beside itself.
 - **Checked first:** the download must match the SHA-256 its vendor
   publishes (Claude Code's release manifest; GitHub's digest for the Codex
   and Gemini CLI files). A mismatch installs nothing.
@@ -360,6 +362,17 @@ termos agent remove codex    # your sign-in and settings stay in ~/.codex
 `termos agent update`. Claude Code's own updater is off for TermOS's copy, so
 its updates go through the same check. (Windows opened before you first
 installed it get that setting the next time TermOS starts.)
+
+**Codex's shared background server** is off for the windows it opens in
+TermOS (`codex --no-daemon`). In that server, Codex's hooks and MCP servers
+run as if in the window that started it, so TermOS would mark the wrong one.
+`codex agents`, which needs the server, does not list those windows. To
+use the server anyway:
+
+```toml
+[agents]
+codex-daemon = true
+```
 
 ### Sign in
 
@@ -432,6 +445,9 @@ time. It reads them from the session logs they keep (`~/.claude/projects`,
 times; the text in those files is skipped, never kept or shown. Costs are
 not computed for them (on a subscription there are none per token). Turn it
 off with `[center] cli-usage = false`, or in Settings.
+
+An MCP server of your own that does not start says why in the agent's
+window: the last lines it printed, with keys masked.
 
 ## External agents
 

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect as TuiRect;
-use termos_core::app::{App, AppEffect, AppWaker, tui_style};
+use termos_core::app::{App, AppAttention, AppEffect, AppWaker, tui_style};
 use termos_core::config::harness::TaskKind;
 use termos_core::input::{KeyCode, KeyEvent, Mods, MouseButton, MouseEvent, MouseKind};
 use termos_render::cell::{Attrs, Style};
@@ -1131,6 +1131,30 @@ impl App for HarnessApp {
 
     fn busy(&self) -> bool {
         self.running()
+    }
+
+    fn attention(&self) -> Option<AppAttention> {
+        let you = |m: String| Some(AppAttention::NeedsYou(m));
+        if self.ask.is_some() {
+            return you("asks whether the project's own commands may run".into());
+        }
+        let v = self.h.view.lock().ok()?;
+        match &v.phase {
+            Phase::Review => you(format!("a plan of {} tasks waits for you", v.tasks.len())),
+            Phase::Finished { failed: 0 } if v.best && v.kept.is_none() => {
+                you("the attempts are ready to compare".into())
+            }
+            Phase::Finished { failed: 0 } => Some(AppAttention::Done(format!(
+                "all {} tasks finished",
+                v.tasks.len()
+            ))),
+            Phase::Finished { failed } => you(format!(
+                "{failed} of {} tasks did not finish",
+                v.tasks.len()
+            )),
+            Phase::Failed(why) => you(why.lines().next().unwrap_or_default().to_owned()),
+            Phase::Idle | Phase::Planning(_) | Phase::Running => None,
+        }
     }
 
     fn catch_up(&mut self) {

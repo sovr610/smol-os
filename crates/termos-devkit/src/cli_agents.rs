@@ -197,6 +197,9 @@ pub struct Release {
     /// For an archive: the program's name in it (an archive can hold
     /// helper programs too).
     pub inner: Option<String>,
+    /// A whole program folder, `bin/` and what goes with it, kept as it
+    /// is: the program looks for its helpers beside itself.
+    pub package: bool,
 }
 
 /// Downloads (the system's `curl`; fixtures in tests).
@@ -308,6 +311,7 @@ pub fn claude_release(
         sha256,
         packing: Packing::Plain,
         inner: None,
+        package: false,
     })
 }
 
@@ -338,18 +342,23 @@ pub fn codex_release(
         .trim_start_matches('v')
         .to_owned();
     check_version(&version)?;
-    // The CLI itself: `codex-<triple>.tar.gz`, or `.zip` (Windows: the
-    // program inside is `codex-<triple>.exe`); other programs in the
-    // release (`codex-responses-api-proxy-…`) are not it.
-    let wanted: Vec<(String, Packing)> = if platform.os == "windows" {
-        vec![
+    // The whole package, as OpenAI's own installer takes it (a `.tar.gz`
+    // on Windows too), with the helpers Codex looks for beside itself
+    // (D-132). Releases from before it: the CLI alone,
+    // `codex-<triple>.tar.gz`, or `.zip` (Windows: the program inside is
+    // `codex-<triple>.exe`); other programs in the release
+    // (`codex-responses-api-proxy-…`) are not it.
+    let package = format!("codex-package-{triple}.tar.gz");
+    let mut wanted: Vec<(String, Packing)> = vec![(package.clone(), Packing::TarGz)];
+    if platform.os == "windows" {
+        wanted.extend([
             (format!("codex-{triple}.exe.zip"), Packing::Zip),
             (format!("codex-{triple}.zip"), Packing::Zip),
             (format!("codex-{triple}.exe.tar.gz"), Packing::TarGz),
-        ]
+        ]);
     } else {
-        vec![(format!("codex-{triple}.tar.gz"), Packing::TarGz)]
-    };
+        wanted.push((format!("codex-{triple}.tar.gz"), Packing::TarGz));
+    }
     let assets = release
         .get("assets")
         .and_then(Value::as_array)
@@ -365,17 +374,21 @@ pub fn codex_release(
         .ok_or_else(|| {
             AgentError::Unsupported("Codex CLI", format!("{triple}, not in release {tag}"))
         })?;
+    let whole = asset.get("name").and_then(Value::as_str) == Some(&package);
     let (url, sha256) = github_download(asset)?;
+    let exe = if platform.os == "windows" { ".exe" } else { "" };
     Ok(Release {
         tool: Tool::Codex,
         version,
         url,
         sha256,
         packing,
-        inner: Some(format!(
-            "codex-{triple}{}",
-            if platform.os == "windows" { ".exe" } else { "" }
-        )),
+        inner: Some(if whole {
+            format!("codex{exe}")
+        } else {
+            format!("codex-{triple}{exe}")
+        }),
+        package: whole,
     })
 }
 
@@ -451,6 +464,7 @@ pub fn gemini_release(
         sha256,
         packing: Packing::Zip,
         inner: Some(GEMINI_SCRIPT.to_owned()),
+        package: false,
     })
 }
 
@@ -544,12 +558,23 @@ pub fn installed(data_dir: &Path, tool: Tool) -> Option<Installed> {
     let d = dir(data_dir, tool);
     let version = std::fs::read_to_string(d.join("current")).ok()?;
     let version = version.trim().to_owned();
-    let path = d.join(&version).join(tool.program());
-    path.is_file().then_some(Installed {
+    let path = program_in(&d.join(&version), tool)?;
+    Some(Installed {
         tool,
         version,
         path,
     })
+}
+
+/// The program in an installed version's folder: in a package's `bin`, or
+/// at its top.
+fn program_in(folder: &Path, tool: Tool) -> Option<PathBuf> {
+    [
+        folder.join("bin").join(tool.program()),
+        folder.join(tool.program()),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
 }
 
 /// Installs `release` (downloaded, checked, unpacked and made current).
@@ -627,6 +652,13 @@ pub fn install_with(
                 unpack(&download, &work)?;
             }
             let _ = std::fs::remove_file(&download);
+            if release.package && !work.join("bin").join(tool.program()).is_file() {
+                let _ = std::fs::remove_dir_all(&work);
+                return Err(AgentError::Release(format!(
+                    "the package has no bin/{}; nothing was installed",
+                    tool.program()
+                )));
+            }
             // The program by its exact name; helpers beside it stay.
             let inner = release.inner.as_deref().unwrap_or(tool.name());
             let Some(found) = find_file(&work, inner, 3) else {
@@ -635,7 +667,7 @@ pub fn install_with(
                     "the archive has no {inner}; nothing was installed"
                 )));
             };
-            if found != program {
+            if !release.package && found != program {
                 std::fs::rename(&found, &program)?;
             }
         }
@@ -643,6 +675,7 @@ pub fn install_with(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
+        let program = program_in(&work, tool).unwrap_or(program);
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
     }
     let _ = std::fs::remove_dir_all(&target);
@@ -657,7 +690,7 @@ pub fn install_with(
             }
         }
     }
-    let path = target.join(tool.program());
+    let path = program_in(&target, tool).unwrap_or_else(|| target.join(tool.program()));
     Ok(Installed {
         tool,
         version: release.version.clone(),
@@ -935,11 +968,37 @@ pub fn codex_config_without(existing: &str) -> Result<String, AgentError> {
 /// What marks TermOS's hooks in a CLI's settings (D-116).
 const HOOK_MARK: &str = " agent event --cli ";
 
+/// The first Claude Code with an `Interrupt` hook. An older one shows a
+/// warning at every start for a hook it does not know.
+const CLAUDE_INTERRUPT: (u32, u32, u32) = (2, 1, 335);
+
+/// Whether Claude Code `version` (`2.1.352`) has the `Interrupt` hook.
+pub fn has_interrupt_hook(version: &str) -> bool {
+    at_least(version, CLAUDE_INTERRUPT)
+}
+
+/// Whether `version` (`1.2.3`, or `1.2.3-x`) is `least` or newer.
+pub fn at_least(version: &str, least: (u32, u32, u32)) -> bool {
+    let mut parts = version
+        .split(['.', '-', '+'])
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    let mut next = || parts.next().unwrap_or(0);
+    (next(), next(), next()) >= least
+}
+
 /// The events TermOS's hooks listen to: a prompt for permission or a
 /// question (needs you), the end of a turn (done), a prompt submitted
-/// (working again), and the start and end of a conversation (for
-/// restoring it).
-pub fn hook_events(tool: Tool) -> &'static [&'static str] {
+/// (working again), a turn the user stopped (`interrupt`, where the CLI has
+/// it), and the start and end of a conversation (for restoring it).
+pub fn hook_events(tool: Tool, interrupt: bool) -> Vec<&'static str> {
+    let mut events = base_hook_events(tool).to_vec();
+    if interrupt && tool == Tool::Claude {
+        events.push("Interrupt");
+    }
+    events
+}
+
+fn base_hook_events(tool: Tool) -> &'static [&'static str] {
     match tool {
         Tool::Claude => &[
             "SessionStart",
@@ -1041,7 +1100,12 @@ fn pretty(m: serde_json::Map<String, Value>) -> Result<String, AgentError> {
 
 /// `tool`'s hooks file (its text) with TermOS's hooks running `termos`
 /// (older ones replaced; everything else kept).
-pub fn with_hooks(tool: Tool, existing: &str, termos: &Path) -> Result<String, AgentError> {
+pub fn with_hooks(
+    tool: Tool,
+    existing: &str,
+    termos: &Path,
+    interrupt: bool,
+) -> Result<String, AgentError> {
     let mut m = json_object(existing, hooks_file(tool))?;
     let hooks = object_at(&mut m, "hooks");
     strip_hooks(hooks);
@@ -1056,9 +1120,9 @@ pub fn with_hooks(tool: Tool, existing: &str, termos: &Path) -> Result<String, A
         Tool::Codex => hook["timeout"] = Value::from(3),
         Tool::Gemini => {}
     }
-    for event in hook_events(tool) {
+    for event in hook_events(tool, interrupt) {
         let list = hooks
-            .entry((*event).to_owned())
+            .entry(event.to_owned())
             .or_insert_with(|| Value::Array(Vec::new()));
         if !list.is_array() {
             *list = Value::Array(Vec::new());
@@ -1084,13 +1148,21 @@ pub fn without_hooks(tool: Tool, existing: &str) -> Result<String, AgentError> {
 
 /// Whether TermOS's hooks are in a hooks file (its text), with `termos`
 /// as their program.
-pub fn hooks_registered(tool: Tool, existing: &str, termos: &Path) -> bool {
+pub fn hooks_registered(tool: Tool, existing: &str, termos: &Path, interrupt: bool) -> bool {
     let want = hook_command(termos, tool);
     serde_json::from_str::<Value>(existing)
         .ok()
         .and_then(|v| v.get("hooks").cloned())
         .is_some_and(|hooks| {
-            hook_events(tool).iter().all(|e| {
+            // One left from when every Claude Code here knew it.
+            if !interrupt
+                && hooks
+                    .get("Interrupt")
+                    .is_some_and(|l| l.to_string().contains(HOOK_MARK))
+            {
+                return false;
+            }
+            hook_events(tool, interrupt).iter().all(|e| {
                 hooks
                     .get(*e)
                     .and_then(Value::as_array)
@@ -1529,6 +1601,61 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "codex-cli 0.166.0\n");
     }
 
+    /// OpenAI's package: the program in `bin/`, its helpers beside it, all
+    /// where they were.
+    #[cfg(unix)]
+    #[test]
+    fn codexs_package_keeps_its_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("bin")).expect("mkdir");
+        std::fs::write(src.join("codex-package.json"), b"{}").expect("write");
+        std::fs::write(src.join("bin/codex"), b"#!/bin/sh\n").expect("write");
+        std::fs::write(src.join("bin/codex-code-mode-host"), b"x").expect("write");
+        let archive = dir.path().join("codex.tar.gz");
+        let pack = |files: &[&str]| {
+            let ok = Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&src)
+                .args(files)
+                .status()
+                .expect("tar");
+            assert!(ok.success());
+            std::fs::read(&archive).expect("read")
+        };
+        let name = "codex-package-x86_64-unknown-linux-musl.tar.gz";
+        let fixture = |bytes: Vec<u8>| {
+            let url =
+                format!("https://github.com/openai/codex/releases/download/rust-v0.166.0/{name}");
+            Fixture {
+                texts: BTreeMap::from([(
+                    CODEX_LATEST.to_owned(),
+                    codex_release_json(name, Some(&format!("sha256:{}", sha(&bytes)))),
+                )]),
+                files: BTreeMap::from([(url, bytes)]),
+                asked: Mutex::default(),
+            }
+        };
+        let data = dir.path().join("data");
+        // One without the program where it belongs is refused.
+        let f = fixture(pack(&["codex-package.json"]));
+        let r = latest(&f, Tool::Codex, LINUX).expect("release");
+        assert!(r.package);
+        assert!(install(&f, &data, &r, &mut |_| {}).is_err());
+        assert!(installed(&data, Tool::Codex).is_none());
+
+        let f = fixture(pack(&["codex-package.json", "bin"]));
+        let r = latest(&f, Tool::Codex, LINUX).expect("release");
+        let got = install(&f, &data, &r, &mut |_| {}).expect("installed");
+        assert!(got.path.ends_with("0.166.0/bin/codex"));
+        assert_eq!(installed(&data, Tool::Codex), Some(got.clone()));
+        let folder = got.path.ancestors().nth(2).expect("the version's folder");
+        assert!(folder.join("codex-package.json").is_file());
+        assert!(folder.join("bin/codex-code-mode-host").is_file());
+    }
+
     #[test]
     fn mcp_registration() {
         let termos = Path::new("/opt/termos/termos");
@@ -1575,7 +1702,7 @@ mod tests {
     fn hooks_are_added_replaced_and_removed() {
         let termos = Path::new("/opt/termos/termos");
         let before = r#"{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}"#;
-        let after = with_hooks(Tool::Claude, before, termos).expect("adds");
+        let after = with_hooks(Tool::Claude, before, termos, false).expect("adds");
         let v: Value = serde_json::from_str(&after).expect("json");
         assert_eq!(v["theme"], "dark");
         // The user's own Stop hook stays, beside TermOS's.
@@ -1587,14 +1714,25 @@ mod tests {
             "/opt/termos/termos agent event --cli claude"
         );
         assert_eq!(stop[1]["hooks"][0]["timeout"], 10);
-        assert!(hooks_registered(Tool::Claude, &after, termos));
+        assert!(hooks_registered(Tool::Claude, &after, termos, false));
         assert!(!hooks_registered(
             Tool::Claude,
             &after,
-            Path::new("/elsewhere/termos")
+            Path::new("/elsewhere/termos"),
+            false
         ));
+        // A Claude Code that has `Interrupt` gets it; with one that does
+        // not know it around, it goes again.
+        assert!(!hooks_registered(Tool::Claude, &after, termos, true));
+        let newer = with_hooks(Tool::Claude, &after, termos, true).expect("adds");
+        assert!(newer.contains("Interrupt"));
+        assert!(hooks_registered(Tool::Claude, &newer, termos, true));
+        assert!(!hooks_registered(Tool::Claude, &newer, termos, false));
+        assert!(has_interrupt_hook("2.1.352") && !has_interrupt_hook("2.1.334"));
+        assert!(at_least("0.156.0-alpha.2", (0, 156, 0)) && !at_least("0.99", (0, 156, 0)));
         // Again (TermOS moved): replaced, not doubled.
-        let moved = with_hooks(Tool::Claude, &after, Path::new("/new place/termos")).expect("adds");
+        let moved =
+            with_hooks(Tool::Claude, &after, Path::new("/new place/termos"), false).expect("adds");
         let v: Value = serde_json::from_str(&moved).expect("json");
         assert_eq!(v["hooks"]["Stop"].as_array().map(Vec::len), Some(2));
         assert_eq!(
@@ -1609,7 +1747,7 @@ mod tests {
             serde_json::json!({"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]})
         );
         // From nothing, and back to nothing.
-        let fresh = with_hooks(Tool::Gemini, "", termos).expect("adds");
+        let fresh = with_hooks(Tool::Gemini, "", termos, true).expect("adds");
         let v: Value = serde_json::from_str(&fresh).expect("json");
         assert!(
             v["hooks"]["AfterAgent"][0]["hooks"][0]
@@ -1620,7 +1758,7 @@ mod tests {
             without_hooks(Tool::Gemini, &fresh).expect("removes"),
             "{}\n"
         );
-        assert!(with_hooks(Tool::Codex, "// comment\n{}", termos).is_err());
+        assert!(with_hooks(Tool::Codex, "// comment\n{}", termos, false).is_err());
         assert_eq!(hooks_file(Tool::Codex), "hooks.json");
     }
 }

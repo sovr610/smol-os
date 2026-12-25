@@ -254,3 +254,28 @@ fn kitty_images_reach_the_terminal() {
     let out = t.wait_output(T, "\x1b_Ga=d,d=A,q=2");
     assert_eq!(out.matches("a=t,").count(), 1, "never uploaded again");
 }
+
+/// A pane's terminal is TermOS, not the one TermOS runs in (D-132): inside
+/// tmux, programs would wrap what they send for tmux.
+#[cfg(unix)]
+#[test]
+fn panes_do_not_see_the_outer_terminals_variables() {
+    let env = common::Env::with_vars(
+        "",
+        [
+            ("TMUX", "/tmp/tmux-1/default,1,0"),
+            ("ITERM_SESSION_ID", "w0"),
+            ("VTE_VERSION", "7600"),
+            ("CLAUDECODE", "1"),
+            ("TERM_PROGRAM", "tmux"),
+        ]
+        .map(|(k, v)| (k, std::path::PathBuf::from(v)))
+        .to_vec(),
+    );
+    let t = common::Termos::start_in(env);
+    t.wait_ready();
+    t.send(b"echo \"[$TMUX$ITERM_SESSION_ID$VTE_VERSION$CLAUDECODE|$TERM_PROGRAM|$TERM]\"\r");
+    t.wait_for("the variables", std::time::Duration::from_secs(30), |s| {
+        s.contains("[|TermOS|xterm-256color]")
+    });
+}

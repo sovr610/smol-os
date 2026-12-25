@@ -45,6 +45,8 @@ pub enum EventKind {
     Done,
     /// The user answered: a prompt was submitted.
     Working,
+    /// The user stopped the turn: nothing to say, nothing to wait for.
+    Idle,
     /// A conversation started or resumed (its id, for restoring).
     Started,
     /// The CLI ended.

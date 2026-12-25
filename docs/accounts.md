@@ -31,7 +31,7 @@ switches the subscription with it.
 ```bash
 termos account sign-in claude work     # your Claude subscription
 termos account sign-in codex work      # your ChatGPT plan
-termos account sign-in gemini work     # your Google account
+termos account sign-in gemini work     # a Gemini Code Assist licence (see below)
 termos account status                  # who each account is signed in as
 ```
 
@@ -48,9 +48,15 @@ TermOS never sees or stores your password or your subscription's tokens
   SSH, on TermOS's own images) it uses a device code instead, which you
   enter on any device; `--device` asks for that anywhere. A ChatGPT
   workspace may have to allow device codes first.
-- **Gemini CLI** starts and signs you in with your Google account (where no
-  browser opens, it shows a link and asks for the code). Type `/quit` once
-  it is done.
+- **Gemini CLI** starts and signs you in with Google (where no browser
+  opens, it shows a link and asks for the code). Type `/quit` once it is
+  done.
+  - Google serves it to Gemini Code Assist Standard and Enterprise
+    licences and Code Assist for GitHub. They need a Google Cloud project:
+    set `GOOGLE_CLOUD_PROJECT`.
+  - Free, Google AI Pro and Ultra accounts moved to Google's Antigravity
+    CLI on 2026-06-18. TermOS does not install that one yet.
+  - A paid Gemini API key works too (below).
 
 `termos account status` asks each CLI itself (`claude auth status`,
 `codex login status`); Gemini CLI has no such command, so TermOS looks for

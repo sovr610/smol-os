@@ -610,7 +610,11 @@ fn tool_result(text: &str, is_error: bool) -> Value {
 const INSTRUCTIONS: &str = "You run inside TermOS, a terminal desktop. These tools see and use \
 its windows (panes): list them, read a pane's text, type into one, open programs and files, \
 run TermOS commands, post notifications and copy to its clipboard. Your own pane is marked \
-`\"this\": true` in list_panes.";
+`\"this\": true` in list_panes. TermOS also installs skills with the details. Read `termos` to \
+start dev servers, watchers and REPLs in windows the user sees, show files, or use the desktop \
+from a shell with `tos`. Read `termos-dev` to install a language or its language server, make a \
+project, or build, run and test one with `termos task`. Read `termos-agents` to ask TermOS's own \
+agent or a local model, or to see the user's AI accounts and limits.";
 
 struct Tool {
     name: &'static str,

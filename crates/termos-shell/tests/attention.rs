@@ -44,6 +44,15 @@ impl Harness {
     /// A desktop whose panes run `shell` (default: the tests' shell)
     /// with `HOME` in a folder of its own, set up by `home`.
     fn new(shell: Option<&str>, extra: &str, home: impl FnOnce(&Path)) -> Self {
+        Self::with_launcher(shell, extra, home, None)
+    }
+
+    fn with_launcher(
+        shell: Option<&str>,
+        extra: &str,
+        home: impl FnOnce(&Path),
+        launcher: Option<std::sync::Arc<dyn termos_core::app::Launcher>>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = Paths {
             config_dir: dir.path().join("config"),
@@ -82,7 +91,7 @@ impl Harness {
             pane_ids: termos_core::ids::PaneIds::new(),
             pane_env,
             cwd: None,
-            launcher: None,
+            launcher,
             server_socket: None,
         };
         let mut desktop =
@@ -569,4 +578,102 @@ impl Harness {
     fn desktop_config(&self) -> PathBuf {
         self.dir.path().join("config").join("config.toml")
     }
+}
+
+/// An app window that wants what the test says.
+struct Wanting(Wants);
+
+type Wants = std::sync::Arc<std::sync::Mutex<Option<termos_core::app::AppAttention>>>;
+
+impl termos_core::app::App for Wanting {
+    fn title(&self) -> String {
+        "Helper".into()
+    }
+
+    fn attention(&self) -> Option<termos_core::app::AppAttention> {
+        self.0.lock().expect("lock").clone()
+    }
+
+    fn handle_key(&mut self, _: KeyEvent) -> termos_core::app::AppEffect {
+        termos_core::app::AppEffect::None
+    }
+
+    fn render(
+        &mut self,
+        _: ratatui_core::layout::Rect,
+        _: &mut ratatui_core::buffer::Buffer,
+        _: &termos_render::theme::Theme,
+    ) {
+    }
+}
+
+struct OpensIt(Wants);
+
+impl termos_core::app::Launcher for OpensIt {
+    fn open(
+        &self,
+        _: termos_core::app::LaunchKind,
+        _: &str,
+        _: &termos_core::app::LaunchContext<'_>,
+    ) -> Result<Box<dyn termos_core::app::App>, String> {
+        Ok(Box::new(Wanting(Wants::clone(&self.0))))
+    }
+}
+
+/// TermOS's own agent and the harness are app windows: they mark their
+/// tab, and prefix `j` finds them, like the agents in terminals (D-132).
+#[tokio::test]
+async fn an_app_window_that_waits_is_found() {
+    use termos_core::app::AppAttention::{Done, NeedsYou};
+    let wants = Wants::default();
+    let mut h = Harness::with_launcher(
+        None,
+        "",
+        |_| {},
+        Some(std::sync::Arc::new(OpensIt(Wants::clone(&wants)))),
+    );
+    let shell = h.pane();
+    let run = |h: &mut Harness, command: &str| {
+        h.desktop.run(command.parse().expect("a command"));
+    };
+    run(&mut h, "agent.open");
+    let app = h.desktop.focused().expect("the window");
+    assert_ne!(app, shell);
+    let says = |h: &mut Harness, what| {
+        *wants.lock().expect("lock") = what;
+        h.desktop.on_pty(PtyEvent::Wake(app));
+        let _ = h.screen();
+        h.outbox
+            .drain(..)
+            .filter(|m| matches!(m, ServerMsg::Notify { .. }))
+            .count()
+    };
+    // In the window the user is in: marked, not announced.
+    assert_eq!(says(&mut h, Some(NeedsYou("asks to run: make".into()))), 0);
+    assert_eq!(h.desktop.waiting().len(), 1);
+    // Answered there: a key takes the mark away, and it stays away.
+    h.type_text("y");
+    assert!(h.desktop.waiting().is_empty());
+    assert_eq!(says(&mut h, Some(NeedsYou("asks to run: make".into()))), 0);
+    assert!(h.desktop.waiting().is_empty(), "the same question again");
+
+    // Elsewhere: announced once, and found.
+    assert_eq!(says(&mut h, None), 0);
+    run(&mut h, "workspace.new");
+    assert_eq!(says(&mut h, Some(NeedsYou("asks to run: test".into()))), 1);
+    assert_eq!(says(&mut h, Some(NeedsYou("asks to run: test".into()))), 0);
+    let waiting = h.desktop.waiting();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].0, app);
+    assert_eq!(waiting[0].1.who, "Helper");
+    run(&mut h, "agent.waiting");
+    assert_eq!(h.desktop.focused(), Some(app));
+
+    // It went on by itself (approved from the command center).
+    run(&mut h, "workspace.new");
+    assert_eq!(says(&mut h, None), 0);
+    assert!(h.desktop.waiting().is_empty());
+    // Finished: a quiet mark.
+    assert_eq!(says(&mut h, Some(Done("All done here.".into()))), 0);
+    assert_eq!(h.desktop.waiting().len(), 1);
 }
