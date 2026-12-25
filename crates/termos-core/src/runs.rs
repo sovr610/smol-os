@@ -14,7 +14,10 @@
 use std::collections::VecDeque;
 use std::io::{self, BufRead as _, BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
+
+use regex::Regex;
 
 use crate::redact::{MARK, Redactor};
 
@@ -35,8 +38,11 @@ const SPARE: usize = 4 * 1024;
 pub const MAX_READ: usize = 1000;
 const READ_LINE: usize = 500;
 const READ_BYTES: usize = 30 * 1024;
-/// The most lines of a private key hidden as one.
-const KEY_LINES: usize = 200;
+/// How many lines after a private key's header its lines are looked for.
+const KEY_LINES: usize = 1000;
+/// Short lines a private key can have between its long ones: its own
+/// headers and the end of its text.
+const HELD: usize = 6;
 
 /// Terminal output made plain text as it comes: escape sequences removed,
 /// a carriage return overwrites the line (progress bars), a backspace
@@ -120,6 +126,8 @@ impl Plain {
                     self.state = match c {
                         '[' => State::Csi,
                         ']' | 'P' | '_' | '^' | 'X' => State::Str,
+                        // `ESC ( B`, which `tput sgr0` prints: one more.
+                        ' '..='/' => State::Esc,
                         _ => State::Text,
                     }
                 }
@@ -151,51 +159,129 @@ impl Plain {
 
 /// Masks an output line by line: known values and shapes ([`Redactor`]),
 /// and the lines of a private key, which do not look like one by
-/// themselves.
+/// themselves. Whatever stands before them on the line (`cat -n`, a
+/// container's name, `E   `), they go.
 #[derive(Debug, Default)]
 pub struct LineMask {
     mask: Redactor,
-    /// Lines of a key seen since its header.
-    key: Option<usize>,
+    /// For so many lines more, those of a key are looked for. 0: no header
+    /// was seen.
+    left: usize,
+    /// Right after its header or a line of it.
+    inside: bool,
+    /// A line of it came, not only its header.
+    body: bool,
+    /// Short lines right after those, masked, and how long they were: the
+    /// key's too when more of it follows.
+    held: Vec<(String, usize)>,
 }
 
 impl LineMask {
     pub fn new(mask: Redactor) -> Self {
-        Self { mask, key: None }
+        Self {
+            mask,
+            ..Self::default()
+        }
     }
 
-    /// The line to show; `None` for one hidden with those before it.
-    pub fn line(&mut self, l: &str) -> Option<String> {
-        if let Some(n) = self.key {
-            if l.contains("-----END ") {
-                self.key = None;
-                return None;
-            }
-            if n < KEY_LINES && is_key_material(l) {
-                self.key = Some(n + 1);
-                return None;
-            }
-            // Only a line that named the header: go on.
-            self.key = None;
+    /// Takes a line. `out` gets those to show, now or with a later line,
+    /// each with its length before it was masked.
+    pub fn line(&mut self, l: &str, out: &mut dyn FnMut(String, usize)) {
+        if self.left == 0 {
+            self.outside(l, out);
+            return;
         }
-        // Text about the header goes on after it.
-        if l.contains("-----BEGIN ") && l.trim_end().ends_with("PRIVATE KEY-----") {
-            self.key = Some(0);
-            return Some(MARK.to_owned());
+        self.left -= 1;
+        if let Some(end) = KEY_END.find(l) {
+            self.hide(out);
+            self.left = 0;
+            // `cat a.pem b.pem` can put the next header on the same line.
+            if KEY_HEADER.is_match(&l[end.end()..]) {
+                self.outside(&l[end.end()..], out);
+            }
+        } else if KEY_HEADER.is_match(l) {
+            self.release(out);
+            self.outside(l, out);
+        } else if is_key_line(l) {
+            self.hide(out);
+            self.inside = true;
+            self.body = true;
+        } else if self.inside {
+            self.held.push((self.mask.text(l), l.len()));
+            if self.held.len() > HELD || self.left == 0 {
+                self.release(out);
+            }
+        } else {
+            out(self.mask.text(l), l.len());
         }
-        Some(self.mask.text(l))
+    }
+
+    /// The output has ended.
+    pub fn finish(&mut self, out: &mut dyn FnMut(String, usize)) {
+        self.release(out);
+        self.left = 0;
+    }
+
+    /// A line that is not in a key; it can start one.
+    fn outside(&mut self, l: &str, out: &mut dyn FnMut(String, usize)) {
+        // From the header on it is masked, what is before it stays.
+        out(self.mask.text(l), l.len());
+        let after = KEY_HEADER.find_iter(l).last().map(|m| &l[m.end()..]);
+        if after.is_some_and(|a| !KEY_END.is_match(a)) {
+            self.left = KEY_LINES;
+            self.inside = true;
+            self.body = false;
+        }
+    }
+
+    /// More of the key: what was held is its too.
+    fn hide(&mut self, out: &mut dyn FnMut(String, usize)) {
+        self.held.clear();
+        if !self.inside {
+            out(MARK.to_owned(), 0);
+        }
+    }
+
+    /// No more of the key: what was held is not its own, but for the end of
+    /// its text, a short line.
+    fn release(&mut self, out: &mut dyn FnMut(String, usize)) {
+        for (i, (l, n)) in std::mem::take(&mut self.held).into_iter().enumerate() {
+            let last = l.split_whitespace().last().unwrap_or_default();
+            if i == 0 && self.body && !last.is_empty() && last.chars().all(is_base64) {
+                out(MARK.to_owned(), 0);
+            } else {
+                out(l, n);
+            }
+        }
+        self.inside = false;
+        self.body = false;
     }
 }
 
-/// Base64, a header (`DEK-Info: …`) or nothing, maybe after a diff's or a
-/// quote's mark.
-fn is_key_material(l: &str) -> bool {
-    let l = l.trim().trim_start_matches(['+', '-', '|', '>', ' ']);
-    l.is_empty()
-        || l.starts_with("Proc-Type:")
-        || l.starts_with("DEK-Info:")
-        || l.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+static KEY_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
+        .expect("a valid built-in pattern")
+});
+static KEY_END: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
+        .expect("a valid built-in pattern")
+});
+
+fn is_base64(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
+}
+
+/// Whether a long piece of base64 is in the line. A path has more slashes,
+/// a hash no capitals.
+fn is_key_line(l: &str) -> bool {
+    l.split(|c| !is_base64(c)).any(|w| {
+        let has = |f: fn(&char) -> bool| w.chars().any(|c| f(&c));
+        w.len() >= 24
+            && has(char::is_ascii_uppercase)
+            && has(char::is_ascii_lowercase)
+            && (has(char::is_ascii_digit) || w.len() >= 60)
+            && w.matches('/').count() * 10 <= w.len()
+    })
 }
 
 /// The folder of the runs' logs.
@@ -236,7 +322,7 @@ impl RunLogs {
             id,
             file: file.map(BufWriter::new),
             path,
-            mask: LineMask::new(mask),
+            mask: [LineMask::new(mask.clone()), LineMask::new(mask)],
             plain: [Plain::default(), Plain::default()],
             written: 0,
             written_lines: 0,
@@ -244,7 +330,7 @@ impl RunLogs {
             end: VecDeque::new(),
             end_size: 0,
         };
-        log.line(&format!("$ {command}   (in {})", cwd.display()));
+        log.line(0, &format!("$ {command}   (in {})", cwd.display()));
         log
     }
 
@@ -294,7 +380,7 @@ impl RunLogs {
             .partition(|(_, p)| is(p, "log"));
         // Left by a TermOS that ended before the run did.
         for (at, path) in going {
-            if at.elapsed().is_ok_and(|a| a > MAX_AGE) {
+            if at.elapsed().is_ok_and(|a| a > LEFT_AGE) {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -401,6 +487,9 @@ impl RunLogs {
     }
 }
 
+/// A log that nothing was written to for so long is of no run that goes on.
+const LEFT_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// A run's file while it goes on.
 const RUNNING: &str = "part";
 
@@ -448,8 +537,9 @@ pub struct RunLog {
     file: Option<BufWriter<std::fs::File>>,
     /// Where its file is once it has ended.
     path: Option<PathBuf>,
-    mask: LineMask,
-    /// One for each stream: a program writes to both in pieces of lines.
+    /// One of each for each stream: a program writes to both in pieces of
+    /// lines, and between the lines of a key.
+    mask: [LineMask; 2],
     plain: [Plain; 2],
     written: usize,
     written_lines: usize,
@@ -457,6 +547,17 @@ pub struct RunLog {
     /// The last lines, all of them until there are [`END`] bytes.
     end: VecDeque<String>,
     end_size: usize,
+}
+
+/// Dropped without an end (the user stopped the agent): nobody was told of
+/// it. After [`RunLog::finish`] there is no such file.
+impl Drop for RunLog {
+    fn drop(&mut self) {
+        self.file = None;
+        if let Some(p) = &self.path {
+            let _ = std::fs::remove_file(p.with_extension(RUNNING));
+        }
+    }
 }
 
 /// Which of a program's outputs.
@@ -486,15 +587,19 @@ impl RunLog {
     pub fn write_from(&mut self, stream: Stream, bytes: &[u8]) {
         let i = stream as usize;
         let mut plain = std::mem::take(&mut self.plain[i]);
-        plain.feed(bytes, &mut |l| self.line(l));
+        plain.feed(bytes, &mut |l| self.line(i, l));
         self.plain[i] = plain;
     }
 
-    fn line(&mut self, l: &str) {
-        let cut = l.len() >= MAX_LINE + SPARE;
-        let Some(mut l) = self.mask.line(l) else {
-            return;
-        };
+    fn line(&mut self, stream: usize, l: &str) {
+        let mut mask = std::mem::take(&mut self.mask[stream]);
+        mask.line(l, &mut |l, was| self.keep(l, was));
+        self.mask[stream] = mask;
+    }
+
+    /// Takes a masked line, which was `was` bytes long.
+    fn keep(&mut self, mut l: String, was: usize) {
+        let cut = was >= MAX_LINE + SPARE;
         if cut || l.len() > MAX_LINE {
             // A secret at the very end was not whole, so not masked.
             let mut to = MAX_LINE.min(l.len().saturating_sub(if cut { SPARE } else { 0 }));
@@ -521,11 +626,8 @@ impl RunLog {
     }
 
     /// Nobody needs it: all of the output has been seen.
-    pub fn discard(mut self) {
-        self.file = None;
-        if let Some(p) = &self.path {
-            let _ = std::fs::remove_file(p.with_extension(RUNNING));
-        }
+    pub fn discard(self) {
+        drop(self);
     }
 
     fn put(&mut self, l: &str) {
@@ -540,8 +642,11 @@ impl RunLog {
     /// The run has ended, as `how` says (`exit status 1`); the last `tail`
     /// lines of its output.
     pub fn finish(mut self, how: &str, tail: usize) -> Kept {
-        for mut plain in std::mem::take(&mut self.plain) {
-            plain.finish(&mut |l| self.line(l));
+        for i in 0..self.plain.len() {
+            let mut plain = std::mem::take(&mut self.plain[i]);
+            plain.finish(&mut |l| self.line(i, l));
+            let mut mask = std::mem::take(&mut self.mask[i]);
+            mask.finish(&mut |l, was| self.keep(l, was));
         }
         let from = self.end.len().saturating_sub(tail);
         // Not the command, which is the log's own line.
@@ -592,7 +697,7 @@ mod tests {
     #[test]
     fn output_becomes_plain_lines_however_it_is_cut() {
         let raw =
-            "\x1b[1mbold\x1b[0m\r\n50%\r100%\r\r\nd\u{e9}ne\x1b]0;title\x07!\nab\x08c\n\n  end  "
+            "\x1b[1mbold\x1b(B\x1b[0m\r\n50%\r100%\r\r\nd\u{e9}ne\x1b]0;title\x07!\nab\x08c\n\n  end  "
                 .as_bytes();
         let whole = ["bold", "100%", "d\u{e9}ne!", "ac", "", "  end"];
         for size in 1..raw.len() {
@@ -688,7 +793,7 @@ mod tests {
         }
         // A line about a key's header is not a key.
         log.write(b"expected \"-----BEGIN PRIVATE KEY-----\" in it\nFAILED one\n");
-        log.write(b"-----BEGIN PRIVATE KEY-----\nFAILED two\n");
+        log.write(b"error: expected -----BEGIN PRIVATE KEY-----\nFAILED\n\n3\ntwo\n");
         log.write(b"+-----BEGIN RSA PRIVATE KEY-----\n+MIIabc/+9=\n+\n+-----END RSA PRIVATE KEY-----\ndone\n");
         let kept = log.finish("exit status 1", 100);
         let file = dir
@@ -702,11 +807,118 @@ mod tests {
             "GET ?auth=[redacted] ok",
             "warning: retry",
             "FAILED one",
-            "FAILED two",
+            "error: expected [redacted]",
+            "FAILED",
+            "3",
+            "two",
             "done",
         ] {
             assert!(text.lines().any(|l| l == line), "{line}");
         }
+    }
+
+    /// However a program prints it (the review of D-134).
+    #[test]
+    fn a_private_key_is_hidden_whatever_is_around_it() {
+        // Lines as they are in a key of 64 columns; not one.
+        let body: Vec<String> = (0..5)
+            .map(|i| {
+                "Zm9vYmFyMTIzQUJDZGVmZ2hpSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xt"
+                    .chars()
+                    .cycle()
+                    .skip(i * 7)
+                    .take(64)
+                    .collect()
+            })
+            .collect();
+        let key = |kind: &str| {
+            let mut v = vec![format!("-----BEGIN {kind}-----")];
+            v.extend(body.iter().cloned());
+            v.push("Ab3=".into());
+            v.push(format!("-----END {kind}-----"));
+            v
+        };
+        let shown = |lines: &[String]| {
+            let mut mask = LineMask::new(Redactor::new());
+            let mut out = Vec::new();
+            for l in lines {
+                mask.line(l, &mut |l, _| out.push(l));
+            }
+            mask.finish(&mut |l, _| out.push(l));
+            out.join("\n")
+        };
+        type Around = fn(usize, &str) -> String;
+        let around: [Around; 7] = [
+            |_, l| l.to_owned(),
+            |i, l| format!("{:>6}\t{l}", i + 1),
+            |_, l| format!("web-1  | {l}"),
+            |_, l| format!("E   {l}"),
+            |i, l| format!("2026-12-25T10:00:0{i}Z {l}"),
+            |_, l| format!("    \"{l}\\n\" \\"),
+            |_, l| format!("+{l}"),
+        ];
+        for kind in ["PRIVATE KEY", "RSA PRIVATE KEY", "PGP PRIVATE KEY BLOCK"] {
+            for f in around {
+                let mut lines: Vec<String> =
+                    key(kind).iter().enumerate().map(|(i, l)| f(i, l)).collect();
+                lines.push("FAILED after".into());
+                let got = shown(&lines);
+                assert!(got.ends_with("FAILED after"), "{got}");
+                assert_eq!(got.lines().count(), 2, "{got}");
+                assert!(
+                    !got.contains("Ab3=") && !got.contains(&body[1][..12]),
+                    "{got}"
+                );
+            }
+        }
+        // Without its end, with messages between its lines, two in a row.
+        let mut lines = key("PRIVATE KEY");
+        lines.pop();
+        lines.push("make: error".into());
+        let got = shown(&lines);
+        assert!(
+            !got.contains("Ab3=") && got.ends_with("make: error"),
+            "{got}"
+        );
+        let mut lines = Vec::new();
+        for l in key("PRIVATE KEY") {
+            lines.push(l);
+            lines.extend((0..9).map(|i| format!("message {i} of src/lib/Test1/some/where")));
+        }
+        let got = shown(&lines);
+        assert!(
+            !got.contains(&body[1][..12]) && got.contains("message 8"),
+            "{got}"
+        );
+        let two = key("PRIVATE KEY").join("\n") + &key("PRIVATE KEY").join("\n");
+        let got = shown(&two.lines().map(str::to_owned).collect::<Vec<_>>());
+        assert!(!got.contains(&body[1][..12]), "{got}");
+
+        // From one stream, while the other one goes on.
+        let (dir, logs) = logs();
+        let mut log = start(&logs, Redactor::new());
+        for l in key("PRIVATE KEY") {
+            log.write_from(Stream::Out, format!("{l}\n").as_bytes());
+            log.write_from(Stream::Err, b"one line read\n");
+        }
+        let id = log.finish("exit status 0", 0).id.expect("kept");
+        let text = std::fs::read_to_string(dir.path().join(format!("runs/{id}.log")));
+        let text = text.expect("text");
+        assert!(
+            !text.contains(&body[1][..12]) && !text.contains("Ab3="),
+            "{text}"
+        );
+        assert_eq!(text.matches("one line read").count(), 8);
+    }
+
+    #[test]
+    fn a_run_stopped_midway_leaves_nothing() {
+        let (dir, logs) = logs();
+        let mut log = start(&logs, Redactor::new());
+        log.write(b"some\n");
+        drop(log);
+        let left = std::fs::read_dir(dir.path().join("runs")).expect("dir");
+        assert_eq!(left.count(), 0);
     }
 
     #[test]

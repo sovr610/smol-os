@@ -9,6 +9,7 @@ use termos_core::app::AppAttention;
 use termos_core::ids::PaneId;
 use termos_core::proto::ServerMsg;
 
+use super::ask;
 use super::{Desktop, PaneKind};
 use crate::attention::{self, AgentEvent, Attention, EventKind, Hooked, Need};
 use crate::notify::Level;
@@ -60,6 +61,7 @@ impl Desktop {
             conversation: None,
             cwd: None,
             running: true,
+            group: None,
         });
         if hooked.cli != ev.cli || ev.kind == EventKind::Started {
             *hooked = Hooked {
@@ -68,6 +70,7 @@ impl Desktop {
                 conversation: None,
                 cwd: None,
                 running: true,
+                group: None,
             };
         }
         if ev.conversation.is_some() {
@@ -80,10 +83,17 @@ impl Desktop {
             hooked.cwd.clone_from(&ev.cwd);
         }
         hooked.running = ev.kind != EventKind::Ended;
+        // To know it by. In the background it does not have the terminal.
+        if let PaneKind::Term { pty, .. } = &pane.kind
+            && (!pty.own_program_in_front()
+                || pty.foreground_name().is_some_and(|n| !ask::is_shell(&n)))
+        {
+            hooked.group = pty.foreground_group();
+        }
         pane.asked = ev.kind == EventKind::NeedsYou;
         let message = attention::short(&ev.message, MESSAGE_CHARS);
         match ev.kind {
-            EventKind::NeedsYou => self.needs_you(id, &ev.cli, &message),
+            EventKind::NeedsYou | EventKind::Failed => self.needs_you(id, &ev.cli, &message),
             EventKind::Done => self.turn_done(id, &ev.cli, &message),
             EventKind::Working | EventKind::Idle | EventKind::Ended => {
                 if let Some(p) = self.panes.get_mut(&id)

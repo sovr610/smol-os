@@ -264,6 +264,22 @@ impl PtyPane {
         leader.or(self.pid)
     }
 
+    /// The foreground process group, which stays the same while a program
+    /// runs, whatever it starts. `None` on Windows, which has none.
+    pub fn foreground_group(&self) -> Option<u32> {
+        if cfg!(unix) {
+            self.foreground_pid()
+        } else {
+            None
+        }
+    }
+
+    /// Whether the pane's own program (its shell) has the terminal, as far
+    /// as the system says (Unix).
+    pub fn own_program_in_front(&self) -> bool {
+        self.foreground_pid() == self.pid
+    }
+
     /// Name of the foreground program.
     pub fn foreground_name(&self) -> Option<String> {
         #[cfg(any(target_os = "macos", windows))]
@@ -321,7 +337,8 @@ impl PtyPane {
         let fg = self.foreground_pid().and_then(os::describe);
         #[cfg(windows)]
         let fg = self.pid.and_then(os::newest_below);
-        *cache = Some((now, fg.clone()));
+        // Nothing known yet: looked at again when asked again.
+        *cache = fg.clone().map(|f| (now, Some(f)));
         fg
     }
 }
@@ -438,13 +455,19 @@ mod os {
         }
     }
 
-    /// The process `pid`.
+    /// The process `pid`; `None` between fork and exec, when it is still a
+    /// copy of this one and not the program the user started.
     #[cfg(target_os = "macos")]
     pub(super) fn describe(pid: u32) -> Option<Foreground> {
         let mut sys = System::new().ok()?;
         let id = Pid::from_u32(pid);
-        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, details());
-        sys.process(id).map(|p| foreground(pid, p))
+        let own = Pid::from_u32(std::process::id());
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id, own]), true, details());
+        let p = sys.process(id)?;
+        let copy = sys
+            .process(own)
+            .is_some_and(|o| o.name() == p.name() && o.cmd() == p.cmd());
+        (!copy).then(|| foreground(pid, p))
     }
 
     /// The newest process below `shell` (not a console host): the

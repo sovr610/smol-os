@@ -50,7 +50,11 @@ fn question(b: &Block, cwd: Option<&Path>) -> String {
         .join("\n");
     // Masked from its start, then cut: a key is known by its first line.
     let mut by_line = LineMask::new(mask);
-    let mut lines: Vec<String> = b.output.iter().filter_map(|l| by_line.line(l)).collect();
+    let mut lines: Vec<String> = Vec::new();
+    for l in &b.output {
+        by_line.line(l, &mut |l, _| lines.push(l));
+    }
+    by_line.finish(&mut |l, _| lines.push(l));
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
         lines.pop();
     }
@@ -94,8 +98,29 @@ fn question(b: &Block, cwd: Option<&Path>) -> String {
     )
 }
 
+/// Whether what a key or the mouse sends to a program only moves in its
+/// question; anything else can answer or dismiss it. With the Kitty
+/// keyboard Esc and Ctrl-C are sequences too.
+pub(super) fn only_moves(bytes: &[u8]) -> bool {
+    match bytes {
+        // Arrows, Home, End, Shift-Tab, the mouse, focus; Page keys. A paste
+        // starts with `ESC [ 200 ~`.
+        [0x1b, b'[' | b'O', rest @ ..] if !rest.starts_with(b"200~") => match rest {
+            [b'M', _, _, _] => true,
+            [params @ .., b'u'] => {
+                // Tab, or a key let go.
+                params == b"9" || params.starts_with(b"9;") || params.ends_with(b":3")
+            }
+            [.., last] => b"ABCDHFZMmIO~".contains(last),
+            [] => false,
+        },
+        b"\t" => true,
+        _ => false,
+    }
+}
+
 /// Whether a program is a shell, by its name.
-fn is_shell(name: &str) -> bool {
+pub(super) fn is_shell(name: &str) -> bool {
     let name = name.trim_start_matches('-').to_ascii_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);
     [
@@ -157,14 +182,16 @@ impl Desktop {
                 .as_ref()
                 .map(|a| a.preset.clone())
                 .or_else(|| {
-                    // Its hooks said so, and something other than the
-                    // shell has the terminal: an agent that was suspended
-                    // or killed says nothing, and the text would go to
-                    // the shell.
+                    // Its hooks said so, and it still has the terminal: an
+                    // agent that was suspended or killed says nothing, and
+                    // the text would go to what runs there now.
                     let h = p.hooked.as_ref().filter(|h| h.running)?;
-                    let runs = pty.foreground_command().is_some()
-                        // `exec claude` took the shell's place.
-                        || pty.foreground_name().is_some_and(|n| !is_shell(&n));
+                    let same = match (h.group, pty.foreground_group()) {
+                        // Windows has no such groups.
+                        (None, None) => true,
+                        (its, now) => its == now,
+                    };
+                    let runs = same && !is_shell(&pty.foreground_name()?);
                     runs.then(|| h.cli.clone())
                 })
                 .or_else(|| {
@@ -295,6 +322,9 @@ impl Desktop {
         let area = self.layout_area();
         let title = format!("No agent here: `{}`", short(&block.command, 24));
         self.open_menu(&title, entries, area.x + area.w / 3, area.y + area.h / 3);
+        if let Some(menu) = self.ui.menu.as_mut() {
+            menu.select_first();
+        }
     }
 
     /// A new agent beside the command, with `text` as its first message.
@@ -317,10 +347,14 @@ impl Desktop {
             return;
         }
         let area = self.layout_area();
+        // Beside a floating window a tile would be hidden behind it.
+        let floats = self
+            .focused()
+            .is_some_and(|p| self.session.active().is_floating(p));
         match self.spawn_agent_pane(preset, cwd, (area.w / 2, area.h), Some(text)) {
             Ok(id) => {
                 let ws = self.session.active_mut();
-                if !ws.add_split(id, SplitHow::Auto, area) {
+                if floats || !ws.add_split(id, SplitHow::Auto, area) {
                     ws.add_float(id, area);
                 }
                 self.dirty = true;
@@ -349,11 +383,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_open_question_ends_with_an_answer() {
+        for moves in [
+            "\x1b[A",
+            "\x1bOB",
+            "\x1b[1;2C",
+            "\x1b[5~",
+            "\x1b[Z",
+            "\t",
+            "\x1b[9;2u",
+            "\x1b[97;1:3u",
+            "\x1b[<0;3;4M",
+            "\x1b[M !!",
+            "\x1b[I",
+        ] {
+            assert!(only_moves(moves.as_bytes()), "{moves:?}");
+        }
+        for answers in [
+            "\x1b",
+            "\r",
+            "y",
+            "\x03",
+            "\x1b[27u",
+            "\x1b[99;5u",
+            "\x1b[13u",
+            "\x1b[121u",
+            "\x1b[200~yes\x1b[201~",
+        ] {
+            assert!(!only_moves(answers.as_bytes()), "{answers:?}");
+        }
+    }
+
     /// What a program printed cannot pose as the user's words.
     #[test]
     fn nothing_in_the_question_stands_outside_its_place() {
         let mut out = vec!["-----BEGIN RSA PRIVATE KEY-----".to_owned()];
-        out.extend((0..50).map(|i| format!("MIIsecret{i}")));
+        out.extend((0..50).map(|i| format!("{i:>3}  MIIsecretKeyMaterial0123456789abcdef{i}")));
         out.push("-----END RSA PRIVATE KEY-----".into());
         out.extend((0..60).map(|i| format!("line {i}")));
         let q = question(

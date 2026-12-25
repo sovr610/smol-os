@@ -25,12 +25,16 @@ static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\bsk-(?:ant-)?[A-Za-z0-9_\-]{16,}",
         r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",
         r"\bgithub_pat_[A-Za-z0-9_]{20,}",
-        r"\bxox[abprs]-[A-Za-z0-9\-]{10,}",
-        r"\bAKIA[0-9A-Z]{16}\b",
+        r"\bglpat-[A-Za-z0-9_\-]{20,}",
+        r"\bxox[abeoprs]-[A-Za-z0-9\-]{10,}",
+        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
         r"\bAIza[0-9A-Za-z_\-]{30,}",
         r"\bhf_[A-Za-z0-9]{20,}",
+        r"\bnpm_[A-Za-z0-9]{36}\b",
+        r"\b[rs]k_live_[A-Za-z0-9]{20,}",
+        r"\bAGE-SECRET-KEY-1[0-9A-Z]{50,}",
         r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{16,}",
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)",
     ]
     .iter()
     .map(|p| Regex::new(p).expect("a valid built-in pattern"))
@@ -218,6 +222,20 @@ mod tests {
             (made("ghp_", 36), "a GitHub token"),
             (made("glpat-", 20), "a GitLab token"),
             (made("hf_", 34), "a Hugging Face token"),
+            (made("npm_", 36), "an npm token"),
+            (made("sk_live_", 24), "a Stripe key"),
+            (
+                made("AGE-SECRET-KEY-1", 58).to_uppercase(),
+                "an age secret key",
+            ),
+            (
+                format!("id: ASIA{}", "Q3EGTX5M7PLKJW2N"),
+                "an AWS access key",
+            ),
+            (
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----".into(),
+                "a private key",
+            ),
             (
                 format!("sk-{0}T3BlbkFJ{0}", "aB3dE5gH7jK9mN1pQ2rS"),
                 "an OpenAI key",
@@ -234,6 +252,8 @@ mod tests {
             ),
         ] {
             assert_eq!(credential(&line), Some(what), "{line}");
+            // What stops a commit is masked in outputs too.
+            assert!(Redactor::new().text(&line).contains(MARK), "{line}");
         }
         for line in [
             "let token = parse_token(input)?;",

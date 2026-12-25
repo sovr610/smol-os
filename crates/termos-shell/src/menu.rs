@@ -393,6 +393,12 @@ impl Menu {
         }
     }
 
+    /// Selects the first entry: for a menu opened with a key, where Enter
+    /// is the next one pressed.
+    pub fn select_first(&mut self) {
+        self.first_in(0);
+    }
+
     /// Selects the first selectable entry of `level`, if it is open.
     fn first_in(&mut self, level: usize) -> bool {
         let Some(l) = self.levels.get_mut(level) else {
@@ -628,6 +634,17 @@ mod tests {
         let m = Menu::at("TermOS", entries(), (0, 23), area, IconSet::None);
         let r = m.rects()[0];
         assert_eq!((r.x, r.bottom()), (0, 23));
+    }
+
+    #[test]
+    fn enter_runs_the_first_entry_of_a_menu_opened_with_a_key() {
+        let area = Rect::new(0, 0, 80, 23);
+        let mut m = Menu::at("", entries(), (2, 2), area, IconSet::None);
+        m.select_first();
+        assert!(matches!(
+            m.on_key(KeyEvent::plain(KeyCode::Enter)),
+            MenuAction::Run(_)
+        ));
     }
 
     #[test]

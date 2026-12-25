@@ -70,7 +70,9 @@ pub struct Task {
 
 /// Whether `command` takes only arguments after it, as `cargo test NAME`
 /// does. After others a word can name one more thing to run (`make test
-/// deploy`, `./gradlew test publish`), so those are allowed as they are.
+/// deploy`, `./gradlew test publish`, `dotnet build -t:Publish`), so those
+/// are allowed as they are. (An option of these here can start a program as
+/// well, `go test -exec`; so can any test the agent writes.)
 pub fn takes_arguments(command: &str) -> bool {
     const KNOWN: &[&[&str]] = &[
         &["cargo", "build"],
@@ -92,9 +94,6 @@ pub fn takes_arguments(command: &str) -> bool {
         &["deno", "lint"],
         &["deno", "test"],
         &["bun", "test"],
-        &["dotnet", "build"],
-        &["dotnet", "test"],
-        &["ctest"],
     ];
     let mut words: Vec<&str> = command.split_whitespace().collect();
     let sets = |w: &str| {
@@ -230,28 +229,27 @@ pub fn make_targets(text: &str, is_file: impl Fn(&str) -> bool) -> Vec<String> {
 pub fn just_recipes(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut private = false;
+    let mut systems: Vec<String> = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() || line.starts_with([' ', '\t', '#', '}', ')']) {
             continue;
         }
         if line.starts_with('[') {
-            // `[private]`, `[linux, no-cd]`; not what a `[doc("…")]` says.
-            let attributes: Vec<&str> = line
-                .trim()
-                .trim_matches(['[', ']'])
-                .split(',')
-                .map(str::trim)
-                .collect();
-            let systems: Vec<&&str> = attributes
-                .iter()
-                .filter(|a| ["linux", "macos", "windows", "unix"].contains(*a))
-                .collect();
-            let here = |s: &str| s == std::env::consts::OS || (s == "unix" && cfg!(unix));
-            private |= attributes.contains(&"private")
-                || (!systems.is_empty() && !systems.iter().any(|s| here(s)));
+            for a in just_attributes(line) {
+                private |= a == "private";
+                if SYSTEMS.contains(&a.as_str()) {
+                    systems.push(a);
+                }
+            }
             continue;
         }
-        let was_private = std::mem::take(&mut private);
+        // For one of these systems, over all lines of attributes.
+        let elsewhere = !systems.is_empty()
+            && !systems
+                .iter()
+                .any(|s| s == std::env::consts::OS || (s == "unix" && cfg!(unix)));
+        systems.clear();
+        let was_private = std::mem::take(&mut private) || elsewhere;
         let line = line.strip_prefix('@').unwrap_or(line);
         let end = line
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
@@ -266,6 +264,46 @@ pub fn just_recipes(text: &str) -> Vec<String> {
     }
     out.truncate(MAX_TASKS);
     out
+}
+
+/// The attributes with which just limits a recipe to systems.
+const SYSTEMS: &[&str] = &[
+    "linux",
+    "macos",
+    "windows",
+    "unix",
+    "openbsd",
+    "freebsd",
+    "netbsd",
+    "dragonfly",
+    "android",
+];
+
+/// `[linux, no-cd]  # comment` → `linux`, `no-cd`. Not what is quoted, as in
+/// `[doc("private")]`.
+fn just_attributes(line: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut quote = None;
+    let mut depth = 0u32;
+    for c in line.chars().skip(1) {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => continue,
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, ']') if depth == 0 => break,
+            (None, ',') if depth == 0 => {
+                out.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(last) = out.last_mut() {
+            last.push(c);
+        }
+    }
+    out.iter().map(|a| a.trim().to_owned()).collect()
 }
 
 /// Whether `rest`, after a recipe's name, is its parameters and a colon,
@@ -741,35 +779,49 @@ fn language(dir: &Path) -> Option<(&'static str, Tasks)> {
     None
 }
 
-/// The scripts of a package.json or deno.json in `dir`, and what runs
-/// them. Bun and Deno have a test runner of their own.
-fn scripts(dir: &Path) -> Vec<(&'static str, Tasks)> {
+/// The scripts of a package.json or deno.json in `dir`.
+struct Scripts {
+    /// What runs them.
+    kind: &'static str,
+    file: &'static str,
+    tasks: Tasks,
+    /// Its own test runner (Bun's and Deno's), for a project that has no
+    /// `test` otherwise.
+    runner: Option<&'static str>,
+}
+
+fn scripts(dir: &Path) -> Vec<Scripts> {
     let mut out = Vec::new();
     if let Some(text) = read(&dir.join("package.json")) {
         let v: Value = serde_json::from_str(&text).unwrap_or_default();
-        let manager = package_manager(dir, &v);
-        let mut t = Tasks::new();
-        if manager == "bun" {
-            t.extend(tasks("package.json", [("test", "bun test".to_owned())]));
-        }
-        t.extend(tasks(
-            "package.json",
-            package_scripts(&v)
-                .into_iter()
-                .map(|n| (n.clone(), format!("{manager} run {n}"))),
-        ));
-        out.push((manager, t));
+        let kind = package_manager(dir, &v);
+        let names = package_scripts(&v);
+        out.push(Scripts {
+            kind,
+            file: "package.json",
+            tasks: tasks(
+                "package.json",
+                names
+                    .into_iter()
+                    .map(|n| (n.clone(), format!("{kind} run {n}"))),
+            ),
+            runner: (kind == "bun").then_some("bun test"),
+        });
     }
     if let Some((file, text)) = first_file(dir, &["deno.json", "deno.jsonc"]) {
         let v = jsonc(&text).unwrap_or_default();
-        let mut t = tasks(file, [("test", "deno test".to_owned())]);
-        t.extend(tasks(
+        let names = names_in(&v, "tasks");
+        out.push(Scripts {
+            kind: "deno",
             file,
-            names_in(&v, "tasks")
-                .into_iter()
-                .map(|(n, _)| (n.clone(), format!("deno task {n}"))),
-        ));
-        out.push(("deno", t));
+            tasks: tasks(
+                file,
+                names
+                    .into_iter()
+                    .map(|(n, _)| (n.clone(), format!("deno task {n}"))),
+            ),
+            runner: Some("deno test"),
+        });
     }
     out
 }
@@ -779,6 +831,8 @@ fn scripts(dir: &Path) -> Vec<(&'static str, Tasks)> {
 pub fn detect_here(dir: &Path) -> Option<Project> {
     let mut notes = Vec::new();
     let mut project = language(dir);
+    let by_scripts = project.is_none();
+    let scripts = scripts(dir);
     // The one that wins is added last.
     let mut add = |kind: &'static str, more: Tasks| {
         project
@@ -786,8 +840,15 @@ pub fn detect_here(dir: &Path) -> Option<Project> {
             .1
             .extend(more);
     };
-    for (kind, more) in scripts(dir) {
-        add(kind, more);
+    if by_scripts {
+        for s in &scripts {
+            if let Some(runner) = s.runner {
+                add(s.kind, tasks(s.file, [("test", runner.to_owned())]));
+            }
+        }
+    }
+    for s in scripts {
+        add(s.kind, s.tasks);
     }
     if let Some((file, text)) = first_file(dir, &["GNUmakefile", "makefile", "Makefile"]) {
         let names = make_targets(&text, |n| exists(dir, n));
@@ -937,6 +998,56 @@ mod tests {
         ]);
         assert_eq!(kind, "python");
         assert_eq!(tasks, ["css: npm run css", "test: uv run pytest"]);
+    }
+
+    /// Bun's and Deno's own test runners count only in projects of theirs.
+    #[test]
+    fn a_test_runner_does_not_replace_another_languages() {
+        let test = |files: &[(&str, &str)]| {
+            let tasks = found(files).1;
+            tasks.iter().find(|t| t.starts_with("test: ")).cloned()
+        };
+        let deno = ("deno.json", r#"{"fmt": {"lineWidth": 100}}"#);
+        let css = ("package.json", r#"{"scripts": {"css": "tailwind"}}"#);
+        for (files, expected) in [
+            (vec![("Cargo.toml", ""), deno], "test: cargo test"),
+            (vec![("go.mod", "module x"), deno], "test: go test ./..."),
+            (
+                vec![
+                    ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+                    ("bun.lock", ""),
+                    css,
+                ],
+                "test: pytest",
+            ),
+            (vec![deno], "test: deno test"),
+            (vec![("bun.lock", ""), css], "test: bun test"),
+            (
+                vec![deno, ("package.json", r#"{"scripts": {"test": "vitest"}}"#)],
+                "test: npm run test",
+            ),
+        ] {
+            let got = test(&files).unwrap_or_default();
+            assert!(
+                got.ends_with(&expected["test: ".len()..]),
+                "{files:?}: {got}"
+            );
+        }
+    }
+
+    #[test]
+    fn just_attributes_limit_and_hide() {
+        let other = if cfg!(target_os = "openbsd") {
+            "freebsd"
+        } else {
+            "openbsd"
+        };
+        let here = std::env::consts::OS;
+        let text = format!(
+            "[{other}]\n[{here}]\ntest:\n\n[{other}]\nonly-there:\n\n\
+             [private]  # internal\nhidden:\n\n[doc(\"a, private ] one\"), no-cd]\nshown:\n"
+        );
+        assert_eq!(just_recipes(&text), ["test", "shown"]);
     }
 
     /// `name: command`, each on a line.

@@ -416,6 +416,8 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 pub struct CommandShape {
     /// The simple commands it chains (`a && b | c` → three), normalized.
     pub segments: Vec<String>,
+    /// The same as they are written, quotes and all.
+    pub written: Vec<String>,
     /// The same without what only runs them (`env`, `(`, `then`), for the
     /// profile's deny-commands.
     pub inner: Vec<String>,
@@ -450,10 +452,12 @@ pub fn classify(line: &str) -> CommandShape {
                  segs: &mut Vec<Vec<String>>,
                  piped: &mut Vec<bool>,
                  is_pipe: bool,
-                 next_piped: &mut bool| {
+                 next_piped: &mut bool,
+                 written: &mut Vec<String>| {
         let seg = current.trim().to_owned();
         current.clear();
         if !seg.is_empty() {
+            written.push(seg.clone());
             let words = shlex::split(&seg)
                 .unwrap_or_else(|| seg.split_whitespace().map(str::to_owned).collect());
             segs.push(words);
@@ -510,6 +514,7 @@ pub fn classify(line: &str) -> CommandShape {
                     &mut pipe_into,
                     false,
                     &mut next_piped,
+                    &mut shape.written,
                 ),
                 '&' if chars.get(i + 1) == Some(&'&') => {
                     i += 1;
@@ -519,6 +524,7 @@ pub fn classify(line: &str) -> CommandShape {
                         &mut pipe_into,
                         false,
                         &mut next_piped,
+                        &mut shape.written,
                     );
                 }
                 '|' if chars.get(i + 1) == Some(&'|') => {
@@ -529,6 +535,7 @@ pub fn classify(line: &str) -> CommandShape {
                         &mut pipe_into,
                         false,
                         &mut next_piped,
+                        &mut shape.written,
                     );
                 }
                 '|' => flush(
@@ -537,6 +544,7 @@ pub fn classify(line: &str) -> CommandShape {
                     &mut pipe_into,
                     true,
                     &mut next_piped,
+                    &mut shape.written,
                 ),
                 '&' if chars.get(i + 1) == Some(&'>') || (i > 0 && chars[i - 1] == '>') => {
                     current.push(c)
@@ -547,6 +555,7 @@ pub fn classify(line: &str) -> CommandShape {
                     &mut pipe_into,
                     false,
                     &mut next_piped,
+                    &mut shape.written,
                 ),
                 _ => {
                     redirects |= c == '>';
@@ -566,6 +575,7 @@ pub fn classify(line: &str) -> CommandShape {
         &mut pipe_into,
         false,
         &mut next_piped,
+        &mut shape.written,
     );
     let mut prev_downloads = false;
     let mut git_writes = false;

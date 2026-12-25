@@ -1091,6 +1091,9 @@ pub struct Brought {
     pub left: Vec<String>,
     /// New files that could not be copied, and why.
     pub failed: Vec<String>,
+    /// The new worktree is merged back into the checkout they came from,
+    /// where they would be in the way.
+    pub returns: bool,
 }
 
 /// Copies the changes not committed in the checkout around `from` into the
@@ -1126,8 +1129,7 @@ pub fn bring_changes(store: &Store, from: &Path, wt: &Worktree) -> Result<Brough
             out.left.push(path.to_owned());
         }
     }
-    // The new files, by their names as they are, before anything is
-    // changed: one whose place is taken does not fit.
+    // The new files, by their names as they are.
     let others = there(&["ls-files", "-z", "--others", "--exclude-standard"])?;
     let mut new = Vec::new();
     for name in others.split(|b| *b == 0).filter(|n| !n.is_empty()) {
@@ -1137,17 +1139,6 @@ pub fn bring_changes(store: &Store, from: &Path, wt: &Worktree) -> Result<Brough
         }
         new.push(file_name(name));
     }
-    let taken: Vec<String> = new
-        .iter()
-        .filter(|n| place_taken(&wt.path, n))
-        .map(|n| n.display().to_string())
-        .collect();
-    if !taken.is_empty() {
-        return Err(does_not_fit(
-            wt,
-            &format!("it has {} already", taken.join(", ")),
-        ));
-    }
     let raw = text(there(&[
         "diff",
         NO_INNER,
@@ -1156,10 +1147,17 @@ pub fn bring_changes(store: &Store, from: &Path, wt: &Worktree) -> Result<Brough
         "--no-renames",
         "HEAD",
     ])?);
-    out.changed = raw
-        .split('\0')
-        .filter(|l| l.starts_with(':') && !l.contains("160000"))
-        .count();
+    let mut raw = raw.split('\0');
+    while let (Some(what), Some(path)) = (raw.next(), raw.next()) {
+        // `:100644 100644 <old> <new> M`, then the path.
+        let mut modes = what.trim_start_matches(':').split(' ');
+        if modes.next() != Some("160000") && modes.next() != Some("160000") {
+            out.changed += 1;
+        } else if !out.left.iter().any(|l| l == path) {
+            // A submodule at another commit, new or removed.
+            out.left.push(path.to_owned());
+        }
+    }
     if out.changed > 0 {
         // Through a file: a diff need not be UTF-8. The user's settings
         // can change how one is written; `git apply` reads this form.
@@ -1169,6 +1167,7 @@ pub fn bring_changes(store: &Store, from: &Path, wt: &Worktree) -> Result<Brough
             "diff",
             "--ignore-submodules=all",
             "--submodule=short",
+            "--unified=3",
             "--binary",
             "--full-index",
             "--no-color",
@@ -1189,9 +1188,26 @@ pub fn bring_changes(store: &Store, from: &Path, wt: &Worktree) -> Result<Brough
             wt.git(&["reset", "-q", "--hard"])?;
             return Err(does_not_fit(wt, &e.to_string()));
         }
-        // As they were: not staged.
-        wt.git(&["reset", "-q"])?;
     }
+    // Only now: a change can have made room (a file that is a folder now).
+    // One whose place is taken all the same does not fit.
+    let taken: Vec<String> = new
+        .iter()
+        .filter(|n| place_taken(&wt.path, n))
+        .map(|n| n.display().to_string())
+        .collect();
+    if !taken.is_empty() {
+        wt.git(&["reset", "-q", "--hard"])?;
+        return Err(does_not_fit(
+            wt,
+            &format!("it has {} already", taken.join(", ")),
+        ));
+    }
+    // As they were: not staged.
+    wt.git(&["reset", "-q"])?;
+    out.returns = source.is_none()
+        && there(&["symbolic-ref", "-q", "--short", "HEAD"])
+            .is_ok_and(|b| text(b).trim_end() == wt.base);
     for name in new {
         match copy_new(&top.join(&name), &wt.path.join(&name)) {
             Ok(()) => out.new += 1,
@@ -2927,8 +2943,16 @@ mod tests {
         g(&["add", "-A"]);
         g(&["commit", "-q", "-m", "twins"]);
         g(&["config", "diff.noprefix", "true"]);
-        std::fs::write(root.join("src/a.txt"), "1\n2\n3\n4\n").expect("write");
-        let odd = std::ffi::OsStr::from_bytes(b"b\xe9.txt");
+        std::fs::write(root.join("src/a.txt"), "1\nin\n2\n3\n").expect("write");
+        // macOS has no names that are not UTF-8.
+        let odd: &[u8] = if cfg!(target_os = "linux") {
+            b"b\xe9.txt"
+        } else {
+            b"b \"q\".txt"
+        };
+        let odd = std::ffi::OsStr::from_bytes(odd);
+        // Without lines around a change, git puts it at the end.
+        g(&["config", "diff.context", "0"]);
         for name in [odd, "z.txt".as_ref()] {
             std::fs::write(root.join(name), "new\n").expect("write");
         }
@@ -2938,7 +2962,11 @@ mod tests {
         assert!(wt.path.join(odd).exists() && wt.path.join("z.txt").exists());
         let status = wt.git(&["status", "--porcelain", "-uno"]).expect("status");
         assert_eq!(status, " M src/a.txt\n");
+        let text = std::fs::read_to_string(wt.path.join("src/a.txt")).expect("read");
+        assert_eq!(text, "1\nin\n2\n3\n");
+        assert!(got.returns);
 
+        g(&["checkout", "-q", "--", "src/a.txt"]);
         for name in ["notes.txt", "plan.md", "sub/x.txt"] {
             let file = root.join(name);
             std::fs::create_dir_all(file.parent().expect("a folder")).expect("mkdir");
@@ -2965,6 +2993,36 @@ mod tests {
         );
         assert!(!dir.path().join("x.txt").exists());
         assert_eq!(other.git(STATUS).expect("status"), "");
+    }
+
+    /// A change can make room for a new file.
+    #[test]
+    fn a_file_that_became_a_folder_comes_along() {
+        let (dir, repo) = repo();
+        let s = store(dir.path());
+        let root = repo.root.clone();
+        let g = |args: &[&str]| git(&root, args).expect("git");
+        std::fs::create_dir_all(root.join("dir")).expect("mkdir");
+        for f in ["dir/x", "local.cfg"] {
+            std::fs::write(root.join(f), "old\n").expect("write");
+        }
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "more"]);
+        // A file is a folder now, a folder a file, and one is only not
+        // git's any more.
+        std::fs::remove_file(root.join("a.txt")).expect("remove");
+        std::fs::create_dir_all(root.join("a.txt")).expect("mkdir");
+        std::fs::write(root.join("a.txt/x"), "in a folder\n").expect("write");
+        std::fs::remove_dir_all(root.join("dir")).expect("remove");
+        std::fs::write(root.join("dir"), "a file\n").expect("write");
+        g(&["rm", "-q", "--cached", "local.cfg"]);
+        let wt = s.create(&repo, &NewWorktree::default()).expect("create");
+        let got = bring_changes(&s, &root, &wt).expect("brought");
+        assert_eq!((got.changed, got.new), (3, 3), "{got:?}");
+        let read = |f: &str| std::fs::read_to_string(wt.path.join(f)).expect("read");
+        assert_eq!(read("a.txt/x").trim_end(), "in a folder");
+        assert_eq!(read("dir").trim_end(), "a file");
+        assert_eq!(read("local.cfg").trim_end(), "old");
     }
 
     #[test]

@@ -44,11 +44,21 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
         }
         for e in all {
             let (yes, no, servers) = trust::tally(&e);
-            let what = match (yes, no) {
-                (0, 0) => "not asked",
-                (0, _) => "not trusted",
-                (_, 0) => "trusted",
-                _ => "in part",
+            let now = trust::check(Some(&paths.data_dir), &e.repo);
+            let what = if now.items.is_empty() || now.repo != e.repo {
+                // Nothing there to run now: what was answered before.
+                match (yes, no) {
+                    (0, 0) => "not asked",
+                    (0, _) => "not trusted",
+                    (_, 0) => "trusted",
+                    _ => "in part",
+                }
+            } else if now.allowed() {
+                "trusted"
+            } else if now.unanswered() {
+                "changed"
+            } else {
+                "not trusted"
             };
             let servers = match servers {
                 Some(true) => "  (language servers: yes)",
@@ -75,19 +85,33 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
         }
         return Ok(ExitCode::SUCCESS);
     }
-    // Said yes to before: shown, and taken back with `--no`.
+    // Once answered, it goes with the rest.
     let servers = trust::language_servers(Some(&paths.data_dir), &dir);
-    if servers.allowed() {
-        if a.no {
+    if !servers.unanswered() {
+        let may = if a.yes || a.no {
             servers
-                .save(&paths.data_dir, false)
+                .save(&paths.data_dir, a.yes)
                 .context("cannot keep the answer")?;
-            println!("termos: no language servers for Claude Code there any more");
+            a.yes
         } else {
-            println!(
-                "Claude Code windows start language servers there, which run its build scripts (`--no` or `--forget` stops that)."
-            );
-        }
+            servers.allowed()
+        };
+        println!(
+            "Language servers for Claude Code (when `[agents] claude-lsp` is on): {} here, which {} its build scripts{}.",
+            if may {
+                "they may start"
+            } else {
+                "they do not start"
+            },
+            if may { "runs" } else { "would run" },
+            if a.yes || a.no {
+                ""
+            } else if may {
+                " (`--no` or `--forget` changes that)"
+            } else {
+                " (`--yes` or `--forget` changes that)"
+            }
+        );
     }
     if check.items.is_empty() {
         println!(

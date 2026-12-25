@@ -89,8 +89,9 @@ impl Palette {
         let (name, _) = text.split_once(char::is_whitespace)?;
         COMMANDS.iter().find(|c| c.name == name)?;
         let command = text.parse::<Command>().ok()?;
+        let (_, words) = text.split_once(char::is_whitespace)?;
         Some(PaletteItem {
-            label: command.description(),
+            label: format!("{}: {}", command.description(), words.trim()),
             command: text.to_owned(),
             hint: String::new(),
         })
@@ -122,7 +123,21 @@ impl Palette {
                     .iter()
                     .any(|i| self.items[*i].command == item.command)
             {
-                self.matches.insert(0, self.items.len());
+                // Before what is listed only when its words are free text:
+                // `task bui` is on the way to an entry of the list.
+                let free = [
+                    "worktree.new ",
+                    "worktree.run ",
+                    "harness.best ",
+                    "harness.open ",
+                    "pkg.run ",
+                ];
+                let at = if free.iter().any(|f| item.command.starts_with(f)) {
+                    0
+                } else {
+                    self.matches.len()
+                };
+                self.matches.insert(at, self.items.len());
                 self.items.push(item);
             }
         }
@@ -339,6 +354,15 @@ mod tests {
             p.handle_key(KeyEvent::plain(KeyCode::Enter)),
             PaletteAction::Run("worktree.new fix the login form".into())
         );
+        // The start of one that is listed.
+        let mut p = Palette::new(vec![PaletteItem {
+            label: "Build this project".into(),
+            command: "task build".into(),
+            hint: String::new(),
+        }]);
+        p.insert_str("task bui");
+        assert_eq!(p.selected().map(|i| i.command.as_str()), Some("task build"));
+        assert_eq!(p.matching_labels().len(), 2);
         // Not a command: nothing to run.
         let mut p = Palette::new(items());
         p.insert_str("no.such thing");

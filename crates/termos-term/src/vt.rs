@@ -748,7 +748,7 @@ impl AlacrittyVt {
             && let Some(i) = bytes.iter().position(|b| *b == b'\n')
         {
             self.parse(&bytes[..=i]);
-            if let Some(close) = self.blocks.output_start(false) {
+            if let Some(close) = self.output_start(false) {
                 self.parse(&close);
             }
             bytes = &bytes[i + 1..];
@@ -773,7 +773,7 @@ impl AlacrittyVt {
                 let feed = match m {
                     Mark::PromptStart => Some(self.blocks.prompt_start()),
                     Mark::InputStart => self.blocks.input_start(),
-                    Mark::OutputStart => self.blocks.output_start(true),
+                    Mark::OutputStart => self.output_start(true),
                     Mark::Finished(exit) => self.blocks.finished(exit),
                     Mark::CommandLine(line) => {
                         self.blocks.command_line(line);
@@ -789,6 +789,57 @@ impl AlacrittyVt {
     }
 
     /// The block and part a cell's hidden link names.
+    /// The command line was sent: remembers it before it can scroll away or
+    /// be cleared.
+    fn output_start(&mut self, explicit: bool) -> Option<Vec<u8>> {
+        if let Some(id) = self.blocks.typing()
+            && let Some(line) = self.typed_line(id)
+        {
+            self.blocks.typed(id, line);
+        }
+        self.blocks.output_start(explicit)
+    }
+
+    /// The command line of block `id`, which ends at the cursor or just
+    /// above it.
+    fn typed_line(&self, id: u64) -> Option<String> {
+        let g = self.term.grid();
+        let top = -i32::try_from(g.history_size()).unwrap_or(0);
+        let mut rows: Vec<(String, bool)> = Vec::new();
+        for line in (top..=g.cursor.point.line.0).rev() {
+            let row = &g[Line(line)];
+            let mut text = String::new();
+            let mut its = false;
+            for x in 0..usize::from(self.cols) {
+                let c = &row[Column(x)];
+                let Some((_, part)) = Self::block_of(c).filter(|(b, _)| *b == id) else {
+                    continue;
+                };
+                its = true;
+                if part == crate::blocks::Part::Command
+                    && !c
+                        .flags
+                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    text.push(c.c);
+                }
+            }
+            if its {
+                rows.push((text, self.row_text(line).1));
+            } else if !rows.is_empty() || line + 2 < g.cursor.point.line.0 {
+                break;
+            }
+        }
+        let mut out = String::new();
+        for (text, wraps) in rows.iter().rev() {
+            out.push_str(text);
+            if !wraps {
+                out.push('\n');
+            }
+        }
+        Some(out.trim().to_owned()).filter(|l| !l.is_empty())
+    }
+
     fn block_of(c: &VtCell) -> Option<(u64, crate::blocks::Part)> {
         c.hyperlink().and_then(|l| crate::blocks::anchor(l.uri()))
     }
@@ -847,15 +898,14 @@ impl AlacrittyVt {
         // or it cleared the screen) is found by what follows it.
         let mut lost: Vec<(usize, Found)> = Vec::new();
         for (i, f) in found.iter().enumerate() {
-            let Some(id) = f.id.checked_sub(1) else {
-                continue;
-            };
             let before = i.checked_sub(1).map(|b| &found[b]);
-            let known = self
-                .blocks
-                .info(id)
-                .is_some_and(|i| i.ran && i.finished && i.command.is_some());
-            if known && before.is_none_or(|b| b.id < id) {
+            // The last that ran a command; empty lines can follow it.
+            let id = (before.map_or(0, |b| b.id + 1)..f.id)
+                .rev()
+                .map_while(|id| Some((id, self.blocks.info(id)?)))
+                .find(|(_, i)| i.ran && i.finished)
+                .map(|(id, _)| id);
+            if let Some(id) = id {
                 let top = before.map_or(-history, |b| (b.last + 1).max(0));
                 let start = (top.min(f.start.0), 0);
                 lost.push((
@@ -929,7 +979,14 @@ impl AlacrittyVt {
                     }
                     s.push_str(t);
                 }
-                s.trim().to_owned()
+                let on_screen = s.trim();
+                match info.and_then(|i| i.typed.as_ref()) {
+                    Some(typed) if on_screen.is_empty() => typed.clone(),
+                    _ if on_screen.is_empty() && cut.contains(&f.id) => {
+                        "(a command no longer on the screen)".to_owned()
+                    }
+                    _ => on_screen.to_owned(),
+                }
             });
             let state = match info {
                 Some(i) if i.finished => BlockState::Finished,
@@ -1597,6 +1654,40 @@ mod tests {
             last.cut && last.output.contains(&"not found".to_owned()),
             "{last:?}"
         );
+
+        // bash's marks: no command line, and empty lines after it.
+        let bash = |vt: &mut AlacrittyVt, line: &str, out: &str, exit: i32| {
+            vt.advance(
+                format!("\x1b]133;A\x07$ \x1b]133;B\x07{line}\r\n\x1b]133;C\x07{out}\x1b]133;D;{exit}\x07")
+                    .as_bytes(),
+            );
+        };
+        let empty = b"\x1b]133;A\x07$ \x1b]133;B\x07\r\n\x1b]133;D;1\x07";
+        for clear in ["\x1b[H\x1b[J", "\x1b[H\x1b[2J\x1b[3J", long.as_str()] {
+            let mut vt = AlacrittyVt::new(20, 5, 20);
+            bash(&mut vt, "echo good", "good\r\n", 0);
+            vt.advance(empty);
+            bash(
+                &mut vt,
+                "clear; ls /a/long/one",
+                &format!("{clear}broken\r\n"),
+                2,
+            );
+            vt.advance(empty);
+            vt.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+            let b = vt.blocks();
+            let last = b
+                .iter()
+                .rev()
+                .find(|b| b.state == BlockState::Finished && b.exit.is_some())
+                .expect("the command");
+            assert_eq!(
+                (last.command.as_str(), last.exit, last.cut),
+                ("clear; ls /a/long/one", Some(2), true),
+                "{b:?}"
+            );
+            assert!(last.output.iter().any(|l| l == "broken"), "{last:?}");
+        }
 
         // What a program prints does not change what was run.
         let mut vt = AlacrittyVt::new(40, 5, 20);

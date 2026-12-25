@@ -100,6 +100,9 @@ pub(crate) struct Info {
     pub(crate) finished: bool,
     /// From OSC 633 `E`.
     pub(crate) command: Option<String>,
+    /// The command line as it was on the screen when it was sent, for when
+    /// it no longer is: bash sends no `E`.
+    pub(crate) typed: Option<String>,
 }
 
 /// The marks seen so far.
@@ -209,6 +212,18 @@ impl Tracker {
             && !info.ran
         {
             info.command = Some(line);
+        }
+    }
+
+    /// The block whose command line is on the screen now.
+    pub(crate) fn typing(&self) -> Option<u64> {
+        self.current
+            .filter(|_| matches!(self.phase, Phase::Prompt | Phase::Input))
+    }
+
+    pub(crate) fn typed(&mut self, id: u64, line: String) {
+        if let Some(info) = self.info.get_mut(&id) {
+            info.typed = Some(line);
         }
     }
 

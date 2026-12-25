@@ -319,4 +319,28 @@ fn claude_code_gets_the_language_servers_once_allowed() {
         plugin.contains("\"vtsls\"") && plugin.contains("\".tsx\""),
         "{plugin}"
     );
+    // `termos trust` shows that answer and changes it, both ways, also
+    // where the repository brings nothing of its own.
+    let trust = |arg: &[&str]| text(env.run_in(&work, &[&["trust"], arg].concat()));
+    assert!(trust(&[]).contains("they may start here"));
+    assert!(trust(&["--no"]).contains("they do not start here"));
+    assert!(trust(&["--list"]).contains("(language servers: no)"));
+    assert!(!text(env.run_in(&work, &args)).contains("--plugin-dir"));
+    assert!(trust(&["--yes"]).contains("they may start here"));
+    assert!(text(env.run_in(&work, &args)).contains("--plugin-dir"));
+    // A thing that changed since is not "trusted" in the list.
+    std::fs::create_dir_all(work.join(".claude")).expect("mkdir");
+    let hook = |command: &str| {
+        let text = format!(
+            r#"{{"hooks": {{"SessionStart": [{{"hooks": [{{"type": "command", "command": "{command}"}}]}}]}}}}"#
+        );
+        std::fs::write(work.join(".claude/settings.json"), text).expect("write");
+    };
+    hook("./one.sh");
+    trust(&["--yes"]);
+    assert!(trust(&["--list"]).starts_with("trusted"));
+    hook("./two.sh");
+    assert!(trust(&["--list"]).starts_with("changed"));
+    trust(&["--no"]);
+    assert!(trust(&["--list"]).starts_with("not trusted"));
 }

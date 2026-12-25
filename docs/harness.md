@@ -201,12 +201,19 @@ allowed: …").
 
 The allowed commands are the project's own build, test, lint, check and
 format tasks (`termos task`, [languages.md](languages.md#build-run-and-test)),
-plus any in `[harness] allow-commands`. Dangerous commands, and commands
-that need the network, are refused even when they match.
-Words may be added only after commands that take nothing but arguments, such as
-`cargo test`, `go test` and `pytest`. All others are allowed exactly as they
-are: `make test` does not allow `make test deploy`, nor `./gradlew test` the
-`publish` task.
+plus any in `[harness] allow-commands`.
+
+- **Words may be added** only after commands that take arguments, such as
+  `cargo test`, `go test` and `pytest`. All others are allowed exactly as they
+  are: `make test` does not allow `make test deploy`, nor `./gradlew test` the
+  `publish` task.
+- **TermOS's agent** runs them in its sandbox, and is refused dangerous
+  commands and ones that need the network even when they match. Codex has its
+  own sandbox, without network.
+- **Claude Code** gets the list as its permission rules and runs the commands
+  as you, without a sandbox. So do not put `git push *` in `allow-commands`.
+- This list keeps an agent to its task; it is no wall. An agent that may change
+  files and run the tests can have the tests run any program.
 
 ## Settings
 

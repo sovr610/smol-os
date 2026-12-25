@@ -60,8 +60,14 @@ termos trust            # what this repository would run, and your answer
 termos trust --all      # the same, however long the list
 termos trust --yes      # trust it   (--no: do not)
 termos trust --forget   # ask again
-termos trust --list     # every repository with an answer
+termos trust --list     # every repository with an answer ("changed": asked again)
 ```
+
+**Language servers** in Claude Code windows
+([languages.md](languages.md#language-servers-for-claude-code)) have an answer
+of their own, since they run a project's build scripts even where a repository
+brings nothing else. Once you have given it, `termos trust` shows it, and
+`--yes`, `--no` and `--forget` change it with the rest.
 
 In scripts there is nobody to ask, so `termos harness` and `termos worktree
 new` go on without the repository's commands. `--trust` says yes.

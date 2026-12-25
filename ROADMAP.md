@@ -46,6 +46,13 @@ questions (DECISIONS.md, "Open questions").
 | M13e | The image's hardware: several displays and hotplug, Bluetooth, sound (D-117) | ⏳ |
 | M13f | Accessibility and translations: a screen-reader mode, speech on the console, the interface in other languages (D-117) | ⏳ |
 | M13g | Packages, a gallery, settings that move: Homebrew, winget, Scoop, .deb, .rpm, AUR, Nix; plugins, widgets and themes to install; settings export and import (D-117) | ⏳ |
+| M14a | Trust and repairs: a question before a repository's own commands run, a sandbox around `.git`, secrets found before a commit, the agent CLIs' changes (D-129 to D-132) | 🔍 |
+| M14b | Build, test and failing commands: a project's real tasks, whole outputs kept, a failing command handed to an agent, language servers for Claude Code (D-129, D-133, D-134) | 🔍 |
+| M14c | Review where you work: the review window on any git folder (D-129) | ⏳ |
+| M14d | Checks and undo: agents' work checked before it is merged, and taken back (D-129) | ⏳ |
+| M14e | Status and waiting: programs' own status on tabs, waiting for a command, one list of all agents, Allow and Deny in it (D-129) | ⏳ |
+| M14f | First use and local models: a start page, a fitting context size, conversations that survive a full context, `AGENTS.md` (D-129) | ⏳ |
+| M14g | Longer unattended work: a pull request's checks and comments followed, summaries, the harness's Claude Code in the sandbox (D-129) | ⏳ |
 | M9b | Platform gaps: the Windows agent sandbox and input, snapshots and sensors on macOS and Windows, Kitty keyboard flags, app windows in sessions, the KMS console's clipboard, bell and images (D-077, D-101–D-108) | 🔍 |
 
 Unfinished work in code is always a `TODO(M<n>)` marker (D-018). The
@@ -1265,7 +1272,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14a — Trust and repairs
-**Status:** 🚧 in progress (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14a--trust-and-repairs)) · Owner answers (D-130, the plan's recommendations, delegated): one question per repository, asked again on change; untrusted runs go on without the repository's settings; Codex's shared server off; a found secret stops.
+**Status:** 🔍 done, awaiting review (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14a--trust-and-repairs)) · Owner answers (D-130, the plan's recommendations, delegated): one question per repository, asked again on change; untrusted runs go on without the repository's settings; Codex's shared server off; a found secret stops.
 
 **Deliverables**
 - [x] One question before a repository's own hooks, MCP servers, `[worktree]` commands and `[tasks]` run, asked again when they change; untrusted runs go on without them. `termos trust`.
@@ -1281,7 +1288,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14b — Build, test and failing commands
-**Status:** 🚧 in progress (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14b--build-test-and-failing-commands)) · Owner answers (D-133, the plan's recommendations, delegated): mise's tasks are read, not run; a failing command is pasted, not sent; logs of the last 50 runs, 7 days at most; language servers in Claude Code off by default; key: prefix `e`.
+**Status:** 🔍 done, awaiting review (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14b--build-test-and-failing-commands)) · Owner answers (D-133, the plan's recommendations, delegated): mise's tasks are read, not run; a failing command is pasted, not sent; logs of the last 50 runs, 7 days at most; language servers in Claude Code off by default; key: prefix `e`.
 
 **Deliverables**
 - [x] A project's real tasks: mise, Makefile, justfile, every package script, pytest; "no tests" is not "failed".

@@ -137,7 +137,7 @@ pub(crate) fn translate(cli: &str, v: &Value) -> Option<Reported> {
             }
         }
         Some("Stop" | "AfterAgent") => finished(v),
-        Some("StopFailure") => ("needs-you", failure(v)),
+        Some("StopFailure") => ("failed", failure(v)),
         Some("Interrupt") => ("idle", String::new()),
         Some("UserPromptSubmit" | "BeforeAgent") => ("working", String::new()),
         Some("SessionStart") => ("started", String::new()),
@@ -463,20 +463,20 @@ mod tests {
         assert_eq!(
             said("authentication_failed", ""),
             Some((
-                "needs-you",
+                "failed",
                 "stopped: signed out (/login signs in again)".into()
             ))
         );
         assert_eq!(
             said("rate_limit", "You've hit your limit · resets 3am"),
             Some((
-                "needs-you",
+                "failed",
                 "stopped: too many requests, or a limit was reached: You've hit your limit · resets 3am".into()
             ))
         );
         assert_eq!(
             said("new_kind", ""),
-            Some(("needs-you", "the turn stopped with an error".into()))
+            Some(("failed", "the turn stopped with an error".into()))
         );
     }
 

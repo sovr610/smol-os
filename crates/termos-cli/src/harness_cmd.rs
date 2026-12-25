@@ -391,6 +391,7 @@ fn start(
             {
                 rt.block_on(async {
                     if asked_to_stop().await {
+                        STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
                         eprintln!("\ntermos: stopping…");
                         stopper.stop(None);
                     }
@@ -400,26 +401,55 @@ fn start(
     Ok((h, rx))
 }
 
+/// The user stopped the run, so it did not succeed.
+static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a closed terminal is to be ignored, as `nohup` asks.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn ignores_hang_up() -> bool {
+    let mut now = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: with no new action it only writes the current one to `now`,
+    // which is as large as it must be; all zeroes is a valid value of it.
+    unsafe {
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), now.as_mut_ptr()) == 0
+            && now.assume_init().sa_sigaction == libc::SIG_IGN
+    }
+}
+
 /// Waits for Ctrl-C, for the terminal to close, or for a request to end.
 /// What the run started has sessions of its own, so it would go on.
 async fn asked_to_stop() -> bool {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let (Ok(mut hang_up), Ok(mut end)) = (
-            signal(SignalKind::hangup()),
-            signal(SignalKind::terminate()),
-        ) else {
+        let hang_up = if ignores_hang_up() {
+            None
+        } else {
+            signal(SignalKind::hangup()).ok()
+        };
+        let hung_up = async {
+            match hang_up {
+                Some(mut h) => h.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        let Ok(mut end) = signal(SignalKind::terminate()) else {
             return tokio::signal::ctrl_c().await.is_ok();
         };
         tokio::select! {
             c = tokio::signal::ctrl_c() => c.is_ok(),
-            _ = hang_up.recv() => {
-                // Nobody reads what is printed now, and printing must not
-                // end this before the rest has stopped.
+            _ = hung_up => {
+                // Nobody reads what is printed there now, and printing must
+                // not end this before the rest has stopped.
+                use std::io::IsTerminal as _;
                 if let Ok(null) = std::fs::File::options().write(true).open("/dev/null") {
-                    let _ = rustix::stdio::dup2_stdout(&null);
-                    let _ = rustix::stdio::dup2_stderr(&null);
+                    if std::io::stdout().is_terminal() {
+                        let _ = rustix::stdio::dup2_stdout(&null);
+                    }
+                    if std::io::stderr().is_terminal() {
+                        let _ = rustix::stdio::dup2_stderr(&null);
+                    }
                 }
                 true
             }
@@ -561,7 +591,8 @@ fn run_to_end(h: &Harness, rx: &std::sync::mpsc::Receiver<()>) -> anyhow::Result
             println!("{}", r.trim());
         }
     }
-    Ok(if failed == 0 {
+    let stopped = STOPPED.load(std::sync::atomic::Ordering::Relaxed);
+    Ok(if failed == 0 && !stopped {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

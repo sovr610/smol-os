@@ -704,7 +704,8 @@ async fn a_failed_command_goes_to_the_agent_that_works_there() {
         ));
         h.wait_for("the stand-in", |s, _| {
             // The echo of the command does not have the word in one piece.
-            s.contains("ready")
+            // The tab has the name of what runs.
+            s.contains("ready") && s.contains(":cat")
         })
         .await;
         h.event(pane, EventKind::Started, "");
@@ -747,7 +748,27 @@ async fn a_failed_command_goes_to_the_agent_that_works_there() {
     let screen = h.screen();
     assert!(screen.contains("No agent here"), "{screen}");
     h.key("Escape");
+    // It ended without a word, and something else runs there now.
+    let start = |h: &mut Harness, name: &str| {
+        h.type_text(&format!("cat > {name}\n"));
+        dir.join(name)
+    };
     h.desktop.focus_pane(Some(shell)).expect("focus");
+    let agent = start(&mut h, "agent");
+    h.wait_for("the agent", |s, _| agent.exists() && s.contains(":cat"))
+        .await;
+    h.event(shell, EventKind::Started, "");
+    h.key("C-d");
+    let editor = start(&mut h, "editor");
+    h.wait_for("the editor", |_, _| editor.exists()).await;
+    h.desktop.focus_pane(Some(command)).expect("focus");
+    h.key("C-b");
+    h.key("e");
+    let screen = h.screen();
+    assert!(screen.contains("No agent here"), "{screen}");
+    h.key("Escape");
+    h.desktop.focus_pane(Some(shell)).expect("focus");
+    h.key("C-d");
     let far = stand_in(&mut h, &proj, "far").await;
     h.desktop.focus_pane(Some(command)).expect("focus");
     run(&mut h, "pane.ask-agent");

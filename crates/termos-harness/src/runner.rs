@@ -612,7 +612,10 @@ pub fn allowed_commands(config: &Config, project: &Path, trusted: bool) -> Vec<S
             if matches!(Kind::of(name), None | Some(Kind::Run)) {
                 continue;
             }
-            for seg in termos_ai::policy::classify(&task.command).segments {
+            let shape = termos_ai::policy::classify(&task.command);
+            // As words, which TermOS's agent compares, and as written,
+            // which Claude Code does.
+            for seg in shape.segments.into_iter().chain(shape.written) {
                 out.push(seg.clone());
                 // Not `make test deploy`, which runs `deploy` too.
                 if termos_devkit::tasks::takes_arguments(&seg) {
@@ -1634,4 +1637,35 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
         ));
     }
     shared.update(|v| v.phase = Phase::Finished { failed });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Claude Code compares a rule with the command as it is typed.
+    #[test]
+    fn allowed_commands_keep_their_quotes_and_get_no_more_words() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("termos.toml"),
+            "[tasks]\ntest = \"pytest -k 'a or b'\"\nlint = \"dotnet build\"\nrun = \"./deploy\"\n",
+        )
+        .expect("write");
+        let got = allowed_commands(&Config::default(), dir.path(), true);
+        assert_eq!(
+            got,
+            [
+                "dotnet build",
+                "pytest -k 'a or b'",
+                "pytest -k 'a or b' *",
+                "pytest -k a or b",
+                "pytest -k a or b *",
+            ]
+        );
+        assert_eq!(
+            backends::claude_rule(&got[2]).as_deref(),
+            Some("Bash(pytest -k 'a or b':*)")
+        );
+    }
 }

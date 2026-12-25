@@ -159,10 +159,12 @@ pub(crate) fn worktree_command(
             let made = (|| -> anyhow::Result<()> {
                 // In a worktree TermOS made, the repository is the one on
                 // record: an agent can write the `.git` file there (D-131).
-                let repo = match store.containing(&cwd).filter(Worktree::active) {
-                    Some(w) => Repo { root: w.repo },
-                    None => Repo::find(&cwd)?,
+                let (repo, here) = match store.containing(&cwd).filter(Worktree::active) {
+                    Some(w) => (Repo { root: w.repo }, Some(w.branch)),
+                    None => (Repo::find(&cwd)?, None),
                 };
+                // From the branch the user is on, which there is its own.
+                let from = from.clone().or(here.filter(|_| branch.is_none()));
                 // From the menu nothing has said what it is for yet.
                 let title = match title {
                     None if *open && name.is_none() && branch.is_none() => ask_task()?,
@@ -172,7 +174,7 @@ pub(crate) fn worktree_command(
                     &repo,
                     &NewWorktree {
                         name: name.clone(),
-                        from: from.clone(),
+                        from,
                         branch: branch.clone(),
                         title: title.clone().unwrap_or_default(),
                         origin: String::new(),
@@ -782,10 +784,19 @@ fn offer_changes(store: &Store, cwd: &Path, wt: &Worktree, asked: bool) -> anyho
     }
     match worktrees::bring_changes(store, cwd, wt) {
         Ok(b) => {
-            println!(
-                "termos: copied the changes: {} changed, {} new. They are here as well: before you merge the worktree back, take them out here (`git stash -u`), or the merge is refused",
-                b.changed, b.new
-            );
+            if b.changed + b.new == 0 {
+                println!("termos: there were no changes to copy");
+            } else {
+                println!(
+                    "termos: copied the changes: {} changed, {} new",
+                    b.changed, b.new
+                );
+                if b.returns {
+                    println!(
+                        "termos: they are here as well: before you merge the worktree back, take them out here (`git stash -u`)"
+                    );
+                }
+            }
             if !b.left.is_empty() {
                 println!(
                     "termos: nothing is copied from repositories inside: {}",

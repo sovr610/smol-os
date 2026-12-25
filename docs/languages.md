@@ -263,6 +263,7 @@ claude-lsp = true      # or Settings → Developer → Servers in Claude Code
 - **Off by default:** language servers can need gigabytes for a large project,
   one set for each window.
 - **Asked once for each project:** they run its build scripts as you.
+  `termos trust` shows and changes your answer.
 - **One server for each kind of file.** In a Deno project that is Deno's, else
   vtsls.
 - **mise must trust the project's `mise.toml`**, if it has one (`mise trust`):

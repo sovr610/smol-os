@@ -39,10 +39,13 @@ where they are as well. In a script `--with-changes` copies them.
 
 - When they do not fit the branch it starts from, the worktree is made without
   them, and TermOS says so. A new file never replaces one that is there.
-- What is changed in repositories inside, submodules too, is not copied.
+- What is changed in repositories inside, submodules too, is not copied, nor
+  that a submodule was added, removed or moved to another commit. TermOS names
+  them.
 - **Before you merge the worktree back**, take the changes out of the first
-  checkout (`git stash -u`, or commit them): git does not merge over them, and
-  TermOS then stops the merge.
+  checkout: git does not merge over them, and TermOS then stops the merge. The
+  worktree has them, so `git stash -u` there, and drop the stash after the
+  merge. If you commit them instead, the two copies can conflict.
 - With `status.showUntrackedFiles = no` in your git settings, TermOS does not
   notice new files by themselves, so it does not ask. `--with-changes` copies
   them all the same.

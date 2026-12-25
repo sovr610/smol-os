@@ -2026,9 +2026,7 @@ impl Desktop {
     fn write_to_pane(&mut self, id: PaneId, bytes: Vec<u8>) {
         if let Some(p) = self.panes.get_mut(&id)
             && {
-                // Arrow keys and the like move in a question; anything else
-                // can be its answer.
-                p.asked &= bytes.starts_with(b"\x1b[") || bytes.starts_with(b"\x1bO");
+                p.asked &= ask::only_moves(&bytes);
                 p.attention.take().is_some()
             }
         {

@@ -41,6 +41,9 @@ pub struct Attention {
 pub enum EventKind {
     /// A permission prompt or a question.
     NeedsYou,
+    /// A turn ended with an error: loud as a question, but there is none to
+    /// answer.
+    Failed,
     /// A turn finished.
     Done,
     /// The user answered: a prompt was submitted.
@@ -82,6 +85,8 @@ pub struct Hooked {
     pub cwd: Option<PathBuf>,
     /// Still running (no end reported).
     pub running: bool,
+    /// Its process group, when its last hook ran (Unix).
+    pub group: Option<u32>,
 }
 
 /// The pane waiting longest: those that need the user first, then
