@@ -121,7 +121,9 @@ to a smaller set, or takes it out.
 - Mouse events and app windows are never synced.
 - A pane whose agent has an open question is left out until you answer it
   there: an Enter meant for a shell would allow what it asks. When the agent in
-  the focused pane asks, your answer goes to it alone, up to Enter.
+  the focused pane asks, what you type there goes to it alone until it goes on
+  or ends, and the status line shows **SYNC PAUSED**. Turning sync off and on
+  ends that too.
 
 ## Saved commands
 

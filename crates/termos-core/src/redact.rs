@@ -49,13 +49,33 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     .expect("a valid built-in pattern")
 });
 
-/// `--password VALUE`: the next word of a command goes.
+/// `--password VALUE`: the next word goes.
 static FLAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(^|\s)(--?(?:[a-z0-9]+[_\-])*(?:api[_\-]?key|secret|token|password|passwd))(\s+["']?)([^\s"',;\-][^\s"',;]{5,})"#,
+        r#"(?i)(^|\s)(--?(?:[a-z0-9]+[_\-])*(?:api[_\-]?key|secret|token|password|passwd))([ \t]+["']?)([^\s"',;<\[\-][^\s"',;]{5,})"#,
     )
     .expect("a valid built-in pattern")
 });
+
+/// Whether a value is a word of a sentence: letters in one case, or with a
+/// capital (`the argument --token requires a value`).
+pub fn is_word(value: &str) -> bool {
+    let v = value.trim_end_matches(|c: char| ".:!?)".contains(c));
+    let rest = v.strip_prefix(char::is_uppercase).unwrap_or(v);
+    v.chars().all(char::is_alphabetic)
+        && (rest.chars().all(char::is_lowercase) || v.chars().all(char::is_uppercase))
+}
+
+/// What is masked: how sure it has to be that a value is a secret.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Text {
+    /// A command line: what comes after `--password` is one.
+    Command,
+    /// Output, a log, a file.
+    Output,
+    /// A message, where `token: …` can be plain words.
+    Notice,
+}
 
 /// Shapes that are only ever a credential, and what each is.
 static CREDENTIALS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
@@ -183,17 +203,21 @@ impl Redactor {
     }
 
     pub fn text(&self, s: &str) -> String {
-        self.masked(s, false)
+        self.masked(s, Text::Output)
     }
 
-    /// For a sentence that may quote a command (a notice): `password=…` and
-    /// `--password …` go, but not what follows `token:` in plain words
-    /// (`cannot save secrets: Permission denied`).
+    /// For a command line.
+    pub fn command(&self, s: &str) -> String {
+        self.masked(s, Text::Command)
+    }
+
+    /// For a message, which may quote a command: like [`Redactor::text`],
+    /// but plain words stay (`cannot save secrets: Permission denied`).
     pub fn notice(&self, s: &str) -> String {
-        self.masked(s, true)
+        self.masked(s, Text::Notice)
     }
 
-    fn masked(&self, s: &str, sentence: bool) -> String {
+    fn masked(&self, s: &str, kind: Text) -> String {
         let mut out = self.text_known(s);
         for re in PATTERNS.iter() {
             if re.is_match(&out) {
@@ -202,10 +226,17 @@ impl Redactor {
         }
         // `$TOKEN` names a variable; nothing to hide.
         let plain = |v: &str| v.starts_with('$') || v == MARK;
+        // `token-refresh: finished`, `api-token-svc: https://…`,
+        // `auth_token::expiry`
+        let said = |c: &regex::Captures<'_>| {
+            kind == Text::Notice
+                && !c[2].contains('=')
+                && (is_word(&c[3]) || c[3].contains("://") || c[3].starts_with(':'))
+        };
         if ASSIGNMENT.is_match(&out) {
             out = ASSIGNMENT
                 .replace_all(&out, |c: &regex::Captures<'_>| {
-                    if plain(&c[3]) || (sentence && !c[2].contains('=')) {
+                    if plain(&c[3]) || said(c) {
                         c[0].to_owned()
                     } else {
                         format!("{}{}{MARK}", &c[1], &c[2])
@@ -216,7 +247,7 @@ impl Redactor {
         if FLAG.is_match(&out) {
             out = FLAG
                 .replace_all(&out, |c: &regex::Captures<'_>| {
-                    if plain(&c[4]) {
+                    if plain(&c[4]) || (kind != Text::Command && is_word(&c[4])) {
                         c[0].to_owned()
                     } else {
                         format!("{}{}{}{MARK}", &c[1], &c[2], &c[3])
@@ -329,8 +360,37 @@ mod tests {
         for same in ["x --token --verbose", "x --api-key-env MY_KEY_NAME"] {
             assert_eq!(r.text(same), same);
         }
+        // What programs say about such an option is no secret.
+        for same in [
+            "error: the argument --token requires a value",
+            "  --password          Password used to connect",
+            "  --api-key <KEY>     Your key",
+            "note: --password without a value prompts for it",
+            "warning: the --token option is deprecated",
+            "  --token\nsecond line",
+        ] {
+            assert_eq!(r.text(same), same);
+            assert_eq!(r.notice(same), same);
+        }
+        assert_eq!(
+            r.command("mysql --password swordfish"),
+            "mysql --password [redacted]"
+        );
+        for (said, shown) in [
+            (
+                "Allow: curl -H \"X-Api-Key: Zq81kfPw02xx77\" ?",
+                "Allow: curl -H \"X-Api-Key: [redacted]\" ?",
+            ),
+            (
+                "{\"password\": \"hunter22x\"}",
+                "{\"password\": \"[redacted]\"}",
+            ),
+        ] {
+            assert_eq!(r.notice(said), shown);
+        }
         // Words stay words in a sentence.
         for same in [
+            "token-refresh: finished, all green",
             "cannot save secrets: Permission denied",
             "test auth_token::expiry failed",
             "deployed api-token-svc: https://ci/run/42",

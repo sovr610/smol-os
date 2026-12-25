@@ -115,6 +115,9 @@ pub struct Server {
     context: Context,
     rules: TermosMcpConfig,
     audit: Option<AuditLog>,
+    /// The log cannot be written, as in the sandbox: what an agent does here
+    /// would leave no trace, so it may only read (D-137).
+    unrecorded: bool,
     journal: Option<Arc<Journal>>,
     redactor: Redactor,
     /// The outputs of runs (`read_output`).
@@ -150,10 +153,12 @@ impl Server {
         journal: Option<Arc<Journal>>,
     ) -> Self {
         let id = format!("mcp-{}", crate::history::new_id());
+        let mut unrecorded = false;
         let audit = state_dir.and_then(|d| match AuditLog::open(&audit::dir(d), &id) {
             Ok(a) => Some(a),
             Err(e) => {
                 tracing::warn!("cannot open the audit log: {e}");
+                unrecorded = true;
                 None
             }
         });
@@ -162,6 +167,7 @@ impl Server {
             context,
             rules,
             audit,
+            unrecorded,
             journal,
             redactor: Redactor::new(),
             logs: state_dir.map(RunLogs::new),
@@ -336,6 +342,7 @@ impl Server {
         {
             tracing::warn!("cannot write the audit log: {e}");
             self.audit = None;
+            self.unrecorded = true;
         }
     }
 
@@ -383,6 +390,13 @@ impl Server {
                 ok: None,
             });
             return tool_result(&why, true);
+        }
+        let reads = TOOLS.iter().any(|t| t.name == name && t.read_only);
+        if self.unrecorded && !reads {
+            return tool_result(
+                "TermOS cannot write its audit log here (an agent in the sandbox cannot), so only the tools that read work.",
+                true,
+            );
         }
         if name == "run_command" {
             let command = args.get("command").and_then(Value::as_str).unwrap_or("");
@@ -842,6 +856,23 @@ mod tests {
             .expect("text")
             .to_owned();
         (text, r["result"]["isError"].as_bool().expect("isError"))
+    }
+
+    /// Where nothing can be recorded, as in the sandbox, an agent may only
+    /// read (D-137).
+    #[test]
+    fn without_an_audit_log_nothing_is_done() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Its folder cannot be made.
+        std::fs::write(audit::dir(dir.path()), "").expect("write");
+        let (mut s, fake, _) = server(dir.path(), TermosMcpConfig::default());
+        let (text, failed) = call(&mut s, 1, "list_panes", json!({}));
+        assert!(!failed, "{text}");
+        let before = fake.calls.lock().expect("lock").len();
+        let open = json!({ "command": ["make", "test"] });
+        let (text, failed) = call(&mut s, 2, "open_pane", open);
+        assert!(failed && text.contains("audit log"), "{text}");
+        assert_eq!(fake.calls.lock().expect("lock").len(), before);
     }
 
     #[test]

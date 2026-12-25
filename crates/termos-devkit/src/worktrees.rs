@@ -1335,6 +1335,10 @@ impl ProjectSettings {
         let text = match termos_core::project::read(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if termos_core::project::is_refused(&e) => {
+                tracing::warn!("{} is not used: {e}", path.display());
+                return Ok(None);
+            }
             Err(e) => return Err(io_err(&path)(e)),
         };
         #[derive(Deserialize)]

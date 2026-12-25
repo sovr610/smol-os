@@ -398,8 +398,11 @@ pub fn layout_commands(text: &str) -> Vec<String> {
 fn is_value(v: &str) -> bool {
     let path = ["~/", "./"].iter().any(|p| v.starts_with(p))
         || (v.starts_with('/') && v.matches('/').count() > 1);
+    // `id=npmrc,src=.npmrc`; a key can end with `=`.
+    let settings = v.trim_end_matches('=').contains('=');
     v.len() >= 6
         && !path
+        && !settings
         && !v.starts_with("keyring:")
         && !v.starts_with('$')
         && !(v.starts_with('{') && v.ends_with('}'))
@@ -467,12 +470,14 @@ fn says_secret(text: &str) -> bool {
         .any(|c| {
             let option = c[1].starts_with('-');
             let whole = c.get(0).map_or("", |m| m.as_str());
+            // `the token: stored in the keyring` is words.
+            let words = whole[c[1].len()..].contains(": ") && termos_core::redact::is_word(&c[2]);
             // Only an option's value comes after a blank.
             let given = option
                 || whole[c[1].len()..]
                     .trim_start_matches(['"', '\'', ' '])
                     .starts_with([':', '=']);
-            given && is_named_secret(&c[1], &c[2])
+            given && !words && is_named_secret(&c[1], &c[2])
         });
     named
         || ADDRESS.captures_iter(text).any(|c| {
@@ -586,20 +591,20 @@ pub fn merge_config(mine: &str, imported: &str) -> Result<(String, Vec<Changed>)
 }
 
 /// `item` for another file: its tables go where they are put, not where
-/// they were in theirs.
+/// they were in theirs, and without the comments around them there.
 fn moved(mut item: toml_edit::Item) -> toml_edit::Item {
+    fn clear_table(t: &mut toml_edit::Table) {
+        t.set_position(None);
+        t.decor_mut().clear();
+        for (mut key, i) in t.iter_mut() {
+            key.leaf_decor_mut().clear();
+            clear(i);
+        }
+    }
     fn clear(item: &mut toml_edit::Item) {
         match item {
-            toml_edit::Item::Table(t) => {
-                t.set_position(None);
-                t.iter_mut().for_each(|(_, i)| clear(i));
-            }
-            toml_edit::Item::ArrayOfTables(a) => {
-                for t in a.iter_mut() {
-                    t.set_position(None);
-                    t.iter_mut().for_each(|(_, i)| clear(i));
-                }
-            }
+            toml_edit::Item::Table(t) => clear_table(t),
+            toml_edit::Item::ArrayOfTables(a) => a.iter_mut().for_each(clear_table),
             toml_edit::Item::Value(v) => v.decor_mut().clear(),
             toml_edit::Item::None => {}
         }
@@ -608,28 +613,99 @@ fn moved(mut item: toml_edit::Item) -> toml_edit::Item {
     item
 }
 
-/// Two lists of named tables as one: theirs in place of mine of the same
-/// name, and the rest of both. `None` when some have no name.
-fn by_name(mine: &toml_edit::Item, theirs: &toml_edit::Item) -> Option<toml_edit::Item> {
-    let name = |t: &toml_edit::Table| t.get("name").and_then(|n| n.as_str()).map(str::to_owned);
-    let mut list = mine.clone().into_array_of_tables().ok()?;
-    let new = moved(theirs.clone()).into_array_of_tables().ok()?;
-    if !list.iter().all(|t| name(t).is_some()) {
-        return None;
+/// Puts `new` in the place of `old`, whose comment beside it stays.
+/// `inline`: where only values fit.
+fn put(old: &mut toml_edit::Item, new: &toml_edit::Item, inline: bool) {
+    let mut new = moved(new.clone());
+    if inline {
+        new = new.into_value().map_or_else(|i| i, toml_edit::Item::Value);
     }
-    for t in new.iter() {
-        let n = name(t)?;
-        let at = list.iter().position(|m| name(m).as_ref() == Some(&n));
-        match at.and_then(|i| list.get_mut(i)) {
-            Some(m) => {
-                let mut t = t.clone();
-                t.set_position(m.position());
-                *m = t;
+    if let (Some(old), Some(v)) = (old.as_value(), new.as_value_mut()) {
+        *v.decor_mut() = old.decor().clone();
+    }
+    *old = new;
+}
+
+/// Makes the settings of `mine` those of `theirs`; what is the same already
+/// is not touched.
+fn become_like(
+    mine: &mut dyn toml_edit::TableLike,
+    theirs: &dyn toml_edit::TableLike,
+    inline: bool,
+) {
+    let gone: Vec<String> = mine
+        .iter()
+        .filter(|(k, _)| !theirs.contains_key(k))
+        .map(|(k, _)| k.to_owned())
+        .collect();
+    for k in gone {
+        mine.remove(&k);
+    }
+    for (k, new) in theirs.iter() {
+        match mine.get_mut(k).filter(|i| !i.is_none()) {
+            Some(old) => {
+                let mut changed = Vec::new();
+                differences(k, Some(old), new, &mut changed);
+                if !changed.is_empty() {
+                    put(old, new, inline);
+                }
             }
-            None => list.push(t.clone()),
+            None => {
+                mine.insert(k, moved(new.clone()));
+            }
         }
     }
-    Some(toml_edit::Item::ArrayOfTables(list))
+}
+
+/// Merges two lists of named tables: theirs in place of mine of the same
+/// name, and the rest of both. Whether it could: some may have no name.
+fn merge_by_name(
+    path: &str,
+    mine: &mut toml_edit::Item,
+    theirs: &toml_edit::Item,
+    changed: &mut Vec<Changed>,
+) -> bool {
+    let name = |t: &toml_edit::Item| t.get("name")?.as_str().map(str::to_owned);
+    let (Some(old), Some(new)) = (as_tables(mine), as_tables(theirs)) else {
+        return false;
+    };
+    let named = |l: &[toml_edit::Item]| l.iter().map(name).collect::<Option<Vec<_>>>();
+    let (Some(old_names), Some(new_names)) = (named(&old), named(&new)) else {
+        return false;
+    };
+    for (n, t) in new_names.iter().zip(&new) {
+        let at = old_names.iter().position(|o| o == n);
+        let path = format!("{path}.{n}");
+        differences(&path, at.map(|i| &old[i]), t, changed);
+        let Some(like) = t.as_table_like() else {
+            continue;
+        };
+        match mine {
+            toml_edit::Item::ArrayOfTables(a) => match at.and_then(|i| a.get_mut(i)) {
+                Some(m) => become_like(m, like, false),
+                None => {
+                    if let Ok(t) = moved(t.clone()).into_table() {
+                        a.push(t);
+                    }
+                }
+            },
+            toml_edit::Item::Value(toml_edit::Value::Array(a)) => {
+                let there = at
+                    .and_then(|i| a.get_mut(i))
+                    .and_then(toml_edit::Value::as_inline_table_mut);
+                match there {
+                    Some(m) => become_like(m, like, true),
+                    None => {
+                        if let Ok(v) = moved(t.clone()).into_value() {
+                            a.push(v);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// `inline`: `mine` is written `{ … }`, where only values fit.
@@ -658,20 +734,14 @@ fn merge_table(
                 continue;
             }
         }
-        let mut new = by_name(existing, item).unwrap_or_else(|| moved(item.clone()));
-        let from = changed.len();
-        differences(&path, Some(existing), &new, changed);
-        if changed.len() == from {
+        if merge_by_name(&path, existing, item, changed) {
             continue;
         }
-        if inline {
-            new = new.into_value().map_or_else(|i| i, toml_edit::Item::Value);
+        let from = changed.len();
+        differences(&path, Some(existing), item, changed);
+        if changed.len() > from {
+            put(existing, item, inline);
         }
-        // The user's comment beside the value stays.
-        if let (Some(old), Some(v)) = (existing.as_value(), new.as_value_mut()) {
-            *v.decor_mut() = old.decor().clone();
-        }
-        *existing = new;
     }
 }
 
@@ -849,9 +919,9 @@ mod tests {
             shown,
             [
                 "! agents.default-profile = \"default\"   (now \"mine\")",
-                "! snippets.b.command = \"three\"   (now \"two\")",
                 "! snippets.z.name = \"z\"",
                 "! snippets.z.command = \"new\"",
+                "! snippets.b.command = \"three\"   (now \"two\")",
                 "! snippets.b.run goes   (now true)",
             ]
         );
@@ -862,6 +932,24 @@ mod tests {
             Some(1),
             "each table where it belongs: {text}"
         );
+        // What did not change keeps its comments, and so does what did.
+        let mine = "# How I build\n[[snippets]]\nname = \"build\"\ncommand = \"make\" # fast\n\n# NEVER on Friday!\n[[snippets]]\nname = \"deploy\"\ncommand = \"old\" # careful\nrun = true\n";
+        let theirs = "# theirs\n[[snippets]]\nname = \"build\"\ncommand = \"make\"\n# theirs\n[[snippets]]\nname = \"deploy\"\ncommand = \"new\"\n# theirs\n[[snippets]]\nname = \"test\"\ncommand = \"t\" # theirs\n";
+        let (text, changed) = merge_config(mine, theirs).expect("merged");
+        let expected = mine
+            .replace("\"old\"", "\"new\"")
+            .replace("run = true\n", "")
+            + "\n[[snippets]]\nname = \"test\"\ncommand = \"t\"\n";
+        assert_eq!(text, expected);
+        assert_eq!(changed.len(), 4, "{changed:#?}");
+        let mine = "snippets = [ # mine\n  { name = \"a\", command = \"one\" }, # first\n]\n";
+        let (text, _) = merge_config(mine, theirs).expect("merged");
+        assert!(
+            text.contains("# mine") && text.contains("# first"),
+            "{text}"
+        );
+        let c: toml::Table = toml::from_str(&text).expect("valid");
+        assert_eq!(c["snippets"].as_array().map(Vec::len), Some(4), "{text}");
         // The other way round: mine is written in one line.
         let (text, _) = merge_config(
             "agents = { default-profile = \"mine\" }\n",
@@ -974,7 +1062,8 @@ mod tests {
             // As docs/models.md has it, and other names that only sound so.
             "[models.servers.v]\ncommand = [\"vllm\", \"--api-key\", \"{token}\", \"--max-num-batched-tokens\", \"131072\"]\nenv = { VLLM_API_KEY = \"{token}\", MAX_OUTPUT_TOKENS = \"128000\", TOKEN_FILE = \"/run/secrets/t\" }\n",
             "[[snippets]]\nname = \"x\"\ncommand = \"tool --token={token} --password {password}\"\n",
-            "[quick]\nkey = \"ctrl+shift+f12\"\n# the token is in the keyring: see `termos secret`\n",
+            "[quick]\nkey = \"ctrl+shift+f12\"\n# the token is in the keyring: see `termos secret`\n# the token: stored in the keyring\n",
+            "[[snippets]]\nname = \"x\"\ncommand = \"docker build --secret id=npmrc,src=.npmrc .\"\n",
             "[agents.providers.a]\nkey = \"keyring:a\" # my key, not here\nbase-url = \"https://host:8080/v1?x=1\"\n",
             termos_core::config::DEFAULT_CONFIG,
         ] {

@@ -1899,6 +1899,22 @@ rewrite history.
 
 ---
 
+## D-137: Simpler rules where D-136's had gaps
+- **Status:** Accepted (lead) · 2026-12-25 · amends D-136, D-095
+- **Context:** A last check of D-136's changes found that some of its rules were too clever, and that two older gaps in the agents' sandbox remained.
+- **Decision:**
+  - **Which files a layout's command runs:** every word counts, except where output goes, and what a viewer at the end of its pipeline or an editor opens. Anything shown to another program (`cat setup.sh | sudo bash`) or written to a file counts, and so does all of a command with `$(…)`, aliases or changed variables. D-136 kept a list of programs that run things, and `sudo -E bash` was not on it.
+  - **Whose `.git` counts:** the user's, root's, and that of whoever owns the folder it is in. D-136 compared it with the folder one works in, so a folder made by root in another user's checkout (common in containers) lost its project and its question. A `.git` that does not count is itself asked about, since an agent may take it for the repository.
+  - **A `termos.toml` that is refused** (too large, a link out) is as if it were not there; `termos task` and `termos trust` say so. It no longer stops the project's other tasks and the user's own layouts.
+  - **Importing settings** changes saved commands in place, so the user's comments in and above them stay.
+  - **Masking:** after `--token` or `--password` a plain word is masked in command lines only. In output it stays (`the argument --token requires a value`), since agents read that to fix things. In notices, `X-Api-Key: …` is masked again.
+  - **Answering an agent while typing into several panes:** what is typed in its pane is for it alone until it says that it goes on, or ends. An agent can ask more than one thing, so Enter is no end. The status line says `SYNC PAUSED` meanwhile.
+  - **An agent CLI in the sandbox** can write its own account's folder: without that it could not keep conversations or a renewed sign-in.
+  - **Its TermOS tools only read** when their audit log cannot be written, as in the sandbox. Before, it could open a pane outside the sandbox and nothing recorded it.
+  - **A hidden folder that is a link** no longer stops the sandbox; what it leads to is hidden.
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |

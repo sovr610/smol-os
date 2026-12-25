@@ -290,6 +290,11 @@ impl Desktop {
     /// `pane.notify-when-done`, is announced.
     pub(super) fn command_finished(&mut self, id: PaneId, f: termos_term::blocks::Finished) {
         self.remember_place(id, f.block);
+        // The agent that asked something here has ended.
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.asked = false;
+            p.answering = false;
+        }
         let asked = self.armed.remove(&id).is_some();
         let limit = self.config.notifications.long_command;
         let long = limit > 0 && f.ran >= Duration::from_secs(limit);
@@ -329,7 +334,7 @@ impl Desktop {
         let what = command.map_or_else(
             || "a command".to_owned(),
             |c| {
-                let c = termos_core::redact::Redactor::new().text(c);
+                let c = termos_core::redact::Redactor::new().command(c);
                 format!("`{}`", attention::short(&c, COMMAND_CHARS))
             },
         );

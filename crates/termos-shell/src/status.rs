@@ -56,7 +56,7 @@ pub struct StatusInfo<'a> {
     /// The pointer's column when it is on the status line.
     pub pointer: Option<u16>,
     /// Keys go to several panes at once (D-120).
-    pub sync: bool,
+    pub sync: Option<&'static str>,
 }
 
 /// Clickable regions of the drawn status line.
@@ -189,9 +189,9 @@ pub fn draw(
     if info.prefix {
         right.push((" PREFIX ".into(), theme.status_prefix));
     }
-    if info.sync {
+    if let Some(mark) = info.sync {
         right.push((
-            " SYNC ".into(),
+            format!(" {mark} "),
             termos_render::cell::Style::new()
                 .fg(theme.colors.status_bg)
                 .bg(theme.colors.accent),

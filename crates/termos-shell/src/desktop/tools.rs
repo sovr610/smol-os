@@ -555,9 +555,25 @@ impl Desktop {
         )
     }
 
+    /// What the status line says while keys go to several panes. Not while
+    /// what is typed here is for this pane's agent.
+    pub(super) fn sync_mark(&self) -> Option<&'static str> {
+        if self.sync.is_empty() {
+            return None;
+        }
+        let here = self.focused().filter(|id| self.sync.contains(id));
+        let asks = here
+            .and_then(|id| self.panes.get(&id))
+            .is_some_and(|p| p.asked || p.answering);
+        Some(if asks { "SYNC PAUSED" } else { "SYNC" })
+    }
+
     /// `workspace.sync`: keys go to every terminal pane of the workspace,
     /// or, when they already go to several, to one again.
     pub(super) fn toggle_workspace_sync(&mut self) {
+        for p in self.panes.values_mut() {
+            p.answering = false;
+        }
         self.dirty = true;
         if !self.sync.is_empty() {
             self.sync.clear();
@@ -607,7 +623,8 @@ impl Desktop {
 
     /// The other panes what is typed into `id` also goes to. Not one whose
     /// agent asked something: an Enter meant for a shell would answer it.
-    /// None while the agent in `id` itself asks: the answer is for it.
+    /// None while the agent in `id` itself asks or is being answered: that
+    /// is for it.
     pub(super) fn sync_targets(&self, id: PaneId) -> Vec<PaneId> {
         let asks = |p: &Pane| p.asked || p.answering;
         if !self.sync.contains(&id) || self.panes.get(&id).is_none_or(asks) {

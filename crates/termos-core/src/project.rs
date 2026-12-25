@@ -13,58 +13,44 @@ pub const FILE: &str = "termos.toml";
 /// The most of it that is read: a larger one is none.
 const MAX: u64 = 1024 * 1024;
 
-/// Whose files count for someone working in a folder: the folder's owner's,
-/// the user's own and the system's. Not those someone else put into a
-/// folder all may write to (`/tmp/.git`, `/tmp/termos.toml`).
+/// Whether `file` (a link itself, not what it leads to) is there and counts:
+/// it is the user's own, root's, or of who has the folder it is in. Not what
+/// someone else put into a folder all may write to (`/tmp/.git`,
+/// `/tmp/termos.toml`).
 #[cfg(unix)]
-struct Owners([u32; 3]);
-
-#[cfg(unix)]
-impl Owners {
-    fn of(dir: &Path) -> Self {
-        let me = rustix::process::geteuid().as_raw();
-        Self([owner(dir).unwrap_or(me), me, 0])
-    }
-
-    /// Whether `file` (a link itself, not what it leads to) is there and is
-    /// theirs.
-    fn have(&self, file: &Path) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-        std::fs::symlink_metadata(file).is_ok_and(|m| self.0.contains(&m.uid()))
-    }
+fn counts(file: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(m) = std::fs::symlink_metadata(file) else {
+        return false;
+    };
+    let me = rustix::process::geteuid().as_raw();
+    m.uid() == me || m.uid() == 0 || file.parent().and_then(owner) == Some(m.uid())
 }
 
 /// Windows has no `/tmp` everyone writes to; its files' owners say little.
 #[cfg(not(unix))]
-struct Owners;
+fn counts(file: &Path) -> bool {
+    file.exists()
+}
 
-#[cfg(not(unix))]
-impl Owners {
-    fn of(_dir: &Path) -> Self {
-        Self
+/// The folder `d` is in. What is above a link is not what is above the
+/// folder it leads to.
+fn above(d: &Path) -> Option<PathBuf> {
+    if d.is_symlink() {
+        let real = std::fs::canonicalize(d).ok()?;
+        return real.parent().map(Path::to_owned);
     }
-
-    fn have(&self, file: &Path) -> bool {
-        file.exists()
-    }
+    d.parent().map(Path::to_owned)
 }
 
 /// `dir` and the folders above it that are the same project, the nearest
 /// first, and whether the last is the top of a git repository.
 fn walk(dir: &Path) -> (Vec<PathBuf>, bool) {
-    let theirs = Owners::of(dir);
     let mut out = Vec::new();
     let mut next = Some(dir.to_owned());
     while let Some(d) = next {
-        let top = theirs.have(&d.join(".git"));
-        // What is above a link is not what is above the folder.
-        next = if d.is_symlink() {
-            std::fs::canonicalize(&d)
-                .ok()
-                .and_then(|real| real.parent().map(Path::to_owned))
-        } else {
-            d.parent().map(Path::to_owned)
-        };
+        let top = counts(&d.join(".git"));
+        next = above(&d);
         out.push(d);
         if top {
             return (out, true);
@@ -88,13 +74,20 @@ pub fn repository(dir: &Path) -> Option<PathBuf> {
     folders.pop().filter(|_| is_one)
 }
 
+/// A `.git` above `dir` that does not count, as someone else put it there:
+/// other programs may still take it for the user's repository.
+pub fn not_counted(dir: &Path) -> Option<PathBuf> {
+    let all = std::iter::successors(Some(dir.to_owned()), |d| above(d));
+    let mut gits = all.map(|d| d.join(".git")).filter(|g| g.exists());
+    gits.next().filter(|g| !counts(g))
+}
+
 /// The `termos.toml` files in [`folders`], the nearest first.
 pub fn files(dir: &Path) -> Vec<PathBuf> {
-    let theirs = Owners::of(dir);
     folders(dir)
         .into_iter()
         .map(|d| d.join(FILE))
-        .filter(|f| f.is_file() && theirs.have(f))
+        .filter(|f| f.is_file() && counts(f))
         .collect()
 }
 
@@ -129,6 +122,12 @@ pub fn read(file: &Path) -> std::io::Result<String> {
 fn owner(dir: &Path) -> Option<u32> {
     use std::os::unix::fs::MetadataExt as _;
     std::fs::metadata(dir).ok().map(|m| m.uid())
+}
+
+/// Whether [`read`] refused the file as it is; it is then as if it were not
+/// there.
+pub fn is_refused(e: &Error) -> bool {
+    e.kind() == ErrorKind::InvalidData
 }
 
 #[cfg(not(unix))]
@@ -222,6 +221,13 @@ mod tests {
             std::os::unix::fs::chown(dir.path().join(f), Some(12345), None).expect("chown");
         }
         assert_eq!(repository(&mine), None);
+        assert_eq!(not_counted(&mine), Some(dir.path().join(".git")));
         assert_eq!(files(&mine), Vec::<PathBuf>::new());
+        // A repository of another user, as in a container where I am root:
+        // the folder has the same owner, and one of mine is inside.
+        std::os::unix::fs::chown(dir.path(), Some(12345), None).expect("chown");
+        assert_eq!(repository(&mine).as_deref(), Some(dir.path()));
+        assert_eq!(files(&mine).len(), 1);
+        assert_eq!(not_counted(&mine), None);
     }
 }

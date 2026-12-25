@@ -66,7 +66,7 @@ fn question(b: &Block, place: &Place) -> String {
     .replace(char::is_control, " ");
     // Every line of it: a program can have made it look like more.
     let command = mask
-        .text(b.command.trim())
+        .command(b.command.trim())
         .lines()
         .map(|l| format!("    {l}"))
         .collect::<Vec<_>>()
@@ -140,11 +140,6 @@ pub(super) fn only_moves(bytes: &[u8]) -> bool {
         b"\t" => true,
         _ => false,
     }
-}
-
-/// Whether a key's bytes are Enter's, also with the Kitty keyboard.
-pub(super) fn is_enter(bytes: &[u8]) -> bool {
-    bytes == b"\r" || bytes.starts_with(b"\x1b[13u") || bytes.starts_with(b"\x1b[13;1")
 }
 
 /// Whether a program is a shell, by its name.

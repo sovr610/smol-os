@@ -390,17 +390,25 @@ pub fn wrap(
     ] {
         v.push(a.into());
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(|h| crate::policy::canonical(Path::new(&h)));
     for h in &spec.hidden {
+        if !h.is_absolute() {
+            continue;
+        }
+        // A link would be hidden, not what it leads to.
+        let Ok(h) = std::fs::canonicalize(h) else {
+            continue;
+        };
+        let h = &h;
         // Never the workspace itself. What it lives in is hidden around it
         // (a plugin's folder is in TermOS's state folder), but for the home
         // folder, which has the programs too.
         let around = writable.iter().any(|w| w.starts_with(h));
         let everything = home.as_ref().is_some_and(|d| d.starts_with(h));
-        if !h.is_absolute() || writable.contains(h) || (around && everything) {
+        if writable.contains(h) || (around && everything) {
             continue;
         }
-        match std::fs::symlink_metadata(h) {
+        match std::fs::metadata(h) {
             Ok(m) if m.is_dir() => v.extend(["--tmpfs".into(), h.display().to_string()]),
             Ok(_) => v.extend([
                 "--ro-bind".into(),
@@ -468,8 +476,8 @@ pub fn private_folders(
 }
 
 /// The same for an agent CLI in the sandbox, whose own sign-in is among them
-/// (`account`: its folder), and whose TermOS MCP server keeps its audit log
-/// and reads runs.
+/// (`account`: its folder), and whose TermOS MCP server reads runs. (It
+/// cannot write its audit log there, so it only reads.)
 pub fn private_from_clis(
     paths: &termos_core::paths::Paths,
     record_dir: Option<&Path>,
@@ -884,6 +892,34 @@ mod tests {
         assert!(hide.is_some() && hide < bind, "{text}");
         assert!(!text.contains("--tmpfs src"), "{text}");
         assert!(!argv(&state).contains(&format!("--tmpfs {}", state.display())));
+        // Reached through a link: what it leads to is hidden.
+        #[cfg(unix)]
+        {
+            let (big, link) = (state.join("../big"), state.join("../recordings"));
+            std::fs::create_dir(&big).expect("mkdir");
+            std::os::unix::fs::symlink(&big, &link).expect("link");
+            let spec = Spec {
+                workspace: own.clone(),
+                writable: Vec::new(),
+                readable: Vec::new(),
+                hidden: vec![link.clone(), state.join("gone")],
+                network: false,
+                cwd: own.clone(),
+                keep_env: false,
+                git_writable: false,
+            };
+            let argv = wrap(&spec, &caps, SandboxMode::Auto, None, &["true".into()]);
+            let text = argv.expect("wrapped").join(" ");
+            let big = crate::policy::canonical(&big);
+            assert!(
+                text.contains(&format!("--tmpfs {}", big.display())),
+                "{text}"
+            );
+            assert!(
+                !text.contains("recordings") && !text.contains("gone"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

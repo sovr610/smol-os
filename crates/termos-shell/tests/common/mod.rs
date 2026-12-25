@@ -12,6 +12,15 @@ pub fn shell_config() -> String {
     format!("shell = {SHELL:?}\n")
 }
 
+/// Whether the shell has shown its prompt: something above the status line.
+/// What is typed before that is echoed on a line of its own, and the prompt
+/// comes in front of its output.
+pub fn has_prompt(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.trim_end().lines().collect();
+    let above = lines.len().saturating_sub(1);
+    lines[..above].iter().any(|l| !l.trim().is_empty())
+}
+
 /// Environment for test panes. On Windows it makes cmd's prompt `$ `, so
 /// prompt checks (a line ending in `$` or `#`) work on every platform.
 pub fn pane_env() -> Vec<(String, String)> {

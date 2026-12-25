@@ -159,6 +159,14 @@ pub fn everything(data_dir: Option<&Path>, dir: &Path) -> Check {
     for b in below {
         s.claude_declarations(&b);
     }
+    if let Some(git) = project::not_counted(&dir) {
+        s.item(
+            &git,
+            "is someone else's, so TermOS does not look at what it brings; an agent may",
+            "",
+            &[],
+        );
+    }
     if !all {
         s.item(
             &dir,
@@ -347,91 +355,87 @@ pub fn shown(what: &str) -> String {
     format!("{start}… ({} more characters)", n - MAX_LINE)
 }
 
-/// The programs that run what they are given.
-const RUNNERS: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "fish",
-    "dash",
-    "ash",
-    "ksh",
-    "nu",
-    "pwsh",
-    "powershell",
-    "cmd",
-    "source",
-    ".",
-    "eval",
-    "xargs",
-    "node",
-    "deno",
-    "bun",
-    "ruby",
-    "perl",
-    "php",
-    "lua",
-    "tclsh",
-    "osascript",
-];
-
-/// The programs that only show what they are given, and the editors.
+/// The programs that only show the files they are given, and the editors.
 const READERS: &[&str] = &[
-    "tail", "cat", "less", "more", "head", "bat", "batcat", "glow", "grep", "rg", "jq", "ls", "wc",
+    "tail",
+    "cat",
+    "less",
+    "more",
+    "head",
+    "bat",
+    "glow",
+    "grep",
+    "rg",
+    "jq",
+    "ls",
+    "wc",
+    "lnav",
+    "multitail",
 ];
 const EDITORS: &[&str] = &[
-    "nvim", "vim", "vi", "hx", "helix", "nano", "micro", "kak", "emacs", "code",
+    "nvim", "vim", "vi", "hx", "nano", "micro", "kak", "emacs", "code",
+];
+
+/// Text in a command that can give a program's name another meaning, or run
+/// what a program shows.
+const UNCLEAR_SHELL: &[&str] = &[
+    "$(", "`", "(", "alias", "function", "export", "PATH", "LESS", "PAGER",
 ];
 
 /// The words of a layout's or saved command that can be a script it runs,
-/// and the folders it goes to with `cd`. Not what output goes to, and not
-/// what is only shown or edited (`tail -f dev.log`, `nvim README.md`): that
-/// changes all the time, and a question that comes each time teaches people
-/// to press `y`. In doubt a word counts.
+/// and the folders it goes to with `cd`. Every word counts, but for a file
+/// that output goes to, and one that a viewer or an editor opens for the
+/// user to see (`tail -f dev.log`, `nvim README.md`): those change all the
+/// time, and a question that comes each time teaches people to press `y`.
+/// What is shown to another program or written to a file counts: that may
+/// run it.
 fn script_words(command: &str) -> (Vec<PathBuf>, Vec<String>) {
-    let command = command
-        .replace("&>", ">")
-        .replace(">&", "> ")
-        .replace('>', " > ");
-    let simple: Vec<Vec<&str>> = command
-        .split([';', '|', '&', '\n', '(', ')', '`'])
-        .map(|c| c.split_whitespace().collect())
-        .collect();
-    let base = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_owned();
-    // The program: after `NAME=value` and what only starts another.
-    let program = |words: &[&str]| {
-        let mut words = words
-            .iter()
-            .map(|w| w.trim_matches(['"', '\'', '$', '{', '}']));
-        words
-            .find(|w| !w.contains('=') && !["env", "exec", "nohup", "time", "sudo"].contains(w))
-            .map(base)
-            .unwrap_or_default()
+    let command = command.replace("\\\n", " ");
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| c.is_whitespace() || "\"'=;|&()<>`,{}".contains(c))
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
     };
-    let runs = simple.iter().any(|words| {
-        let p = program(words);
-        RUNNERS.contains(&p.as_str()) || p.starts_with("python")
-    });
     let mut dirs = vec![PathBuf::new()];
-    let mut out = Vec::new();
-    for words in &simple {
-        let p = program(words);
-        if let ["cd", to] = words[..] {
+    let all = words(&command);
+    for (i, w) in all.iter().enumerate().skip(1) {
+        if all[i - 1] == "cd" {
             // From where it was, or back in the first folder.
-            let to = to.trim_matches(['"', '\'']);
-            dirs.extend([dirs[dirs.len() - 1].join(to), PathBuf::from(to)]);
-            continue;
+            dirs.extend([dirs[dirs.len() - 1].join(w), PathBuf::from(w)]);
         }
-        let options = words.iter().skip(1).any(|w| w.starts_with(['-', '+']));
-        let only_shown =
-            READERS.contains(&p.as_str()) || (EDITORS.contains(&p.as_str()) && !options);
-        for (i, w) in words.iter().enumerate() {
-            let target = i > 0 && words[i - 1] == ">";
-            if target || (!runs && only_shown) {
+    }
+    if UNCLEAR_SHELL.iter().any(|u| command.contains(u)) {
+        return (dirs, all);
+    }
+    // Where errors go is nothing to look at.
+    let mut plain = command.replace(">|", ">").replace("2>&1", " ");
+    for nowhere in ["2>/dev/null", "2> /dev/null"] {
+        plain = plain.replace(nowhere, " ");
+    }
+    let mut out = Vec::new();
+    for pipeline in plain.split([';', '&', '\n']) {
+        let parts: Vec<&str> = pipeline.split('|').collect();
+        let first = |p: &str| p.split_whitespace().next().unwrap_or_default().to_owned();
+        // Its output goes to the terminal, by whatever comes after it.
+        let shows = |p: &&str| READERS.contains(&first(p).as_str()) && !p.contains('>');
+        for (n, part) in parts.iter().enumerate() {
+            let program = first(part);
+            let edits = parts.len() == 1
+                && EDITORS.contains(&program.as_str())
+                && !part.split_whitespace().any(|w| w.starts_with(['-', '+']));
+            if edits || parts[n..].iter().all(&shows) {
                 continue;
             }
-            let parts = w.split(|c: char| "\"'=<>,".contains(c));
-            out.extend(parts.filter(|w| !w.is_empty()).map(str::to_owned));
+            if program == "tee" {
+                continue;
+            }
+            // `> FILE`, `>> FILE`
+            let mut rest = part.split('>');
+            out.extend(words(rest.next().unwrap_or_default()));
+            for after in rest {
+                out.extend(words(after).into_iter().skip(1));
+            }
         }
     }
     (dirs, out)
@@ -1110,7 +1114,7 @@ mod tests {
             assert!(opening(None, &top, &layout).is_none());
             assert_eq!(found(), 0);
             assert!(termos_core::layouts::find("dev", dir.path(), &top).is_err());
-            assert!(crate::tasks::custom_tasks(&top).is_err());
+            assert_eq!(crate::tasks::custom_tasks(&top), Ok(None));
             let all = everything(None, &top);
             assert!(
                 all.unanswered() && all.items[0].what.contains(why),
@@ -1166,8 +1170,20 @@ mod tests {
             ),
             ("cd api && python3 run.py", "web/api/run.py"),
             ("(cd api; ls); cd log; ls; ../serve.sh", "web/serve.sh"),
-            ("cat serve.sh | sh", "web/serve.sh"),
             ("nvim -S serve.sh", "web/serve.sh"),
+            // Shown to something that may run it.
+            ("cat serve.sh | sh", "web/serve.sh"),
+            ("cat serve.sh | sudo -E bash -", "web/serve.sh"),
+            ("cat serve.sh | timeout 60 bash", "web/serve.sh"),
+            ("cat serve.sh |\nsh", "web/serve.sh"),
+            ("cat serve.sh \\\n| sh", "web/serve.sh"),
+            ("cat serve.sh | grep -v x | sh", "web/serve.sh"),
+            ("cat serve.sh > log/x; sh log/x", "web/serve.sh"),
+            ("cat serve.sh | tee log/x; sh log/x", "web/serve.sh"),
+            ("$(cat serve.sh)", "web/serve.sh"),
+            ("bash <(cat serve.sh)", "web/serve.sh"),
+            ("alias cat=sh; cat serve.sh", "web/serve.sh"),
+            ("./serve.sh README.md", "web/serve.sh"),
         ] {
             assert!(asks_after(command, changed), "{command}");
         }
@@ -1176,6 +1192,20 @@ mod tests {
             ("nvim README.md", "web/README.md"),
             ("node server.js 2>&1 > log/dev.log", "web/log/dev.log"),
             ("less README.md; make", "web/README.md"),
+            ("npm run dev 2>&1 | tee -a log/dev.log", "web/log/dev.log"),
+            ("npm run dev >| log/dev.log", "web/log/dev.log"),
+            (
+                "python3 app.py > log/dev.log & tail -f log/dev.log",
+                "web/log/dev.log",
+            ),
+            (
+                "node server.js & tail -f log/dev.log | grep -v GET",
+                "web/log/dev.log",
+            ),
+            (
+                "bash -c 'npm run dev' & less log/dev.log",
+                "web/log/dev.log",
+            ),
         ] {
             assert!(!asks_after(command, changed), "{command}");
         }

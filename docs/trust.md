@@ -59,14 +59,15 @@ A repository and its worktrees share one answer.
 by name, so the question comes then, in a window that shows every command. After
 a yes the layout opens; after a no your own layout of the same name opens, if
 you have one. The palette and `termos layout list` say which ones are the
-project's. Changing a file that a command only shows, edits or writes
-(`tail -f dev.log`, `nvim README.md`) is no new question.
+project's. Changing a file that a command only shows you, opens in an editor or
+writes (`tail -f dev.log`, `nvim README.md`, `npm run dev | tee dev.log`) is no new
+question.
 
 **Which `termos.toml`:** the one in the folder and those above it, up to the top
 of its git repository. Outside a repository, up to the first folder of another
-owner. Only files of the folder's owner, yours and root's count, so nothing that
-someone else puts into `/tmp` or a shared folder does. One larger than 1 MiB, or a
-link that leads out of the repository, is not used at all.
+owner. A file counts when it is yours, root's or of whoever owns the folder it is
+in, so nothing that someone else puts into `/tmp` does. One larger than 1 MiB, or a
+link that leads out of the repository, is not used at all (`termos trust` lists it).
 
 ## Commands
 

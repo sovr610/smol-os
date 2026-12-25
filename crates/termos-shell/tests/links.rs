@@ -163,7 +163,7 @@ impl Harness {
 #[tokio::test(flavor = "current_thread")]
 async fn ctrl_click_and_hints_open_and_copy_links() {
     let mut h = Harness::new(None, "", Caps::default());
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     h.type_text(&format!(
         "{}\n",
         common::echo_split("https://example.com/a", "bc")
@@ -222,7 +222,7 @@ async fn on_the_console_and_over_ssh_addresses_are_copied() {
         },
     ] {
         let mut h = Harness::new(None, "", caps);
-        h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+        h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
         h.type_text(&format!("{}\n", common::echo_split("https://x.org/", "y")));
         h.wait_for("the address", |s, _| {
             s.lines().any(|l| l.trim_end() == "https://x.org/y")
@@ -251,7 +251,7 @@ async fn on_the_console_and_over_ssh_addresses_are_copied() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_search_lands_on_the_match_in_copy_mode() {
     let mut h = Harness::new(None, "", Caps::default());
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     h.run("pane.split-right");
     h.run("pane.split-down");
     let panes = h.desktop.session().active().panes();
@@ -427,7 +427,7 @@ async fn long_commands_say_so_where_no_one_looks() {
 async fn without_integration_quiet_means_done() {
     // `sh` has no shell integration.
     let mut h = Harness::new(Some("/bin/sh"), "", Caps::default());
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     h.run("pane.notify-when-done");
     h.type_text("echo started\n");
     let started = Instant::now();

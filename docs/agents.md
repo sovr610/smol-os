@@ -508,8 +508,11 @@ description = "My agent"
 ```
 
 In the sandbox they keep their environment (their own keys) but see the system
-read-only, can write only the workspace and their own settings folders, and do
-not see your other credentials. `termos agent presets` lists them.
+read-only, can write only the workspace, their own settings folders and the
+folder of the account in use, and do not see your other credentials and
+accounts. TermOS's own tools only read there (list and read panes): what they do
+is written to an audit log, which the sandbox cannot write. `termos agent
+presets` lists them.
 
 ## Limits
 

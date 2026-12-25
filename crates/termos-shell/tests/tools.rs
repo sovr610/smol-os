@@ -197,7 +197,7 @@ fn toml_str(s: &str) -> String {
 #[tokio::test(flavor = "current_thread")]
 async fn a_layout_opens_saves_and_opens_again_the_same() {
     let mut h = Harness::new("");
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     let project = h.dir.path().join("proj");
     std::fs::create_dir_all(project.join("sub")).expect("mkdir");
     let layouts = h.paths.layouts_dir();
@@ -299,7 +299,7 @@ async fn a_projects_own_commands_ask_first() {
     let layouts = h.paths.layouts_dir();
     std::fs::create_dir_all(&layouts).expect("mkdir");
     std::fs::write(layouts.join("dev.toml"), "workspace = \"mine\"\n[[pane]]\n").expect("write");
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     h.type_text(&format!(
         "cd '{}' && {}\n",
         project.display(),
@@ -377,7 +377,7 @@ async fn a_projects_own_commands_ask_first() {
 #[tokio::test(flavor = "current_thread")]
 async fn bad_layouts_say_why() {
     let mut h = Harness::new("");
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     let layouts = h.paths.layouts_dir();
     std::fs::create_dir_all(&layouts).expect("mkdir");
     std::fs::write(layouts.join("bad.toml"), "[[pane]]\nsplit = \"up\"\n").expect("write");
@@ -393,7 +393,7 @@ async fn bad_layouts_say_why() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_drop_down_terminal_comes_and_goes_and_keeps_running() {
     let mut h = Harness::new("[quick]\nheight = \"50%\"\n");
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     let first = h.desktop.focused().expect("a pane");
     h.run("quick.toggle");
     let quick = h.desktop.focused().expect("the drop-down");
@@ -430,7 +430,7 @@ async fn the_drop_down_terminal_comes_and_goes_and_keeps_running() {
 #[tokio::test(flavor = "current_thread")]
 async fn typing_reaches_every_synced_pane_until_it_stops() {
     let mut h = Harness::new("");
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     h.run("pane.split-right");
     h.run("pane.split-down");
     h.wait_for("three prompts", |_, d| {
@@ -468,12 +468,33 @@ async fn typing_reaches_every_synced_pane_until_it_stops() {
     h.type_text(&format!("{}\n", common::echo_split("the", "-answer")));
     h.wait_for("the answer", |s, _| count_output(s, "the-answer") > 0)
         .await;
+    // It can ask for more after an Enter; the status line says who hears.
+    h.type_text(&format!("{}\n", common::echo_split("and", "-more")));
+    let screen = h
+        .wait_for("the second one", |s, _| count_output(s, "and-more") > 0)
+        .await;
+    assert!(screen.contains(" SYNC PAUSED "), "{screen}");
+    h.desktop
+        .agent_event(termos_shell::attention::AgentEvent {
+            pane: mine.0,
+            cli: "claude".into(),
+            kind: termos_shell::attention::EventKind::Working,
+            message: String::new(),
+            conversation: None,
+            account: None,
+            cwd: None,
+        })
+        .expect("a pane");
+    assert!(!h.screen().contains("PAUSED"));
     h.type_text(&format!("{}\n", common::echo_split("not", "-asked")));
     h.wait_for("the output in two", |s, _| {
         count_output(s, "not-asked") == 2
     })
     .await;
-    assert!(count_output(&h.screen(), "the-answer") < 2);
+    let screen = h.screen();
+    for alone in ["the-answer", "and-more"] {
+        assert!(count_output(&screen, alone) < 2, "{screen}");
+    }
     h.run("workspace.sync");
     let screen = h.screen();
     assert!(!screen.lines().last().unwrap_or_default().contains("SYNC"));
@@ -491,7 +512,7 @@ async fn a_snippet_asks_for_its_parameters_then_types_and_runs() {
     let mut h = Harness::new(
         "[[snippets]]\nname = \"greet\"\ncommand = \"echo {greeting:hello}-{who}\"\nrun = true\n",
     );
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     h.run("snippet.run greet");
     let screen = h.screen();
     let status = screen.lines().last().unwrap_or_default().to_owned();
@@ -523,7 +544,7 @@ async fn a_recording_is_asciinema_and_holds_the_output() {
     )
     .expect("write");
     h.desktop.reload_config();
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     h.run("pane.record");
     let screen = h.screen();
     assert!(screen.contains("\u{25cf} REC"), "{screen}");

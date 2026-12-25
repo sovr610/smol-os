@@ -315,10 +315,19 @@ pub struct Found {
 /// the user's file.
 pub fn find(name: &str, layouts_dir: &Path, dir: &Path) -> Result<Found, LayoutError> {
     for file in crate::project::files(dir) {
-        let src = crate::project::read(&file).map_err(|e| LayoutError::Io {
-            path: file.clone(),
-            message: e.to_string(),
-        })?;
+        let src = match crate::project::read(&file) {
+            Ok(s) => s,
+            Err(e) if crate::project::is_refused(&e) => {
+                tracing::warn!("{} is not used: {e}", file.display());
+                continue;
+            }
+            Err(e) => {
+                return Err(LayoutError::Io {
+                    path: file,
+                    message: e.to_string(),
+                });
+            }
+        };
         let root = file.parent().map_or_else(|| dir.to_owned(), Path::to_owned);
         if let Some(layout) = parse_project(&src, &file)?
             .into_iter()

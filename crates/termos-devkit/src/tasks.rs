@@ -899,6 +899,8 @@ pub fn custom_tasks(dir: &Path) -> Result<Option<Tasks>, String> {
     let text = match termos_core::project::read(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // [`find_as`] says so.
+        Err(e) if termos_core::project::is_refused(&e) => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let table: toml::Table =
@@ -932,8 +934,13 @@ pub fn find_as(start: &Path, trusted: bool) -> Result<Option<Project>, String> {
     // does not look (D-135).
     let files = termos_core::project::files(start);
     for d in termos_core::project::folders(start) {
-        let counts = trusted && files.contains(&d.join(termos_core::project::FILE));
+        let file = d.join(termos_core::project::FILE);
+        let counts = trusted && files.contains(&file);
         let custom = if counts { custom_tasks(&d)? } else { None };
+        let refused = counts
+            .then(|| termos_core::project::read(&file).err())
+            .flatten()
+            .filter(termos_core::project::is_refused);
         let detected = detect_here(&d);
         if custom.is_none() && detected.is_none() {
             continue;
@@ -945,6 +952,9 @@ pub fn find_as(start: &Path, trusted: bool) -> Result<Option<Project>, String> {
             notes: Vec::new(),
         });
         p.tasks.extend(custom.into_iter().flatten());
+        if let Some(e) = refused {
+            p.notes.push(format!("{} is not used: {e}", file.display()));
+        }
         return Ok(Some(p));
     }
     Ok(None)

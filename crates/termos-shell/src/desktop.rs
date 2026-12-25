@@ -90,8 +90,9 @@ pub struct Pane {
     /// When its agent's end of a turn was announced, and whether the turn
     /// failed (D-115).
     told: Option<(Instant, bool)>,
-    /// The user began to answer its agent's question: what they type is for
-    /// it alone until Enter, or until the agent goes on.
+    /// The user began to answer its agent's question: what they type here is
+    /// for it alone until it says that it goes on (it can ask for more), or
+    /// has ended.
     answering: bool,
     pub size: (u16, u16),
     /// Rang the bell while not visible.
@@ -2320,7 +2321,6 @@ impl Desktop {
                     p.asked = false;
                     p.answering = true;
                 }
-                p.answering &= !ask::is_enter(&bytes);
                 p.attention.take().is_some()
             }
         {
@@ -4682,7 +4682,7 @@ impl Desktop {
                 .map(|p| (p.label.as_str(), p.input.as_str())),
             start_button: true,
             pointer: self.status_pointer(),
-            sync: !self.sync.is_empty(),
+            sync: self.sync_mark(),
         }
     }
 

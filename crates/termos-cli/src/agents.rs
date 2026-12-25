@@ -863,13 +863,15 @@ fn external_command(
         }
         chosen = Some(launch);
     }
+    let own = chosen
+        .as_ref()
+        .and_then(|l| l.account.as_ref()?.dir.clone());
+    // Its conversations and a renewed sign-in are kept there.
+    preset.write_paths.extend(own.clone());
     let preset = &preset;
     let here = std::env::current_dir()?;
     let helper = std::env::current_exe().ok();
     let caps = sandbox::probe_now(helper.as_deref());
-    let own = chosen
-        .as_ref()
-        .and_then(|l| l.account.as_ref()?.dir.clone());
     let recordings = config.record.folder(config_path);
     let private = sandbox::private_from_clis(paths, recordings.as_deref(), own.as_deref());
     let argv = external::command_line(

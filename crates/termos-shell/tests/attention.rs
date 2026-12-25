@@ -390,7 +390,7 @@ async fn powershell_marks_its_commands() {
 #[tokio::test(flavor = "current_thread")]
 async fn needs_you_is_loud_and_done_is_quiet() {
     let mut h = Harness::new(None, "", |_| {});
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     let first = h.pane();
     // A second workspace; the first pane's agent needs you.
     h.desktop.run("workspace.new".parse().expect("a command"));
@@ -480,7 +480,7 @@ async fn needs_you_is_loud_and_done_is_quiet() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_programs_notification_marks_its_pane() {
     let mut h = Harness::new(None, "[notifications]\nsystem = false\n", |_| {});
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     h.type_text("printf '\\033]9;Build done\\007'\n");
     h.wait_for("the notification", |s, _| {
         s.contains("needs you: Build done")
@@ -498,7 +498,7 @@ async fn a_programs_notification_marks_its_pane() {
 #[tokio::test(flavor = "current_thread")]
 async fn marks_printed_by_hand_make_blocks_and_agents_are_saved() {
     let mut h = Harness::new(None, "", |_| {});
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     // A shell without integration (`sh`): a script prints the marks.
     h.type_text(
         "printf '\\033]133;A\\007$ \\033]133;B\\007make\\n\\033]133;C\\007built\\n\\033]133;D;2\\007\\033]133;A\\007'\n",
@@ -718,7 +718,7 @@ async fn asking_about_a_remote_command_and_an_agent_without_a_prompt() {
         format!("[[pane]]\nfocus = true\n[[pane]]\nsplit = \"right\"\nexec = true\ncommand = {agent:?}\n"),
     )
     .expect("write");
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     h.desktop.run("layout.open two".parse().expect("a command"));
     h.wait_for("the stand-in", |s, _| s.contains("ready")).await;
     let here = h.desktop.focused().expect("a pane");
@@ -804,7 +804,7 @@ async fn a_failed_command_goes_to_the_agent_that_works_there() {
         h.event(pane, EventKind::Started, "");
         pane
     }
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     let command = h.pane();
     h.type_text(&format!(
         "cd {proj}; printf '\\033]133;A\\007$ \\033]133;B\\007make test\\n\\033]133;C\\007token=q8w7e6r5t4\\nerror: x\\n\\033]133;D;2\\007\\033]133;A\\007'\n"
@@ -829,7 +829,7 @@ async fn a_failed_command_goes_to_the_agent_that_works_there() {
 
     // One in another workspace, which works in the project.
     run(&mut h, "workspace.new");
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     // Its hooks said it runs, but the shell has the terminal (it was
     // suspended, or killed): the text would go to the shell.
     let shell = h.desktop.focused().expect("a pane");
@@ -887,7 +887,7 @@ async fn a_failed_command_goes_to_the_agent_that_works_there() {
     // One beside the command comes first.
     h.desktop.focus_pane(Some(command)).expect("focus");
     run(&mut h, "pane.split-right");
-    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
     let near = stand_in(&mut h, &proj, "near").await;
     assert_ne!(near, far);
     h.desktop.focus_pane(Some(command)).expect("focus");

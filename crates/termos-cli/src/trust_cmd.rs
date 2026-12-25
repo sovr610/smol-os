@@ -81,10 +81,15 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
         .canonicalize()
         .with_context(|| format!("cannot open {}", dir.display()))?;
     if let Some(what) = &a.open {
-        let Some(check) = trust::opening(Some(&paths.data_dir), &dir, what) else {
+        // The nearest one, as the desktop finds it.
+        let files = termos_core::project::files(&dir);
+        let mut found = files
+            .iter()
+            .filter_map(|f| trust::opening(Some(&paths.data_dir), f.parent()?, what));
+        let Some(check) = found.next() else {
             anyhow::bail!(
-                "{} has no {} that can be read",
-                dir.join(termos_core::project::FILE).display(),
+                "no termos.toml in {} or above has a {}",
+                dir.display(),
                 named(what)
             );
         };
