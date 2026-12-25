@@ -349,7 +349,12 @@ impl Attempt {
                 .update(|v| v.tasks[self.index].changes = Some(stat));
         }
         if let Some(check) = check(&self.ctx, &wt, stop).await {
-            self.note(format!("tests {}: {}", check.result.word(), check.command));
+            self.note(format!(
+                "tests {}: {}{}",
+                check.result.word(),
+                check.command,
+                check.whole()
+            ));
             self.shared
                 .update(|v| v.tasks[self.index].check = Some(check));
         }
@@ -371,6 +376,7 @@ async fn check(ctx: &Context, wt: &Worktree, mut stop: watch::Receiver<bool>) ->
     let stopper = runner.stopper();
     let (dir, env, line) = (wt.path.clone(), wt.env(), command.clone());
     let logs = RunLogs::new(&ctx.state_dir);
+    let data_dir = ctx.data_dir.clone();
     let limit = std::time::Duration::from_secs(ctx.config.harness.task_minutes.max(1) * 60);
     let mut run = tokio::task::spawn_blocking(move || {
         runner.run(&Run {
@@ -378,6 +384,7 @@ async fn check(ctx: &Context, wt: &Worktree, mut stop: watch::Receiver<bool>) ->
             dir: &dir,
             env: &env,
             limit,
+            data_dir: data_dir.as_deref(),
             logs: &logs,
             tail: TAIL,
         })

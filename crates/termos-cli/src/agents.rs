@@ -839,8 +839,11 @@ fn external_command(
             && program == termos_devkit::cli_agents::Tool::Claude.name()
             && let Some(plugin) = claude_servers(paths, &here)
         {
-            preset.command.insert(1, plugin.display().to_string());
-            preset.command.insert(1, "--plugin-dir".to_owned());
+            // As one word: before 2.1.76 the option took every word after
+            // it, the first message too.
+            preset
+                .command
+                .insert(1, format!("--plugin-dir={}", plugin.display()));
         }
         preset.command[0] = launch.program.display().to_string();
         // Agent windows mark when they need you (D-116), also for

@@ -156,8 +156,8 @@ enum Cmd {
         #[arg(long)]
         list: bool,
     },
-    /// Run a project task (build, run, test, or one from termos.toml);
-    /// without a name, list them.
+    /// Run one of the project's tasks (from termos.toml, mise, just, make,
+    /// package.json or its language); without a name, list them.
     Task {
         name: Option<String>,
         /// Wait for Enter when it ends (TermOS's task panels).

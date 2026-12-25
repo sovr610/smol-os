@@ -38,6 +38,9 @@ pub struct Block {
     /// Its exit status, when the shell reported one.
     pub exit: Option<i32>,
     pub state: BlockState,
+    /// Its prompt is no longer in the history, nor maybe the start of its
+    /// output.
+    pub cut: bool,
 }
 
 /// Where a block is in its life.
@@ -197,11 +200,13 @@ impl Tracker {
         close
     }
 
-    /// 633 `E`.
+    /// 633 `E`. Not once the command runs: its output could then say what
+    /// the command was.
     pub(crate) fn command_line(&mut self, line: String) {
         if let Some(id) = self.current
             && let Some(info) = self.info.get_mut(&id)
             && !info.finished
+            && !info.ran
         {
             info.command = Some(line);
         }

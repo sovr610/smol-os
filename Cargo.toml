@@ -73,7 +73,7 @@ ratatui-core = { version = "0.1.2", features = ["std"] }
 sysinfo = { version = "0.40.1", default-features = false, features = ["system", "component", "disk", "network", "gpu"] }
 # NVIDIA temperature and power, through NVML loaded at run time.
 nvml-wrapper = "0.13.0"
-rustix = { version = "1.1.6", features = ["event", "process"] }
+rustix = { version = "1.1.6", features = ["event", "process", "stdio"] }
 libc = "0.2.191"
 getrandom = "0.4.3"
 # Image decoding (png, jpeg, gif, webp, bmp) without rayon threads.

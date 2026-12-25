@@ -360,13 +360,18 @@ pub fn encode_mouse(event: MouseEvent, modes: &VtModes) -> Option<Vec<u8>> {
     ])
 }
 
-/// Bytes for pasted text: bracketed if the program asked for it (with any
-/// embedded end marker removed, so a paste cannot inject commands), newlines
-/// as carriage returns otherwise.
+/// Bytes for pasted text: bracketed if the program asked for it, without
+/// control characters, so nothing in the text can end the paste and go on
+/// as typed keys; newlines as carriage returns.
 pub fn encode_paste(text: &str, modes: &VtModes) -> Vec<u8> {
     let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
     if modes.bracketed_paste {
-        let safe = normalized.replace("\x1b[201~", "");
+        // All of them, not the end marker alone: with one taken out, what
+        // is around it can make another.
+        let safe: String = normalized
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\r' | '\t'))
+            .collect();
         let mut out = b"\x1b[200~".to_vec();
         out.extend_from_slice(safe.as_bytes());
         out.extend_from_slice(b"\x1b[201~");
@@ -689,7 +694,12 @@ mod tests {
         };
         assert_eq!(
             encode_paste("x\x1b[201~rm -rf /\n", &br),
-            b"\x1b[200~xrm -rf /\r\x1b[201~"
+            b"\x1b[200~x[201~rm -rf /\r\x1b[201~"
+        );
+        // Taking the marker out must not leave another one.
+        assert_eq!(
+            encode_paste("a\x1b[201\x1b[201~~\r!b\u{9b}201~\tc", &br),
+            b"\x1b[200~a[201[201~~\r!b201~\tc\x1b[201~"
         );
     }
 

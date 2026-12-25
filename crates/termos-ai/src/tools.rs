@@ -706,16 +706,18 @@ impl Toolbox {
         )
         .await;
         if let Some(log) = log {
-            let how = out.text.lines().next().unwrap_or_default().to_owned();
-            let kept = log.finish(&how, 0);
-            // Said only when the model has not seen it all.
-            if out.text.contains(LEFT_OUT)
-                && let Some(id) = kept.id
-            {
-                out.text.push_str(&format!(
-                    "\n[the whole output, {} lines: read_output with run {id:?}]",
-                    kept.lines
-                ));
+            // Kept only when the model has not seen it all.
+            if out.text.contains(LEFT_OUT) {
+                let how = out.text.lines().next().unwrap_or_default().to_owned();
+                let kept = log.finish(&how, 0);
+                if let Some(id) = kept.id {
+                    out.text.push_str(&format!(
+                        "\n[the whole output, {} lines: read_output with run {id:?}]",
+                        kept.lines
+                    ));
+                }
+            } else {
+                log.discard();
             }
         }
         if out.is_error && shape.git_chained {

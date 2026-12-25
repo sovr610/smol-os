@@ -23,7 +23,8 @@ pass, then merge it, open a pull request, or discard it.
 - ◆ Menu → AI agents → **New worktree for a task**, or `worktree.new fix the
   login form` in the palette. A window asks for the task when you gave none,
   and shows the setup. Then the worktree opens as a workspace, and its agent
-  starts with the task as its first message.
+  starts with the task as its first message. (TermOS's own agent has it in its
+  prompt: press Enter.)
 - From any terminal, in your repository:
   `termos worktree new --title "Fix the login form"`. Add `--open` in a
   TermOS pane to open its workspace too.
@@ -34,9 +35,17 @@ checks out a branch that already exists.
 
 **Changes you have not committed** are not in a new worktree: it starts from a
 commit. TermOS asks whether to copy them into it, new files too; they stay
-where they are as well. In a script `--with-changes` copies them. When they do
-not fit the branch it starts from, the worktree is made without them, and
-TermOS says so.
+where they are as well. In a script `--with-changes` copies them.
+
+- When they do not fit the branch it starts from, the worktree is made without
+  them, and TermOS says so. A new file never replaces one that is there.
+- What is changed in repositories inside, submodules too, is not copied.
+- **Before you merge the worktree back**, take the changes out of the first
+  checkout (`git stash -u`, or commit them): git does not merge over them, and
+  TermOS then stops the merge.
+- With `status.showUntrackedFiles = no` in your git settings, TermOS does not
+  notice new files by themselves, so it does not ask. `--with-changes` copies
+  them all the same.
 
 ## The workspace
 
@@ -165,7 +174,7 @@ settings name, and an agent may have written those.
 
 | Command | |
 | --- | --- |
-| `termos worktree new [NAME] [--title T] [--from REF] [--branch B] [--with-changes] [--no-setup] [--no-ports] [--open]` | Make one |
+| `termos worktree new [NAME] [--title T] [--from REF] [--branch B] [--with-changes\|--no-changes] [--no-setup] [--trust] [--no-ports] [--open]` | Make one. `--trust` answers yes to running this repository's commands ([trust.md](trust.md)) |
 | `termos worktree list [--all] [--everywhere]` | This repository's (all of them with `--everywhere`; archived too with `--all`) |
 | `termos worktree status [NAME]` | Branch, ports, commits, and each changed file |
 | `termos worktree diff [NAME]` | The whole diff against its base, new files included |

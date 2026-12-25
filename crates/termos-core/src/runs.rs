@@ -28,8 +28,15 @@ const START: usize = 8 * 1024 * 1024;
 const END: usize = 2 * 1024 * 1024;
 /// The longest line kept.
 const MAX_LINE: usize = 16 * 1024;
-/// The most lines [`RunLogs::read`] gives at once.
+/// Taken in besides, so that a secret at the cut is masked as a whole.
+const SPARE: usize = 4 * 1024;
+/// The most lines [`RunLogs::read`] gives at once, the most characters of
+/// each, and the most bytes in all: it goes to a model.
 pub const MAX_READ: usize = 1000;
+const READ_LINE: usize = 500;
+const READ_BYTES: usize = 30 * 1024;
+/// The most lines of a private key hidden as one.
+const KEY_LINES: usize = 200;
 
 /// Terminal output made plain text as it comes: escape sequences removed,
 /// a carriage return overwrites the line (progress bars), a backspace
@@ -105,7 +112,7 @@ impl Plain {
                             self.line.pop();
                         }
                         c if c.is_control() && c != '\t' => {}
-                        c if self.line.len() < MAX_LINE => self.line.push(c),
+                        c if self.line.len() < MAX_LINE + SPARE => self.line.push(c),
                         _ => {}
                     }
                 }
@@ -142,6 +149,55 @@ impl Plain {
     }
 }
 
+/// Masks an output line by line: known values and shapes ([`Redactor`]),
+/// and the lines of a private key, which do not look like one by
+/// themselves.
+#[derive(Debug, Default)]
+pub struct LineMask {
+    mask: Redactor,
+    /// Lines of a key seen since its header.
+    key: Option<usize>,
+}
+
+impl LineMask {
+    pub fn new(mask: Redactor) -> Self {
+        Self { mask, key: None }
+    }
+
+    /// The line to show; `None` for one hidden with those before it.
+    pub fn line(&mut self, l: &str) -> Option<String> {
+        if let Some(n) = self.key {
+            if l.contains("-----END ") {
+                self.key = None;
+                return None;
+            }
+            if n < KEY_LINES && is_key_material(l) {
+                self.key = Some(n + 1);
+                return None;
+            }
+            // Only a line that named the header: go on.
+            self.key = None;
+        }
+        // Text about the header goes on after it.
+        if l.contains("-----BEGIN ") && l.trim_end().ends_with("PRIVATE KEY-----") {
+            self.key = Some(0);
+            return Some(MARK.to_owned());
+        }
+        Some(self.mask.text(l))
+    }
+}
+
+/// Base64, a header (`DEK-Info: …`) or nothing, maybe after a diff's or a
+/// quote's mark.
+fn is_key_material(l: &str) -> bool {
+    let l = l.trim().trim_start_matches(['+', '-', '|', '>', ' ']);
+    l.is_empty()
+        || l.starts_with("Proc-Type:")
+        || l.starts_with("DEK-Info:")
+        || l.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+}
+
 /// The folder of the runs' logs.
 #[derive(Debug, Clone)]
 pub struct RunLogs {
@@ -175,12 +231,13 @@ impl RunLogs {
             tracing::warn!("no log of a run in {}: {e}", self.dir.display());
         }
         let (id, file) = made.ok().unzip();
+        let path = id.as_deref().map(|id| self.file(id));
         let mut log = RunLog {
             id,
             file: file.map(BufWriter::new),
-            mask,
-            plain: Plain::default(),
-            in_key: false,
+            path,
+            mask: LineMask::new(mask),
+            plain: [Plain::default(), Plain::default()],
             written: 0,
             written_lines: 0,
             lines: 0,
@@ -208,7 +265,7 @@ impl RunLogs {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 open.mode(0o600);
             }
-            match open.open(self.file(&id)) {
+            match open.open(self.file(&id).with_extension(RUNNING)) {
                 Ok(f) => return Ok((id, f)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
                 Err(e) => return Err(e),
@@ -221,15 +278,26 @@ impl RunLogs {
         self.dir.join(format!("{id}.log"))
     }
 
-    /// Removes all but the newest `keep` logs, and those too old.
+    /// Removes all but the newest `keep` logs, and those too old. A run
+    /// that goes on is not counted.
     pub fn prune(&self, keep: usize) {
-        let mut logs: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&self.dir)
+        let all: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&self.dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
             .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
             .collect();
+        let is = |p: &Path, what: &str| p.extension().is_some_and(|x| x == what);
+        let (mut logs, going): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .filter(|(_, p)| is(p, "log") || is(p, RUNNING))
+            .partition(|(_, p)| is(p, "log"));
+        // Left by a TermOS that ended before the run did.
+        for (at, path) in going {
+            if at.elapsed().is_ok_and(|a| a > MAX_AGE) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
         logs.sort();
         let now = SystemTime::now();
         let many = logs.len().saturating_sub(keep);
@@ -291,16 +359,71 @@ impl RunLogs {
                 (what, shown)
             }
         };
+        let mut body = String::new();
+        let mut shown = 0;
+        // The end of an output was asked for: it stays, not its start.
+        let newest_first = q.search.is_none() && q.from.is_none();
+        let mut fits: Vec<String> = Vec::new();
+        let in_order: Box<dyn Iterator<Item = &(&String, usize)>> = if newest_first {
+            Box::new(lines.iter().rev())
+        } else {
+            Box::new(lines.iter())
+        };
+        let mut size = 0;
+        for (l, n) in in_order {
+            let row = format!("{n:>6}  {}\n", part_of(l, q.search.as_deref()));
+            size += row.len();
+            if size > READ_BYTES {
+                break;
+            }
+            shown += 1;
+            fits.push(row);
+        }
+        if newest_first {
+            fits.reverse();
+        }
+        body.extend(fits);
         let mut out = format!("[run {id}: {what}, of {}", all.len());
-        if q.search.is_some() && lines.len() == max {
+        if shown < lines.len() {
+            let next = if newest_first {
+                format!("only the last {shown} fit")
+            } else {
+                let next = lines.get(shown).map_or(0, |(_, n)| *n);
+                format!("only the first {shown} fit; go on with from {next}")
+            };
+            out.push_str(&format!("; {next}"));
+        } else if q.search.is_some() && lines.len() == max {
             out.push_str(&format!("; the first {max} follow"));
         }
         out.push_str("]\n");
-        for (l, n) in lines {
-            out.push_str(&format!("{n:>6}  {l}\n"));
-        }
+        out.push_str(&body);
         Ok(out)
     }
+}
+
+/// A run's file while it goes on.
+const RUNNING: &str = "part";
+
+/// At most [`READ_LINE`] characters of a line: its start, or what is around
+/// the text searched for.
+fn part_of(l: &str, search: Option<&str>) -> String {
+    let n = l.chars().count();
+    if n <= READ_LINE {
+        return l.to_owned();
+    }
+    let hit = search
+        .and_then(|s| {
+            let lower = l.to_lowercase();
+            let at = lower.find(&s.to_lowercase())?;
+            Some(lower[..at].chars().count())
+        })
+        .unwrap_or(0);
+    let from = hit.saturating_sub(READ_LINE / 3).min(n - READ_LINE);
+    let part: String = l.chars().skip(from).take(READ_LINE).collect();
+    format!(
+        "{}{part}… ({n} characters)",
+        if from > 0 { "…" } else { "" }
+    )
 }
 
 /// Eight random letters and digits, easy to repeat.
@@ -323,17 +446,24 @@ pub struct RunLog {
     /// For [`RunLogs::read`]; `None`: it is not kept.
     pub id: Option<String>,
     file: Option<BufWriter<std::fs::File>>,
-    mask: Redactor,
-    plain: Plain,
-    /// Inside a private key, whose lines do not look like one by
-    /// themselves.
-    in_key: bool,
+    /// Where its file is once it has ended.
+    path: Option<PathBuf>,
+    mask: LineMask,
+    /// One for each stream: a program writes to both in pieces of lines.
+    plain: [Plain; 2],
     written: usize,
     written_lines: usize,
     lines: usize,
     /// The last lines, all of them until there are [`END`] bytes.
     end: VecDeque<String>,
     end_size: usize,
+}
+
+/// Which of a program's outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    Out = 0,
+    Err = 1,
 }
 
 /// A run that has ended.
@@ -349,23 +479,31 @@ pub struct Kept {
 impl RunLog {
     /// Some of its output, as the program wrote it.
     pub fn write(&mut self, bytes: &[u8]) {
-        let mut plain = std::mem::take(&mut self.plain);
+        self.write_from(Stream::Out, bytes);
+    }
+
+    /// The same, of one of its two streams.
+    pub fn write_from(&mut self, stream: Stream, bytes: &[u8]) {
+        let i = stream as usize;
+        let mut plain = std::mem::take(&mut self.plain[i]);
         plain.feed(bytes, &mut |l| self.line(l));
-        self.plain = plain;
+        self.plain[i] = plain;
     }
 
     fn line(&mut self, l: &str) {
-        if self.in_key {
-            self.in_key = !l.contains("-----END ");
+        let cut = l.len() >= MAX_LINE + SPARE;
+        let Some(mut l) = self.mask.line(l) else {
             return;
-        }
-        self.in_key =
-            l.contains("-----BEGIN ") && l.contains("PRIVATE KEY") && !l.contains("-----END ");
-        let l = if self.in_key {
-            MARK.to_owned()
-        } else {
-            self.mask.text(l)
         };
+        if cut || l.len() > MAX_LINE {
+            // A secret at the very end was not whole, so not masked.
+            let mut to = MAX_LINE.min(l.len().saturating_sub(if cut { SPARE } else { 0 }));
+            while !l.is_char_boundary(to) {
+                to -= 1;
+            }
+            l.truncate(to);
+            l.push('…');
+        }
         self.lines += 1;
         if self.written + l.len() < START && self.written_lines + 1 == self.lines {
             self.put(&l);
@@ -382,6 +520,14 @@ impl RunLog {
         }
     }
 
+    /// Nobody needs it: all of the output has been seen.
+    pub fn discard(mut self) {
+        self.file = None;
+        if let Some(p) = &self.path {
+            let _ = std::fs::remove_file(p.with_extension(RUNNING));
+        }
+    }
+
     fn put(&mut self, l: &str) {
         if let Some(f) = &mut self.file
             && let Err(e) = writeln!(f, "{l}")
@@ -394,8 +540,9 @@ impl RunLog {
     /// The run has ended, as `how` says (`exit status 1`); the last `tail`
     /// lines of its output.
     pub fn finish(mut self, how: &str, tail: usize) -> Kept {
-        let mut plain = std::mem::take(&mut self.plain);
-        plain.finish(&mut |l| self.line(l));
+        for mut plain in std::mem::take(&mut self.plain) {
+            plain.finish(&mut |l| self.line(l));
+        }
         let from = self.end.len().saturating_sub(tail);
         // Not the command, which is the log's own line.
         let own = usize::from(self.lines == self.end.len() && from == 0);
@@ -414,9 +561,13 @@ impl RunLog {
             }
         }
         self.put(&format!("[{how}]"));
-        let flushed = self.file.as_mut().is_some_and(|f| f.flush().is_ok());
+        let kept = self.file.take().is_some_and(|mut f| f.flush().is_ok())
+            && self
+                .path
+                .as_ref()
+                .is_some_and(|p| std::fs::rename(p.with_extension(RUNNING), p).is_ok());
         Kept {
-            id: self.id.take().filter(|_| flushed),
+            id: self.id.take().filter(|_| kept),
             lines: self.written_lines + 1,
             tail: last,
         }
@@ -517,6 +668,106 @@ mod tests {
         for bad in ["../x", "", "a/b", "nothere1"] {
             assert!(logs.read(bad, &Query::default()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn no_secret_gets_through_in_pieces() {
+        let (dir, logs) = logs();
+        const KEY: &str = "q8w7e6r5t4y3u2i1o0";
+        let mut mask = Redactor::new();
+        mask.add(&SecretString::from(KEY.to_owned()));
+        let mut log = start(&logs, mask);
+        // Both streams at once, each in pieces of lines.
+        log.write_from(Stream::Out, format!("GET ?auth={}", &KEY[..9]).as_bytes());
+        log.write_from(Stream::Err, b"warning: retry\n");
+        log.write_from(Stream::Out, format!("{} ok\n", &KEY[9..]).as_bytes());
+        // At the end of what is kept of a line, and at the end of what is
+        // taken in of one.
+        for at in [MAX_LINE - 5, MAX_LINE + SPARE - 5] {
+            log.write(format!("{}{KEY} tail\n", "x".repeat(at)).as_bytes());
+        }
+        // A line about a key's header is not a key.
+        log.write(b"expected \"-----BEGIN PRIVATE KEY-----\" in it\nFAILED one\n");
+        log.write(b"-----BEGIN PRIVATE KEY-----\nFAILED two\n");
+        log.write(b"+-----BEGIN RSA PRIVATE KEY-----\n+MIIabc/+9=\n+\n+-----END RSA PRIVATE KEY-----\ndone\n");
+        let kept = log.finish("exit status 1", 100);
+        let file = dir
+            .path()
+            .join(format!("runs/{}.log", kept.id.expect("kept")));
+        let text = std::fs::read_to_string(file).expect("text");
+        for piece in [&KEY[..5], &KEY[9..], "MIIabc"] {
+            assert!(!text.contains(piece), "{piece}");
+        }
+        for line in [
+            "GET ?auth=[redacted] ok",
+            "warning: retry",
+            "FAILED one",
+            "FAILED two",
+            "done",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}");
+        }
+    }
+
+    #[test]
+    fn what_is_read_fits_a_model() {
+        let (_dir, logs) = logs();
+        let mut log = start(&logs, Redactor::new());
+        for i in 0..400 {
+            log.write(
+                format!("{i} {}ERROR here{}\n", "x".repeat(5000), "y".repeat(5000)).as_bytes(),
+            );
+        }
+        let id = log.finish("exit status 1", 0).id.expect("kept");
+        let read = |from, search: Option<&str>| {
+            logs.read(
+                &id,
+                &Query {
+                    from,
+                    lines: 1000,
+                    search: search.map(str::to_owned),
+                },
+            )
+            .expect("read")
+        };
+        let end = read(None, None);
+        assert!(end.len() < READ_BYTES + 200, "{}", end.len());
+        assert!(end.contains("only the last") && end.contains("[exit status 1]"));
+        let hits = read(None, Some("error HERE"));
+        assert!(hits.len() < READ_BYTES + 200 && hits.contains("ERROR here"));
+        let next: usize = hits
+            .split("go on with from ")
+            .nth(1)
+            .and_then(|r| r.split(']').next()?.parse().ok())
+            .expect("where to go on");
+        assert!(read(Some(next), Some("error here")).contains(&format!("\n{next:>6}  ")));
+    }
+
+    #[test]
+    fn a_run_that_goes_on_is_not_pushed_out() {
+        let (dir, logs) = logs();
+        let mut long = start(&logs, Redactor::new());
+        long.write(b"started\n");
+        for _ in 0..KEPT + 5 {
+            start(&logs, Redactor::new()).finish("exit status 0", 0);
+        }
+        let id = long.finish("exit status 0", 0).id.expect("kept");
+        assert!(
+            logs.read(
+                &id,
+                &Query {
+                    lines: 9,
+                    ..Query::default()
+                }
+            )
+            .is_ok()
+        );
+        start(&logs, Redactor::new()).discard();
+        let left = std::fs::read_dir(dir.path().join("runs")).expect("dir");
+        assert!(
+            left.flatten()
+                .all(|e| e.path().extension().is_some_and(|x| x == "log"))
+        );
     }
 
     #[test]

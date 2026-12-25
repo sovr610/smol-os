@@ -115,8 +115,10 @@ command line, its output and its exit status.
   into the prompt of the agent that works there: in the same workspace, or
   in the same project. Nothing is sent: add what you want and press Enter.
   Keys and passwords are masked. Where there is no agent, TermOS offers to
-  start one with it as the first message. An agent that waits for an answer
-  gets it only after you have answered.
+  start one with it as its first message (TermOS's own agent has it in its
+  prompt). Into an agent's open question nothing is pasted: answer it, then
+  press prefix `e` again. After `clear`, or with an output longer than the
+  scrollback, it gets what is left.
 - **Agents read the last command:** `tos read --command` prints this
   pane's last command, its output and its exit status;
   `tos read 3 --command` does the same for pane 3. TermOS's MCP tool

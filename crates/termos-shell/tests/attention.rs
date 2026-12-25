@@ -700,10 +700,11 @@ async fn a_failed_command_goes_to_the_agent_that_works_there() {
     async fn stand_in(h: &mut Harness, dir: &str, file: &str) -> PaneId {
         let pane = h.desktop.focused().expect("a pane");
         h.type_text(&format!(
-            "cd {dir} && stty raw -echo && printf '\\033[?2004hready' && exec cat > {file}\n"
+            "cd {dir} && stty raw -echo && printf '\\033[?2004hrea''dy' && exec cat > {file}\n"
         ));
         h.wait_for("the stand-in", |s, _| {
-            s.lines().any(|l| l.trim_end().ends_with("ready"))
+            // The echo of the command does not have the word in one piece.
+            s.contains("ready")
         })
         .await;
         h.event(pane, EventKind::Started, "");
@@ -735,6 +736,18 @@ async fn a_failed_command_goes_to_the_agent_that_works_there() {
     // One in another workspace, which works in the project.
     run(&mut h, "workspace.new");
     h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    // Its hooks said it runs, but the shell has the terminal (it was
+    // suspended, or killed): the text would go to the shell.
+    let shell = h.desktop.focused().expect("a pane");
+    h.type_text(&format!("cd {proj}\n"));
+    h.event(shell, EventKind::Started, "");
+    h.desktop.focus_pane(Some(command)).expect("focus");
+    h.key("C-b");
+    h.key("e");
+    let screen = h.screen();
+    assert!(screen.contains("No agent here"), "{screen}");
+    h.key("Escape");
+    h.desktop.focus_pane(Some(shell)).expect("focus");
     let far = stand_in(&mut h, &proj, "far").await;
     h.desktop.focus_pane(Some(command)).expect("focus");
     run(&mut h, "pane.ask-agent");
@@ -777,6 +790,18 @@ async fn a_failed_command_goes_to_the_agent_that_works_there() {
     run(&mut h, "pane.ask-agent");
     let screen = h.screen();
     assert!(screen.contains("waits for an answer"), "{screen}");
+    // Looking through its choices is not an answer yet.
+    h.key("Down");
+    h.wait_for("the key", |_, _| got().len() > before).await;
+    let before = got().len();
+    h.desktop.focus_pane(Some(command)).expect("focus");
+    run(&mut h, "pane.ask-agent");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(got().len(), before);
+    h.key("Enter");
+    h.wait_for("the answer", |_, _| got().len() > before).await;
+    h.desktop.focus_pane(Some(command)).expect("focus");
+    run(&mut h, "pane.ask-agent");
+    h.wait_for("the paste", |_, _| got().ends_with("\x1b[201~"))
+        .await;
 }

@@ -203,8 +203,10 @@ The allowed commands are the project's own build, test, lint, check and
 format tasks (`termos task`, [languages.md](languages.md#build-run-and-test)),
 plus any in `[harness] allow-commands`. Dangerous commands, and commands
 that need the network, are refused even when they match.
-Tasks of make, just, mise and package scripts are allowed exactly as they are:
-`make test` does not allow `make test deploy`.
+Words may be added only after commands that take nothing but arguments, such as
+`cargo test`, `go test` and `pytest`. All others are allowed exactly as they
+are: `make test` does not allow `make test deploy`, nor `./gradlew test` the
+`publish` task.
 
 ## Settings
 

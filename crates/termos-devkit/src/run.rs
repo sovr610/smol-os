@@ -2,20 +2,24 @@
 //! Runs a project's command for TermOS itself (D-134): best-of-N's tests,
 //! and later the checks after a plan.
 //!
-//! - It has a process group (Unix) or a job (Windows) of its own, so a time
-//!   limit, or the user, stops everything it started.
-//! - It gets no credentials from TermOS's environment, and no terminal.
+//! - It has a session (Unix) or a job (Windows) of its own, so a time
+//!   limit, or the user, stops everything it started. (On Unix not what
+//!   makes itself another session, as a daemon does.)
+//! - It gets no credentials from TermOS's environment, and no terminal: a
+//!   password prompt fails instead of showing up on the user's screen.
+//! - It finds mise's tools, as a TermOS pane does.
 //! - Its whole output is kept, masked ([`termos_core::runs`]), also what
 //!   the project's `.env` files have in them.
 
 use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use termos_core::redact::Redactor;
-use termos_core::runs::{Kept, RunLogs};
+use termos_core::runs::{Kept, RunLogs, Stream};
 use termos_core::secret_env::secret_env_names;
 
 use crate::{leaks, tasks, worktrees};
@@ -29,6 +33,8 @@ pub struct Run<'a> {
     /// Set besides what it inherits (a worktree's ports).
     pub env: &'a [(String, String)],
     pub limit: Duration,
+    /// TermOS's data folder, where its mise is.
+    pub data_dir: Option<&'a Path>,
     /// Where its output is kept.
     pub logs: &'a RunLogs,
     /// How many of its last lines to give back.
@@ -69,26 +75,34 @@ impl Ran {
 }
 
 enum Event {
-    Output(Vec<u8>),
+    Output(Stream, Vec<u8>),
     Closed,
     Exited(std::io::Result<ExitStatus>),
+    /// Look at the flag.
     Stop,
 }
+
+/// Pieces of output waiting to be written. Then a program that prints
+/// faster has to wait, instead of filling the memory.
+const WAITING: usize = 32;
 
 /// Runs one command, on the thread that calls [`Runner::run`].
 #[derive(Debug)]
 pub struct Runner {
-    tx: mpsc::Sender<Event>,
+    tx: mpsc::SyncSender<Event>,
     rx: mpsc::Receiver<Event>,
+    stop: Arc<AtomicBool>,
 }
 
 /// Stops a [`Runner`]'s command from another thread.
 #[derive(Debug, Clone)]
-pub struct Stopper(mpsc::Sender<Event>);
+pub struct Stopper(Arc<AtomicBool>, mpsc::SyncSender<Event>);
 
 impl Stopper {
     pub fn stop(&self) {
-        let _ = self.0.send(Event::Stop);
+        self.0.store(true, Ordering::Release);
+        // Full: the runner is awake, and looks at the flag each time.
+        let _ = self.1.try_send(Event::Stop);
     }
 }
 
@@ -104,12 +118,16 @@ const DRAIN: Duration = Duration::from_secs(2);
 
 impl Runner {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel();
-        Self { tx, rx }
+        let (tx, rx) = mpsc::sync_channel(WAITING);
+        Self {
+            tx,
+            rx,
+            stop: Arc::default(),
+        }
     }
 
     pub fn stopper(&self) -> Stopper {
-        Stopper(self.tx.clone())
+        Stopper(Arc::clone(&self.stop), self.tx.clone())
     }
 
     pub fn run(self, r: &Run<'_>) -> Ran {
@@ -129,14 +147,14 @@ impl Runner {
             }
         };
         let mut open = 0;
-        for pipe in group.pipes() {
+        for (stream, pipe) in group.pipes() {
             open += 1;
             let tx = self.tx.clone();
             std::thread::spawn(move || {
                 let mut pipe = pipe;
                 let mut buf = [0u8; 16 * 1024];
                 while let Ok(n @ 1..) = pipe.read(&mut buf) {
-                    if tx.send(Event::Output(buf[..n].to_vec())).is_err() {
+                    if tx.send(Event::Output(stream, buf[..n].to_vec())).is_err() {
                         return;
                     }
                 }
@@ -153,9 +171,23 @@ impl Runner {
         let mut end = None;
         let mut exited = false;
         while !(exited && open == 0) {
+            // Each time, not only when nothing comes: it may never stop
+            // printing.
+            let now = Instant::now();
+            if end.is_none() {
+                let stopped = self.stop.load(Ordering::Acquire);
+                if stopped || now >= deadline {
+                    end = Some(if stopped { End::Stopped } else { End::TimedOut });
+                    killer.stop();
+                    deadline = Instant::now() + DRAIN;
+                }
+            } else if now >= deadline {
+                // It has ended; what it left running keeps its output open.
+                break;
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {
-                Ok(Event::Output(bytes)) => log.write(&bytes),
+                Ok(Event::Output(stream, bytes)) => log.write_from(stream, &bytes),
                 Ok(Event::Closed) => open -= 1,
                 Ok(Event::Exited(status)) => {
                     exited = true;
@@ -165,19 +197,7 @@ impl Runner {
                     });
                     deadline = Instant::now() + DRAIN;
                 }
-                Ok(Event::Stop) if end.is_none() => {
-                    end = Some(End::Stopped);
-                    killer.stop();
-                    deadline = Instant::now() + DRAIN;
-                }
-                Ok(Event::Stop) => {}
-                Err(_) if end.is_none() => {
-                    end = Some(End::TimedOut);
-                    killer.stop();
-                    deadline = Instant::now() + DRAIN;
-                }
-                // It has ended; what it left running keeps its output open.
-                Err(_) => break,
+                Ok(Event::Stop) | Err(_) => {}
             }
         }
         // Nothing it started outlives it.
@@ -217,7 +237,7 @@ struct Group {
 /// Stops a [`Group`]: asks first, then insists.
 struct Killer {
     #[cfg(unix)]
-    group: Option<rustix::process::Pid>,
+    session: Option<rustix::process::Pid>,
     #[cfg(windows)]
     job: std::sync::Arc<Option<crate::job::Job>>,
 }
@@ -241,12 +261,17 @@ impl Group {
         for name in termos_core::outer_terminal::inherited() {
             cmd.env_remove(name);
         }
-        cmd.env_remove("TERMOS_PANE")
-            .envs(r.env.iter().map(|(k, v)| (k, v)));
+        cmd.env_remove("TERMOS_PANE");
+        if let Some(path) = r.data_dir.and_then(|d| {
+            let get = |k: &str| std::env::var(k).ok();
+            crate::mise::pane_path(&get, d, std::env::var_os("PATH").as_ref())
+        }) {
+            cmd.env("PATH", path);
+        }
+        cmd.envs(r.env.iter().map(|(k, v)| (k, v)));
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt as _;
-            cmd.process_group(0);
+            own_session(&mut cmd);
             Ok(Self {
                 child: cmd.spawn()?,
             })
@@ -270,16 +295,19 @@ impl Group {
         }
     }
 
-    fn pipes(&mut self) -> Vec<Pipe> {
+    fn pipes(&mut self) -> Vec<(Stream, Pipe)> {
         let out = self.child.stdout.take().map(|p| Box::new(p) as Pipe);
         let err = self.child.stderr.take().map(|p| Box::new(p) as Pipe);
-        out.into_iter().chain(err).collect()
+        out.map(|p| (Stream::Out, p))
+            .into_iter()
+            .chain(err.map(|p| (Stream::Err, p)))
+            .collect()
     }
 
     fn killer(&self) -> Killer {
         Killer {
             #[cfg(unix)]
-            group: i32::try_from(self.child.id())
+            session: i32::try_from(self.child.id())
                 .ok()
                 .and_then(rustix::process::Pid::from_raw),
             #[cfg(windows)]
@@ -292,23 +320,84 @@ impl Group {
     }
 }
 
+/// Starts `cmd` in a session of its own: no controlling terminal, and all
+/// it starts can be found by the session, also what makes itself another
+/// process group (`timeout`, `set -m`).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn own_session(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: between fork and exec it makes one system call, which is
+    // async-signal-safe, and allocates nothing.
+    unsafe {
+        cmd.pre_exec(|| {
+            rustix::process::setsid()?;
+            Ok(())
+        });
+    }
+}
+
+/// The processes of `session`.
+#[cfg(target_os = "linux")]
+fn members(session: rustix::process::Pid) -> Vec<rustix::process::Pid> {
+    let wanted = session.as_raw_nonzero().get();
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+            // After the name, which can hold anything: state, parent,
+            // group, session.
+            let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+            let zombie = fields.next()? == "Z";
+            let its: i32 = fields.nth(2)?.parse().ok()?;
+            (its == wanted && !zombie).then(|| rustix::process::Pid::from_raw(pid))?
+        })
+        .collect()
+}
+
+/// The processes of `session`.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn members(session: rustix::process::Pid) -> Vec<rustix::process::Pid> {
+    let listed = Command::new("ps").args(["-axo", "pid="]).output();
+    let text = listed.map(|o| o.stdout).unwrap_or_default();
+    String::from_utf8_lossy(&text)
+        .split_whitespace()
+        .filter_map(|p| rustix::process::Pid::from_raw(p.parse().ok()?))
+        .filter(|p| rustix::process::getsid(Some(*p)).is_ok_and(|s| s == session))
+        .collect()
+}
+
 impl Killer {
     #[cfg(unix)]
     fn stop(&self) {
-        use rustix::process::{Signal, kill_process_group, test_kill_process_group};
-        let Some(group) = self.group else { return };
-        // No such group: nothing of it is left. (Its number is given out
-        // again only after millions of processes.)
-        if kill_process_group(group, Signal::TERM).is_err() {
+        use rustix::process::{Signal, kill_process};
+        let Some(session) = self.session else { return };
+        let to_all = |signal| {
+            let left = members(session);
+            for p in &left {
+                let _ = kill_process(*p, signal);
+            }
+            left.is_empty()
+        };
+        if to_all(Signal::TERM) {
             return;
         }
         for _ in 0..30 {
             std::thread::sleep(Duration::from_millis(50));
-            if test_kill_process_group(group).is_err() {
+            if members(session).is_empty() {
                 return;
             }
         }
-        let _ = kill_process_group(group, Signal::KILL);
+        // Again for what they started meanwhile.
+        for _ in 0..3 {
+            if to_all(Signal::KILL) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[cfg(windows)]
@@ -330,6 +419,7 @@ mod tests {
             dir,
             env: &[("PORT".to_owned(), "20010".to_owned())],
             limit,
+            data_dir: None,
             logs: &logs,
             tail: 3,
         })
@@ -405,6 +495,56 @@ mod tests {
         assert!(gone(&dir.path().join("pid")));
     }
 
+    /// Printing without an end, and a process group of its own.
+    #[test]
+    fn the_limit_holds_for_whatever_it_does() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let start = Instant::now();
+        let r = run(
+            dir.path(),
+            "sh -c 'set -m; sleep 60 & echo $! > pid; wait' & while :; do echo printing on and on; done",
+            Duration::from_secs(1),
+        );
+        assert_eq!(r.end, End::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(gone(&dir.path().join("pid")));
+        // No terminal of the user's.
+        let r = run(
+            dir.path(),
+            "(echo x > /dev/tty) 2>/dev/null || echo none",
+            LONG,
+        );
+        assert_eq!(r.output.tail, ["none"]);
+    }
+
+    #[test]
+    fn it_finds_mises_tools() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        let mise = crate::mise::fetched_path(&data);
+        std::fs::create_dir_all(mise.parent().expect("a folder")).expect("mkdir");
+        std::fs::write(&mise, "").expect("write");
+        let logs = RunLogs::new(&dir.path().join("state"));
+        let r = Runner::new().run(&Run {
+            command: "echo $PATH",
+            dir: dir.path(),
+            env: &[],
+            limit: LONG,
+            data_dir: Some(&data),
+            logs: &logs,
+            tail: 1,
+        });
+        let folder = crate::mise::fetched_dir(&data);
+        assert!(
+            r.output.tail[0].contains(&folder.display().to_string()),
+            "{r:?}"
+        );
+    }
+
     #[test]
     fn another_thread_stops_it() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -420,6 +560,7 @@ mod tests {
             dir: dir.path(),
             env: &[],
             limit: LONG,
+            data_dir: None,
             logs: &logs,
             tail: 3,
         });

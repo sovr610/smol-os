@@ -1087,8 +1087,10 @@ pub struct Brought {
     pub changed: usize,
     /// New files.
     pub new: usize,
-    /// Folders that are repositories of their own, left where they are.
+    /// Repositories inside (submodules too): nothing of theirs is copied.
     pub left: Vec<String>,
+    /// New files that could not be copied, and why.
+    pub failed: Vec<String>,
 }
 
 /// Copies the changes not committed in the checkout around `from` into the
@@ -1098,33 +1100,83 @@ pub struct Brought {
 pub fn bring_changes(store: &Store, from: &Path, wt: &Worktree) -> Result<Brought> {
     // It may be a worktree of TermOS's itself (see `git_at`).
     let source = store.containing(from).filter(Worktree::active);
-    let there = |args: &[&str]| match &source {
-        Some(w) => w.git(args),
-        None => git(from, args),
-    };
     let top = match &source {
         Some(w) => w.path.clone(),
-        None => PathBuf::from(there(&["rev-parse", "--show-toplevel"])?.trim_end()),
+        None => PathBuf::from(git(from, &["rev-parse", "--show-toplevel"])?.trim_end()),
     };
-    let there = |args: &[&str]| match &source {
-        Some(w) => w.git(args),
-        None => git(&top, args),
+    let there = |args: &[&str]| -> Result<Vec<u8>> {
+        let mut c = match &source {
+            Some(w) => w.command(Hooks::Off)?,
+            None => git_cmd(&top, Hooks::Off),
+        };
+        let out = c.args(args).output().map_err(WorktreeError::NoGit)?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(git_failed(args, &out))
+        }
     };
+    let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
     let mut out = Brought::default();
-    let names = there(&["diff", NO_INNER, "--name-only", "-z", "HEAD"])?;
-    out.changed = names.split('\0').filter(|n| !n.is_empty()).count();
+    // Repositories inside, by what the index says of them.
+    for l in text(there(&["ls-files", "-s", "-z"])?).split('\0') {
+        if let Some((_, path)) = l.strip_prefix("160000 ").and_then(|l| l.split_once('\t'))
+            && std::fs::symlink_metadata(top.join(path).join(".git")).is_ok()
+        {
+            out.left.push(path.to_owned());
+        }
+    }
+    // The new files, by their names as they are, before anything is
+    // changed: one whose place is taken does not fit.
+    let others = there(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+    let mut new = Vec::new();
+    for name in others.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        if let Some(folder) = name.strip_suffix(b"/") {
+            out.left.push(String::from_utf8_lossy(folder).into_owned());
+            continue;
+        }
+        new.push(file_name(name));
+    }
+    let taken: Vec<String> = new
+        .iter()
+        .filter(|n| place_taken(&wt.path, n))
+        .map(|n| n.display().to_string())
+        .collect();
+    if !taken.is_empty() {
+        return Err(does_not_fit(
+            wt,
+            &format!("it has {} already", taken.join(", ")),
+        ));
+    }
+    let raw = text(there(&[
+        "diff",
+        NO_INNER,
+        "--raw",
+        "-z",
+        "--no-renames",
+        "HEAD",
+    ])?);
+    out.changed = raw
+        .split('\0')
+        .filter(|l| l.starts_with(':') && !l.contains("160000"))
+        .count();
     if out.changed > 0 {
-        // Through a file: a diff need not be UTF-8.
+        // Through a file: a diff need not be UTF-8. The user's settings
+        // can change how one is written; `git apply` reads this form.
         let patch = wt.git_dir()?.join("termos-changes.patch");
         let to = format!("--output={}", patch.display());
         let applied = there(&[
             "diff",
-            NO_INNER,
+            "--ignore-submodules=all",
+            "--submodule=short",
             "--binary",
             "--full-index",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             &to,
             "HEAD",
         ])
@@ -1135,40 +1187,75 @@ pub fn bring_changes(store: &Store, from: &Path, wt: &Worktree) -> Result<Brough
         let _ = std::fs::remove_file(&patch);
         if let Err(e) = applied {
             wt.git(&["reset", "-q", "--hard"])?;
-            return Err(WorktreeError::Invalid(format!(
-                "the changes do not fit {}, which started from {}; it is without them ({e})",
-                wt.name, wt.base
-            )));
+            return Err(does_not_fit(wt, &e.to_string()));
         }
         // As they were: not staged.
         wt.git(&["reset", "-q"])?;
     }
-    let others = there(&["ls-files", "-z", "--others", "--exclude-standard"])?;
-    for name in others.split('\0').filter(|n| !n.is_empty()) {
-        if let Some(folder) = name.strip_suffix('/') {
-            out.left.push(folder.to_owned());
-            continue;
+    for name in new {
+        match copy_new(&top.join(&name), &wt.path.join(&name)) {
+            Ok(()) => out.new += 1,
+            Err(e) => out.failed.push(format!("{} ({e})", name.display())),
         }
-        let (a, b) = (top.join(name), wt.path.join(name));
-        if let Some(d) = b.parent() {
-            std::fs::create_dir_all(d).map_err(io_err(d))?;
-        }
-        copy_one(&a, &b)?;
-        out.new += 1;
     }
     Ok(out)
 }
 
-/// A file, or a link as a link.
-fn copy_one(from: &Path, to: &Path) -> Result<()> {
-    let meta = std::fs::symlink_metadata(from).map_err(io_err(from))?;
+fn does_not_fit(wt: &Worktree, why: &str) -> WorktreeError {
+    WorktreeError::Invalid(format!(
+        "the changes do not fit {}, which started from {}, so it is without them: {why}",
+        wt.name, wt.base
+    ))
+}
+
+/// A path git printed.
+#[cfg(unix)]
+fn file_name(name: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt as _;
+    PathBuf::from(std::ffi::OsStr::from_bytes(name))
+}
+
+/// A path git printed.
+#[cfg(not(unix))]
+fn file_name(name: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(name).into_owned())
+}
+
+/// Whether something is where `name` would go in `top`, or a folder on the
+/// way there is a file or a link, which would lead elsewhere.
+fn place_taken(top: &Path, name: &Path) -> bool {
+    let mut at = top.to_owned();
+    let mut parts = name.components().peekable();
+    while let Some(p) = parts.next() {
+        at.push(p);
+        let Ok(meta) = std::fs::symlink_metadata(&at) else {
+            return false;
+        };
+        if parts.peek().is_none() || !meta.is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Copies a file, or a link as a link, to where nothing is.
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(d) = to.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let meta = std::fs::symlink_metadata(from)?;
     #[cfg(unix)]
     if meta.is_symlink() {
-        let target = std::fs::read_link(from).map_err(io_err(from))?;
-        return std::os::unix::fs::symlink(target, to).map_err(io_err(to));
+        return std::os::unix::fs::symlink(std::fs::read_link(from)?, to);
     }
-    if meta.is_symlink() || meta.is_file() {
-        std::fs::copy(from, to).map_err(io_err(from))?;
+    let mut source = std::fs::File::open(from)?;
+    let mut target = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::io::copy(&mut source, &mut target)?;
+    if !meta.is_symlink() {
+        std::fs::set_permissions(to, meta.permissions())?;
     }
     Ok(())
 }
@@ -2763,6 +2850,8 @@ mod tests {
         let s = store(dir.path());
         let root = repo.root.clone();
         let g = |args: &[&str]| git(&root, args).expect("git");
+        // Git for Windows writes other line ends into a new worktree.
+        g(&["config", "core.autocrlf", "false"]);
         std::fs::write(root.join("bin"), b"\x00\xff\x01old").expect("write");
         std::fs::write(root.join("gone.txt"), "x\n").expect("write");
         std::fs::write(root.join(".gitignore"), "ignored\n").expect("write");
@@ -2806,9 +2895,76 @@ mod tests {
         let e = bring_changes(&s, &root, &old).expect_err("no fit");
         assert!(e.to_string().contains("it is without them"), "{e}");
         assert_eq!(old.git(STATUS).expect("status"), "");
+        assert!(!old.path.join("dir").exists());
         // Nothing to bring.
         let from = bring_changes(&s, &old.path, &wt).expect("nothing");
         assert_eq!(from, Brought::default());
+    }
+
+    /// Whatever is in the way, or in the user's settings (D-134).
+    #[cfg(unix)]
+    #[test]
+    fn changes_go_where_they_belong_or_nowhere() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let (dir, repo) = repo();
+        let s = store(dir.path());
+        let root = repo.root.clone();
+        let g = |args: &[&str]| git(&root, args).expect("git");
+        let outside = dir.path().join("precious");
+        std::fs::write(&outside, "PRECIOUS\n").expect("write");
+        // Another branch has a link, and a file, where new files are here.
+        g(&["checkout", "-q", "-b", "other"]);
+        std::os::unix::fs::symlink(&outside, root.join("notes.txt")).expect("link");
+        std::os::unix::fs::symlink(dir.path(), root.join("sub")).expect("link");
+        std::fs::write(root.join("plan.md"), "theirs\n").expect("write");
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "other"]);
+        g(&["checkout", "-q", "main"]);
+        // Two files alike, and settings that change how a diff looks.
+        std::fs::create_dir_all(root.join("src")).expect("mkdir");
+        std::fs::write(root.join("a.txt"), "1\n2\n3\n").expect("write");
+        std::fs::write(root.join("src/a.txt"), "1\n2\n3\n").expect("write");
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "twins"]);
+        g(&["config", "diff.noprefix", "true"]);
+        std::fs::write(root.join("src/a.txt"), "1\n2\n3\n4\n").expect("write");
+        let odd = std::ffi::OsStr::from_bytes(b"b\xe9.txt");
+        for name in [odd, "z.txt".as_ref()] {
+            std::fs::write(root.join(name), "new\n").expect("write");
+        }
+        let wt = s.create(&repo, &NewWorktree::default()).expect("create");
+        let got = bring_changes(&s, &root, &wt).expect("brought");
+        assert_eq!((got.changed, got.new), (1, 2), "{got:?}");
+        assert!(wt.path.join(odd).exists() && wt.path.join("z.txt").exists());
+        let status = wt.git(&["status", "--porcelain", "-uno"]).expect("status");
+        assert_eq!(status, " M src/a.txt\n");
+
+        for name in ["notes.txt", "plan.md", "sub/x.txt"] {
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().expect("a folder")).expect("mkdir");
+            std::fs::write(file, "mine\n").expect("write");
+        }
+        let other = s
+            .create(
+                &repo,
+                &NewWorktree {
+                    from: Some("other".into()),
+                    ..NewWorktree::default()
+                },
+            )
+            .expect("create");
+        let e = bring_changes(&s, &root, &other).expect_err("taken");
+        assert!(
+            e.to_string()
+                .contains("notes.txt, plan.md, sub/x.txt already"),
+            "{e}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("read"),
+            "PRECIOUS\n"
+        );
+        assert!(!dir.path().join("x.txt").exists());
+        assert_eq!(other.git(STATUS).expect("status"), "");
     }
 
     #[test]

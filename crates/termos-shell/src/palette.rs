@@ -8,6 +8,7 @@ use termos_core::input::{KeyCode, KeyEvent};
 use termos_render::grid::{Grid, Rect};
 use termos_render::theme::Theme;
 
+use crate::commands::{COMMANDS, Command};
 use crate::keys::{is_cancel, printable};
 use crate::ui::{Chrome, centered, panel, truncate, width};
 
@@ -37,6 +38,8 @@ pub struct Palette {
     matches: Vec<usize>,
     selected: usize,
     matcher: Matcher,
+    /// How many items were given; one more after them is what was typed.
+    given: usize,
 }
 
 impl std::fmt::Debug for Palette {
@@ -53,6 +56,7 @@ impl Palette {
         let mut p = Self {
             query: String::new(),
             matches: (0..items.len()).collect(),
+            given: items.len(),
             items,
             selected: 0,
             matcher: Matcher::new(MatchConfig::DEFAULT),
@@ -78,7 +82,22 @@ impl Palette {
             .collect()
     }
 
+    /// A command typed out with words of its own (`worktree.new fix the
+    /// login form`), which no item has.
+    fn typed(&self) -> Option<PaletteItem> {
+        let text = self.query.trim();
+        let (name, _) = text.split_once(char::is_whitespace)?;
+        COMMANDS.iter().find(|c| c.name == name)?;
+        let command = text.parse::<Command>().ok()?;
+        Some(PaletteItem {
+            label: command.description(),
+            command: text.to_owned(),
+            hint: String::new(),
+        })
+    }
+
     fn refilter(&mut self) {
+        self.items.truncate(self.given);
         if self.query.is_empty() {
             self.matches = (0..self.items.len()).collect();
         } else {
@@ -97,6 +116,15 @@ impl Palette {
                 .collect();
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             self.matches = scored.into_iter().map(|(_, i)| i).collect();
+            if let Some(item) = self.typed()
+                && !self
+                    .matches
+                    .iter()
+                    .any(|i| self.items[*i].command == item.command)
+            {
+                self.matches.insert(0, self.items.len());
+                self.items.push(item);
+            }
         }
         self.selected = 0;
     }
@@ -301,6 +329,20 @@ mod tests {
             p.selected().map(|i| i.command.as_str()),
             Some("workspace.new")
         );
+    }
+
+    #[test]
+    fn a_command_with_words_of_its_own_runs_as_typed() {
+        let mut p = Palette::new(items());
+        p.insert_str("worktree.new fix the login form");
+        assert_eq!(
+            p.handle_key(KeyEvent::plain(KeyCode::Enter)),
+            PaletteAction::Run("worktree.new fix the login form".into())
+        );
+        // Not a command: nothing to run.
+        let mut p = Palette::new(items());
+        p.insert_str("no.such thing");
+        assert!(p.selected().is_none());
     }
 
     #[test]

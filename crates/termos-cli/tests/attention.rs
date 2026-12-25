@@ -305,10 +305,12 @@ fn claude_code_gets_the_language_servers_once_allowed() {
     let screen = t.wait_for("the question", T, |s| s.contains("Start them here?"));
     assert!(screen.contains("vtsls"), "{screen}");
     t.send(b"y\r");
-    t.wait_for("Claude Code", T, |s| s.contains("claude got: --plugin-dir"));
+    t.wait_for("Claude Code", T, |s| {
+        s.contains("claude got: --plugin-dir=")
+    });
     let got = text(env.run_in(&work, &args));
     let dir = got
-        .split("--plugin-dir ")
+        .split("--plugin-dir=")
         .nth(1)
         .and_then(|r| r.split_whitespace().next())
         .unwrap_or_else(|| panic!("{got}"));

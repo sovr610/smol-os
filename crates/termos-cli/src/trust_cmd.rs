@@ -43,13 +43,19 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
             println!("No repository has been asked about yet.");
         }
         for e in all {
-            let yes = e.answers.iter().filter(|a| a.trusted).count();
-            let what = match yes {
-                0 => "not trusted",
-                n if n == e.answers.len() => "trusted",
+            let (yes, no, servers) = trust::tally(&e);
+            let what = match (yes, no) {
+                (0, 0) => "not asked",
+                (0, _) => "not trusted",
+                (_, 0) => "trusted",
                 _ => "in part",
             };
-            println!("{what:<12} {}", e.repo.display());
+            let servers = match servers {
+                Some(true) => "  (language servers: yes)",
+                Some(false) => "  (language servers: no)",
+                None => "",
+            };
+            println!("{what:<12} {}{servers}", e.repo.display());
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -68,6 +74,20 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
             println!("termos: there was no answer for {}", check.repo.display());
         }
         return Ok(ExitCode::SUCCESS);
+    }
+    // Said yes to before: shown, and taken back with `--no`.
+    let servers = trust::language_servers(Some(&paths.data_dir), &dir);
+    if servers.allowed() {
+        if a.no {
+            servers
+                .save(&paths.data_dir, false)
+                .context("cannot keep the answer")?;
+            println!("termos: no language servers for Claude Code there any more");
+        } else {
+            println!(
+                "Claude Code windows start language servers there, which run its build scripts (`--no` or `--forget` stops that)."
+            );
+        }
     }
     if check.items.is_empty() {
         println!(

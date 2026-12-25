@@ -157,7 +157,12 @@ pub(crate) fn worktree_command(
             open,
         } => {
             let made = (|| -> anyhow::Result<()> {
-                let repo = Repo::find(&cwd)?;
+                // In a worktree TermOS made, the repository is the one on
+                // record: an agent can write the `.git` file there (D-131).
+                let repo = match store.containing(&cwd).filter(Worktree::active) {
+                    Some(w) => Repo { root: w.repo },
+                    None => Repo::find(&cwd)?,
+                };
                 // From the menu nothing has said what it is for yet.
                 let title = match title {
                     None if *open && name.is_none() && branch.is_none() => ask_task()?,
@@ -778,14 +783,17 @@ fn offer_changes(store: &Store, cwd: &Path, wt: &Worktree, asked: bool) -> anyho
     match worktrees::bring_changes(store, cwd, wt) {
         Ok(b) => {
             println!(
-                "termos: copied the changes: {} changed, {} new",
+                "termos: copied the changes: {} changed, {} new. They are here as well: before you merge the worktree back, take them out here (`git stash -u`), or the merge is refused",
                 b.changed, b.new
             );
             if !b.left.is_empty() {
                 println!(
-                    "termos: not copied, as repositories of their own: {}",
+                    "termos: nothing is copied from repositories inside: {}",
                     b.left.join(", ")
                 );
+            }
+            for f in &b.failed {
+                println!("termos: not copied: {f}");
             }
         }
         // The worktree is there, only without them.

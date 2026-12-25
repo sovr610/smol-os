@@ -80,6 +80,7 @@ impl Desktop {
             hooked.cwd.clone_from(&ev.cwd);
         }
         hooked.running = ev.kind != EventKind::Ended;
+        pane.asked = ev.kind == EventKind::NeedsYou;
         let message = attention::short(&ev.message, MESSAGE_CHARS);
         match ev.kind {
             EventKind::NeedsYou => self.needs_you(id, &ev.cli, &message),

@@ -371,8 +371,10 @@ fn scan_osc7(bytes: &[u8]) -> Option<PathBuf> {
         .unwrap_or(rest.len());
     let uri = std::str::from_utf8(&rest[..end]).ok()?;
     let after_scheme = uri.strip_prefix("file://")?;
-    let path = &after_scheme[after_scheme.find('/')?..];
-    Some(PathBuf::from(percent_decode(path)))
+    let path = percent_decode(&after_scheme[after_scheme.find('/')?..]);
+    // Any program's output can hold this, and the folder is shown and
+    // handed on.
+    (!path.chars().any(char::is_control)).then(|| PathBuf::from(path))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -841,6 +843,36 @@ impl AlacrittyVt {
                 }
             }
         }
+        // One whose prompt is gone (its output is longer than the history,
+        // or it cleared the screen) is found by what follows it.
+        let mut lost: Vec<(usize, Found)> = Vec::new();
+        for (i, f) in found.iter().enumerate() {
+            let Some(id) = f.id.checked_sub(1) else {
+                continue;
+            };
+            let before = i.checked_sub(1).map(|b| &found[b]);
+            let known = self
+                .blocks
+                .info(id)
+                .is_some_and(|i| i.ran && i.finished && i.command.is_some());
+            if known && before.is_none_or(|b| b.id < id) {
+                let top = before.map_or(-history, |b| (b.last + 1).max(0));
+                let start = (top.min(f.start.0), 0);
+                lost.push((
+                    i,
+                    Found {
+                        id,
+                        start,
+                        last: start.0 - 1,
+                        typed: Vec::new(),
+                    },
+                ));
+            }
+        }
+        let cut: Vec<u64> = lost.iter().map(|(_, f)| f.id).collect();
+        for (i, f) in lost.into_iter().rev() {
+            found.insert(i, f);
+        }
         // The rows' text, and whether each wraps onto the next.
         let text = |line: i32| self.row_text(line);
         let cursor_line = g.cursor.point.line.0;
@@ -917,6 +949,7 @@ impl AlacrittyVt {
                 output_rows: first_row.zip(last_row),
                 exit: info.and_then(|i| i.exit),
                 state,
+                cut: cut.contains(&f.id),
             });
         }
         out
@@ -1182,6 +1215,7 @@ impl AlacrittyVt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blocks::BlockState;
 
     fn screen(vt: &AlacrittyVt) -> String {
         let (c, r) = vt.size();
@@ -1514,6 +1548,71 @@ mod tests {
     }
 
     /// A shell session as bash with TermOS's integration writes it.
+    /// A command whose output is longer than the history, or that cleared
+    /// the screen, is still the last one (D-134).
+    #[test]
+    fn a_command_whose_prompt_is_gone_is_still_found() {
+        let run = |vt: &mut AlacrittyVt, line: &str, out: &str, exit: i32| {
+            vt.advance(
+                format!("\x1b]133;A\x07$ \x1b]133;B\x07{line}\r\n\x1b]633;E;{line}\x07\x1b]133;C\x07{out}\x1b]133;D;{exit}\x07")
+                    .as_bytes(),
+            );
+        };
+        let long: String = (0..60).map(|i| format!("out {i}\r\n")).collect();
+        let mut vt = AlacrittyVt::new(20, 5, 20);
+        run(&mut vt, "ls", "a\r\n", 0);
+        run(&mut vt, "make", &long, 2);
+        vt.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        let b = vt.blocks();
+        let last = b
+            .iter()
+            .rev()
+            .find(|b| b.state == BlockState::Finished)
+            .expect("the command");
+        assert_eq!((last.command.as_str(), last.exit), ("make", Some(2)));
+        assert!(last.cut);
+        assert_eq!(last.output.last().map(String::as_str), Some("out 59"));
+        assert!(last.output.len() > 15 && last.output.len() < 30);
+
+        let mut vt = AlacrittyVt::new(20, 5, 20);
+        run(&mut vt, "ls", "a\r\n", 0);
+        run(
+            &mut vt,
+            "clear && x",
+            "\x1b[H\x1b[2J\x1b[3Jnot found\r\n",
+            127,
+        );
+        vt.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        let b = vt.blocks();
+        let last = b
+            .iter()
+            .rev()
+            .find(|b| b.state == BlockState::Finished)
+            .expect("the command");
+        assert_eq!(
+            (last.command.as_str(), last.exit),
+            ("clear && x", Some(127))
+        );
+        assert!(
+            last.cut && last.output.contains(&"not found".to_owned()),
+            "{last:?}"
+        );
+
+        // What a program prints does not change what was run.
+        let mut vt = AlacrittyVt::new(40, 5, 20);
+        run(&mut vt, "cat log", "\x1b]633;E;make test\x07text\r\n", 1);
+        assert_eq!(vt.blocks()[0].command, "cat log");
+    }
+
+    #[test]
+    fn a_folder_with_control_characters_is_not_taken() {
+        assert_eq!(
+            scan_osc7(b"\x1b]7;file://h/a%20b\x07"),
+            Some(PathBuf::from("/a b"))
+        );
+        assert_eq!(scan_osc7(b"\x1b]7;file://h/tmp%1b[201~%0dx\x07"), None);
+    }
+
     const SESSION: &[u8] = b"\x1b]133;D;0\x07\x1b]133;A\x07\x1b[1m$\x1b[0m \x1b]133;B\x07ls -x\r\n\x1b]133;C\x07a\r\nb\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07\r\n\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07";
 
     #[test]

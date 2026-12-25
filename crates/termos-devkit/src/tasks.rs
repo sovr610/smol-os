@@ -68,15 +68,47 @@ pub struct Task {
     pub from: String,
 }
 
-/// Whether words added to `command` name more to run (`make test deploy`),
-/// so that only the command as it is may be allowed.
-pub fn exact(command: &str) -> bool {
-    let mut words = command.split_whitespace();
-    match words.next() {
-        Some("make" | "gmake" | "just" | "mise" | "npm" | "pnpm" | "yarn") => true,
-        Some("bun" | "deno") => words.next() != Some("test"),
-        _ => false,
+/// Whether `command` takes only arguments after it, as `cargo test NAME`
+/// does. After others a word can name one more thing to run (`make test
+/// deploy`, `./gradlew test publish`), so those are allowed as they are.
+pub fn takes_arguments(command: &str) -> bool {
+    const KNOWN: &[&[&str]] = &[
+        &["cargo", "build"],
+        &["cargo", "check"],
+        &["cargo", "clippy"],
+        &["cargo", "fmt"],
+        &["cargo", "nextest", "run"],
+        &["cargo", "test"],
+        &["go", "build"],
+        &["go", "test"],
+        &["go", "vet"],
+        &["pytest"],
+        &["python", "-m", "pytest"],
+        &["python", "-m", "unittest"],
+        &["python3", "-m", "pytest"],
+        &["python3", "-m", "unittest"],
+        &["deno", "check"],
+        &["deno", "fmt"],
+        &["deno", "lint"],
+        &["deno", "test"],
+        &["bun", "test"],
+        &["dotnet", "build"],
+        &["dotnet", "test"],
+        &["ctest"],
+    ];
+    let mut words: Vec<&str> = command.split_whitespace().collect();
+    let sets = |w: &str| {
+        w.split_once('=').is_some_and(|(n, _)| {
+            !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    while words.first().is_some_and(|w| sets(w)) {
+        words.remove(0);
     }
+    if matches!(words.get(..2), Some(["uv" | "poetry", "run"])) {
+        words.drain(..2);
+    }
+    KNOWN.iter().any(|k| words.starts_with(k))
 }
 
 /// A project and its tasks.
@@ -183,12 +215,12 @@ pub fn make_targets(text: &str, is_file: impl Fn(&str) -> bool) -> Vec<String> {
             continue;
         }
         for n in names.split_whitespace() {
-            if plain(n) && !n.contains(['/', ':']) && !found.iter().any(|f| f == n) {
+            if plain(n) && !n.contains(':') && !found.iter().any(|f| f == n) {
                 found.push(n.to_owned());
             }
         }
     }
-    found.retain(|n| phony.contains(n) || (!n.contains('.') && !is_file(n)));
+    found.retain(|n| phony.contains(n) || (!n.contains(['.', '/']) && !is_file(n)));
     found.truncate(MAX_TASKS);
     found
 }
@@ -203,7 +235,20 @@ pub fn just_recipes(text: &str) -> Vec<String> {
             continue;
         }
         if line.starts_with('[') {
-            private |= line.contains("private");
+            // `[private]`, `[linux, no-cd]`; not what a `[doc("…")]` says.
+            let attributes: Vec<&str> = line
+                .trim()
+                .trim_matches(['[', ']'])
+                .split(',')
+                .map(str::trim)
+                .collect();
+            let systems: Vec<&&str> = attributes
+                .iter()
+                .filter(|a| ["linux", "macos", "windows", "unix"].contains(*a))
+                .collect();
+            let here = |s: &str| s == std::env::consts::OS || (s == "unix" && cfg!(unix));
+            private |= attributes.contains(&"private")
+                || (!systems.is_empty() && !systems.iter().any(|s| here(s)));
             continue;
         }
         let was_private = std::mem::take(&mut private);
@@ -557,32 +602,6 @@ fn language(dir: &Path) -> Option<(&'static str, Tasks)> {
             ],
         );
     }
-    if let Some((file, text)) = first_file(dir, &["deno.json", "deno.jsonc"]) {
-        let v = jsonc(&text).unwrap_or_default();
-        let mut t = tasks(file, [("test", s("deno test"))]);
-        t.extend(tasks(
-            file,
-            names_in(&v, "tasks")
-                .into_iter()
-                .map(|(n, _)| (n.clone(), format!("deno task {n}"))),
-        ));
-        return Some(("deno", t));
-    }
-    if let Some(text) = read(&dir.join("package.json")) {
-        let v: Value = serde_json::from_str(&text).unwrap_or_default();
-        let manager = package_manager(dir, &v);
-        let mut t = Tasks::new();
-        if manager == "bun" {
-            t.extend(tasks("package.json", [("test", s("bun test"))]));
-        }
-        t.extend(tasks(
-            "package.json",
-            package_scripts(&v)
-                .into_iter()
-                .map(|n| (n.clone(), format!("{manager} run {n}"))),
-        ));
-        return Some((manager, t));
-    }
     if let Some(file) = ["pyproject.toml", "setup.py", "requirements.txt", "main.py"]
         .into_iter()
         .find(|f| exists(dir, f))
@@ -638,9 +657,14 @@ fn language(dir: &Path) -> Option<(&'static str, Tasks)> {
             );
         }
     }
-    if let Some(file) = ["build.gradle", "build.gradle.kts", "settings.gradle.kts"]
-        .into_iter()
-        .find(|f| exists(dir, f))
+    if let Some(file) = [
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    ]
+    .into_iter()
+    .find(|f| exists(dir, f))
     {
         let g = match (exists(dir, "gradlew"), windows) {
             (true, true) => "gradlew.bat",
@@ -658,10 +682,18 @@ fn language(dir: &Path) -> Option<(&'static str, Tasks)> {
         );
     }
     if exists(dir, "pom.xml") {
+        let m = match (exists(dir, "mvnw"), windows) {
+            (true, true) => "mvnw.cmd",
+            (true, false) => "./mvnw",
+            (false, _) => "mvn",
+        };
         return known(
             "maven",
             "pom.xml",
-            &[("build", s("mvn -q package")), ("test", s("mvn -q test"))],
+            &[
+                ("build", format!("{m} -q package")),
+                ("test", format!("{m} -q test")),
+            ],
         );
     }
     if exists(dir, "build.zig") {
@@ -709,6 +741,39 @@ fn language(dir: &Path) -> Option<(&'static str, Tasks)> {
     None
 }
 
+/// The scripts of a package.json or deno.json in `dir`, and what runs
+/// them. Bun and Deno have a test runner of their own.
+fn scripts(dir: &Path) -> Vec<(&'static str, Tasks)> {
+    let mut out = Vec::new();
+    if let Some(text) = read(&dir.join("package.json")) {
+        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        let manager = package_manager(dir, &v);
+        let mut t = Tasks::new();
+        if manager == "bun" {
+            t.extend(tasks("package.json", [("test", "bun test".to_owned())]));
+        }
+        t.extend(tasks(
+            "package.json",
+            package_scripts(&v)
+                .into_iter()
+                .map(|n| (n.clone(), format!("{manager} run {n}"))),
+        ));
+        out.push((manager, t));
+    }
+    if let Some((file, text)) = first_file(dir, &["deno.json", "deno.jsonc"]) {
+        let v = jsonc(&text).unwrap_or_default();
+        let mut t = tasks(file, [("test", "deno test".to_owned())]);
+        t.extend(tasks(
+            file,
+            names_in(&v, "tasks")
+                .into_iter()
+                .map(|(n, _)| (n.clone(), format!("deno task {n}"))),
+        ));
+        out.push(("deno", t));
+    }
+    out
+}
+
 /// What `dir` is, if it is a project TermOS knows, without its
 /// `termos.toml`.
 pub fn detect_here(dir: &Path) -> Option<Project> {
@@ -721,6 +786,9 @@ pub fn detect_here(dir: &Path) -> Option<Project> {
             .1
             .extend(more);
     };
+    for (kind, more) in scripts(dir) {
+        add(kind, more);
+    }
     if let Some((file, text)) = first_file(dir, &["GNUmakefile", "makefile", "Makefile"]) {
         let names = make_targets(&text, |n| exists(dir, n));
         add(
@@ -840,6 +908,35 @@ mod tests {
             std::fs::write(p, text).expect("write");
         }
         dir
+    }
+
+    #[test]
+    fn scripts_are_listed_beside_another_language() {
+        let (kind, tasks) = found(&[
+            ("Cargo.toml", ""),
+            (
+                "package.json",
+                r#"{"scripts": {"dev": "vite", "test": "vitest"}}"#,
+            ),
+        ]);
+        assert_eq!(kind, "cargo");
+        assert_eq!(
+            tasks,
+            [
+                "build: cargo build",
+                "dev: npm run dev",
+                "run: cargo run",
+                "test: npm run test"
+            ]
+        );
+        // A script for its styles does not take a project's tests away.
+        let (kind, tasks) = found(&[
+            ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+            ("uv.lock", ""),
+            ("package.json", r#"{"scripts": {"css": "tailwind"}}"#),
+        ]);
+        assert_eq!(kind, "python");
+        assert_eq!(tasks, ["css: npm run css", "test: uv run pytest"]);
     }
 
     /// `name: command`, each on a line.
@@ -1022,7 +1119,7 @@ data:
         let recipes = just_recipes(
             "set shell := [\"bash\", \"-c\"]\nversion := \"1:2\"\nalias b := build\n\n# Build\nbuild target='a: b' *args: deps\n    cargo build\n\
              @quiet:\n    echo x\ndeploy env:\n    ./deploy {{env}}\n_hidden:\n    x\n[private]\nsecret:\n    x\n\
-             [linux]\ntest filter=(\"x\" + \"y:z\"): build\n    cargo test\nmany +files:\n    x\n",
+             [windows, linux, macos]\n[doc(\"not private\")]\ntest filter=(\"x\" + \"y:z\"): build\n    cargo test\nmany +files:\n    x\n",
         );
         assert_eq!(recipes, ["build", "quiet", "test"]);
 
@@ -1074,14 +1171,27 @@ data:
         assert!(p.notes[0].contains("mise-tasks"), "{:?}", p.notes);
         assert_eq!(p.task("format").map(|(n, _)| n), Some("fmt"));
         // Words after these name more to run.
-        for (command, is) in [
-            ("make test", true),
-            ("mise run fmt", true),
-            ("pnpm run test", true),
-            ("bun test", false),
-            ("cargo test", false),
+        for command in [
+            "make test",
+            "mise run fmt",
+            "pnpm run test",
+            "./gradlew test",
+            "mvn -q test",
+            "zig build test",
+            "cmake --build build",
+            "CI=1 make test",
+            "./run-tests.sh",
         ] {
-            assert_eq!(exact(command), is, "{command}");
+            assert!(!takes_arguments(command), "{command}");
+        }
+        for command in [
+            "cargo test",
+            "RUST_LOG=x cargo test --all",
+            "uv run pytest",
+            "uv run python -m unittest",
+            "bun test",
+        ] {
+            assert!(takes_arguments(command), "{command}");
         }
     }
 

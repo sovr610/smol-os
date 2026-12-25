@@ -226,13 +226,15 @@ then run that way too.
 
 An agent sees the end of a long output. The first error is often far above.
 TermOS keeps the whole output of the commands its agent runs, and of
-[best-of-N](harness.md#best-of-n)'s tests, and gives the run's id:
+[best-of-N](harness.md#best-of-n)'s tests, and gives the run's id (for the
+tests in the task's details, and at the end of `termos harness best`):
 `read_output` reads any part of it or searches it.
 
 - **Where:** `~/.local/state/termos/runs/`, readable by you only.
 - **Masked** line by line before it is written, like the audit log.
 - **Kept:** the last 50 runs, 7 days at most; of one run 10 MiB (its start and
-  its end).
+  its end). A command whose output the agent has seen whole is not kept.
+- **Read in parts:** at most 30 KB at once, and 500 characters of a line.
 
 ## The sandbox
 

@@ -990,6 +990,9 @@ impl HarnessApp {
                 if let Some(ch) = &t.check {
                     lines.push((String::new(), text));
                     lines.push(head(&format!("Tests {}: {}", ch.result.word(), ch.command)));
+                    if ch.log.is_some() {
+                        push_wrapped(&mut lines, ch.whole().trim(), muted);
+                    }
                     push_wrapped(&mut lines, &ch.output, muted);
                 }
                 lines.push((String::new(), text));

@@ -137,6 +137,16 @@ pub struct Check {
     pub log: Option<String>,
 }
 
+impl Check {
+    /// Where all of its output is, for an agent (`read_output`).
+    pub fn whole(&self) -> String {
+        self.log
+            .as_ref()
+            .map(|id| format!(" (whole output: run {id})"))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckResult {
     Passed,
@@ -605,7 +615,7 @@ pub fn allowed_commands(config: &Config, project: &Path, trusted: bool) -> Vec<S
             for seg in termos_ai::policy::classify(&task.command).segments {
                 out.push(seg.clone());
                 // Not `make test deploy`, which runs `deploy` too.
-                if !termos_devkit::tasks::exact(&seg) {
+                if termos_devkit::tasks::takes_arguments(&seg) {
                     out.push(format!("{seg} *"));
                 }
             }

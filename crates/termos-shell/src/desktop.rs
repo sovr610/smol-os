@@ -86,6 +86,9 @@ pub struct Pane {
     pub attention: Option<Attention>,
     /// The agent CLI its hooks reported, for restoring it (D-116).
     pub hooked: Option<Hooked>,
+    /// An agent here asked and has no answer yet. Unlike the mark, looking
+    /// around in its question does not end it.
+    asked: bool,
     /// What its app window last said it wants the user for (D-132).
     app_attention: Option<termos_core::app::AppAttention>,
 }
@@ -1219,6 +1222,7 @@ impl Desktop {
                 bell: false,
                 attention: None,
                 hooked: None,
+                asked: false,
                 app_attention: None,
             },
         );
@@ -1337,6 +1341,7 @@ impl Desktop {
                 bell: false,
                 attention: None,
                 hooked: None,
+                asked: false,
                 app_attention: None,
             },
         );
@@ -1639,7 +1644,10 @@ impl Desktop {
                     if let Some(p) = prompt {
                         let _ = app.handle_paste(p);
                     }
-                    self.open_app(app)
+                    // Not a window here first: it is the workspace's own.
+                    let id = self.alloc_id();
+                    self.register_app(id, app);
+                    id
                 })
                 .map_err(io::Error::other),
             Some(preset) => self.spawn_agent_pane(preset, dir.clone(), half, prompt),
@@ -2017,7 +2025,12 @@ impl Desktop {
     /// so it no longer waits (D-115).
     fn write_to_pane(&mut self, id: PaneId, bytes: Vec<u8>) {
         if let Some(p) = self.panes.get_mut(&id)
-            && p.attention.take().is_some()
+            && {
+                // Arrow keys and the like move in a question; anything else
+                // can be its answer.
+                p.asked &= bytes.starts_with(b"\x1b[") || bytes.starts_with(b"\x1bO");
+                p.attention.take().is_some()
+            }
         {
             self.dirty = true;
         }
@@ -3196,6 +3209,16 @@ impl Desktop {
                 | Command::FileEdit(_) => continue,
                 // `task <name>` is typed; build, run and test are listed.
                 Command::Task(ref t) if !matches!(t.as_str(), "build" | "run" | "test") => continue,
+                // Only examples of what can be typed after them.
+                Command::WorktreeRun(_) | Command::HarnessBest(_) | Command::PkgRun(_) => continue,
+                Command::WorktreeNew(ref t)
+                | Command::WorktreeOpen(ref t)
+                | Command::WorktreeReview(ref t)
+                | Command::HarnessOpen(ref t)
+                    if !t.is_empty() =>
+                {
+                    continue;
+                }
                 _ => {}
             }
             items.push(PaletteItem {

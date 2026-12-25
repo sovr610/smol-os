@@ -152,6 +152,21 @@ pub fn check(data_dir: Option<&Path>, dir: &Path) -> Check {
     }
 }
 
+/// What the answer about language servers is kept under.
+fn servers_hash() -> String {
+    hex(&sha2::Sha256::digest("language servers for agents"))
+}
+
+/// The answers in one repository: about its own commands, how many are yes
+/// and how many no, and about language servers.
+pub fn tally(e: &termos_core::trust::Entry) -> (usize, usize, Option<bool>) {
+    let servers = servers_hash();
+    let own = e.answers.iter().filter(|a| a.hash != servers);
+    let (yes, no): (Vec<_>, Vec<_>) = own.partition(|a| a.trusted);
+    let about = e.answers.iter().rev().find(|a| a.hash == servers);
+    (yes.len(), no.len(), about.map(|a| a.trusted))
+}
+
 /// Whether language servers may run for an agent in the project around
 /// `dir`: they run its build scripts, which no file says by itself. One
 /// answer for all of them.
@@ -161,7 +176,7 @@ pub fn language_servers(data_dir: Option<&Path>, dir: &Path) -> Check {
         .ancestors()
         .find(|d| d.join(".git").exists())
         .map_or_else(|| dir.clone(), worktrees::main_checkout);
-    let hash = hex(&sha2::Sha256::digest("language servers for agents"));
+    let hash = servers_hash();
     let answer = data_dir
         .and_then(|d| {
             TrustStore::new(d)

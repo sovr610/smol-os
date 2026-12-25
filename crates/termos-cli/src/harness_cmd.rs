@@ -390,7 +390,7 @@ fn start(
                 .build()
             {
                 rt.block_on(async {
-                    if tokio::signal::ctrl_c().await.is_ok() {
+                    if asked_to_stop().await {
                         eprintln!("\ntermos: stopping…");
                         stopper.stop(None);
                     }
@@ -398,6 +398,36 @@ fn start(
             }
         })?;
     Ok((h, rx))
+}
+
+/// Waits for Ctrl-C, for the terminal to close, or for a request to end.
+/// What the run started has sessions of its own, so it would go on.
+async fn asked_to_stop() -> bool {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut hang_up), Ok(mut end)) = (
+            signal(SignalKind::hangup()),
+            signal(SignalKind::terminate()),
+        ) else {
+            return tokio::signal::ctrl_c().await.is_ok();
+        };
+        tokio::select! {
+            c = tokio::signal::ctrl_c() => c.is_ok(),
+            _ = hang_up.recv() => {
+                // Nobody reads what is printed now, and printing must not
+                // end this before the rest has stopped.
+                if let Ok(null) = std::fs::File::options().write(true).open("/dev/null") {
+                    let _ = rustix::stdio::dup2_stdout(&null);
+                    let _ = rustix::stdio::dup2_stderr(&null);
+                }
+                true
+            }
+            _ = end.recv() => true,
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.is_ok()
 }
 
 /// The attempts of a best-of-N side by side, and how to keep one.
@@ -427,6 +457,11 @@ fn print_attempts(v: &RunView) {
         );
         if let Some(held) = &t.held {
             println!("      {held}");
+        }
+        if let Some(id) = t.check.as_ref().and_then(|c| c.log.as_ref()) {
+            println!(
+                "      all of its tests' output: run {id}, which agents read with `read_output`"
+            );
         }
     }
     println!();
