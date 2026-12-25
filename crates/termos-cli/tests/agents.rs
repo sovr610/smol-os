@@ -665,18 +665,16 @@ fn the_appcontainer_confines_writes_reads_and_the_network() {
     assert!(out.status.success() && git.join("once").exists(), "{out:?}");
     let out = attack(&[], "echo x> .git\\twice");
     assert!(!git.join("twice").exists(), "protected again: {out:?}");
-    // It still runs, and may delete everything else.
+    // It still runs, and may delete everything else. (Not with `cmd`'s
+    // `del`, which looks at the folders above first: refused whatever the
+    // rights on the file and its folder.)
     let mut left = Vec::new();
     for (file, line) in [
         (
             "one.txt",
             "ps [IO.File]::WriteAllText('@\\one.txt', 'x'); [IO.File]::Delete('@\\one.txt')",
         ),
-        (
-            r"sub\two.txt",
-            "mkdir sub && echo two> sub\\two.txt && del sub\\two.txt",
-        ),
-        (r"sub", "rmdir sub"),
+        ("sub", "mkdir sub && rmdir sub"),
         ("inside.txt", "ps [IO.File]::Delete('@\\inside.txt')"),
     ] {
         let out = attack(&[], line);
@@ -695,7 +693,7 @@ fn the_appcontainer_confines_writes_reads_and_the_network() {
         left.is_empty(),
         "left: {left:#?}\n{}{}{}",
         acl(&ws),
-        acl(&ws.join("sub")),
+        acl(&ws.join("inside.txt")),
         acl(&git)
     );
 

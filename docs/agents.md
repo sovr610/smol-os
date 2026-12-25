@@ -507,5 +507,7 @@ not see your other credentials. `termos agent presets` lists them.
   model's context; start a new one.
 - The agent sees text, not images.
 - On macOS commands are confirm-only (no sandbox).
+- On Windows `cmd`'s `del` is refused in the sandbox. `rmdir` and
+  PowerShell's `[IO.File]::Delete` work.
 - Where `.git` is a link, a sandboxed command can replace the link; what it
   leads to stays read-only.

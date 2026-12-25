@@ -287,10 +287,10 @@ struct Scan {
     items: Vec<Item>,
 }
 
-/// `command` with the project's folder in place of Claude Code's variable
-/// for it, quoted or not.
-fn expand(command: &str, project: &Path) -> String {
-    let project = project.to_string_lossy();
+/// `command` with `.` in place of Claude Code's variable for the project's
+/// folder, quoted or not: its scripts are looked for from there. (Not the
+/// folder's own path, which can have spaces in it.)
+fn expand(command: &str) -> String {
     [
         "\"${CLAUDE_PROJECT_DIR}\"",
         "\"$CLAUDE_PROJECT_DIR\"",
@@ -298,7 +298,7 @@ fn expand(command: &str, project: &Path) -> String {
         "$CLAUDE_PROJECT_DIR",
     ]
     .iter()
-    .fold(command.to_owned(), |c, v| c.replace(v, &project))
+    .fold(command.to_owned(), |c, v| c.replace(v, "."))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -382,7 +382,7 @@ impl Scan {
     /// The scripts in the repository that `command` names, and a hash of
     /// each.
     fn scripts(&self, folder: &Path, command: &str) -> Vec<(String, String)> {
-        let command = expand(command, folder);
+        let command = expand(command);
         let words = command.split(|c: char| c.is_whitespace() || "\"'=;|&()<>`,".contains(c));
         let mut out = Vec::new();
         for w in words.filter(|w| !w.is_empty()) {
@@ -829,7 +829,7 @@ mod tests {
     #[test]
     fn everything_that_runs_is_listed_and_asked_once() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let (dir, data) = (tmp.path().join("proj"), tmp.path().join("data"));
+        let (dir, data) = (tmp.path().join("my proj"), tmp.path().join("data"));
         write(&dir, "Cargo.toml", "");
         repo(&dir);
         // Nothing of its own: never a question.
