@@ -1415,6 +1415,19 @@ rewrite history.
 
 ---
 
+## D-130: M14a owner answers: one trust question, untrusted runs go on without the repository's settings, Codex's shared server off, a found secret stops
+- **Status:** Accepted (the owner delegated the answers: "use your recommended answers for the M14a questions") · 2026-12-25
+- **Context:** M14a's "Ask first" questions ([plan](docs/plans/m14-code-and-ai.md#m14a--trust-and-repairs)). The owner asked for the plan's recommended answers instead of answering one by one, so these are the lead's recommendations, approved as a set. The owner may still change any of them at the review.
+- **Decision:**
+  - **How a repository is trusted:** one question that lists what it would run. The answer is stored and asked again when those files change.
+  - **What happens when it is not:** the agent still runs, without the repository's hooks, MCP servers, setup commands and `[tasks]`.
+  - **Codex's shared background server:** off in TermOS's panes, with a setting to leave it on.
+  - **A secret found before a commit, merge or push:** TermOS stops and names the file and line, never the value. The user can let it through once.
+  - **Codex choosing skills by name only (since 0.176):** TermOS explains its skills in its MCP server's instructions. The user's Codex settings are left alone.
+- **Alternatives:** asking at every run (people stop reading it), refusing to run in an untrusted repository (a review of a stranger's code is a normal use), a warning instead of a stop for secrets (unattended work has nobody to read it).
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |

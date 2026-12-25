@@ -1265,7 +1265,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14a — Trust and repairs
-**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14a--trust-and-repairs)) · Ask first: how a repository is trusted, and what runs without it; Codex's shared background server in TermOS's panes; a secret found in a commit; Codex choosing skills by name only.
+**Status:** 🚧 in progress (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14a--trust-and-repairs)) · Owner answers (D-130, the plan's recommendations, delegated): one question per repository, asked again on change; untrusted runs go on without the repository's settings; Codex's shared server off; a found secret stops.
 
 **Deliverables**
 - [ ] One question before a repository's own hooks, MCP servers, `[worktree]` commands and `[tasks]` run, asked again when they change; untrusted runs go on without them. `termos trust`.
