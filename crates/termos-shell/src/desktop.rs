@@ -51,6 +51,7 @@ use crate::status::{self, StatusInfo, StatusRegions, TabInfo};
 use crate::ui::Chrome;
 use crate::whichkey;
 
+mod ask;
 mod attend;
 mod menus;
 mod wall;
@@ -121,6 +122,15 @@ fn saved_agent(p: &Pane) -> Option<snapshot::SavedAgent> {
         conversation: h.conversation.clone(),
         window: false,
     })
+}
+
+/// What the agent of a worktree starts with.
+#[derive(Debug, Clone, Copy)]
+enum FirstMessage<'a> {
+    None,
+    /// The worktree's title.
+    ItsTask,
+    Text(&'a str),
 }
 
 /// An agent CLI's arguments to start with `prompt` as its first message
@@ -1582,11 +1592,11 @@ impl Desktop {
     /// below the shell, each in its folder with its ports (D-114). A
     /// worktree already open is selected.
     fn open_worktree(&mut self, name: &str, area: Rect) {
-        self.open_worktree_with(name, area, None);
+        self.open_worktree_with(name, area, FirstMessage::None);
     }
 
-    /// [`Desktop::open_worktree`], its agent starting with `prompt`.
-    fn open_worktree_with(&mut self, name: &str, area: Rect, prompt: Option<&str>) {
+    /// [`Desktop::open_worktree`], its agent starting with `first`.
+    fn open_worktree_with(&mut self, name: &str, area: Rect, first: FirstMessage<'_>) {
         let Some((launcher, cwd)) = self.launch_context() else {
             self.notify(Level::Error, "worktrees are not part of this build");
             return;
@@ -1616,11 +1626,21 @@ impl Desktop {
         }
         let dir = Some(layout.path.clone());
         let half = (area.w / 2, area.h);
+        let prompt = match first {
+            FirstMessage::None => None,
+            FirstMessage::ItsTask => Some(layout.task.as_str()).filter(|t| !t.is_empty()),
+            FirstMessage::Text(t) => Some(t),
+        };
         let first = match layout.agent.as_deref() {
             // TermOS's own agent: a window, working in the worktree.
             Some("termos") => self
                 .launcher_app_in(termos_core::app::LaunchKind::Agent, "", dir.clone())
-                .map(|app| self.open_app(app))
+                .map(|mut app| {
+                    if let Some(p) = prompt {
+                        let _ = app.handle_paste(p);
+                    }
+                    self.open_app(app)
+                })
                 .map_err(io::Error::other),
             Some(preset) => self.spawn_agent_pane(preset, dir.clone(), half, prompt),
             None => self.spawn_term(dir.clone(), half),
@@ -1755,7 +1775,7 @@ impl Desktop {
                 Err(e) => self.notify(Level::Error, format!("cannot start {preset}: {e}")),
             }
         } else {
-            self.open_worktree_with(worktree, area, Some(text));
+            self.open_worktree_with(worktree, area, FirstMessage::Text(text));
         }
     }
 
@@ -2966,6 +2986,9 @@ impl Desktop {
                 self.open_termos_window(&args, "new worktree", area);
             }
             Command::WorktreeOpen(name) => self.open_worktree(&name, area),
+            Command::WorktreeStart(name) => {
+                self.open_worktree_with(&name, area, FirstMessage::ItsTask);
+            }
             Command::HarnessBest(arg) => {
                 self.launch(termos_core::app::LaunchKind::HarnessBest, &arg);
             }
@@ -2977,6 +3000,7 @@ impl Desktop {
                 }
             }
             Command::CopyOutput => self.copy_last_output(),
+            Command::AskAgent(cli) => self.ask_agent(cli.as_deref()),
             Command::WorktreeReview(name) => {
                 // A review of it already open comes forward instead.
                 let open = (!name.is_empty())

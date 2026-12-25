@@ -25,6 +25,7 @@
 
 pub mod accounts;
 pub mod check;
+pub mod claude_lsp;
 pub mod cli_agents;
 pub mod conversations;
 pub mod devroot;

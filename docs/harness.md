@@ -171,8 +171,9 @@ One prompt to several backends at once, to pick the best answer:
   test task runs on them (`termos task test`,
   [languages.md](languages.md#build-run-and-test)).
 - **The window** lists the attempts side by side: lines changed, tests
-  passed or failed, time and tokens. Each one's details show its test
-  output. `R` opens an attempt in the review window.
+  passed, failed or not found, time and tokens. Each one's details show the
+  last 200 lines of its tests; agents can read all of it
+  ([agents.md](agents.md#whole-outputs)). `R` opens an attempt in the review window.
 - **Keep one** with Enter: the other attempts' worktrees are discarded. The
   one kept stays a worktree to merge or open as a pull request.
 
@@ -202,6 +203,8 @@ The allowed commands are the project's own build, test, lint, check and
 format tasks (`termos task`, [languages.md](languages.md#build-run-and-test)),
 plus any in `[harness] allow-commands`. Dangerous commands, and commands
 that need the network, are refused even when they match.
+Tasks of make, just, mise and package scripts are allowed exactly as they are:
+`make test` does not allow `make test deploy`.
 
 ## Settings
 

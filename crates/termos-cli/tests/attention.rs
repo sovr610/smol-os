@@ -258,3 +258,63 @@ fn an_agent_window_continues_its_conversation() {
     // The window added TermOS's hooks to the account.
     assert!(read(&env.path().join(".claude/settings.json")).contains("agent event --cli claude"));
 }
+
+/// `[agents] claude-lsp`: a Claude Code window gets the language servers
+/// TermOS installed, in projects where the user said yes (D-134).
+#[cfg(unix)]
+#[test]
+fn claude_code_gets_the_language_servers_once_allowed() {
+    let bin = tempfile::tempdir().expect("tempdir");
+    common::write_script(
+        &bin.path().join("claude"),
+        "#!/bin/sh\necho \"claude got: $*\"\nsleep 1\n",
+    );
+    // Not mise: says what it has installed.
+    let mise = bin.path().join("mise");
+    common::write_script(
+        &mise,
+        "#!/bin/sh\ncase \"$1\" in\n--version) echo '2026.10.14';;\n\
+         ls) echo '{\"node\": [{\"version\": \"24.1.0\", \"install_path\": \"/m/n\", \"active\": true}], \"npm:@vtsls/language-server\": [{\"version\": \"0.3.0\", \"install_path\": \"/m/v\"}]}';;\n\
+         esac\n",
+    );
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let env = common::Env::with_vars(
+        "[agents]\nclaude-lsp = true\n[agents.external.claude]\nsandbox = false\n",
+        vec![("PATH", path.into()), ("TERMOS_MISE", mise)],
+    );
+    let work = env.path().join("work");
+    std::fs::create_dir_all(work.join(".git")).expect("mkdir");
+    std::fs::write(work.join("package.json"), "{}").expect("write");
+    let args = ["agent", "external", "claude"];
+    let text = |out: std::process::Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    // Nobody to ask: without them.
+    let got = text(env.run_in(&work, &args));
+    assert!(
+        got.contains("claude got:") && !got.contains("--plugin-dir"),
+        "{got}"
+    );
+    // Asked on a terminal, once.
+    let t = common::Termos::start_in(std::sync::Arc::clone(&env));
+    t.wait_ready();
+    let exe = env!("CARGO_BIN_EXE_termos");
+    t.send(format!("cd '{}' && '{exe}' agent external claude\r", work.display()).as_bytes());
+    let screen = t.wait_for("the question", T, |s| s.contains("Start them here?"));
+    assert!(screen.contains("vtsls"), "{screen}");
+    t.send(b"y\r");
+    t.wait_for("Claude Code", T, |s| s.contains("claude got: --plugin-dir"));
+    let got = text(env.run_in(&work, &args));
+    let dir = got
+        .split("--plugin-dir ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .unwrap_or_else(|| panic!("{got}"));
+    let plugin = read(&Path::new(dir).join(".claude-plugin/plugin.json"));
+    assert!(
+        plugin.contains("\"vtsls\"") && plugin.contains("\".tsx\""),
+        "{plugin}"
+    );
+}

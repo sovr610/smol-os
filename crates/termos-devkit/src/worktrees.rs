@@ -1078,6 +1078,101 @@ impl Store {
     }
 }
 
+// ---------------------------------------------------------------- changes
+
+/// What [`bring_changes`] took along.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Brought {
+    /// Files with changes to what is committed.
+    pub changed: usize,
+    /// New files.
+    pub new: usize,
+    /// Folders that are repositories of their own, left where they are.
+    pub left: Vec<String>,
+}
+
+/// Copies the changes not committed in the checkout around `from` into the
+/// new worktree `wt`, where they are not committed either. The checkout
+/// they come from stays as it is. When they do not fit what `wt` started
+/// from, `wt` stays as it was.
+pub fn bring_changes(store: &Store, from: &Path, wt: &Worktree) -> Result<Brought> {
+    // It may be a worktree of TermOS's itself (see `git_at`).
+    let source = store.containing(from).filter(Worktree::active);
+    let there = |args: &[&str]| match &source {
+        Some(w) => w.git(args),
+        None => git(from, args),
+    };
+    let top = match &source {
+        Some(w) => w.path.clone(),
+        None => PathBuf::from(there(&["rev-parse", "--show-toplevel"])?.trim_end()),
+    };
+    let there = |args: &[&str]| match &source {
+        Some(w) => w.git(args),
+        None => git(&top, args),
+    };
+    let mut out = Brought::default();
+    let names = there(&["diff", NO_INNER, "--name-only", "-z", "HEAD"])?;
+    out.changed = names.split('\0').filter(|n| !n.is_empty()).count();
+    if out.changed > 0 {
+        // Through a file: a diff need not be UTF-8.
+        let patch = wt.git_dir()?.join("termos-changes.patch");
+        let to = format!("--output={}", patch.display());
+        let applied = there(&[
+            "diff",
+            NO_INNER,
+            "--binary",
+            "--full-index",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            &to,
+            "HEAD",
+        ])
+        .and_then(|_| {
+            let file = patch.to_string_lossy();
+            wt.git(&["apply", "--3way", "--whitespace=nowarn", &file])
+        });
+        let _ = std::fs::remove_file(&patch);
+        if let Err(e) = applied {
+            wt.git(&["reset", "-q", "--hard"])?;
+            return Err(WorktreeError::Invalid(format!(
+                "the changes do not fit {}, which started from {}; it is without them ({e})",
+                wt.name, wt.base
+            )));
+        }
+        // As they were: not staged.
+        wt.git(&["reset", "-q"])?;
+    }
+    let others = there(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+    for name in others.split('\0').filter(|n| !n.is_empty()) {
+        if let Some(folder) = name.strip_suffix('/') {
+            out.left.push(folder.to_owned());
+            continue;
+        }
+        let (a, b) = (top.join(name), wt.path.join(name));
+        if let Some(d) = b.parent() {
+            std::fs::create_dir_all(d).map_err(io_err(d))?;
+        }
+        copy_one(&a, &b)?;
+        out.new += 1;
+    }
+    Ok(out)
+}
+
+/// A file, or a link as a link.
+fn copy_one(from: &Path, to: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(from).map_err(io_err(from))?;
+    #[cfg(unix)]
+    if meta.is_symlink() {
+        let target = std::fs::read_link(from).map_err(io_err(from))?;
+        return std::os::unix::fs::symlink(target, to).map_err(io_err(to));
+    }
+    if meta.is_symlink() || meta.is_file() {
+        std::fs::copy(from, to).map_err(io_err(from))?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- project
 
 /// `[worktree]` in a project's `termos.toml`.
@@ -2660,6 +2755,60 @@ mod tests {
         commit_all(&wt, "file").expect("commit").expect("a commit");
         assert_eq!(wt.git(&["show", "HEAD:lib"]).expect("show"), "a file\n");
         s.archive(&wt, false).expect("archive");
+    }
+
+    #[test]
+    fn uncommitted_changes_come_along_and_stay_where_they_were() {
+        let (dir, repo) = repo();
+        let s = store(dir.path());
+        let root = repo.root.clone();
+        let g = |args: &[&str]| git(&root, args).expect("git");
+        std::fs::write(root.join("bin"), b"\x00\xff\x01old").expect("write");
+        std::fs::write(root.join("gone.txt"), "x\n").expect("write");
+        std::fs::write(root.join(".gitignore"), "ignored\n").expect("write");
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "more"]);
+        // Changed, staged, deleted, new, ignored.
+        std::fs::write(root.join("a.txt"), "changed \u{e9}\n").expect("write");
+        std::fs::write(root.join("bin"), b"\x00\xff\x02new").expect("write");
+        std::fs::remove_file(root.join("gone.txt")).expect("remove");
+        std::fs::create_dir_all(root.join("dir")).expect("mkdir");
+        std::fs::write(root.join("dir/new.txt"), "new\n").expect("write");
+        std::fs::write(root.join("ignored"), "x").expect("write");
+        g(&["add", "bin"]);
+        let before = g(&["status", "--porcelain"]);
+        let wt = s.create(&repo, &NewWorktree::default()).expect("create");
+        let got = bring_changes(&s, &root.join("dir"), &wt).expect("brought");
+        assert_eq!((got.changed, got.new), (3, 1), "{got:?}");
+        let read = |f: &str| std::fs::read(wt.path.join(f)).ok();
+        assert_eq!(
+            read("a.txt").as_deref(),
+            Some("changed \u{e9}\n".as_bytes())
+        );
+        assert_eq!(read("bin").as_deref(), Some(&b"\x00\xff\x02new"[..]));
+        assert_eq!(read("dir/new.txt").as_deref(), Some(&b"new\n"[..]));
+        assert_eq!(read("gone.txt"), None);
+        assert_eq!(read("ignored"), None);
+        assert!(!has_staged(&wt));
+        assert_eq!(g(&["status", "--porcelain"]), before, "as it was");
+
+        // They do not fit another start: the worktree is clean.
+        g(&["branch", "other", "HEAD~1"]);
+        let old = s
+            .create(
+                &repo,
+                &NewWorktree {
+                    from: Some("other".into()),
+                    ..NewWorktree::default()
+                },
+            )
+            .expect("create");
+        let e = bring_changes(&s, &root, &old).expect_err("no fit");
+        assert!(e.to_string().contains("it is without them"), "{e}");
+        assert_eq!(old.git(STATUS).expect("status"), "");
+        // Nothing to bring.
+        let from = bring_changes(&s, &old.path, &wt).expect("nothing");
+        assert_eq!(from, Brought::default());
     }
 
     #[test]

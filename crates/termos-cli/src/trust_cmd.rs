@@ -146,6 +146,27 @@ pub(crate) fn settle(paths: &Paths, dir: &Path, trust: bool) -> anyhow::Result<b
     Ok(false)
 }
 
+/// Whether the language servers `names` may run for an agent, asking once
+/// for each project; without a terminal they do not.
+pub(crate) fn settle_servers(paths: &Paths, check: &Check, names: &[&str]) -> anyhow::Result<bool> {
+    if !check.unanswered() || !std::io::stdin().is_terminal() {
+        return Ok(check.allowed());
+    }
+    println!(
+        "Language servers for Claude Code in {}: {}.",
+        check.repo.display(),
+        names.join(", ")
+    );
+    println!(
+        "It then sees type errors after each edit. They run this project's build scripts as you, and can need much memory."
+    );
+    let yes = ask("Start them here?")?;
+    check
+        .save(&paths.data_dir, yes)
+        .context("cannot keep the answer")?;
+    Ok(yes)
+}
+
 /// The folders a worktree's own commands come from: its own, and the main
 /// checkout when only that one has a `termos.toml`.
 fn sources(wt: &Worktree) -> Vec<&Path> {

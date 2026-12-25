@@ -98,6 +98,7 @@ pub fn default_prefix_bindings() -> Vec<Binding> {
         b("C", C::CenterOpen),
         b("j", C::AgentWaiting),
         b("y", C::CopyOutput),
+        b("e", C::AskAgent(None)),
         b("Enter", C::Menu),
         b(":", C::Palette),
         b("?", C::Keys),

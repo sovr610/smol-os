@@ -216,6 +216,14 @@ const SETTINGS: &[Setting] = &[
         Kind::Choice(&["auto", "termos-nvim", "helix", "env"]),
     ),
     s(
+        "Developer",
+        "agents",
+        "claude-lsp",
+        "Servers in Claude Code",
+        "language servers: type errors after edits; much memory",
+        Kind::Bool,
+    ),
+    s(
         "Clipboard",
         "clipboard",
         "history",

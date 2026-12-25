@@ -110,6 +110,13 @@ command line, its output and its exit status.
 - **Copy one command's output:** in copy mode, `o` copies the output of
   the command the cursor is in. Prefix `y` (`pane.copy-output`) copies
   the last command's.
+- **Ask an agent about it:** prefix `e` (`pane.ask-agent`, or a
+  right-click) puts the last command, how it ended and the end of its output
+  into the prompt of the agent that works there: in the same workspace, or
+  in the same project. Nothing is sent: add what you want and press Enter.
+  Keys and passwords are masked. Where there is no agent, TermOS offers to
+  start one with it as the first message. An agent that waits for an answer
+  gets it only after you have answered.
 - **Agents read the last command:** `tos read --command` prints this
   pane's last command, its output and its exit status;
   `tos read 3 --command` does the same for pane 3. TermOS's MCP tool

@@ -1268,15 +1268,15 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 **Status:** 🚧 in progress (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14a--trust-and-repairs)) · Owner answers (D-130, the plan's recommendations, delegated): one question per repository, asked again on change; untrusted runs go on without the repository's settings; Codex's shared server off; a found secret stops.
 
 **Deliverables**
-- [ ] One question before a repository's own hooks, MCP servers, `[worktree]` commands and `[tasks]` run, asked again when they change; untrusted runs go on without them. `termos trust`.
-- [ ] The sandbox keeps `.git` read-only, TermOS's own git calls cannot be redirected, and a command inside a command always asks.
-- [ ] Secrets are looked for before TermOS commits, merges or pushes an agent's work.
-- [ ] Codex: the full package, started without its shared server; its warnings no longer fail a task.
-- [ ] Claude Code: why a turn stopped, Esc, background work, switching accounts.
-- [ ] The harness reads plan limits and failures from the CLIs' own fields and keeps every result.
-- [ ] TermOS's agent windows and the harness raise "needs you" and "done".
-- [ ] Panes no longer inherit the outer terminal's variables; Gemini CLI's sign-in says whom it still serves; an MCP server that fails shows why.
-- [ ] The daily check with the real CLIs is green again, with an interactive Codex start.
+- [x] One question before a repository's own hooks, MCP servers, `[worktree]` commands and `[tasks]` run, asked again when they change; untrusted runs go on without them. `termos trust`.
+- [x] The sandbox keeps `.git` read-only, TermOS's own git calls cannot be redirected, and a command inside a command always asks.
+- [x] Secrets are looked for before TermOS commits, merges or pushes an agent's work.
+- [x] Codex: the full package, started without its shared server; its warnings no longer fail a task.
+- [x] Claude Code: why a turn stopped, Esc, background work, switching accounts.
+- [x] The harness reads plan limits and failures from the CLIs' own fields and keeps every result.
+- [x] TermOS's agent windows and the harness raise "needs you" and "done".
+- [x] Panes no longer inherit the outer terminal's variables; Gemini CLI's sign-in says whom it still serves; an MCP server that fails shows why.
+- [x] The daily check with the real CLIs is green again, with an interactive Codex start.
 
 ---
 
@@ -1284,12 +1284,12 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 **Status:** 🚧 in progress (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14b--build-test-and-failing-commands)) · Owner answers (D-133, the plan's recommendations, delegated): mise's tasks are read, not run; a failing command is pasted, not sent; logs of the last 50 runs, 7 days at most; language servers in Claude Code off by default; key: prefix `e`.
 
 **Deliverables**
-- [ ] A project's real tasks: mise, Makefile, justfile, every package script, pytest; "no tests" is not "failed".
-- [ ] Task panels print command marks, so their status and output can be copied and read; `termos task` returns the command's status.
-- [ ] `pane.ask-agent`: a failing command, its folder and its output handed to the agent.
-- [ ] One runner for project commands, with the whole output kept in a masked log that agents can search.
-- [ ] A Claude Code plugin for the language servers TermOS installs.
-- [ ] `worktree.new` gives its title to the agent and offers to bring uncommitted changes.
+- [x] A project's real tasks: mise, Makefile, justfile, every package script, pytest; "no tests" is not "failed".
+- [x] Task panels print command marks, so their status and output can be copied and read; `termos task` returns the command's status.
+- [x] `pane.ask-agent`: a failing command, its folder and its output handed to the agent.
+- [x] One runner for project commands, with the whole output kept in a masked log that agents can search.
+- [x] A Claude Code plugin for the language servers TermOS installs.
+- [x] `worktree.new` gives its title to the agent and offers to bring uncommitted changes.
 
 ---
 

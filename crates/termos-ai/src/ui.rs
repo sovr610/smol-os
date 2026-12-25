@@ -533,6 +533,11 @@ impl App for AgentWindow {
         self.handle.as_ref()?.view.lock().ok()?.attention()
     }
 
+    fn works_in(&self) -> Option<PathBuf> {
+        let v = self.handle.as_ref()?.view.lock().ok()?;
+        Some(v.workspace.clone())
+    }
+
     fn title(&self) -> String {
         let Some(h) = &self.handle else {
             return "Agent: resume a conversation".into();

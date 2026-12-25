@@ -21,8 +21,9 @@ pass, then merge it, open a pull request, or discard it.
 ## Making one
 
 - ◆ Menu → AI agents → **New worktree for a task**, or `worktree.new fix the
-  login form` in the palette. A window shows the setup; when it is done the
-  worktree opens as a workspace.
+  login form` in the palette. A window asks for the task when you gave none,
+  and shows the setup. Then the worktree opens as a workspace, and its agent
+  starts with the task as its first message.
 - From any terminal, in your repository:
   `termos worktree new --title "Fix the login form"`. Add `--open` in a
   TermOS pane to open its workspace too.
@@ -30,6 +31,12 @@ pass, then merge it, open a pull request, or discard it.
 The name comes from the title (`fix-the-login-form`), else `task-1`,
 `task-2`…. `--from BRANCH` starts it from another branch; `--branch NAME`
 checks out a branch that already exists.
+
+**Changes you have not committed** are not in a new worktree: it starts from a
+commit. TermOS asks whether to copy them into it, new files too; they stay
+where they are as well. In a script `--with-changes` copies them. When they do
+not fit the branch it starts from, the worktree is made without them, and
+TermOS says so.
 
 ## The workspace
 
@@ -158,7 +165,7 @@ settings name, and an agent may have written those.
 
 | Command | |
 | --- | --- |
-| `termos worktree new [NAME] [--title T] [--from REF] [--branch B] [--no-setup] [--no-ports] [--open]` | Make one |
+| `termos worktree new [NAME] [--title T] [--from REF] [--branch B] [--with-changes] [--no-setup] [--no-ports] [--open]` | Make one |
 | `termos worktree list [--all] [--everywhere]` | This repository's (all of them with `--everywhere`; archived too with `--all`) |
 | `termos worktree status [NAME]` | Branch, ports, commits, and each changed file |
 | `termos worktree diff [NAME]` | The whole diff against its base, new files included |
@@ -206,8 +213,8 @@ The harness uses worktrees too ([harness.md](harness.md)):
 
 ## Limits
 
-- **Uncommitted changes stay behind:** a worktree starts from your
-  branch's last commit, not from what you have not committed.
+- **Uncommitted changes stay behind** in the harness's and best-of-N's
+  worktrees: those start from your branch's last commit.
 - **Merging without a checkout** (into a branch not checked out anywhere)
   needs git 2.38 or newer. Older git says so; check the branch out and merge
   there.

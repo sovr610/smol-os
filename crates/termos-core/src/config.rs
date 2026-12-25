@@ -771,6 +771,8 @@ editor = "auto"
 # AI agents in windows (see docs/agents.md): palette → "agent", or prefix a.
 default-profile = "default"   # the profile agent.open uses
 history = true                # keep conversations (mode 0600) to resume them
+claude-lsp = false            # Claude Code windows get TermOS's language servers (much memory)
+codex-daemon = false          # let Codex windows share its background server
 # Providers. API keys are never written here: name them as keyring:<name>
 # and store them with `termos secret set <name>`. Models are listed from
 # each provider when a window opens.

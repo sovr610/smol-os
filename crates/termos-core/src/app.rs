@@ -120,6 +120,11 @@ pub trait App: Send {
     fn attention(&self) -> Option<AppAttention> {
         None
     }
+    /// The folder an agent's window works in; `None` for everything else.
+    /// Text for the agent can then be pasted into it (`pane.ask-agent`).
+    fn works_in(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     /// Window title.
     fn title(&self) -> String;
     /// The icon before the title (D-088).
@@ -239,6 +244,8 @@ pub struct WorktreeLayout {
     pub servers: Vec<String>,
     /// Something to tell the user (its servers were not started: why).
     pub note: Option<String>,
+    /// What it is for, as given when it was made (`--title`).
+    pub task: String,
 }
 
 /// An account of an agent CLI (Claude Code, Codex), for the menus.

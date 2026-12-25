@@ -517,3 +517,58 @@ fn credentials_do_not_leave_a_worktree_unnoticed() {
         &["worktree", "merge", "keys", "--allow-secrets"],
     );
 }
+
+/// A worktree made from a pane: it asks what for, brings the changes that
+/// are not committed when told to, and its agent starts with the task
+/// (D-134).
+#[cfg(unix)]
+#[test]
+fn a_new_worktree_knows_its_task_and_brings_changes() {
+    use std::time::Duration;
+    const T: Duration = Duration::from_secs(30);
+    let bin = tempfile::tempdir().expect("tempdir");
+    common::write_script(
+        &bin.path().join("claude"),
+        "#!/bin/sh\necho \"claude got: [$*] in $(basename \"$PWD\")\"\ncat a.txt\nexec sleep 60\n",
+    );
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let env = common::Env::with_vars(
+        &format!("{CONFIG}agent = \"claude\"\n[agents.external.claude]\nsandbox = false\n"),
+        vec![("PATH", path.into())],
+    );
+    let root = project(&env);
+    std::fs::write(root.join("a.txt"), "not-committed-yet\n").expect("write");
+    let t = common::Termos::start_in(std::sync::Arc::clone(&env));
+    t.wait_ready();
+    let exe = env!("CARGO_BIN_EXE_termos");
+    t.send(
+        format!(
+            "cd '{}' && '{exe}' worktree new --open --no-setup\r",
+            root.display()
+        )
+        .as_bytes(),
+    );
+    t.wait_for("what it is for", T, |s| s.contains("What is the task?"));
+    t.send(b"fix the login\r");
+    t.wait_for("the changes", T, |s| {
+        s.contains("Copy them into the worktree?")
+    });
+    t.send(b"y\r");
+    t.wait_for("its agent, with the task and the changes", T, |s| {
+        s.contains("claude got: [fix the login] in fix") && s.contains("not-committed-yet")
+    });
+    // Still here too, and said where nobody can be asked.
+    assert!(git(&root, &["status", "--porcelain"]).contains("a.txt"));
+    let text = run(&env, &root, &["worktree", "new", "plain", "--no-setup"]);
+    assert!(text.contains("--with-changes"), "{text}");
+    let text = run(
+        &env,
+        &root,
+        &["worktree", "new", "more", "--no-setup", "--with-changes"],
+    );
+    assert!(text.contains("1 changed, 0 new"), "{text}");
+}

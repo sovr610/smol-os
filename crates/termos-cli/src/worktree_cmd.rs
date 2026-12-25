@@ -46,7 +46,14 @@ pub(crate) enum WorktreeCmd {
         /// Trust the repository's own commands without asking.
         #[arg(long)]
         trust: bool,
-        /// Then open it as a workspace in this TermOS session.
+        /// Copy the changes not committed here into it; they stay here too.
+        #[arg(long, conflicts_with = "no_changes")]
+        with_changes: bool,
+        /// Leave them, without asking.
+        #[arg(long)]
+        no_changes: bool,
+        /// Then open it as a workspace in this TermOS session, its agent
+        /// starting with the title as its first message.
         #[arg(long)]
         open: bool,
     },
@@ -145,10 +152,17 @@ pub(crate) fn worktree_command(
             no_ports,
             no_setup,
             trust,
+            with_changes,
+            no_changes,
             open,
         } => {
             let made = (|| -> anyhow::Result<()> {
                 let repo = Repo::find(&cwd)?;
+                // From the menu nothing has said what it is for yet.
+                let title = match title {
+                    None if *open && name.is_none() && branch.is_none() => ask_task()?,
+                    t => t.clone(),
+                };
                 let wt = store.create(
                     &repo,
                     &NewWorktree {
@@ -173,11 +187,14 @@ pub(crate) fn worktree_command(
                         first + count.saturating_sub(1)
                     );
                 }
+                if !no_changes {
+                    offer_changes(&store, &cwd, &wt, *with_changes)?;
+                }
                 if !no_setup {
                     set_up(&store, paths, &wt, *trust)?;
                 }
                 if *open {
-                    open_in_termos(&wt)?;
+                    open_in_termos(&wt, "worktree.start")?;
                 }
                 Ok(())
             })();
@@ -290,7 +307,7 @@ pub(crate) fn worktree_command(
         }
         WorktreeCmd::Open { name } => {
             let wt = active(&store, &cwd, name.as_deref())?;
-            open_in_termos(&wt)?;
+            open_in_termos(&wt, "worktree.open")?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -721,12 +738,68 @@ fn confirm(question: &str) -> anyhow::Result<bool> {
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))
 }
 
+/// What a new worktree is for, asked on a terminal; Enter alone: nothing.
+fn ask_task() -> anyhow::Result<Option<String>> {
+    use std::io::{BufRead as _, Write as _};
+    if !std::io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    print!("What is the task? It names the worktree, and its agent starts with it: ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(Some(line.trim().to_owned()).filter(|t| !t.is_empty()))
+}
+
+/// Brings the changes not committed in `cwd`'s checkout into the new
+/// worktree: when asked to, or when the user says so on a terminal.
+fn offer_changes(store: &Store, cwd: &Path, wt: &Worktree, asked: bool) -> anyhow::Result<()> {
+    if !asked {
+        // In a worktree an agent works in, git as TermOS runs it there.
+        let any = match store.containing(cwd).filter(Worktree::active) {
+            Some(w) => worktrees::changes(&w)?.uncommitted,
+            None => worktrees::has_changes(cwd),
+        };
+        if !any {
+            return Ok(());
+        }
+        if !std::io::stdin().is_terminal() {
+            println!(
+                "termos: the changes not committed here are not in it (`--with-changes` copies them)"
+            );
+            return Ok(());
+        }
+        if !confirm(
+            "There are changes not committed here. Copy them into the worktree? They stay here too.",
+        )? {
+            return Ok(());
+        }
+    }
+    match worktrees::bring_changes(store, cwd, wt) {
+        Ok(b) => {
+            println!(
+                "termos: copied the changes: {} changed, {} new",
+                b.changed, b.new
+            );
+            if !b.left.is_empty() {
+                println!(
+                    "termos: not copied, as repositories of their own: {}",
+                    b.left.join(", ")
+                );
+            }
+        }
+        // The worktree is there, only without them.
+        Err(e) => eprintln!("termos: {e}"),
+    }
+    Ok(())
+}
+
 /// Asks the TermOS session this runs in to open the worktree.
-fn open_in_termos(wt: &Worktree) -> anyhow::Result<()> {
+fn open_in_termos(wt: &Worktree, how: &str) -> anyhow::Result<()> {
     if wt.state != State::Active {
         bail!("{} is {}", wt.name, wt.state.name());
     }
-    crate::tos::run_here(&format!("worktree.open {}", wt.name)).with_context(|| {
+    crate::tos::run_here(&format!("{how} {}", wt.name)).with_context(|| {
         format!(
             "cannot open {} in TermOS; run this in a TermOS pane, or open it with `worktree.open {}`",
             wt.name, wt.name

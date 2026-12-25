@@ -30,6 +30,7 @@ yours, where the user can watch it, and read its output when you need it.
 | Start a program in a new pane | `open_pane` with `command: ["npm", "run", "dev"]` (`place`: `auto`, `right`, `down`, `float`) | `tos run -p npm run dev` (prints the new pane's id; `--float` for a floating window) |
 | List the panes | `list_panes` | `tos panes` (`*` marks yours) |
 | Read a pane's last lines | `read_pane` with `pane` and `lines` | `tos read ID -n 100` |
+| Find the first error in a long output, by the run's id that TermOS gave you | `read_output` with `run` and `search` | (none) |
 | Type into a pane (a REPL, a prompt) | `send_to_pane` with `pane`, `text` and `enter: true` | (none) |
 
 Keys and passwords a pane shows come back masked. Read a pane again after a

@@ -152,6 +152,34 @@ pub fn check(data_dir: Option<&Path>, dir: &Path) -> Check {
     }
 }
 
+/// Whether language servers may run for an agent in the project around
+/// `dir`: they run its build scripts, which no file says by itself. One
+/// answer for all of them.
+pub fn language_servers(data_dir: Option<&Path>, dir: &Path) -> Check {
+    let dir = worktrees::canonical(dir);
+    let repo = dir
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .map_or_else(|| dir.clone(), worktrees::main_checkout);
+    let hash = hex(&sha2::Sha256::digest("language servers for agents"));
+    let answer = data_dir
+        .and_then(|d| {
+            TrustStore::new(d)
+                .answers(&repo, std::slice::from_ref(&hash))
+                .pop()
+        })
+        .flatten();
+    Check {
+        repo,
+        items: vec![Item {
+            file: "(TermOS)".into(),
+            what: "language servers, which run the project's build scripts".into(),
+            hash,
+            answer,
+        }],
+    }
+}
+
 /// `file`'s text when it is an ordinary file inside `top` of at most
 /// `limit` bytes. A link that leads out of the repository is not followed:
 /// it could name anything the user can read, and what is read here can end

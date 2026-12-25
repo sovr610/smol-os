@@ -34,10 +34,11 @@ small working project in a new or empty folder, with the language pinned.
 ## Build, run and test
 
 `termos task` lists the current project's tasks, which TermOS finds from its
-files (`Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`,
-`CMakeLists.txt`, …) and from `[tasks]` in a `termos.toml` beside them.
-`termos task build`, `termos task test`, `termos task run` or
-`termos task NAME` runs one in your shell and prints its output.
+files (`Makefile`, `justfile`, mise's `[tasks]`, every script in
+`package.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`, …) and from
+`[tasks]` in a `termos.toml` beside them. `termos task build`,
+`termos task test`, `termos task run` or `termos task NAME` runs one in your
+shell, prints its output and returns its exit status.
 
 - For a check you need the result of (build, tests, lint), run the task in
   your own shell, so you see its output and exit status.

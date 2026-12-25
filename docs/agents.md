@@ -184,7 +184,7 @@ Each class of tool is `allow`, `ask` or `deny`:
 
 | Class | Tools |
 | --- | --- |
-| `read` | `read_file`, `list_dir`, `search_code` |
+| `read` | `read_file`, `list_dir`, `search_code`, `read_output` |
 | `write` | `write_file`, `edit_file` |
 | `command` | `run_command` |
 | `network` | `fetch_url`, and commands that ask for the network |
@@ -221,6 +221,18 @@ sandbox is what limits them.
 `git add*` or `git commit*` in `allow-commands` lets the agent run them
 without asking, with `.git` writable. The project's own git hooks and filters
 then run that way too.
+
+### Whole outputs
+
+An agent sees the end of a long output. The first error is often far above.
+TermOS keeps the whole output of the commands its agent runs, and of
+[best-of-N](harness.md#best-of-n)'s tests, and gives the run's id:
+`read_output` reads any part of it or searches it.
+
+- **Where:** `~/.local/state/termos/runs/`, readable by you only.
+- **Masked** line by line before it is written, like the audit log.
+- **Kept:** the last 50 runs, 7 days at most; of one run 10 MiB (its start and
+  its end).
 
 ## The sandbox
 
@@ -399,6 +411,7 @@ so they can work with your desktop:
 | --- | --- |
 | `list_panes` | Every window: id, title, folder, size, which is focused, which is the agent's own |
 | `read_pane` | The last lines of a terminal window (a build's or a server's output); keys it shows are masked |
+| `read_output` | Any part of the whole output of a command TermOS ran, or the lines with some text in them, by the run's id |
 | `send_to_pane` | Types into another terminal window, optionally pressing Enter |
 | `open_pane` | Runs a program in a new window beside the agent's (a dev server, a watcher) |
 | `open_file` | Shows a file in TermOS's viewer (images, Markdown, text) |

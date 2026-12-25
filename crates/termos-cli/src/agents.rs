@@ -748,6 +748,28 @@ enum Resume {
     Here(Option<String>),
 }
 
+/// The plugin with the language servers for a Claude Code window in `dir`
+/// (D-134): only where the user lets them run the project's build scripts.
+fn claude_servers(paths: &Paths, dir: &Path) -> Option<PathBuf> {
+    use termos_devkit::{claude_lsp, editor, lang, mise, trust};
+    let mise = mise::find(&paths.data_dir)?;
+    let program = mise.path.clone();
+    let have = lang::installed(&mut lang::MiseRunner { mise }).ok()?;
+    let (all, _) = editor::resolve(&program, &have);
+    let servers = claude_lsp::servers_for(&all, dir);
+    if servers.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = servers.iter().map(|s| s.name.as_str()).collect();
+    let check = trust::language_servers(Some(&paths.data_dir), dir);
+    if !crate::trust_cmd::settle_servers(paths, &check, &names).unwrap_or(false) {
+        return None;
+    }
+    claude_lsp::write(&paths.data_dir, &servers)
+        .inspect_err(|e| eprintln!("termos: no language servers for Claude Code: {e}"))
+        .ok()
+}
+
 fn external_command(
     config: &Config,
     paths: &Paths,
@@ -812,6 +834,13 @@ fn external_command(
             ) {
                 preset.command.insert(1, flag.to_owned());
             }
+        }
+        if config.agents.claude_lsp
+            && program == termos_devkit::cli_agents::Tool::Claude.name()
+            && let Some(plugin) = claude_servers(paths, &here)
+        {
+            preset.command.insert(1, plugin.display().to_string());
+            preset.command.insert(1, "--plugin-dir".to_owned());
         }
         preset.command[0] = launch.program.display().to_string();
         // Agent windows mark when they need you (D-116), also for

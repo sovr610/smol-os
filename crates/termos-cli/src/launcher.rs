@@ -168,6 +168,7 @@ impl Launcher for Windows {
             )
         });
         Ok(WorktreeLayout {
+            task: wt.title,
             name: wt.name,
             path: wt.path,
             agent,

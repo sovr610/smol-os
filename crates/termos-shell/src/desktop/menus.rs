@@ -229,6 +229,20 @@ impl Desktop {
             });
             v.push(Entry::item("Select and copy text", Command::CopyMode));
             v.push(Entry::Separator);
+            // The last command, when its shell marks them (D-134); one that
+            // failed is the more likely question.
+            let last = self.last_command(Some(pane), true).ok().flatten();
+            if let Some(b) = last {
+                let what = crate::attention::short(&b.command, 28);
+                let label = if b.failed() {
+                    format!("Ask an agent why `{what}` failed")
+                } else {
+                    format!("Ask an agent about `{what}`")
+                };
+                v.push(Entry::item(label, Command::AskAgent(None)).icon(Icon::Agent));
+                v.push(Entry::item("Copy its output", Command::CopyOutput));
+                v.push(Entry::Separator);
+            }
         }
         v.push(Entry::item("Split right", Command::Split(SplitHow::Right)));
         v.push(Entry::item("Split down", Command::Split(SplitHow::Down)));
@@ -308,7 +322,7 @@ impl Desktop {
 
     // ----- opening and driving menus ------------------------------------
 
-    fn open_menu(&mut self, title: &str, entries: Vec<Entry>, x: u16, y: u16) {
+    pub(super) fn open_menu(&mut self, title: &str, entries: Vec<Entry>, x: u16, y: u16) {
         // Above or below the status line, never over it.
         let area = self.layout_area();
         self.ui.menu = Some(Menu::at(title, entries, (x, y), area, self.ui.theme.icons));

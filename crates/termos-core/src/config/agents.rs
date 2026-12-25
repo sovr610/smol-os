@@ -39,6 +39,9 @@ pub struct AgentsConfig {
     /// agents`). Its hooks and MCP servers then report as the pane that
     /// started the server (D-132).
     pub codex_daemon: bool,
+    /// Give Claude Code windows the language servers TermOS installed
+    /// (D-134). Off: they can need gigabytes, one set for each window.
+    pub claude_lsp: bool,
 }
 
 /// `[agents.hooks]`: TermOS's hooks in Claude Code, Codex and Gemini CLI,
@@ -86,6 +89,7 @@ impl Default for AgentsConfig {
             skills: SkillsConfig::default(),
             hooks: HooksConfig::default(),
             codex_daemon: false,
+            claude_lsp: false,
         }
     }
 }

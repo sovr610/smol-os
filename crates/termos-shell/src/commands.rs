@@ -132,6 +132,9 @@ pub enum Command {
     PromptNext,
     /// Copy the last command's output in the focused pane.
     CopyOutput,
+    /// The focused pane's last command and its output, into an agent's
+    /// prompt: the one working there, or a new one (`claude`, `termos`).
+    AskAgent(Option<String>),
     /// The package manager app (D-110).
     PackagesOpen,
     /// `termos pkg ARGS` in a window: "install devroot gcc" (D-110).
@@ -146,6 +149,9 @@ pub enum Command {
     /// A worktree as a workspace: its agent, a shell, its servers (empty:
     /// the focused pane's).
     WorktreeOpen(String),
+    /// The same for one just made: its agent starts with its title as the
+    /// first message (D-134).
+    WorktreeStart(String),
     /// The review window of a worktree (empty: the focused pane's).
     WorktreeReview(String),
     /// `termos worktree ARGS` in a window: "merge fix-login".
@@ -424,6 +430,10 @@ pub const COMMANDS: &[CommandInfo] = &[
     info("pane.prompt-prev", "Scroll back to the previous prompt"),
     info("pane.prompt-next", "Scroll on to the next prompt"),
     info("pane.copy-output", "Copy the last command's output"),
+    info(
+        "pane.ask-agent",
+        "Ask an agent about the last command (its output pasted, not sent)",
+    ),
     CommandInfo {
         name: "file.open",
         description: "Open a file",
@@ -687,6 +697,10 @@ impl FromStr for Command {
             "devroot.create" => no_arg(Command::DevrootCreate),
             "devroot.enter" => no_arg(Command::DevrootEnter),
             "worktree.open" => Ok(Command::WorktreeOpen(arg.unwrap_or("").to_owned())),
+            "worktree.start" => match arg {
+                Some(name) => Ok(Command::WorktreeStart(name.to_owned())),
+                None => Err(CommandError("worktree.start needs a worktree's name".into())),
+            },
             "worktree.review" => Ok(Command::WorktreeReview(arg.unwrap_or("").to_owned())),
             "agent.open" => Ok(Command::AgentOpen(arg.unwrap_or("").to_owned())),
             "agent.resume" => Ok(Command::AgentResume(arg.unwrap_or("").to_owned())),
@@ -714,6 +728,7 @@ impl FromStr for Command {
             "pane.prompt-prev" => no_arg(Command::PromptPrev),
             "pane.prompt-next" => no_arg(Command::PromptNext),
             "pane.copy-output" => no_arg(Command::CopyOutput),
+            "pane.ask-agent" => Ok(Command::AskAgent(arg.map(str::to_owned))),
             "network.open" => no_arg(Command::NetworkOpen),
             "update.open" => no_arg(Command::UpdateOpen),
             "settings.open" => no_arg(Command::SettingsOpen),
@@ -837,6 +852,8 @@ impl fmt::Display for Command {
             Command::PromptPrev => f.write_str("pane.prompt-prev"),
             Command::PromptNext => f.write_str("pane.prompt-next"),
             Command::CopyOutput => f.write_str("pane.copy-output"),
+            Command::AskAgent(None) => f.write_str("pane.ask-agent"),
+            Command::AskAgent(Some(cli)) => write!(f, "pane.ask-agent {cli}"),
             Command::PackagesOpen => f.write_str("packages.open"),
             Command::PkgRun(a) => write!(f, "pkg.run {a}"),
             Command::DevrootCreate => f.write_str("devroot.create"),
@@ -845,6 +862,7 @@ impl fmt::Display for Command {
             Command::WorktreeNew(t) => write!(f, "worktree.new {t}"),
             Command::WorktreeOpen(n) if n.is_empty() => f.write_str("worktree.open"),
             Command::WorktreeOpen(n) => write!(f, "worktree.open {n}"),
+            Command::WorktreeStart(n) => write!(f, "worktree.start {n}"),
             Command::WorktreeReview(n) if n.is_empty() => f.write_str("worktree.review"),
             Command::WorktreeReview(n) => write!(f, "worktree.review {n}"),
             Command::WorktreeRun(a) => write!(f, "worktree.run {a}"),
@@ -923,7 +941,13 @@ mod tests {
             ),
             ("worktree.open", Command::WorktreeOpen(String::new())),
             ("worktree.open fix", Command::WorktreeOpen("fix".into())),
+            ("worktree.start fix", Command::WorktreeStart("fix".into())),
             ("worktree.review fix", Command::WorktreeReview("fix".into())),
+            ("pane.ask-agent", Command::AskAgent(None)),
+            (
+                "pane.ask-agent codex",
+                Command::AskAgent(Some("codex".into())),
+            ),
             (
                 "worktree.run merge fix",
                 Command::WorktreeRun("merge fix".into()),

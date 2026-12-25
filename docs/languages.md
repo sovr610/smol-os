@@ -186,17 +186,24 @@ console`).
 
 ## Build, run and test
 
-TermOS finds a project's build, run and test commands from its files, in the
-nearest folder up from where you are:
+TermOS finds what a project can do from its files, in the nearest folder up
+from where you are. The names come from:
+
+1. **`[tasks]` in a `termos.toml`** there;
+2. **mise's settings** (`[tasks]`), a **justfile** and a **Makefile**;
+3. **every script** in `package.json` or `deno.json`, run with the package
+   manager that `packageManager` or the lock file names (npm, pnpm, yarn or
+   Bun), also when the lock file is at the top of a workspace;
+4. **the language's own tools**:
 
 | Files | build | run | test |
 | --- | --- | --- | --- |
 | `Cargo.toml` | `cargo build` | `cargo run` | `cargo test` |
 | `go.mod` | `go build ./...` | `go run .` | `go test ./...` |
-| `deno.json` | | `deno task start` | `deno test` |
-| `package.json` | `npm run build` (if there is a build script) | `npm run start` | `npm test` |
-| the same, with `bun.lock` | `bun run build` | `bun run start` | `bun test` |
-| `pyproject.toml`, `main.py` | | `python3 main.py` | `python3 -m unittest` |
+| `deno.json` | | | `deno test` |
+| `package.json`, with Bun | | | `bun test` |
+| `pyproject.toml`, `requirements.txt`, `main.py` | | `python3 main.py` | `python3 -m pytest` where the project uses pytest, else `python3 -m unittest` |
+| the same, with `uv.lock` or `poetry.lock` | | `uv run python main.py` | `uv run pytest` |
 | `CMakeLists.txt` | `cmake -S . -B build && cmake --build build` | build, then the program | `ctest --test-dir build` |
 | `*.csproj`, `*.sln` | `dotnet build` | `dotnet run` | `dotnet test` |
 | `build.gradle(.kts)` | `gradle build` (or `./gradlew`) | `gradle run` | `gradle test` |
@@ -207,7 +214,8 @@ nearest folder up from where you are:
 | `main.lua` | | `lua main.lua` | |
 | `main.sh` | | `sh main.sh` | `shellcheck main.sh` |
 
-A `termos.toml` in the project folder changes them and adds your own:
+A name found twice is the earlier one's, so a Makefile's `test` replaces
+`cargo test`, and a `termos.toml` replaces both and adds your own:
 
 ```toml
 [tasks]
@@ -215,12 +223,50 @@ test = "go test -race ./..."
 lint = "go vet ./..."
 ```
 
-- **In a terminal:** `termos task` lists them; `termos task NAME` runs one.
+TermOS reads these files; it does not run make or mise to list their tasks,
+because that runs the project's code. So it does not list targets that a
+Makefile makes with variables, recipes that need an argument, or mise's tasks
+that are scripts of their own (`termos task` says when there are some).
+
+```
+$ termos task
+/home/me/api (cargo):
+  build   cargo build     Cargo.toml
+  deploy  just deploy     justfile
+  run     cargo run       Cargo.toml
+  test    make test       Makefile
+```
+
+- **In a terminal:** `termos task` lists them; `termos task NAME` runs one and
+  returns its exit status. `build`, `run`, `test`, `lint`, `check` and
+  `format` also find the other usual names (`run` finds `dev` or `start`).
 - **On the desktop:** the palette's "Build this project", "Run this project"
   and "Test this project" (`task.build`, `task.run`, `task.test`), or
   `task NAME` for your own, open a panel at the bottom of the screen running
   the task in the focused pane's project. It stays open until you press
-  Enter, and the task's next run replaces it.
+  Enter, and the task's next run replaces it. The command is marked as in a
+  shell: prefix `y` copies its output, and prefix `e` asks an agent about it
+  ([attention.md](attention.md#command-blocks)).
+
+## Language servers for Claude Code
+
+Claude Code can see type errors after each edit, when it has a language
+server. Its own language plugins look for programs that TermOS does not put on
+your `PATH`. TermOS can give the Claude Code windows it opens the servers you
+installed with `termos lang`:
+
+```toml
+[agents]
+claude-lsp = true      # or Settings → Developer → Servers in Claude Code
+```
+
+- **Off by default:** language servers can need gigabytes for a large project,
+  one set for each window.
+- **Asked once for each project:** they run its build scripts as you.
+- **One server for each kind of file.** In a Deno project that is Deno's, else
+  vtsls.
+- **mise must trust the project's `mise.toml`**, if it has one (`mise trust`):
+  the servers start through mise.
 
 ## System packages
 

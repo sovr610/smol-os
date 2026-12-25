@@ -1513,6 +1513,27 @@ rewrite history.
 
 ---
 
+## D-134: A project's tasks, one runner, and failing commands for agents
+- **Status:** Accepted (lead; owner answers D-133) · 2026-12-25 · amends D-053, D-100, D-114, D-116
+- **Context:** `termos task` knew a fixed list of files: a pytest project ran `unittest` and failed, a folder with only a Makefile was no project, and a pnpm project was offered an npm script it did not have. Agents saw 30 lines of a failing test, and a failing command reached them by copy and paste.
+- **Decision:**
+  - **Tasks** (`termos_devkit::tasks`) come from `termos.toml`, then mise, just and make by name, then the scripts of package.json and deno.json with their real package manager, then the language's defaults. Parsers of our own read the files. Names made up at run time are missing, and the docs say so.
+  - **A task's kind** (build, run, test, lint, check, format) comes from its name alone. The harness may run all but `run`. `make`, `just`, `mise run` and package scripts are allowed exactly as written, because words after them name more to run.
+  - **One runner** (`termos_devkit::run`) for the project's commands that TermOS starts itself: a process group or job of its own, no credentials, a time limit and a stop that end everything it started. Running them in the sandbox comes with M14e, which needs it.
+  - **Outputs** (`termos_core::runs`) are masked line by line and kept as plain text, with the values of the project's `.env` files for the runner. Of a long one the start (8 MiB) and the end (2 MiB) stay.
+  - **`read_output`** needs the run's id, which is random: an agent reads what it ran or was told of. It is in TermOS's agent and in its MCP server.
+  - **"No tests"** is a result of its own for best-of-N: exit status 5 of pytest and unittest.
+  - **Task panels** print the OSC 133 marks and the command line around the command, only with `--wait`: in a shell that marks its commands they would end the shell's own block.
+  - **`pane.ask-agent`** pastes and never sends. It takes an agent in the same workspace first, then one in the same project. It does not paste into a question that waits for an answer, nor where the program has not asked for bracketed paste, because there each line would be sent.
+  - **Language servers for Claude Code** are a plugin that TermOS writes and loads with `--plugin-dir`, in the windows it opens. The servers are in the manifest: its format is documented, that of `.lsp.json` by itself is not. Its answer is separate from the trust question, because a repository without hooks is never asked about, and the servers run its build scripts all the same.
+  - **A new worktree** gives its title to its agent (`worktree.start`) and offers to copy what is not committed: a binary diff applied with `git apply --3way`, and the new files.
+- **Alternatives:**
+  - **`make -qp`, `just --dump`, `mise tasks --json`:** they list everything, and run the project's code to do so.
+  - **`git stash create`** for the changes: it leaves out new files.
+  - **Sending the failing command at once:** the user nearly always has a word to add, and a wrong agent could act on it.
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |

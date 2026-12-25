@@ -682,3 +682,101 @@ async fn an_app_window_that_waits_is_found() {
     assert_eq!(says(&mut h, Some(Done("All done here.".into()))), 0);
     assert_eq!(h.desktop.waiting().len(), 1);
 }
+
+/// `pane.ask-agent` (D-134): a failed command goes into the prompt of the
+/// agent that works there, masked and not sent; with none, TermOS offers
+/// to start one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_command_goes_to_the_agent_that_works_there() {
+    let mut h = Harness::new(None, "", |_| {});
+    let dir = h.dir.path().join("proj");
+    std::fs::create_dir_all(dir.join(".git")).expect("mkdir");
+    let proj = dir.display().to_string();
+    let run = |h: &mut Harness, command: &str| {
+        h.desktop.run(command.parse().expect("a command"));
+    };
+    // An agent's prompt: takes pasted text as it is, keeps what it gets.
+    async fn stand_in(h: &mut Harness, dir: &str, file: &str) -> PaneId {
+        let pane = h.desktop.focused().expect("a pane");
+        h.type_text(&format!(
+            "cd {dir} && stty raw -echo && printf '\\033[?2004hready' && exec cat > {file}\n"
+        ));
+        h.wait_for("the stand-in", |s, _| {
+            s.lines().any(|l| l.trim_end().ends_with("ready"))
+        })
+        .await;
+        h.event(pane, EventKind::Started, "");
+        pane
+    }
+    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    let command = h.pane();
+    h.type_text(&format!(
+        "cd {proj}; printf '\\033]133;A\\007$ \\033]133;B\\007make test\\n\\033]133;C\\007token=q8w7e6r5t4\\nerror: x\\n\\033]133;D;2\\007\\033]133;A\\007'\n"
+    ));
+    h.wait_for("the block", |_, d| {
+        d.last_command(None, true)
+            .ok()
+            .flatten()
+            .is_some_and(|b| b.exit == Some(2))
+    })
+    .await;
+
+    // Nobody there: a menu of agents to start.
+    h.key("C-b");
+    h.key("e");
+    let screen = h.screen();
+    assert!(
+        screen.contains("No agent here: `make test`") && screen.contains("Ask TermOS's agent"),
+        "{screen}"
+    );
+    h.key("Escape");
+
+    // One in another workspace, which works in the project.
+    run(&mut h, "workspace.new");
+    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    let far = stand_in(&mut h, &proj, "far").await;
+    h.desktop.focus_pane(Some(command)).expect("focus");
+    run(&mut h, "pane.ask-agent");
+    assert_eq!(h.desktop.focused(), Some(far), "it is shown");
+    let received = |file: &str| {
+        let file = dir.join(file);
+        move || std::fs::read_to_string(&file).unwrap_or_default()
+    };
+    let got = received("far");
+    h.wait_for("the paste", |_, _| got().ends_with("\x1b[201~"))
+        .await;
+    let text = got();
+    assert!(
+        text.starts_with("\x1b[200~This command failed (exit status 2) in "),
+        "{text:?}"
+    );
+    assert!(
+        text.contains("make test") && text.contains("token=[redacted]\rerror: x\r```"),
+        "{text:?}"
+    );
+    assert!(!text.contains("q8w7"), "{text:?}");
+
+    // One beside the command comes first.
+    h.desktop.focus_pane(Some(command)).expect("focus");
+    run(&mut h, "pane.split-right");
+    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    let near = stand_in(&mut h, &proj, "near").await;
+    assert_ne!(near, far);
+    h.desktop.focus_pane(Some(command)).expect("focus");
+    h.key("C-b");
+    h.key("e");
+    assert_eq!(h.desktop.focused(), Some(near));
+    let got = received("near");
+    h.wait_for("the paste", |_, _| got().ends_with("\x1b[201~"))
+        .await;
+    // Waiting for an answer: nothing is pasted into its question.
+    let before = got().len();
+    h.desktop.focus_pane(Some(command)).expect("focus");
+    h.event(near, EventKind::NeedsYou, "wants to use Bash");
+    run(&mut h, "pane.ask-agent");
+    let screen = h.screen();
+    assert!(screen.contains("waits for an answer"), "{screen}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(got().len(), before);
+}
