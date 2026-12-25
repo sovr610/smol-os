@@ -59,11 +59,14 @@ A repository and its worktrees share one answer.
 by name, so the question comes then, in a window that shows every command. After
 a yes the layout opens; after a no your own layout of the same name opens, if
 you have one. The palette and `termos layout list` say which ones are the
-project's.
+project's. Changing a file that a command only shows, edits or writes
+(`tail -f dev.log`, `nvim README.md`) is no new question.
 
 **Which `termos.toml`:** the one in the folder and those above it, up to the top
 of its git repository. Outside a repository, up to the first folder of another
-owner, so nothing in `/tmp` or on a shared drive counts for a project of yours.
+owner. Only files of the folder's owner, yours and root's count, so nothing that
+someone else puts into `/tmp` or a shared folder does. One larger than 1 MiB, or a
+link that leads out of the repository, is not used at all.
 
 ## Commands
 
@@ -73,6 +76,7 @@ termos trust --all      # the same, however long the list
 termos trust --yes      # trust it   (--no: do not)
 termos trust --forget   # ask again
 termos trust --list     # every repository with an answer ("changed": asked again)
+termos trust --open layout:dev     # only this layout (or snippet:NAME); --yes, --no
 ```
 
 **Language servers** in Claude Code windows

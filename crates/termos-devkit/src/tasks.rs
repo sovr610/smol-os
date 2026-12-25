@@ -896,7 +896,7 @@ pub fn detect_here(dir: &Path) -> Option<Project> {
 /// be there for its layouts only).
 pub fn custom_tasks(dir: &Path) -> Result<Option<Tasks>, String> {
     let path = dir.join("termos.toml");
-    let text = match std::fs::read_to_string(&path) {
+    let text = match termos_core::project::read(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -930,8 +930,10 @@ pub fn find(start: &Path) -> Result<Option<Project>, String> {
 pub fn find_as(start: &Path, trusted: bool) -> Result<Option<Project>, String> {
     // Not from above its repository, where the question about its commands
     // does not look (D-135).
+    let files = termos_core::project::files(start);
     for d in termos_core::project::folders(start) {
-        let custom = if trusted { custom_tasks(&d)? } else { None };
+        let counts = trusted && files.contains(&d.join(termos_core::project::FILE));
+        let custom = if counts { custom_tasks(&d)? } else { None };
         let detected = detect_here(&d);
         if custom.is_none() && detected.is_none() {
             continue;

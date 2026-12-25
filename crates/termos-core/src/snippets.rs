@@ -168,8 +168,12 @@ struct ProjectFile {
 pub fn project_snippets(dir: &Path) -> Vec<(Snippet, PathBuf)> {
     let mut out: Vec<(Snippet, PathBuf)> = Vec::new();
     for file in crate::project::files(dir) {
-        let Ok(src) = std::fs::read_to_string(&file) else {
-            continue;
+        let src = match crate::project::read(&file) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("{}: {e}", file.display());
+                continue;
+            }
         };
         let root = file.parent().unwrap_or(dir);
         match parse_project(&src) {

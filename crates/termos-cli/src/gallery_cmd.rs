@@ -13,6 +13,7 @@ use termos_apps::gallery::{self, Entry, Kind, Places};
 use termos_apps::settings_io::{self, Change, Sources};
 use termos_core::config::Config;
 use termos_core::paths::Paths;
+use termos_core::trust::visible;
 
 macro_rules! out {
     ($($arg:tt)*) => {
@@ -242,7 +243,7 @@ pub(crate) fn gallery_command(
                     let file = paths.layouts_dir().join(format!("{name}.toml"));
                     let text = std::fs::read_to_string(file).unwrap_or_default();
                     for c in settings_io::layout_commands(&text) {
-                        out!("it runs: {c}");
+                        out!("it runs: {}", visible(&c));
                     }
                     out!("open it: termos layout open {name}");
                 }
@@ -364,7 +365,7 @@ fn import(
     if let Some(m) = files.get("MANIFEST.txt") {
         out!(
             "{}",
-            String::from_utf8_lossy(m).lines().next().unwrap_or("")
+            visible(String::from_utf8_lossy(m).lines().next().unwrap_or(""))
         );
     }
     for (name, data) in &files {
@@ -404,7 +405,7 @@ fn import(
             Vec::new()
         };
         for c in &commands {
-            out!("! {name} runs when you open it: {c}");
+            out!("! {name} runs when you open it: {}", visible(c));
         }
         match change {
             Change::Same => {}
@@ -433,7 +434,7 @@ fn import(
             serde_json::from_slice(g).unwrap_or_default();
         if !list.is_empty() {
             let names: Vec<&str> = list.keys().map(String::as_str).collect();
-            out!("From the gallery: {}", names.join(", "));
+            out!("From the gallery: {}", visible(&names.join(", ")));
             if yes || ask("Install them again from the gallery?") {
                 let places = Places::from_paths(paths, config);
                 match gallery::load(&index_url(config)) {
@@ -441,7 +442,7 @@ fn import(
                         for n in names {
                             match index.get(n) {
                                 Some(e) => install_one(e, &places)?,
-                                None => out!("{n}: no longer in the gallery"),
+                                None => out!("{}: no longer in the gallery", visible(n)),
                             }
                         }
                     }
@@ -452,7 +453,7 @@ fn import(
     }
     if let Some(a) = files.get("accounts.txt") {
         out!("AI accounts on the other machine (sign in to each again here):");
-        for l in String::from_utf8_lossy(a).lines() {
+        for l in String::from_utf8_lossy(a).lines().map(visible) {
             match l.split_once(' ') {
                 Some((cli, "default")) => out!("  {cli}: sign in as usual (`{cli}`)"),
                 Some(_) => out!("  {l}   (termos account add {l})"),

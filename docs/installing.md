@@ -70,10 +70,12 @@ Or from the desktop: Settings → **Export settings**, **Import settings**.
   `--api-key` in an MCP server's command), the export stops and says where:
   keep keys in the keyring (`termos secret set NAME`, then `keyring:NAME` in
   the config).
-- **Importing** shows each setting it would change, with the value you have. A
-  `!` marks those that name a program to run or say what agents may do: read
-  them when the file is someone else's. It asks before it adds a layout that
-  runs commands, and shows them. The config is merged
+- **Importing** shows each setting it would change, with the value you have, and
+  each that would go. A `!` marks all that do more than change how TermOS looks:
+  they can name a program to run or say what agents may do, so read them when the
+  file is someone else's. Saved commands are added to yours, one of the same name
+  replaced. It asks before it adds a layout that runs commands, and shows them.
+  The config is merged
   into yours: the archive's values win, and everything else of yours stays,
   comments included. A layout or theme you already have and that differs
   is replaced only if you say so (`--yes` replaces without asking). AI

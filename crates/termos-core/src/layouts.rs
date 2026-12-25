@@ -315,7 +315,7 @@ pub struct Found {
 /// the user's file.
 pub fn find(name: &str, layouts_dir: &Path, dir: &Path) -> Result<Found, LayoutError> {
     for file in crate::project::files(dir) {
-        let src = std::fs::read_to_string(&file).map_err(|e| LayoutError::Io {
+        let src = crate::project::read(&file).map_err(|e| LayoutError::Io {
             path: file.clone(),
             message: e.to_string(),
         })?;
@@ -366,7 +366,7 @@ pub fn find_own(name: &str, layouts_dir: &Path, dir: &Path) -> Result<Found, Lay
 pub fn names(layouts_dir: &Path, dir: &Path) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
     for f in crate::project::files(dir) {
-        let layouts = std::fs::read_to_string(&f)
+        let layouts = crate::project::read(&f)
             .ok()
             .and_then(|src| parse_project(&src, &f).ok());
         for l in layouts.unwrap_or_default() {

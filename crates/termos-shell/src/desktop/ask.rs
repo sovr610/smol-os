@@ -31,9 +31,10 @@ const CLIS: &[&str] = &["claude", "codex", "gemini"];
 
 /// Where a command ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Place {
+pub(super) enum Place {
     Here(Option<PathBuf>),
-    /// On the machine of this name (empty: not known), in this folder there.
+    /// On the machine (or in the container) of this name (empty: not known),
+    /// in this folder there.
     Remote(String, Option<PathBuf>),
 }
 
@@ -59,7 +60,7 @@ fn question(b: &Block, place: &Place) -> String {
             } else {
                 host.as_str()
             };
-            format!("{folder} on {host}, over SSH, not on this machine")
+            format!("{folder} on {host} (not this machine)")
         }
     }
     .replace(char::is_control, " ");
@@ -141,6 +142,11 @@ pub(super) fn only_moves(bytes: &[u8]) -> bool {
     }
 }
 
+/// Whether a key's bytes are Enter's, also with the Kitty keyboard.
+pub(super) fn is_enter(bytes: &[u8]) -> bool {
+    bytes == b"\r" || bytes.starts_with(b"\x1b[13u") || bytes.starts_with(b"\x1b[13;1")
+}
+
 /// Whether a program is a shell, by its name.
 pub(super) fn is_shell(name: &str) -> bool {
     let name = name.trim_start_matches('-').to_ascii_lowercase();
@@ -202,13 +208,38 @@ impl Desktop {
             return None;
         };
         // Back at the local prompt it is over, whether it was said or not.
-        if !p.own_program && cfg!(unix) && pty.own_program_in_front() {
+        let local = if cfg!(unix) {
+            pty.own_program_in_front()
+        } else {
+            pty.foreground_name().is_none_or(|n| is_shell(&n))
+        };
+        if !p.own_program && local {
             return None;
         }
         p.remote.clone().or_else(|| {
             let ssh = pty.foreground_name().is_some_and(|n| n == "ssh");
             ssh.then(|| (String::new(), None))
         })
+    }
+
+    /// Where the pane's shell is now.
+    fn place_now(&self, id: PaneId) -> Place {
+        match self.remote_of(id) {
+            Some((host, folder)) => Place::Remote(host, folder),
+            None => Place::Here(self.cwd_of(id)),
+        }
+    }
+
+    /// The command of `block` finished in `id`: where that was. Later the
+    /// pane can be on another machine, or back from one.
+    pub(super) fn remember_place(&mut self, id: PaneId, block: u64) {
+        let place = self.place_now(id);
+        if let Some(p) = self.panes.get_mut(&id) {
+            if matches!(place, Place::Here(_)) {
+                p.remote = None;
+            }
+            p.ran = Some((block, place));
+        }
     }
 
     /// The name of the agent in a pane: its own window, a CLI typed into a
@@ -285,9 +316,10 @@ impl Desktop {
             );
             return;
         };
-        let place = match self.remote_of(from) {
-            Some((host, folder)) => Place::Remote(host, folder),
-            None => Place::Here(self.cwd_of(from)),
+        let ran = self.panes.get(&from).and_then(|p| p.ran.clone());
+        let place = match ran {
+            Some((id, place)) if id == block.id => place,
+            _ => self.place_now(from),
         };
         // Of this machine only: where a new agent starts, and which project
         // it is.

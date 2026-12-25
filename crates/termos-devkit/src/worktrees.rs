@@ -1332,7 +1332,7 @@ impl ProjectSettings {
     /// there.
     pub fn read(dir: &Path) -> Result<Option<Self>> {
         let path = dir.join("termos.toml");
-        let text = match std::fs::read_to_string(&path) {
+        let text = match termos_core::project::read(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(io_err(&path)(e)),

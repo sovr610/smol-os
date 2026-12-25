@@ -33,6 +33,12 @@ pub(super) enum Mode {
     Choose { first: Option<SecretString> },
 }
 
+impl Mode {
+    pub(super) fn is_locked(&self) -> bool {
+        matches!(self, Mode::Unlock)
+    }
+}
+
 /// What the console must do after a key.
 #[derive(Debug)]
 pub(super) enum Step {

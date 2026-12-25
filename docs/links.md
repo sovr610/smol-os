@@ -113,7 +113,8 @@ terminal is in the background) says so:
 
 `[notifications] long-command` sets the seconds (`0` turns it off). Keys and
 passwords in the command are masked. An agent run as a command (`claude -p`)
-says itself how it ended, so there is no second notice.
+says itself how it ended, so there is no second notice, unless the command fails
+after the agent's turn went well.
 
 ### Tell me when it is done
 

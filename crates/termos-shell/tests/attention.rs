@@ -396,7 +396,11 @@ async fn needs_you_is_loud_and_done_is_quiet() {
     h.desktop.run("workspace.new".parse().expect("a command"));
     h.wait_for("the second workspace", |s, _| s.contains("1:"))
         .await;
-    h.event(first, EventKind::NeedsYou, "wants to use Bash");
+    h.event(
+        first,
+        EventKind::NeedsYou,
+        "wants to use Bash: mysql --password=hunter2hunter2",
+    );
     let screen = h.screen();
     let status = screen.lines().last().unwrap_or_default().to_owned();
     assert!(
@@ -412,7 +416,7 @@ async fn needs_you_is_loud_and_done_is_quiet() {
     assert!(
         h.outbox.iter().any(|m| matches!(
             m,
-            ServerMsg::Notify { title, body } if title == "claude needs you" && body.contains("wants to use Bash")
+            ServerMsg::Notify { title, body } if title == "claude needs you" && body.contains("wants to use Bash") && !body.contains("hunter2")
         )),
         "a system notification: {:?}",
         h.outbox
@@ -723,6 +727,33 @@ async fn asking_about_a_remote_command_and_an_agent_without_a_prompt() {
         *panes.iter().find(|p| **p != here).expect("two panes")
     };
     h.event(there, EventKind::Started, "");
+    let got = || std::fs::read_to_string(&got_file).unwrap_or_default();
+    // A command that failed here stays one from here, wherever the pane is
+    // when it is asked about.
+    h.type_text(
+        "printf '\\033]133;A\\007$ \\033]133;B\\007make here\\n\\033]133;C\\007error: y\\n\\033]133;D;3\\007\\033]133;A\\007'\n",
+    );
+    h.wait_for("the first block", |_, d| {
+        let last = d.last_command(None, true).ok().flatten();
+        last.is_some_and(|b| b.exit == Some(3))
+    })
+    .await;
+    h.type_text(
+        "sh -c \"printf '\\033]7;file://web1.invalid/srv/app\\007far-'; echo away; cat\"\n",
+    );
+    h.wait_for("the other machine", |s, _| s.contains("far-away"))
+        .await;
+    h.desktop.run("pane.ask-agent".parse().expect("a command"));
+    h.wait_for("the first paste", |_, _| got().ends_with("\x1b[201~"))
+        .await;
+    let text = got();
+    assert!(
+        text.contains("make here") && !text.contains("not this machine"),
+        "{text:?}"
+    );
+    h.desktop.run("pane.focus-left".parse().expect("a command"));
+    assert_eq!(h.desktop.focused(), Some(here));
+    h.key("C-c");
     // Not ssh: what a shell on the other side of one prints.
     h.type_text(
         "sh -c \"printf '\\033]7;file://web1.invalid/srv/app\\007\\033]133;A\\007$ \\033]133;B\\007make deploy\\n\\033]133;C\\007error: x\\n\\033]133;D;2\\007\\033]133;A\\007'; cat\"\n",
@@ -733,12 +764,13 @@ async fn asking_about_a_remote_command_and_an_agent_without_a_prompt() {
     })
     .await;
     h.desktop.run("pane.ask-agent".parse().expect("a command"));
-    let got = || std::fs::read_to_string(&got_file).unwrap_or_default();
-    h.wait_for("the paste", |_, _| got().ends_with("\x1b[201~"))
-        .await;
+    h.wait_for("the paste", |_, _| {
+        got().contains("make deploy") && got().ends_with("\x1b[201~")
+    })
+    .await;
     let text = got();
     assert!(
-        text.contains("in /srv/app on web1.invalid, over SSH, not on this machine:"),
+        text.contains("in /srv/app on web1.invalid (not this machine):"),
         "{text:?}"
     );
     assert_eq!(h.desktop.focused(), Some(there));

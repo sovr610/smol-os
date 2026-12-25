@@ -46,6 +46,30 @@ pub enum Opens {
     Snippet(String),
 }
 
+/// Text someone else wrote (a command, a setting's name), for the user to
+/// judge: on one line, and nothing in it can hide a part. Line breaks and
+/// what a terminal or an editor would act on are written out.
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.trim_end().chars() {
+        match c {
+            '\n' => out.push_str(" ⏎ "),
+            '\t' => out.push(' '),
+            // Writing directions, and characters without a width.
+            '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}' => out.extend(c.escape_unicode()),
+            c if c.is_control() => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out.split(' ')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl std::fmt::Display for Opens {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -146,6 +170,18 @@ impl TrustStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_in_a_command_hides_a_part_of_it() {
+        assert_eq!(
+            visible("make # builds\ntouch /tmp/x\n"),
+            "make # builds ⏎ touch /tmp/x"
+        );
+        assert_eq!(
+            visible("rm x\u{1b}[2K\r  ok\u{202e}"),
+            "rm x\\u{1b}[2K\\u{d} ok\\u{202e}"
+        );
+    }
 
     #[test]
     fn answers_are_kept_per_repository_and_content() {

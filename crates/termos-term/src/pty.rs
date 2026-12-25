@@ -288,10 +288,12 @@ impl PtyPane {
         proc_comm(self.foreground_pid()?)
     }
 
-    /// Working directory of the foreground program.
+    /// Working directory of the foreground program, now: the user may have
+    /// typed `cd` a moment ago. (Asked for when something is opened, not
+    /// while drawing.)
     pub fn foreground_cwd(&self) -> Option<PathBuf> {
         #[cfg(any(target_os = "macos", windows))]
-        return self.foreground_info()?.cwd;
+        return self.look_at_foreground()?.cwd;
         #[cfg(not(any(target_os = "macos", windows)))]
         proc_cwd(self.foreground_pid()?)
     }
@@ -320,6 +322,17 @@ impl PtyPane {
         }
     }
 
+    /// The foreground program as the OS reports it.
+    #[cfg(any(target_os = "macos", windows))]
+    fn look_at_foreground(&self) -> Option<os::Foreground> {
+        // macOS: the terminal's foreground process group, as on Linux.
+        // Windows has none: the newest program started under the shell.
+        #[cfg(target_os = "macos")]
+        return self.foreground_pid().and_then(os::describe);
+        #[cfg(windows)]
+        return self.pid.and_then(os::newest_below);
+    }
+
     /// The foreground program as the OS reports it, looked at most once a
     /// second (no timer: a stale look is replaced when asked for).
     #[cfg(any(target_os = "macos", windows))]
@@ -331,12 +344,7 @@ impl PtyPane {
         {
             return fg.clone();
         }
-        // macOS: the terminal's foreground process group, as on Linux.
-        // Windows has none: the newest program started under the shell.
-        #[cfg(target_os = "macos")]
-        let fg = self.foreground_pid().and_then(os::describe);
-        #[cfg(windows)]
-        let fg = self.pid.and_then(os::newest_below);
+        let fg = self.look_at_foreground();
         // Nothing known yet: looked at again when asked again.
         *cache = fg.clone().map(|f| (now, Some(f)));
         fg

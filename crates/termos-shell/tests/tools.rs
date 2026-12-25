@@ -300,7 +300,13 @@ async fn a_projects_own_commands_ask_first() {
     std::fs::create_dir_all(&layouts).expect("mkdir");
     std::fs::write(layouts.join("dev.toml"), "workspace = \"mine\"\n[[pane]]\n").expect("write");
     h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
-    h.type_text(&format!("cd '{}'\n", project.display()));
+    h.type_text(&format!(
+        "cd '{}' && {}\n",
+        project.display(),
+        common::echo_split("in-", "proj")
+    ));
+    h.wait_for("the folder", |s, _| count_output(s, "in-proj") == 1)
+        .await;
     let start = h.desktop.focused().expect("a pane");
     let names = |h: &Harness| -> Vec<String> {
         let all = h.desktop.session().workspaces.iter();
@@ -440,26 +446,34 @@ async fn typing_reaches_every_synced_pane_until_it_stops() {
     })
     .await;
     // An agent's open question is not answered by what is typed for others.
-    let asks = h.desktop.focused().map(|f| {
+    let mine = h.desktop.focused().expect("a pane");
+    let asks = {
         let panes = h.desktop.session().active().panes();
-        *panes.iter().find(|p| **p != f).expect("another pane")
-    });
-    h.desktop
-        .agent_event(termos_shell::attention::AgentEvent {
-            pane: asks.expect("a pane").0,
-            cli: "claude".into(),
-            kind: termos_shell::attention::EventKind::NeedsYou,
-            message: "Allow Bash?".into(),
-            conversation: None,
-            account: None,
-            cwd: None,
-        })
-        .expect("a pane");
+        *panes.iter().find(|p| **p != mine).expect("another pane")
+    };
+    for pane in [asks, mine] {
+        h.desktop
+            .agent_event(termos_shell::attention::AgentEvent {
+                pane: pane.0,
+                cli: "claude".into(),
+                kind: termos_shell::attention::EventKind::NeedsYou,
+                message: "Allow Bash?".into(),
+                conversation: None,
+                account: None,
+                cwd: None,
+            })
+            .expect("a pane");
+    }
+    // Nor does the answer to the question here go to the others.
+    h.type_text(&format!("{}\n", common::echo_split("the", "-answer")));
+    h.wait_for("the answer", |s, _| count_output(s, "the-answer") > 0)
+        .await;
     h.type_text(&format!("{}\n", common::echo_split("not", "-asked")));
     h.wait_for("the output in two", |s, _| {
         count_output(s, "not-asked") == 2
     })
     .await;
+    assert!(count_output(&h.screen(), "the-answer") < 2);
     h.run("workspace.sync");
     let screen = h.screen();
     assert!(!screen.lines().last().unwrap_or_default().contains("SYNC"));

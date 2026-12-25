@@ -49,6 +49,14 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     .expect("a valid built-in pattern")
 });
 
+/// `--password VALUE`: the next word of a command goes.
+static FLAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(^|\s)(--?(?:[a-z0-9]+[_\-])*(?:api[_\-]?key|secret|token|password|passwd))(\s+["']?)([^\s"',;\-][^\s"',;]{5,})"#,
+    )
+    .expect("a valid built-in pattern")
+});
+
 /// Shapes that are only ever a credential, and what each is.
 static CREDENTIALS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     [
@@ -99,6 +107,13 @@ pub fn credential(line: &str) -> Option<&'static str> {
             })
             .then_some(*what)
     })
+}
+
+/// Whether `text` has something in the shape of a key or token.
+pub fn key_shaped(text: &str) -> bool {
+    PATTERNS
+        .iter()
+        .any(|re| re.find_iter(text).any(|m| !is_placeholder(m.as_str())))
 }
 
 /// Whether a value only stands for a secret (`your-api-key-here`).
@@ -168,20 +183,43 @@ impl Redactor {
     }
 
     pub fn text(&self, s: &str) -> String {
+        self.masked(s, false)
+    }
+
+    /// For a sentence that may quote a command (a notice): `password=…` and
+    /// `--password …` go, but not what follows `token:` in plain words
+    /// (`cannot save secrets: Permission denied`).
+    pub fn notice(&self, s: &str) -> String {
+        self.masked(s, true)
+    }
+
+    fn masked(&self, s: &str, sentence: bool) -> String {
         let mut out = self.text_known(s);
         for re in PATTERNS.iter() {
             if re.is_match(&out) {
                 out = re.replace_all(&out, MARK).into_owned();
             }
         }
+        // `$TOKEN` names a variable; nothing to hide.
+        let plain = |v: &str| v.starts_with('$') || v == MARK;
         if ASSIGNMENT.is_match(&out) {
             out = ASSIGNMENT
                 .replace_all(&out, |c: &regex::Captures<'_>| {
-                    if c[3].starts_with('$') || c[3] == *MARK {
-                        // `$TOKEN` names a variable; nothing to hide.
+                    if plain(&c[3]) || (sentence && !c[2].contains('=')) {
                         c[0].to_owned()
                     } else {
                         format!("{}{}{MARK}", &c[1], &c[2])
+                    }
+                })
+                .into_owned();
+        }
+        if FLAG.is_match(&out) {
+            out = FLAG
+                .replace_all(&out, |c: &regex::Captures<'_>| {
+                    if plain(&c[4]) {
+                        c[0].to_owned()
+                    } else {
+                        format!("{}{}{}{MARK}", &c[1], &c[2], &c[3])
                     }
                 })
                 .into_owned();
@@ -284,6 +322,25 @@ mod tests {
         );
         assert_eq!(r.text("password: hunter22x"), "password: [redacted]");
         assert_eq!(r.text("token=$GITHUB_TOKEN"), "token=$GITHUB_TOKEN");
+        assert_eq!(
+            r.text("vllm --api-key 'abc123def' --max-tokens 128000"),
+            "vllm --api-key '[redacted]' --max-tokens 128000"
+        );
+        for same in ["x --token --verbose", "x --api-key-env MY_KEY_NAME"] {
+            assert_eq!(r.text(same), same);
+        }
+        // Words stay words in a sentence.
+        for same in [
+            "cannot save secrets: Permission denied",
+            "test auth_token::expiry failed",
+            "deployed api-token-svc: https://ci/run/42",
+        ] {
+            assert_eq!(r.notice(same), same);
+        }
+        assert_eq!(
+            r.notice("Allow shell: mysql --password=hunter2hunter2 ?"),
+            "Allow shell: mysql --password=[redacted] ?"
+        );
         assert_eq!(
             r.text("ordinary text, nothing secret"),
             "ordinary text, nothing secret"

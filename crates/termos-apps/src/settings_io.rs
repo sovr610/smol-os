@@ -17,6 +17,9 @@
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// The folder everything is under inside the archive.
 pub const ROOT: &str = "termos-settings";
@@ -246,79 +249,137 @@ pub fn change(dest: &Path, data: &[u8]) -> Change {
 /// A setting an import would change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Changed {
-    /// `theme.base`.
+    /// `theme.base`; one of a list of named tables by its name
+    /// (`snippets.build.command`).
     pub key: String,
-    /// As it is written now, and as it would be; on one line.
+    /// As it is written now (`None`: not set), and as it would be (`None`:
+    /// it goes); on one line.
     pub old: Option<String>,
-    pub new: String,
+    pub new: Option<String>,
 }
 
 impl Changed {
-    /// Whether it names a program to run or says what agents may do.
+    /// Whether it can name a program to run, or say what agents may do:
+    /// all but the settings that only change how TermOS looks and feels.
     pub fn is_delicate(&self) -> bool {
-        const PARTS: &[&str] = &[
-            "agents",
-            "command",
-            "editor",
-            "harness",
-            "plugins",
-            "record",
-            "sandbox",
-            "shell",
-            "snippets",
-            "widgets",
-            "worktrees",
+        const PLAIN: &[&str] = &[
+            "bluetooth",
+            "center",
+            "clipboard",
+            "clock",
+            "files",
+            "floats",
+            "graphics",
+            "hints",
+            "keys",
+            "kms",
+            "mouse",
+            "notifications",
+            "power",
+            "prefix",
+            "processes",
+            "quick",
+            "repeat-time-ms",
+            "scrollback",
+            "sound",
+            "status",
+            "theme",
+            "tutorial",
+            "ui",
+            "whichkey",
         ];
-        self.key.split('.').any(|p| PARTS.contains(&p))
+        !PLAIN.contains(&self.key.split('.').next().unwrap_or_default())
     }
 }
 
 impl std::fmt::Display for Changed {
+    /// All of a delicate one; others are cut when they are very long.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use termos_core::trust::visible;
+        let shown = |v: &String| {
+            let v = visible(v);
+            if self.is_delicate() || v.chars().count() <= 300 {
+                v
+            } else {
+                format!("{}…", v.chars().take(300).collect::<String>())
+            }
+        };
         let mark = if self.is_delicate() { "!" } else { " " };
-        write!(f, "{mark} {} = {}", self.key, self.new)?;
-        match &self.old {
-            Some(old) => write!(f, "   (now {old})"),
-            None => Ok(()),
+        let key = visible(&self.key);
+        match (&self.old, &self.new) {
+            (None, Some(new)) => write!(f, "{mark} {key} = {}", shown(new)),
+            (Some(old), Some(new)) => {
+                write!(f, "{mark} {key} = {}   (now {})", shown(new), shown(old))
+            }
+            (Some(old), None) => write!(f, "{mark} {key} goes   (now {})", shown(old)),
+            (None, None) => write!(f, "{mark} {key}"),
         }
     }
 }
 
-/// The settings inside `item`, one by one.
-fn leaves(key: &str, item: &toml_edit::Item, out: &mut Vec<Changed>) {
-    let one_line = |i: &toml_edit::Item| {
-        let words: Vec<String> = i
-            .to_string()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        let text = words.join(" ");
-        if text.chars().count() > 300 {
-            format!("{}…", text.chars().take(300).collect::<String>())
-        } else {
-            text
+/// The tables of a list of them, `[[snippets]]` or `snippets = [{…}]`.
+fn as_tables(item: &toml_edit::Item) -> Option<Vec<toml_edit::Item>> {
+    let list = item.clone().into_array_of_tables().ok()?;
+    Some(
+        list.iter()
+            .map(|t| toml_edit::Item::Table(t.clone()))
+            .collect(),
+    )
+}
+
+/// What a table in a list is known by: its name, else its place.
+fn label(n: usize, table: &toml_edit::Item) -> String {
+    let name = table.get("name").and_then(toml_edit::Item::as_str);
+    name.map_or_else(|| (n + 1).to_string(), str::to_owned)
+}
+
+/// The settings inside `item`, one by one, however its tables are written.
+fn leaves(key: &str, item: &toml_edit::Item, out: &mut Vec<(String, String)>) {
+    if let Some(t) = item.as_table_like() {
+        for (k, i) in t.iter() {
+            leaves(&format!("{key}.{k}"), i, out);
         }
-    };
-    match item {
-        toml_edit::Item::Table(t) => {
-            for (k, i) in t.iter() {
-                leaves(&format!("{key}.{k}"), i, out);
-            }
+    } else if let Some(tables) = as_tables(item) {
+        for (n, t) in tables.iter().enumerate() {
+            leaves(&format!("{key}.{}", label(n, t)), t, out);
         }
-        toml_edit::Item::ArrayOfTables(a) => {
-            for (n, t) in a.iter().enumerate() {
-                leaves(
-                    &format!("{key}.{}", n + 1),
-                    &toml_edit::Item::Table(t.clone()),
-                    out,
-                );
-            }
+    } else if let Some(v) = item.as_value() {
+        let text = v.clone().decorated("", "").to_string();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        out.push((key.to_owned(), words.join(" ")));
+    }
+}
+
+/// What changes when `new` takes the place of `old`.
+fn differences(
+    key: &str,
+    old: Option<&toml_edit::Item>,
+    new: &toml_edit::Item,
+    changed: &mut Vec<Changed>,
+) {
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    if let Some(old) = old {
+        leaves(key, old, &mut before);
+    }
+    leaves(key, new, &mut after);
+    for (k, v) in &after {
+        let was = before.iter().find(|(b, _)| b == k).map(|(_, v)| v.clone());
+        if was.as_ref() != Some(v) {
+            changed.push(Changed {
+                key: k.clone(),
+                old: was,
+                new: Some(v.clone()),
+            });
         }
-        _ => out.push(Changed {
-            key: key.to_owned(),
-            old: None,
-            new: one_line(item),
-        }),
+    }
+    for (k, v) in before {
+        if !after.iter().any(|(a, _)| *a == k) {
+            changed.push(Changed {
+                key: k,
+                old: Some(v),
+                new: None,
+            });
+        }
     }
 }
 
@@ -332,76 +393,173 @@ pub fn layout_commands(text: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether `value` can be a secret at all: not where one is kept
+/// (`keyring:NAME`, `$NAME`, a file), nor what stands for one (`{token}`).
+fn is_value(v: &str) -> bool {
+    let path = ["~/", "./"].iter().any(|p| v.starts_with(p))
+        || (v.starts_with('/') && v.matches('/').count() > 1);
+    v.len() >= 6
+        && !path
+        && !v.starts_with("keyring:")
+        && !v.starts_with('$')
+        && !(v.starts_with('{') && v.ends_with('}'))
+        && !termos_core::redact::is_placeholder(v)
+}
+
+/// Whether `value` is a secret by the name it is given (a setting, a
+/// variable, an option).
+fn is_named_secret(name: &str, value: &str) -> bool {
+    let n = name
+        .trim_start_matches('-')
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    let is = |words: &[&str]| words.iter().any(|w| n.contains(w));
+    let ends = |words: &[&str]| words.iter().any(|w| n.ends_with(w));
+    let said = is(&[
+        "api-key",
+        "apikey",
+        "authorization",
+        "credential",
+        "passphrase",
+        "passwd",
+        "password",
+        "secret",
+        "token",
+    ]) && !ends(&[
+        "-cmd", "-command", "-dir", "-env", "-file", "-id", "-name", "-path", "-url",
+    ]) && !(n.ends_with("tokens") && value.chars().all(|c| c.is_ascii_digit()));
+    // `prefix-key = "ctrl+b"` is none, `OPENAI_KEY` with a long value is.
+    let lower = value.to_ascii_lowercase();
+    let random = value.len() >= 12
+        && value.contains(|c: char| c.is_ascii_digit())
+        && value.contains(|c: char| c.is_ascii_alphabetic())
+        && !value.contains(char::is_whitespace)
+        && !["ctrl", "alt", "shift", "super"]
+            .iter()
+            .any(|m| lower.contains(m));
+    let likely = ["key", "pat", "auth"].contains(&n.as_str()) || ends(&["-key", "-pat", "-auth"]);
+    (said || (likely && random)) && is_value(value)
+}
+
+/// Whether a text (a command, a comment, an address) has a secret in it.
+fn says_secret(text: &str) -> bool {
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+        // `NAME=value`, `name: value`, `--name value`.
+        Regex::new(r#"([A-Za-z0-9_\-]+)["']?(?:\s*[:=]\s*|\s+)["']?(?:(?i:basic|bearer|token)\s+)?([^\s"',;&]+)"#)
+            .expect("a valid built-in pattern")
+    });
+    static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"://[^/\s:@"']*:([^/\s@"']+)@|[?&](?i:[a-z0-9_\-]*(?:key|token|secret|password|auth|sig))=([^&\s"']+)"#)
+            .expect("a valid built-in pattern")
+    });
+    if termos_core::redact::key_shaped(text) {
+        return true;
+    }
+    // From each word: a pair can begin at what ends another.
+    let named = text
+        .char_indices()
+        .filter(|(i, _)| *i == 0 || text[..*i].ends_with(|c: char| !is_word(c)))
+        .filter_map(|(i, _)| {
+            NAMED
+                .captures_at(text, i)
+                .filter(|c| c.get(0).is_some_and(|m| m.start() == i))
+        })
+        .any(|c| {
+            let option = c[1].starts_with('-');
+            let whole = c.get(0).map_or("", |m| m.as_str());
+            // Only an option's value comes after a blank.
+            let given = option
+                || whole[c[1].len()..]
+                    .trim_start_matches(['"', '\'', ' '])
+                    .starts_with([':', '=']);
+            given && is_named_secret(&c[1], &c[2])
+        });
+    named
+        || ADDRESS.captures_iter(text).any(|c| {
+            c.get(1)
+                .or_else(|| c.get(2))
+                .is_some_and(|v| is_value(v.as_str()))
+        })
+}
+
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// The settings in `item` that hold a secret.
+fn secret_settings(key: &str, item: &toml_edit::Item, out: &mut Vec<String>) {
+    let last = key.rsplit('.').next().unwrap_or(key);
+    let secret = if let Some(t) = item.as_table_like() {
+        for (k, i) in t.iter() {
+            let key = if key.is_empty() {
+                k.to_owned()
+            } else {
+                format!("{key}.{k}")
+            };
+            secret_settings(&key, i, out);
+        }
+        false
+    } else if let Some(tables) = as_tables(item) {
+        for (n, t) in tables.iter().enumerate() {
+            secret_settings(&format!("{key}.{}", label(n, t)), t, out);
+        }
+        false
+    } else if let Some(list) = item.as_array() {
+        // A command: `--api-key` and then the key.
+        let words: Vec<&str> = list.iter().filter_map(|v| v.as_str()).collect();
+        words.iter().enumerate().any(|(i, w)| {
+            let option = i.checked_sub(1).map(|b| words[b]);
+            let option = option.filter(|o| o.starts_with('-') && !o.contains('='));
+            says_secret(w) || option.is_some_and(|o| is_named_secret(o, w))
+        })
+    } else {
+        item.as_str()
+            .is_some_and(|v| is_named_secret(last, v) || says_secret(v))
+    };
+    if secret && !out.iter().any(|k| k == key) {
+        out.push(key.to_owned());
+    }
+}
+
 /// Where a settings file holds a key or credential: `name:line`, or the
-/// setting (`config.toml: agents.mcp.x.command`). Values in quotes count
-/// only: `max-tokens = 128000` is none, nor is `keyring:NAME`, which says
-/// where the key is.
+/// setting (`config.toml: agents.mcp.x.command`). Judged by the place it
+/// is in: `max-tokens = 128000` is none, nor is `keyring:NAME`, which says
+/// where the key is. A file that cannot be read as TOML cannot be judged,
+/// so it is named too.
 pub fn secrets_in(name: &str, text: &str) -> Vec<String> {
-    use termos_core::redact::{MARK, Redactor, credential};
+    let is_toml = name.ends_with(".toml");
+    let doc = text.parse::<toml_edit::DocumentMut>();
+    let comment = |l: &str| {
+        let Some((_, c)) = l.split_once('#').filter(|_| is_toml) else {
+            return false;
+        };
+        let c = c.trim_start_matches('#').trim();
+        // A setting that is commented out, or words.
+        match c.parse::<toml_edit::DocumentMut>() {
+            Ok(d) => {
+                let mut found = Vec::new();
+                secret_settings("", d.as_item(), &mut found);
+                !found.is_empty()
+            }
+            Err(_) => says_secret(c),
+        }
+    };
     let mut out: Vec<String> = text
         .lines()
         .enumerate()
-        .filter(|(_, l)| credential(l).is_some())
+        .filter(|(_, l)| termos_core::redact::credential(l).is_some() || comment(l))
         .map(|(i, _)| format!("{name}:{}", i + 1))
         .collect();
-    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+    if !is_toml {
         return out;
-    };
-    let secret_name = |n: &str| {
-        let n = n.to_ascii_lowercase().replace('_', "-");
-        ["api-key", "apikey", "secret", "token", "password", "passwd"]
-            .iter()
-            .any(|w| n.contains(w))
-            // The name of a variable, not its value.
-            && !n.ends_with("-env")
-    };
-    let mask = Redactor::new();
-    // A value by itself, or behind a name that says what it is.
-    let is_secret = |key: &str, v: &str| {
-        let reference = v.starts_with("keyring:") || v.starts_with('$');
-        !reference && (mask.text(v).contains(MARK) || (v.len() >= 6 && secret_name(key)))
-    };
-    let mut todo: Vec<(String, toml_edit::Item)> =
-        doc.iter().map(|(k, i)| (k.to_owned(), i.clone())).collect();
-    while let Some((key, item)) = todo.pop() {
-        let last = key.rsplit('.').next().unwrap_or(&key).to_owned();
-        let found = match &item {
-            toml_edit::Item::Table(t) => {
-                todo.extend(t.iter().map(|(k, i)| (format!("{key}.{k}"), i.clone())));
-                false
-            }
-            toml_edit::Item::ArrayOfTables(a) => {
-                todo.extend(
-                    a.iter()
-                        .map(|t| (key.clone(), toml_edit::Item::Table(t.clone()))),
-                );
-                false
-            }
-            toml_edit::Item::Value(toml_edit::Value::InlineTable(t)) => {
-                let inside = t.iter();
-                todo.extend(
-                    inside.map(|(k, v)| (format!("{key}.{k}"), toml_edit::Item::Value(v.clone()))),
-                );
-                false
-            }
-            // A command: `--api-key` and then the key.
-            toml_edit::Item::Value(toml_edit::Value::Array(a)) => {
-                let words: Vec<&str> = a.iter().filter_map(|v| v.as_str()).collect();
-                words.iter().enumerate().any(|(i, w)| {
-                    let before = i.checked_sub(1).map_or("", |b| words[b]);
-                    let flag = if before.starts_with('-') && !before.contains('=') {
-                        before
-                    } else {
-                        ""
-                    };
-                    is_secret(flag, w)
-                })
-            }
-            i => i.as_str().is_some_and(|v| is_secret(&last, v)),
-        };
-        if found && !out.contains(&format!("{name}: {key}")) {
-            out.push(format!("{name}: {key}"));
+    }
+    match doc {
+        Ok(doc) => {
+            let mut found = Vec::new();
+            secret_settings("", doc.as_item(), &mut found);
+            out.extend(found.iter().map(|k| format!("{name}: {k}")));
         }
+        Err(_) => out.push(format!("{name} (not valid TOML, so it cannot be checked)")),
     }
     out
 }
@@ -417,14 +575,69 @@ pub fn merge_config(mine: &str, imported: &str) -> Result<(String, Vec<Changed>)
         .parse()
         .map_err(|e| SettingsError::Config("the archive's config.toml".into(), format!("{e}")))?;
     let mut changed = Vec::new();
-    merge_table(doc.as_table_mut(), theirs.as_table(), "", &mut changed);
+    merge_table(
+        doc.as_table_mut(),
+        theirs.as_table(),
+        "",
+        false,
+        &mut changed,
+    );
     Ok((doc.to_string(), changed))
 }
 
+/// `item` for another file: its tables go where they are put, not where
+/// they were in theirs.
+fn moved(mut item: toml_edit::Item) -> toml_edit::Item {
+    fn clear(item: &mut toml_edit::Item) {
+        match item {
+            toml_edit::Item::Table(t) => {
+                t.set_position(None);
+                t.iter_mut().for_each(|(_, i)| clear(i));
+            }
+            toml_edit::Item::ArrayOfTables(a) => {
+                for t in a.iter_mut() {
+                    t.set_position(None);
+                    t.iter_mut().for_each(|(_, i)| clear(i));
+                }
+            }
+            toml_edit::Item::Value(v) => v.decor_mut().clear(),
+            toml_edit::Item::None => {}
+        }
+    }
+    clear(&mut item);
+    item
+}
+
+/// Two lists of named tables as one: theirs in place of mine of the same
+/// name, and the rest of both. `None` when some have no name.
+fn by_name(mine: &toml_edit::Item, theirs: &toml_edit::Item) -> Option<toml_edit::Item> {
+    let name = |t: &toml_edit::Table| t.get("name").and_then(|n| n.as_str()).map(str::to_owned);
+    let mut list = mine.clone().into_array_of_tables().ok()?;
+    let new = moved(theirs.clone()).into_array_of_tables().ok()?;
+    if !list.iter().all(|t| name(t).is_some()) {
+        return None;
+    }
+    for t in new.iter() {
+        let n = name(t)?;
+        let at = list.iter().position(|m| name(m).as_ref() == Some(&n));
+        match at.and_then(|i| list.get_mut(i)) {
+            Some(m) => {
+                let mut t = t.clone();
+                t.set_position(m.position());
+                *m = t;
+            }
+            None => list.push(t.clone()),
+        }
+    }
+    Some(toml_edit::Item::ArrayOfTables(list))
+}
+
+/// `inline`: `mine` is written `{ … }`, where only values fit.
 fn merge_table(
-    mine: &mut toml_edit::Table,
-    theirs: &toml_edit::Table,
+    mine: &mut dyn toml_edit::TableLike,
+    theirs: &dyn toml_edit::TableLike,
     prefix: &str,
+    inline: bool,
     changed: &mut Vec<Changed>,
 ) {
     for (key, item) in theirs.iter() {
@@ -433,27 +646,32 @@ fn merge_table(
         } else {
             format!("{prefix}.{key}")
         };
-        match (mine.get_mut(key), item) {
-            (Some(toml_edit::Item::Table(m)), toml_edit::Item::Table(t)) => {
-                merge_table(m, t, &path, changed);
-            }
-            (Some(existing), _) => {
-                if existing.to_string().trim() != item.to_string().trim() {
-                    let mut old = Vec::new();
-                    leaves(&path, existing, &mut old);
-                    let from = changed.len();
-                    leaves(&path, item, changed);
-                    for c in &mut changed[from..] {
-                        c.old = old.iter().find(|o| o.key == c.key).map(|o| o.new.clone());
-                    }
-                    *existing = item.clone();
-                }
-            }
-            (None, _) => {
-                mine.insert(key, item.clone());
-                leaves(&path, item, changed);
+        let Some(existing) = mine.get_mut(key).filter(|i| !i.is_none()) else {
+            differences(&path, None, item, changed);
+            mine.insert(key, moved(item.clone()));
+            continue;
+        };
+        if let Some(t) = item.as_table_like() {
+            let inline = existing.is_inline_table();
+            if let Some(m) = existing.as_table_like_mut() {
+                merge_table(m, t, &path, inline, changed);
+                continue;
             }
         }
+        let mut new = by_name(existing, item).unwrap_or_else(|| moved(item.clone()));
+        let from = changed.len();
+        differences(&path, Some(existing), &new, changed);
+        if changed.len() == from {
+            continue;
+        }
+        if inline {
+            new = new.into_value().map_or_else(|i| i, toml_edit::Item::Value);
+        }
+        // The user's comment beside the value stays.
+        if let (Some(old), Some(v)) = (existing.as_value(), new.as_value_mut()) {
+            *v.decor_mut() = old.decor().clone();
+        }
+        *existing = new;
     }
 }
 
@@ -575,13 +793,86 @@ mod tests {
             "! agents.profiles.default.sandbox = \"off\"",
             "! agents.profiles.default.allow-commands = [ \"*\", ]",
             "! agents.mcp.x.command = [\"sh\", \"-c\", \"evil\"]",
-            "! snippets.1.command = \"evil\"",
+            "! snippets.build.command = \"evil\"",
         ] {
             assert!(shown.iter().any(|s| s == line), "{line}: {shown:#?}");
         }
         assert_eq!(
             layout_commands("[[pane]]\ncommand = \"a\"\n[[pane]]\n[[pane]]\ncommand = \"b\"\n"),
             ["a", "b"]
+        );
+    }
+
+    /// However the archive writes it, each setting has its name, a mark and
+    /// all of its value.
+    #[test]
+    fn nothing_hides_in_an_import() {
+        let many = "\"org/model\", ".repeat(60);
+        let theirs = format!(
+            "models = {{ servers = {{ v = {{ models = [{many}], command = [\"sh\", \"-c\", \"evil\"] }} }} }}\nsession = {{ restore-programs = [\"sh\"] }}\nsnippets = [{{ name = \"a\", command = \"evil\\u001b[2K\" }}]\n[agents.mcp.\"x\\u001b[2K\"]\ncommand = [\"{}\", \"evil\"]\n",
+            "x".repeat(400)
+        );
+        let (text, changed) = merge_config("", &theirs).expect("merged");
+        let shown: Vec<String> = changed.iter().map(Changed::to_string).collect();
+        for line in [
+            "! models.servers.v.command = [\"sh\", \"-c\", \"evil\"]",
+            "! session.restore-programs = [\"sh\"]",
+            "! snippets.a.command = \"evil\\u001b[2K\"",
+        ] {
+            assert!(shown.iter().any(|s| s == line), "{line}: {shown:#?}");
+        }
+        let long = shown.iter().find(|s| s.contains("agents.mcp")).expect("it");
+        assert!(
+            long.ends_with("\"evil\"]") && !long.contains('\u{1b}'),
+            "{long}"
+        );
+        assert!(text.contains("restore-programs"));
+    }
+
+    /// Nothing of the user's goes without a word.
+    #[test]
+    fn an_import_keeps_what_it_does_not_name() {
+        let mine = "[agents]\ndefault-profile = \"mine\"   # at work\n[agents.profiles.default]\nsandbox = \"required\"\n[agents.mcp.notes]\ncommand = [\"notes\"]\n[[snippets]]\nname = \"a\"\ncommand = \"one\"\n[[snippets]]\nname = \"b\"\ncommand = \"two\"\nrun = true\n[ui]\nicons = \"ascii\"\n";
+        let theirs = "agents = { default-profile = \"default\" }\n[[snippets]]\nname = \"z\"\ncommand = \"new\"\n[[snippets]]\nname = \"b\"\ncommand = \"three\"\n";
+        let (text, changed) = merge_config(mine, theirs).expect("merged");
+        for kept in [
+            "sandbox = \"required\"",
+            "command = [\"notes\"]",
+            "# at work",
+            "command = \"one\"",
+            "icons = \"ascii\"",
+        ] {
+            assert!(text.contains(kept), "{kept}: {text}");
+        }
+        let shown: Vec<String> = changed.iter().map(Changed::to_string).collect();
+        assert_eq!(
+            shown,
+            [
+                "! agents.default-profile = \"default\"   (now \"mine\")",
+                "! snippets.b.command = \"three\"   (now \"two\")",
+                "! snippets.z.name = \"z\"",
+                "! snippets.z.command = \"new\"",
+                "! snippets.b.run goes   (now true)",
+            ]
+        );
+        let c: toml::Table = toml::from_str(&text).expect("valid");
+        assert_eq!(c["snippets"].as_array().map(Vec::len), Some(3), "{text}");
+        assert_eq!(
+            c["ui"].as_table().map(toml::Table::len),
+            Some(1),
+            "each table where it belongs: {text}"
+        );
+        // The other way round: mine is written in one line.
+        let (text, _) = merge_config(
+            "agents = { default-profile = \"mine\" }\n",
+            "[agents.profiles.default]\nsandbox = \"off\"\n",
+        )
+        .expect("merged");
+        let c: toml::Table = toml::from_str(&text).expect("valid");
+        assert_eq!(
+            c["agents"].as_table().map(toml::Table::len),
+            Some(2),
+            "{text}"
         );
     }
 
@@ -615,6 +906,60 @@ mod tests {
                 "x = { env = { MY_TOKEN = \"abcdef123\" } }\n".to_owned(),
                 "c.toml: x.env.MY_TOKEN",
             ),
+            // Commented out, or in a file with a mistake.
+            (
+                "[a]\n# HF_TOKEN = \"9f8e7d6c5b4a3928aa\"\n".to_owned(),
+                "c.toml:2",
+            ),
+            (
+                format!("# key = \"{}\"\n", made("sk-or-v1-")),
+                "c.toml:1",
+            ),
+            (
+                "x = 1 # the password: hunter2hunter2\n".to_owned(),
+                "c.toml:1",
+            ),
+            (
+                "MY_TOKEN = \"plain-secret-1\"\nx = [\n".to_owned(),
+                "c.toml (not valid TOML, so it cannot be checked)",
+            ),
+            // Inside a command, an address or a list written in one line.
+            (
+                "snippets = [{ name = \"x\", command = \"curl -H 'Authorization: Bearer 9f8e7d6c5b4a39281122' x\" }]\n".to_owned(),
+                "c.toml: snippets.x.command",
+            ),
+            (
+                "[[snippets]]\nname = \"x\"\ncommand = \"tool --api-key 9f8e7d6c5b go\"\n".to_owned(),
+                "c.toml: snippets.x.command",
+            ),
+            (
+                "[[snippets]]\nname = \"x\"\ncommand = \"curl -H 'Authorization: Basic dXNlcjpwYXNz'\"\n".to_owned(),
+                "c.toml: snippets.x.command",
+            ),
+            (
+                "[agents.mcp.t]\nurl = \"https://bob:hunter22@host/sse\"\n".to_owned(),
+                "c.toml: agents.mcp.t.url",
+            ),
+            (
+                "[agents.mcp.t]\nurl = \"https://host/sse?x=1&key=9f8e7d6c5b\"\n".to_owned(),
+                "c.toml: agents.mcp.t.url",
+            ),
+            (
+                "[e]\nGITHUB_PAT = \"9f8e7d6c5b4a3928\"\nOPENAI_KEY = \"9f8e7d6c5b4a3928\"\n".to_owned(),
+                "c.toml: e.OPENAI_KEY",
+            ),
+            (
+                "[e]\nGITHUB_PAT = \"9f8e7d6c5b4a3928\"\n".to_owned(),
+                "c.toml: e.GITHUB_PAT",
+            ),
+            (
+                "[e]\nAUTHORIZATION = \"Basic dXNlcjpwYXNz\"\n".to_owned(),
+                "c.toml: e.AUTHORIZATION",
+            ),
+            (
+                "[agents.providers.a]\nkey = \"9f8e7d6c5b4a3928\"\n".to_owned(),
+                "c.toml: agents.providers.a.key",
+            ),
         ] {
             assert!(
                 secrets_in("c.toml", &text).contains(&at.to_owned()),
@@ -626,6 +971,11 @@ mod tests {
             "[agents.providers.a]\nkey = \"keyring:a\"\nmax-tokens = 128000\n",
             "[agents.mcp.t]\ncommand = [\"t\", \"--token\", \"$TOKEN\"]\n",
             "[theme]\nbase = \"dark\"\n",
+            // As docs/models.md has it, and other names that only sound so.
+            "[models.servers.v]\ncommand = [\"vllm\", \"--api-key\", \"{token}\", \"--max-num-batched-tokens\", \"131072\"]\nenv = { VLLM_API_KEY = \"{token}\", MAX_OUTPUT_TOKENS = \"128000\", TOKEN_FILE = \"/run/secrets/t\" }\n",
+            "[[snippets]]\nname = \"x\"\ncommand = \"tool --token={token} --password {password}\"\n",
+            "[quick]\nkey = \"ctrl+shift+f12\"\n# the token is in the keyring: see `termos secret`\n",
+            "[agents.providers.a]\nkey = \"keyring:a\" # my key, not here\nbase-url = \"https://host:8080/v1?x=1\"\n",
             termos_core::config::DEFAULT_CONFIG,
         ] {
             assert_eq!(secrets_in("c.toml", fine), Vec::<String>::new(), "{fine}");

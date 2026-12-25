@@ -390,9 +390,14 @@ pub fn wrap(
     ] {
         v.push(a.into());
     }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     for h in &spec.hidden {
-        // Never hide the workspace itself, or a folder it lives in.
-        if writable.iter().any(|w| w.starts_with(h)) {
+        // Never the workspace itself. What it lives in is hidden around it
+        // (a plugin's folder is in TermOS's state folder), but for the home
+        // folder, which has the programs too.
+        let around = writable.iter().any(|w| w.starts_with(h));
+        let everything = home.as_ref().is_some_and(|d| d.starts_with(h));
+        if !h.is_absolute() || writable.contains(h) || (around && everything) {
             continue;
         }
         match std::fs::symlink_metadata(h) {
@@ -452,23 +457,23 @@ fn private_tmp() -> std::io::Result<PathBuf> {
 /// What TermOS keeps about the user, which is no business of agents' commands
 /// (D-135): its whole state folder (conversations, audit logs, recordings of
 /// panes, its log, outputs of other runs, saved sessions), where recordings
-/// go instead (`[record] dir`), and the accounts' sign-ins.
+/// go instead (`record_dir`), and the accounts' sign-ins.
 pub fn private_folders(
     paths: &termos_core::paths::Paths,
     record_dir: Option<&Path>,
-    home: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut out = vec![paths.state_dir.clone(), paths.data_dir.join("accounts")];
-    out.extend(record_dir.map(|d| crate::policy::expand_home(d, home)));
+    out.extend(record_dir.map(Path::to_owned));
     out
 }
 
-/// The same for an agent CLI in the sandbox, whose sign-in is among them,
-/// and whose TermOS MCP server keeps its audit log and reads runs.
+/// The same for an agent CLI in the sandbox, whose own sign-in is among them
+/// (`account`: its folder), and whose TermOS MCP server keeps its audit log
+/// and reads runs.
 pub fn private_from_clis(
     paths: &termos_core::paths::Paths,
     record_dir: Option<&Path>,
-    home: Option<&Path>,
+    account: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut out = vec![
         paths.recordings_dir(),
@@ -476,7 +481,15 @@ pub fn private_from_clis(
         paths.state_dir.join("sessions"),
         crate::history::dir(&paths.state_dir),
     ];
-    out.extend(record_dir.map(|d| crate::policy::expand_home(d, home)));
+    out.extend(record_dir.map(Path::to_owned));
+    // `accounts/CLI/NAME`
+    let folders = |d: &Path| {
+        let entries = std::fs::read_dir(d).into_iter().flatten().flatten();
+        entries.map(|e| e.path()).filter(|p| p.is_dir())
+    };
+    let all =
+        folders(&paths.data_dir.join("accounts")).flat_map(|cli| folders(&cli).collect::<Vec<_>>());
+    out.extend(all.filter(|a| Some(a.as_path()) != account));
     out
 }
 
@@ -805,24 +818,72 @@ mod tests {
     /// What TermOS keeps about the user (D-135).
     #[test]
     fn agents_do_not_see_what_termos_keeps() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let accounts = data.path().join("accounts");
+        for a in ["claude/work", "claude/home", "codex/work"] {
+            std::fs::create_dir_all(accounts.join(a)).expect("mkdir");
+        }
         let paths = termos_core::paths::Paths {
             config_dir: "/c".into(),
             state_dir: "/s".into(),
             runtime_dir: "/r".into(),
-            data_dir: "/d".into(),
+            data_dir: data.path().to_owned(),
         };
-        let (record, home) = (Some(Path::new("~/rec")), Some(Path::new("/h")));
-        let all = private_folders(&paths, record, home);
-        for p in ["/s", "/d/accounts", "/h/rec"] {
-            assert!(all.contains(&PathBuf::from(p)), "{p}: {all:?}");
+        let record = Some(Path::new("/h/rec"));
+        let all = private_folders(&paths, record);
+        for p in ["/s".into(), accounts.clone(), "/h/rec".into()] {
+            assert!(all.contains(&p), "{p:?}: {all:?}");
         }
-        // An agent CLI needs its account, its server the runs and the audit
-        // log.
-        let cli = private_from_clis(&paths, record, home);
-        assert!(cli.contains(&"/s/recordings".into()) && cli.contains(&"/s/log".into()));
-        for p in ["/s/runs/x.log", "/s/audit/x", "/d/accounts/claude"] {
-            assert!(!cli.iter().any(|h| Path::new(p).starts_with(h)), "{p}");
+        // An agent CLI needs its own account, its server the runs and the
+        // audit log.
+        let own = accounts.join("claude/work");
+        let cli = private_from_clis(&paths, record, Some(&own));
+        let hidden = |p: &Path| cli.iter().any(|h| p.starts_with(h));
+        for p in ["/s/recordings/a", "/s/log/a", "/h/rec/a"] {
+            assert!(hidden(Path::new(p)), "{p}: {cli:?}");
         }
+        for p in ["claude/home/x", "codex/work/x"] {
+            assert!(hidden(&accounts.join(p)), "{p}: {cli:?}");
+        }
+        for p in ["/s/runs/x.log", "/s/audit/x"] {
+            assert!(!hidden(Path::new(p)), "{p}");
+        }
+        assert!(!hidden(&own.join("x")) && !hidden(&accounts.join("accounts.toml")));
+    }
+
+    /// A plugin's folder is in the state folder: that is hidden around it
+    /// (D-135). Nor does a path that is not whole stop the sandbox.
+    #[test]
+    fn what_the_workspace_lives_in_is_hidden_around_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = crate::policy::canonical(dir.path()).join("state");
+        let own = state.join("plugins/clock");
+        std::fs::create_dir_all(&own).expect("mkdir");
+        let caps = Capabilities {
+            bwrap: Some("/usr/bin/bwrap".into()),
+            landlock: Landlock::None,
+            appcontainer: false,
+        };
+        let argv = |workspace: &Path| {
+            let spec = Spec {
+                workspace: workspace.to_owned(),
+                writable: Vec::new(),
+                readable: Vec::new(),
+                hidden: vec![state.clone(), "src".into()],
+                network: false,
+                cwd: workspace.to_owned(),
+                keep_env: false,
+                git_writable: false,
+            };
+            let argv = wrap(&spec, &caps, SandboxMode::Auto, None, &["true".into()]);
+            argv.expect("wrapped").join(" ")
+        };
+        let text = argv(&own);
+        let hide = text.find(&format!("--tmpfs {}", state.display()));
+        let bind = text.find(&format!("--bind {}", own.display()));
+        assert!(hide.is_some() && hide < bind, "{text}");
+        assert!(!text.contains("--tmpfs src"), "{text}");
+        assert!(!argv(&state).contains(&format!("--tmpfs {}", state.display())));
     }
 
     #[test]

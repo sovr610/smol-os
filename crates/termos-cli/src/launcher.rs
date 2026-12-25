@@ -64,9 +64,13 @@ impl Windows {
                 secrets,
                 paths: ctx.paths.clone(),
                 helper,
+                record_dir: ctx.config.record.folder(
+                    &config_file
+                        .clone()
+                        .unwrap_or_else(|| ctx.paths.config_file()),
+                ),
                 config_file,
                 home,
-                record_dir: ctx.config.record.dir.clone(),
                 journal: Some(Arc::clone(&self.journal)),
             }),
             config: ctx.config.clone(),
@@ -188,8 +192,11 @@ impl Launcher for Windows {
         what: &termos_core::trust::Opens,
         ctx: &LaunchContext<'_>,
     ) -> Option<bool> {
-        let c = termos_devkit::trust::opening(Some(&ctx.paths.data_dir), root, what);
-        (!c.unanswered()).then(|| c.allowed())
+        match termos_devkit::trust::opening(Some(&ctx.paths.data_dir), root, what) {
+            Some(c) => (!c.unanswered()).then(|| c.allowed()),
+            // It changed since it was found: nothing to say yes to.
+            None => Some(false),
+        }
     }
 
     fn worktree_env(

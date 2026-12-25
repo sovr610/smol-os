@@ -1509,7 +1509,6 @@ fn hidden_paths(launch: &Launch, secrets_file: &std::path::Path) -> Vec<PathBuf>
     hidden.extend(crate::sandbox::private_folders(
         &launch.paths,
         launch.record_dir.as_deref(),
-        launch.home.as_deref(),
     ));
     hidden.push(secrets_file.to_owned());
     hidden

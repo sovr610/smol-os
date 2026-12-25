@@ -162,7 +162,7 @@ fn run_root(args: &[String], input: Option<&SecretString>) -> bool {
 impl Console {
     /// Locks the screen (nothing if it is already).
     pub(super) fn lock_now(&mut self) -> io::Result<()> {
-        if matches!(self.lock.as_ref().map(|l| &l.mode), Some(Mode::Unlock)) {
+        if self.lock.as_ref().is_some_and(|l| l.mode.is_locked()) {
             return Ok(());
         }
         if self.settings.nolock {
@@ -204,7 +204,7 @@ impl Console {
     }
 
     fn unlock(&mut self) -> io::Result<()> {
-        let was_locked = matches!(self.lock.as_ref().map(|l| &l.mode), Some(Mode::Unlock));
+        let was_locked = self.lock.as_ref().is_some_and(|l| l.mode.is_locked());
         self.lock = None;
         if was_locked {
             tracing::info!("unlocked");

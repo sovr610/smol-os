@@ -85,8 +85,14 @@ pub struct Pane {
     /// It runs a program instead of an interactive shell: when that ends,
     /// no prompt is there to take what is typed.
     own_program: bool,
-    /// When its agent's end of a turn was announced (D-115).
-    told: Option<Instant>,
+    /// The last command that finished, and where it ran.
+    ran: Option<(u64, ask::Place)>,
+    /// When its agent's end of a turn was announced, and whether the turn
+    /// failed (D-115).
+    told: Option<(Instant, bool)>,
+    /// The user began to answer its agent's question: what they type is for
+    /// it alone until Enter, or until the agent goes on.
+    answering: bool,
     pub size: (u16, u16),
     /// Rang the bell while not visible.
     pub bell: bool,
@@ -1405,7 +1411,9 @@ impl Desktop {
                 asked: false,
                 remote: None,
                 own_program,
+                ran: None,
                 told: None,
+                answering: false,
                 app_attention: None,
             },
         );
@@ -1561,7 +1569,9 @@ impl Desktop {
                 asked: false,
                 remote: None,
                 own_program: false,
+                ran: None,
                 told: None,
+                answering: false,
                 app_attention: None,
             },
         );
@@ -2265,7 +2275,7 @@ impl Desktop {
 
     fn notify(&mut self, level: Level, text: impl Into<String>) {
         // It goes to the log too, and can quote a command (D-017).
-        let text = termos_core::redact::Redactor::new().text(&text.into());
+        let text = termos_core::redact::Redactor::new().notice(&text.into());
         match level {
             Level::Error => tracing::error!("{text}"),
             Level::Warn => tracing::warn!("{text}"),
@@ -2306,7 +2316,11 @@ impl Desktop {
     fn write_to_pane(&mut self, id: PaneId, bytes: Vec<u8>) {
         if let Some(p) = self.panes.get_mut(&id)
             && {
-                p.asked &= ask::only_moves(&bytes);
+                if p.asked && !ask::only_moves(&bytes) {
+                    p.asked = false;
+                    p.answering = true;
+                }
+                p.answering &= !ask::is_enter(&bytes);
                 p.attention.take().is_some()
             }
         {
@@ -2721,8 +2735,9 @@ impl Desktop {
                 _ => None,
             };
             if let Some(b) = bytes {
+                let others = self.sync_targets(id);
                 self.write_to_pane(id, b);
-                self.sync_paste(id, text);
+                self.sync_paste(&others, text);
             } else if let Some(Pane {
                 kind: PaneKind::App(app),
                 ..
@@ -2849,9 +2864,10 @@ impl Desktop {
                     }
                     down.push((key, id));
                 }
-                self.write_to_pane(id, bytes);
                 // Typed into several panes at once (D-120).
-                self.sync_key(id, k, kind, alternates);
+                let others = self.sync_targets(id);
+                self.write_to_pane(id, bytes);
+                self.sync_key(&others, k, kind, alternates);
                 None
             }
             Some(Pane {

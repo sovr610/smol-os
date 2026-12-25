@@ -250,7 +250,8 @@ On Linux, `run_command` runs under **bubblewrap**:
 - `~/.ssh`, `~/.gnupg`, `~/.aws`, keyrings and similar folders hidden, and the
   runtime folder (D-Bus, ssh-agent and TermOS's own sockets) hidden;
 - what TermOS keeps about you hidden: conversations, audit logs, pane
-  recordings, its log, the outputs of other runs, the accounts' sign-ins;
+  recordings, its log, the outputs of other runs, the accounts' sign-ins (an
+  agent CLI in the sandbox sees its own account's);
 - no network unless the call asked for it and you agreed.
 
 Inside it, TermOS adds a **Landlock** ruleset: writes only beneath the

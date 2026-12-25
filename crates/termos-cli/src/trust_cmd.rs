@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use anyhow::Context as _;
 use termos_core::paths::Paths;
-use termos_core::trust::{Opens, TrustStore};
+use termos_core::trust::{Opens, TrustStore, visible};
 use termos_devkit::trust::{self, Check};
 use termos_devkit::worktrees::Worktree;
 
@@ -81,13 +81,24 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
         .canonicalize()
         .with_context(|| format!("cannot open {}", dir.display()))?;
     if let Some(what) = &a.open {
-        let check = trust::opening(Some(&paths.data_dir), &dir, what);
-        if a.yes || a.no {
-            save(&check, paths, a.yes)?;
+        let Some(check) = trust::opening(Some(&paths.data_dir), &dir, what) else {
+            anyhow::bail!(
+                "{} has no {} that can be read",
+                dir.join(termos_core::project::FILE).display(),
+                named(what)
+            );
+        };
+        if check.items.is_empty() {
+            println!("The {} runs no commands.", named(what));
+        } else if a.yes || a.no {
+            save_opening(&check, paths, what, a.yes)?;
         } else if check.allowed() {
-            println!("You let it run already (`--no` changes that).");
+            println!(
+                "You let the {} run already (`--no` changes that).",
+                named(what)
+            );
         } else {
-            ask_opening(&check, paths)?;
+            ask_opening(&check, paths, what)?;
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -177,7 +188,11 @@ fn ask(question: &str) -> anyhow::Result<bool> {
     print!("{question} [y/N] ");
     std::io::stdout().flush().ok();
     let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
+    if std::io::stdin().lock().read_line(&mut line)? == 0 {
+        // The end of the input is no answer: nothing is kept.
+        println!();
+        anyhow::bail!("not answered");
+    }
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))
 }
 
@@ -205,19 +220,42 @@ pub(crate) fn settle(paths: &Paths, dir: &Path, trust: bool) -> anyhow::Result<b
     Ok(false)
 }
 
-fn ask_opening(check: &Check, paths: &Paths) -> anyhow::Result<bool> {
+/// `layout dev`, `saved command deploy`.
+fn named(what: &Opens) -> String {
+    match what {
+        Opens::Layout(n) => format!("layout {}", visible(n)),
+        Opens::Snippet(n) => format!("saved command {}", visible(n)),
+    }
+}
+
+fn save_opening(check: &Check, paths: &Paths, what: &Opens, may: bool) -> anyhow::Result<()> {
+    check
+        .save(&paths.data_dir, may)
+        .context("cannot keep the answer")?;
+    println!(
+        "termos: the {} of {} {}",
+        named(what),
+        check.repo.display(),
+        if may { "may run" } else { "will not run" }
+    );
+    Ok(())
+}
+
+fn ask_opening(check: &Check, paths: &Paths, what: &Opens) -> anyhow::Result<bool> {
     print!("{}", trust::describe(check, true));
     let yes = ask("Let it run here, now and later?")?;
-    save(check, paths, yes)?;
+    save_opening(check, paths, what, yes)?;
     Ok(yes)
 }
 
 /// Whether the user lets `what`, which the `termos.toml` in `root` names,
 /// run (D-135); asks when that is open and there is a terminal.
 pub(crate) fn settle_opening(paths: &Paths, root: &Path, what: &Opens) -> anyhow::Result<bool> {
-    let check = trust::opening(Some(&paths.data_dir), root, what);
+    let Some(check) = trust::opening(Some(&paths.data_dir), root, what) else {
+        return Ok(false);
+    };
     if check.unanswered() && std::io::stdin().is_terminal() {
-        return ask_opening(&check, paths);
+        return ask_opening(&check, paths, what);
     }
     Ok(check.allowed())
 }

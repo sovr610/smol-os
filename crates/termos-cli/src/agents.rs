@@ -306,7 +306,7 @@ fn ask_command(
         helper: std::env::current_exe().ok(),
         config_file: Some(config_path.to_owned()),
         home: home(),
-        record_dir: config.record.dir.clone(),
+        record_dir: config.record.folder(config_path),
         journal: Some(std::sync::Arc::new(termos_core::journal::Journal::new(
             &paths.state_dir,
             config.center.keep_days,
@@ -719,7 +719,15 @@ pub(crate) fn agent_command(
                 (None, true) => Resume::Here(conversation.clone()),
                 (None, false) => Resume::No,
             };
-            return external_command(&config, paths, name, account.as_deref(), &resume, args);
+            return external_command(
+                &config,
+                config_path,
+                paths,
+                name,
+                account.as_deref(),
+                &resume,
+                args,
+            );
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -773,6 +781,7 @@ fn claude_servers(paths: &Paths, dir: &Path) -> Option<PathBuf> {
 
 fn external_command(
     config: &Config,
+    config_path: &Path,
     paths: &Paths,
     name: &str,
     account: Option<&str>,
@@ -858,8 +867,11 @@ fn external_command(
     let here = std::env::current_dir()?;
     let helper = std::env::current_exe().ok();
     let caps = sandbox::probe_now(helper.as_deref());
-    let private =
-        sandbox::private_from_clis(paths, config.record.dir.as_deref(), home().as_deref());
+    let own = chosen
+        .as_ref()
+        .and_then(|l| l.account.as_ref()?.dir.clone());
+    let recordings = config.record.folder(config_path);
+    let private = sandbox::private_from_clis(paths, recordings.as_deref(), own.as_deref());
     let argv = external::command_line(
         preset,
         args,
@@ -1019,8 +1031,7 @@ pub(crate) fn sandbox_command(
             hidden.push(paths.runtime_dir.clone());
             hidden.extend(sandbox::private_folders(
                 paths,
-                config.record.dir.as_deref(),
-                home.as_deref(),
+                config.record.folder(config_path).as_deref(),
             ));
             hidden.push(termos_ai::secrets::file_path(&paths.data_dir));
             hidden.extend(hide.iter().cloned());

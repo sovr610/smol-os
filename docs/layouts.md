@@ -120,7 +120,8 @@ to a smaller set, or takes it out.
 - Each pane gets the keys in its own program's encoding.
 - Mouse events and app windows are never synced.
 - A pane whose agent has an open question is left out until you answer it
-  there: an Enter meant for a shell would allow what it asks.
+  there: an Enter meant for a shell would allow what it asks. When the agent in
+  the focused pane asks, your answer goes to it alone, up to Enter.
 
 ## Saved commands
 

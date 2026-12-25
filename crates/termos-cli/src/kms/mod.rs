@@ -829,7 +829,9 @@ impl Console {
                 cols,
                 rows,
             })?;
-            if self.lock.is_some() {
+            // Unlocking says that someone looks again; the question for a
+            // first password does not.
+            if self.lock.as_ref().is_some_and(|l| l.mode.is_locked()) {
                 o.send(ClientMsg::Focus(false))?;
             }
             self.outputs.push(o);

@@ -20,7 +20,7 @@ use termos_term::input::{encode_key_event, encode_paste};
 use termos_wm::layout::{Dir, Node};
 use termos_wm::workspace::{MIN_FLOAT_H, SplitHow, Workspace};
 
-use super::{Desktop, Pane, PaneKind, home_dir};
+use super::{Desktop, Pane, PaneKind};
 use crate::anim;
 use crate::commands::Command;
 use crate::notify::Level;
@@ -607,28 +607,30 @@ impl Desktop {
 
     /// The other panes what is typed into `id` also goes to. Not one whose
     /// agent asked something: an Enter meant for a shell would answer it.
-    fn sync_targets(&self, id: PaneId) -> Vec<PaneId> {
-        if !self.sync.contains(&id) {
+    /// None while the agent in `id` itself asks: the answer is for it.
+    pub(super) fn sync_targets(&self, id: PaneId) -> Vec<PaneId> {
+        let asks = |p: &Pane| p.asked || p.answering;
+        if !self.sync.contains(&id) || self.panes.get(&id).is_none_or(asks) {
             return Vec::new();
         }
         self.sync
             .iter()
             .copied()
             .filter(|p| *p != id && self.is_term(*p))
-            .filter(|p| self.panes.get(p).is_some_and(|p| !p.asked))
+            .filter(|p| self.panes.get(p).is_some_and(|p| !asks(p)))
             .collect()
     }
 
-    /// A key typed into `id`, sent to the panes synced with it, each in
+    /// A key for the panes synced with the one it was typed into, each in
     /// its program's encoding.
     pub(super) fn sync_key(
         &mut self,
-        id: PaneId,
+        others: &[PaneId],
         k: KeyEvent,
         kind: KeyKind,
         alternates: &KeyAlternates,
     ) {
-        for other in self.sync_targets(id) {
+        for &other in others {
             let bytes = match self.panes.get(&other) {
                 Some(Pane {
                     kind: PaneKind::Term { vt, .. },
@@ -642,9 +644,9 @@ impl Desktop {
         }
     }
 
-    /// A paste into `id`, for the panes synced with it.
-    pub(super) fn sync_paste(&mut self, id: PaneId, text: &str) {
-        for other in self.sync_targets(id) {
+    /// A paste, for the panes synced with the one it went into.
+    pub(super) fn sync_paste(&mut self, others: &[PaneId], text: &str) {
+        for &other in others {
             let bytes = match self.panes.get(&other) {
                 Some(Pane {
                     kind: PaneKind::Term { vt, .. },
@@ -869,20 +871,8 @@ impl Desktop {
     /// Where recordings go: `[record] dir` (`~` is the home folder,
     /// relative to the config's folder), else the state folder's.
     fn recordings_dir(&self) -> PathBuf {
-        match &self.config.record.dir {
-            Some(d) => {
-                let text = d.to_string_lossy();
-                match text.strip_prefix('~') {
-                    Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => home_dir()
-                        .map_or_else(
-                            || d.clone(),
-                            |h| h.join(rest.trim_start_matches(['/', '\\'])),
-                        ),
-                    _ => self.config_relative(d),
-                }
-            }
-            None => self.opts.paths.recordings_dir(),
-        }
+        let own = self.config.record.folder(&self.opts.config_path);
+        own.unwrap_or_else(|| self.opts.paths.recordings_dir())
     }
 
     /// Whether `id` is being recorded.

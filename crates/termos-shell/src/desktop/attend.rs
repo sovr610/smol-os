@@ -25,6 +25,17 @@ pub(super) const QUIET: Duration = Duration::from_secs(5);
 /// The longest command line quoted.
 const COMMAND_CHARS: usize = 60;
 
+/// How long after an agent said how its turn ended the command it was run as
+/// is taken to have ended for that (`claude -p`).
+const JUST_NOW: Duration = Duration::from_secs(3);
+
+/// What an agent or a program says, on one line. It can quote a command, and
+/// goes to the terminal's own notifications too: masked, before it is cut.
+fn said(message: &str) -> String {
+    let mask = termos_core::redact::Redactor::new();
+    attention::short(&mask.notice(message), MESSAGE_CHARS)
+}
+
 /// Whether a command line is `tos notify --when-done` alone.
 fn is_arming(command: &str) -> bool {
     let words: Vec<&str> = command.split_whitespace().collect();
@@ -116,10 +127,11 @@ impl Desktop {
             hooked.group = pty.foreground_group();
         }
         pane.asked = ev.kind == EventKind::NeedsYou;
+        pane.answering = false;
         if matches!(ev.kind, EventKind::Failed | EventKind::Done) {
-            pane.told = Some(Instant::now());
+            pane.told = Some((Instant::now(), ev.kind == EventKind::Failed));
         }
-        let message = attention::short(&ev.message, MESSAGE_CHARS);
+        let message = said(&ev.message);
         match ev.kind {
             EventKind::NeedsYou | EventKind::Failed => self.needs_you(id, &ev.cli, &message),
             EventKind::Done => self.turn_done(id, &ev.cli, &message),
@@ -173,13 +185,13 @@ impl Desktop {
                     need: Need::You,
                     since: Instant::now(),
                     who,
-                    message: attention::short(&m, MESSAGE_CHARS),
+                    message: said(&m),
                 });
                 self.dirty = true;
             }
             Some(AppAttention::NeedsYou(m)) => self.needs_you(id, &who, &m),
             Some(AppAttention::Done(m)) => {
-                self.turn_done(id, &who, &attention::short(&m, MESSAGE_CHARS));
+                self.turn_done(id, &who, &said(&m));
             }
             None => {}
         }
@@ -187,7 +199,7 @@ impl Desktop {
 
     /// `id` waits for the user: loud (D-115).
     pub(super) fn needs_you(&mut self, id: PaneId, who: &str, message: &str) {
-        let message = attention::short(message, MESSAGE_CHARS);
+        let message = said(message);
         let Some(pane) = self.panes.get_mut(&id) else {
             return;
         };
@@ -277,17 +289,19 @@ impl Desktop {
     /// long one where no one is looking, or one asked for with
     /// `pane.notify-when-done`, is announced.
     pub(super) fn command_finished(&mut self, id: PaneId, f: termos_term::blocks::Finished) {
+        self.remember_place(id, f.block);
         let asked = self.armed.remove(&id).is_some();
         let limit = self.config.notifications.long_command;
         let long = limit > 0 && f.ran >= Duration::from_secs(limit);
         if !asked && !(long && !self.pane_seen(id)) {
             return;
         }
-        // An agent run as a command (`claude -p`): its own hooks announced
-        // how its turn ended, loud or quiet as that is (D-115).
+        // An agent run as a command (`claude -p`): its own hooks just said
+        // how its turn ended, loud or quiet as that is (D-115). Not when it
+        // was one step of a longer command, or that failed all the same.
+        let ended_well = f.exit.is_none_or(|e| e == 0);
         let told = self.panes.get(&id).and_then(|p| p.told);
-        let slack = Duration::from_millis(500);
-        if !asked && told.is_some_and(|t| t.elapsed() <= f.ran + slack) {
+        if !asked && told.is_some_and(|(t, bad)| t.elapsed() <= JUST_NOW && (bad || ended_well)) {
             return;
         }
         let command = self.block_command(id, f.block);

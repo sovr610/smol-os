@@ -380,17 +380,16 @@ async fn long_commands_say_so_where_no_one_looks() {
         })
     })
     .await;
-    h.desktop
-        .agent_event(termos_shell::attention::AgentEvent {
-            pane: pane.0,
-            cli: "claude".into(),
-            kind: termos_shell::attention::EventKind::Done,
-            message: "All done.".into(),
-            conversation: None,
-            account: None,
-            cwd: None,
-        })
-        .expect("a pane");
+    let done = termos_shell::attention::AgentEvent {
+        pane: pane.0,
+        cli: "claude".into(),
+        kind: termos_shell::attention::EventKind::Done,
+        message: "All done.".into(),
+        conversation: None,
+        account: None,
+        cwd: None,
+    };
+    h.desktop.agent_event(done.clone()).expect("a pane");
     h.wait_for("its end", |_, d| {
         let last = d.last_command(Some(pane), true).ok().flatten();
         last.is_some_and(|b| b.output.iter().any(|l| l == "agent-ended"))
@@ -398,6 +397,20 @@ async fn long_commands_say_so_where_no_one_looks() {
     .await;
     let toast = h.desktop.toast().unwrap_or_default().to_owned();
     assert!(!toast.contains("agent-en"), "{toast}");
+    // But a longer command that fails after its agent's step is a failure.
+    h.run("workspace.select 0");
+    h.type_text("sleep 2; sh -c 'exit 7'\n");
+    h.run("workspace.select 1");
+    h.wait_for("it to run", |_, d| {
+        let last = d.last_command(Some(pane), false).ok().flatten();
+        last.is_some_and(|b| {
+            b.command.contains("exit 7") && b.state == termos_term::blocks::BlockState::Running
+        })
+    })
+    .await;
+    h.desktop.agent_event(done).expect("a pane");
+    h.wait_for("its failure", |_, d| ends("failed (7) after", d))
+        .await;
     // A short command while looking is not announced; asked for, it is.
     h.run("workspace.select 0");
     h.screen();

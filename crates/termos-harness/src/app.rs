@@ -736,7 +736,10 @@ impl HarnessApp {
         let w = r.width.saturating_sub(2);
         let mut lines: Vec<(String, Style)> = Vec::new();
         for i in check.open() {
-            for l in wrap(&format!("• {}: {}", i.file, i.what), w) {
+            for l in wrap(
+                &format!("• {}: {}", i.file, termos_devkit::trust::shown(&i.what)),
+                w,
+            ) {
                 lines.push((l, text));
             }
         }

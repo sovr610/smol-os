@@ -1881,6 +1881,24 @@ rewrite history.
 
 ---
 
+## D-136: What a second review of D-135 found
+- **Status:** Accepted (lead) · 2026-12-25 · amends D-135, D-120, D-126
+- **Context:** Two reviewers tried to break D-135's fixes, with the program running. Some rules had ways around them, and three fixes had made something else worse.
+- **Decision:**
+  - **What the question could not read, nobody runs.** A `termos.toml` padded past 1 MiB, or a link out of the repository, was read by the desktop and not by the question, which then took "nothing found" for a yes. All readers use `termos_core::project::read` now, and `trust::opening` says when there is no such thing.
+  - **Whose files count:** only those of the folder's owner, the user and root. A `/tmp/.git` with a `/tmp/termos.toml` from someone else made every folder below their project.
+  - **The question about a layout** is about the `termos.toml` it is in, not others above with the same name. It shows whole commands, line breaks and control characters written out. Scripts are looked for where the pane starts. What a viewer or an editor opens, and what output goes to, is no script: a log would ask again with each line.
+  - **Importing settings** goes setting by setting however a table is written, so nothing is replaced unseen; saved commands are merged by name; what goes is named. All settings that do more than change the looks are marked.
+  - **Exporting settings:** values are judged by name and shape, also inside commands, addresses and comments; `{token}`, files and numbers are none. A file that is not valid TOML is refused, since it cannot be judged.
+  - **The sandbox** hides the state folder around a plugin's own folder there (D-135 had stopped hiding it at all for plugins), a relative `[record] dir`, and for an agent CLI every account but its own.
+  - **Typing into several panes** stops while the agent in the focused pane asks: the answer is for it alone, until Enter or until the agent goes on.
+  - **Where a command ran** is kept when it ends, for `pane.ask-agent`: later the pane can be on another machine, or back from one.
+  - **An agent's own notice** replaces the command's only within 3 seconds of its end, and never a failure's after a good turn.
+  - **Masking a notice** covers what is sent to the terminal's own notifications, knows `--password VALUE`, and leaves plain sentences alone (`cannot save secrets: Permission denied`).
+  - **A pane's folder** on macOS and Windows is looked up when it is asked for. It could be a second old, so `cd` and then a saved command looked in the folder before.
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |

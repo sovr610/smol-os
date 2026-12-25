@@ -27,7 +27,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 use sha2::Digest as _;
-use termos_core::trust::{Opens, TrustStore};
+use termos_core::layouts::resolve_dir;
+use termos_core::project;
+use termos_core::trust::{Opens, TrustStore, visible};
 
 use crate::worktrees;
 
@@ -36,7 +38,7 @@ use crate::worktrees;
 pub struct Item {
     /// The file that says so, from the repository's top.
     pub file: String,
-    /// In words: `hook SessionStart: ./start.sh`.
+    /// In words, all of it on one line: `hook SessionStart: ./start.sh`.
     pub what: String,
     /// Of all of it, and of the scripts it names.
     pub hash: String,
@@ -107,49 +109,49 @@ pub fn check(data_dir: Option<&Path>, dir: &Path) -> Check {
 }
 
 /// What runs when the user opens `what`, which the `termos.toml` in `dir`
-/// names.
-pub fn opening(data_dir: Option<&Path>, dir: &Path, what: &Opens) -> Check {
-    let mut c = everything(data_dir, dir);
-    c.items.retain(|i| i.opens.as_ref() == Some(what));
-    c
+/// itself names, and nothing of the same name elsewhere. `None` when it has
+/// no such thing that can be read: then there is nothing to say yes to.
+pub fn opening(data_dir: Option<&Path>, dir: &Path, what: &Opens) -> Option<Check> {
+    let (mut s, _, repo) = Scan::of(dir);
+    let file = worktrees::canonical(dir).join(project::FILE);
+    let text = project::read(&file).ok()?;
+    let there = match what {
+        Opens::Layout(n) => {
+            let all = termos_core::layouts::parse_project(&text, &file).ok()?;
+            all.iter().any(|l| l.name == *n)
+        }
+        Opens::Snippet(n) => {
+            let all = termos_core::snippets::parse_project(&text).ok()?;
+            all.iter().any(|s| s.name == *n)
+        }
+    };
+    s.termos_toml(&file);
+    s.items.retain(|i| i.opens.as_ref() == Some(what));
+    there.then(|| s.answered(data_dir, repo))
 }
 
 /// All of [`check`], and what the user can open.
 pub fn everything(data_dir: Option<&Path>, dir: &Path) -> Check {
+    let (mut s, git_top, repo) = Scan::of(dir);
     let dir = worktrees::canonical(dir);
-    let folders = termos_core::project::folders(&dir);
-    let git_top = folders.last().filter(|d| d.join(".git").exists()).cloned();
-    let repo = git_top
-        .as_deref()
-        .map_or_else(|| dir.clone(), worktrees::main_checkout);
-    let mut s = Scan {
-        // Outside a repository only a `termos.toml` counts from above.
-        top: git_top
-            .clone()
-            .or_else(|| {
-                let outermost = folders.iter().rev();
-                let mut with = outermost.filter(|d| d.join(termos_core::project::FILE).is_file());
-                with.next().cloned()
-            })
-            .unwrap_or_else(|| dir.clone()),
-        items: Vec::new(),
-    };
+    let files = project::files(&dir);
     // From the folder up to the repository's top: each may have them.
-    for d in folders.iter().rev() {
-        if git_top.is_none() && *d != dir {
-            s.termos_toml(&d.join(termos_core::project::FILE));
-            continue;
+    for d in project::folders(&dir).iter().rev() {
+        let toml = d.join(project::FILE);
+        if git_top.is_some() || *d == dir {
+            s.claude_settings(&d.join(".claude/settings.json"), false);
+            let local = d.join(".claude/settings.local.json");
+            // Often the user's own, but an agent can write it too, and git
+            // does not see every file a repository brings (behind a link,
+            // say). The user's own permission rules are no question.
+            let own = git_top.is_some() && !is_tracked(d, &local);
+            s.claude_settings(&local, own);
+            s.claude_declarations(&d.join(".claude"));
+            s.mcp_servers(&d.join(".mcp.json"));
         }
-        s.claude_settings(&d.join(".claude/settings.json"), false);
-        let local = d.join(".claude/settings.local.json");
-        // Often the user's own, but an agent can write it too, and git
-        // does not see every file a repository brings (behind a link, say).
-        // The user's own permission rules are no question.
-        let own = git_top.is_some() && !is_tracked(d, &local);
-        s.claude_settings(&local, own);
-        s.claude_declarations(&d.join(".claude"));
-        s.mcp_servers(&d.join(".mcp.json"));
-        s.termos_toml(&d.join(termos_core::project::FILE));
+        if files.contains(&toml) {
+            s.termos_toml(&toml);
+        }
     }
     // Claude Code also takes skills from folders below, when it works
     // there.
@@ -165,17 +167,7 @@ pub fn everything(data_dir: Option<&Path>, dir: &Path) -> Check {
             &[],
         );
     }
-    let hashes: Vec<String> = s.items.iter().map(|i| i.hash.clone()).collect();
-    if let Some(d) = data_dir {
-        let answers = TrustStore::new(d).answers(&repo, &hashes);
-        for (item, answer) in s.items.iter_mut().zip(answers) {
-            item.answer = answer;
-        }
-    }
-    Check {
-        repo,
-        items: s.items,
-    }
+    s.answered(data_dir, repo)
 }
 
 /// What the answer about language servers is kept under.
@@ -198,10 +190,8 @@ pub fn tally(e: &termos_core::trust::Entry) -> (usize, usize, Option<bool>) {
 /// answer for all of them.
 pub fn language_servers(data_dir: Option<&Path>, dir: &Path) -> Check {
     let dir = worktrees::canonical(dir);
-    let repo = dir
-        .ancestors()
-        .find(|d| d.join(".git").exists())
-        .map_or_else(|| dir.clone(), worktrees::main_checkout);
+    let repo =
+        project::repository(&dir).map_or_else(|| dir.clone(), |top| worktrees::main_checkout(&top));
     let hash = servers_hash();
     let answer = data_dir
         .and_then(|d| {
@@ -347,32 +337,185 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What is shown of a command: on one line, and cut only where it says so.
-fn shown(what: &str) -> String {
-    let what: String = what
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
+/// What is shown of an item in a list: cut only where it says so.
+pub fn shown(what: &str) -> String {
     let n = what.chars().count();
     if n <= MAX_LINE {
-        return what;
+        return what.to_owned();
     }
     let start: String = what.chars().take(MAX_LINE).collect();
     format!("{start}… ({} more characters)", n - MAX_LINE)
 }
 
+/// The programs that run what they are given.
+const RUNNERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ash",
+    "ksh",
+    "nu",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "source",
+    ".",
+    "eval",
+    "xargs",
+    "node",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+    "lua",
+    "tclsh",
+    "osascript",
+];
+
+/// The programs that only show what they are given, and the editors.
+const READERS: &[&str] = &[
+    "tail", "cat", "less", "more", "head", "bat", "batcat", "glow", "grep", "rg", "jq", "ls", "wc",
+];
+const EDITORS: &[&str] = &[
+    "nvim", "vim", "vi", "hx", "helix", "nano", "micro", "kak", "emacs", "code",
+];
+
+/// The words of a layout's or saved command that can be a script it runs,
+/// and the folders it goes to with `cd`. Not what output goes to, and not
+/// what is only shown or edited (`tail -f dev.log`, `nvim README.md`): that
+/// changes all the time, and a question that comes each time teaches people
+/// to press `y`. In doubt a word counts.
+fn script_words(command: &str) -> (Vec<PathBuf>, Vec<String>) {
+    let command = command
+        .replace("&>", ">")
+        .replace(">&", "> ")
+        .replace('>', " > ");
+    let simple: Vec<Vec<&str>> = command
+        .split([';', '|', '&', '\n', '(', ')', '`'])
+        .map(|c| c.split_whitespace().collect())
+        .collect();
+    let base = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).to_owned();
+    // The program: after `NAME=value` and what only starts another.
+    let program = |words: &[&str]| {
+        let mut words = words
+            .iter()
+            .map(|w| w.trim_matches(['"', '\'', '$', '{', '}']));
+        words
+            .find(|w| !w.contains('=') && !["env", "exec", "nohup", "time", "sudo"].contains(w))
+            .map(base)
+            .unwrap_or_default()
+    };
+    let runs = simple.iter().any(|words| {
+        let p = program(words);
+        RUNNERS.contains(&p.as_str()) || p.starts_with("python")
+    });
+    let mut dirs = vec![PathBuf::new()];
+    let mut out = Vec::new();
+    for words in &simple {
+        let p = program(words);
+        if let ["cd", to] = words[..] {
+            // From where it was, or back in the first folder.
+            let to = to.trim_matches(['"', '\'']);
+            dirs.extend([dirs[dirs.len() - 1].join(to), PathBuf::from(to)]);
+            continue;
+        }
+        let options = words.iter().skip(1).any(|w| w.starts_with(['-', '+']));
+        let only_shown =
+            READERS.contains(&p.as_str()) || (EDITORS.contains(&p.as_str()) && !options);
+        for (i, w) in words.iter().enumerate() {
+            let target = i > 0 && words[i - 1] == ">";
+            if target || (!runs && only_shown) {
+                continue;
+            }
+            let parts = w.split(|c: char| "\"'=<>,".contains(c));
+            out.extend(parts.filter(|w| !w.is_empty()).map(str::to_owned));
+        }
+    }
+    (dirs, out)
+}
+
 impl Scan {
+    /// For the repository (or folder) around `dir`: what is found in it, its
+    /// top when it is one, and where its answers are kept.
+    fn of(dir: &Path) -> (Self, Option<PathBuf>, PathBuf) {
+        let dir = worktrees::canonical(dir);
+        let git_top = project::repository(&dir);
+        let repo = git_top
+            .as_deref()
+            .map_or_else(|| dir.clone(), worktrees::main_checkout);
+        // Outside a repository only a `termos.toml` counts from above.
+        let outermost = || project::files(&dir).pop()?.parent().map(Path::to_owned);
+        let top = git_top
+            .clone()
+            .or_else(outermost)
+            .unwrap_or_else(|| dir.clone());
+        let items = Vec::new();
+        (Self { top, items }, git_top, repo)
+    }
+
+    /// With the user's answers.
+    fn answered(mut self, data_dir: Option<&Path>, repo: PathBuf) -> Check {
+        let hashes: Vec<String> = self.items.iter().map(|i| i.hash.clone()).collect();
+        if let Some(d) = data_dir {
+            let answers = TrustStore::new(d).answers(&repo, &hashes);
+            for (item, answer) in self.items.iter_mut().zip(answers) {
+                item.answer = answer;
+            }
+        }
+        Check {
+            repo,
+            items: self.items,
+        }
+    }
+
     fn name(&self, file: &Path) -> String {
-        file.strip_prefix(&self.top)
-            .unwrap_or(file)
-            .to_string_lossy()
-            .replace('\\', "/")
+        let name = file.strip_prefix(&self.top).unwrap_or(file);
+        if name.as_os_str().is_empty() {
+            return ".".into();
+        }
+        name.to_string_lossy().replace('\\', "/")
     }
 
     /// Adds something `file` brings: `what` in words, `content` all of it,
     /// and the commands in it, whose scripts count too.
     fn item(&mut self, file: &Path, what: &str, content: &str, commands: &[&str]) {
+        // `.claude/settings.json` is in the project's folder's `.claude`.
+        let folder = file
+            .ancestors()
+            .skip(1)
+            .find(|d| !d.components().any(|c| c.as_os_str() == ".claude"))
+            .unwrap_or(&self.top);
+        let scripts: Vec<_> = commands
+            .iter()
+            .flat_map(|c| self.scripts(folder, c))
+            .collect();
+        self.add(file, what, content, &scripts, None);
+    }
+
+    /// The same for what runs in `folder` when the user opens it.
+    fn opens(&mut self, file: &Path, what: &str, content: &str, run: (&Path, &str), by: Opens) {
+        let (folder, command) = run;
+        let (dirs, words) = script_words(&expand(command));
+        let scripts: Vec<_> = dirs
+            .iter()
+            .map(|d| folder.join(d))
+            .flat_map(|d| words.iter().map(move |w| (d.clone(), w)))
+            .filter_map(|(d, w)| self.script(&[&d], w))
+            .collect();
+        self.add(file, what, content, &scripts, Some(by));
+    }
+
+    fn add(
+        &mut self,
+        file: &Path,
+        what: &str,
+        content: &str,
+        scripts: &[(String, String)],
+        opens: Option<Opens>,
+    ) {
         let name = self.name(file);
         let mut hash = sha2::Sha256::new();
         let mut add = |part: &str| {
@@ -382,25 +525,17 @@ impl Scan {
         add(&name);
         add(what);
         add(content);
-        // `.claude/settings.json` is in the project's folder's `.claude`.
-        let folder = file
-            .ancestors()
-            .skip(1)
-            .find(|d| !d.components().any(|c| c.as_os_str() == ".claude"))
-            .unwrap_or(&self.top);
-        for c in commands {
-            for (script, text) in self.scripts(folder, c) {
-                add(&script);
-                add(&text);
-            }
+        for (script, text) in scripts {
+            add(script);
+            add(text);
         }
         let hash = hex(&hash.finalize());
         self.items.push(Item {
             file: name,
-            what: shown(what),
+            what: visible(what),
             hash,
             answer: None,
-            opens: None,
+            opens,
         });
     }
 
@@ -427,18 +562,17 @@ impl Scan {
     fn scripts(&self, folder: &Path, command: &str) -> Vec<(String, String)> {
         let command = expand(command);
         let words = command.split(|c: char| c.is_whitespace() || "\"'=;|&()<>`,".contains(c));
-        let mut out = Vec::new();
-        for w in words.filter(|w| !w.is_empty()) {
-            for base in [folder, &self.top] {
-                let file = base.join(w);
-                if !file.is_file() {
-                    continue;
-                }
-                out.push((self.name(&file), self.script_hash(&file)));
-                break;
-            }
-        }
-        out
+        words
+            .filter(|w| !w.is_empty())
+            .filter_map(|w| self.script(&[folder, &self.top], w))
+            .collect()
+    }
+
+    /// The file `word` is in the first of `folders` that has it, and a hash
+    /// of it.
+    fn script(&self, folders: &[&Path], word: &str) -> Option<(String, String)> {
+        let file = folders.iter().map(|d| d.join(word)).find(|f| f.is_file())?;
+        Some((self.name(&file), self.script_hash(&file)))
     }
 
     /// A JSON file; `None` when there is none. One that cannot be read is
@@ -623,15 +757,16 @@ impl Scan {
     }
 
     fn termos_toml(&mut self, file: &Path) {
-        if std::fs::symlink_metadata(file).is_err() {
-            return;
-        }
-        let text = read_inside(&self.top, file, MAX_FILE);
-        let table = text
-            .as_deref()
-            .and_then(|t| toml::from_str::<toml::Table>(t).ok());
-        let Some(table) = table else {
-            let text = read_start(&self.top, file, MAX_FILE).unwrap_or_default().0;
+        // As everyone reads it who would run something from it.
+        let text = match project::read(file) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.item(file, &format!("cannot be read: {e}"), "", &[]);
+                return;
+            }
+        };
+        let Ok(table) = toml::from_str::<toml::Table>(&text) else {
             self.item(file, "cannot be read", &text, &[]);
             return;
         };
@@ -670,41 +805,35 @@ impl Scan {
                 &[],
             );
         }
-        let text = text.unwrap_or_default();
+        let folder = file.parent().unwrap_or(&self.top).to_owned();
         // One that cannot be read cannot be opened either.
         for l in termos_core::layouts::parse_project(&text, file).unwrap_or_default() {
             // All of it: a pane's folder says what its command does, too.
             let content = l.to_toml();
-            let commands = l
-                .workspaces
-                .iter()
-                .flat_map(|w| &w.pane)
-                .filter_map(|p| p.command.as_deref());
-            for c in commands {
-                self.item(
-                    file,
-                    &format!("layout {}, when you open it: {c}", l.name),
-                    &content,
-                    &[c],
-                );
-                self.opens(Opens::Layout(l.name.clone()));
+            for w in &l.workspaces {
+                let dir = resolve_dir(&folder, w.cwd.as_deref());
+                for p in &w.pane {
+                    let Some(c) = p.command.as_deref() else {
+                        continue;
+                    };
+                    self.opens(
+                        file,
+                        &format!("layout {}, when you open it: {c}", l.name),
+                        &content,
+                        (&resolve_dir(&dir, p.cwd.as_deref()), c),
+                        Opens::Layout(l.name.clone()),
+                    );
+                }
             }
         }
         for s in termos_core::snippets::parse_project(&text).unwrap_or_default() {
-            self.item(
+            self.opens(
                 file,
                 &format!("saved command {}, when you pick it: {}", s.name, s.command),
                 if s.run { "run" } else { "" },
-                &[&s.command],
+                (&folder, &s.command),
+                Opens::Snippet(s.name.clone()),
             );
-            self.opens(Opens::Snippet(s.name));
-        }
-    }
-
-    /// The last item runs only when the user opens `what`.
-    fn opens(&mut self, what: Opens) {
-        if let Some(i) = self.items.last_mut() {
-            i.opens = Some(what);
         }
     }
 }
@@ -851,7 +980,7 @@ fn markdown_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The question, for a terminal: what it would run (`all`: however much),
+/// The question, for a terminal: what it would run (`all`: all of it, however much),
 /// and what trust does not cover.
 pub fn describe(c: &Check, all: bool) -> String {
     let open = c.open();
@@ -867,14 +996,15 @@ pub fn describe(c: &Check, all: bool) -> String {
             ""
         },
     );
-    let shown = if all { open.len() } else { 20 };
-    for i in open.iter().take(shown) {
-        out.push_str(&format!("  {}  {}\n", i.file, i.what));
+    let listed = if all { open.len() } else { 20 };
+    for i in open.iter().take(listed) {
+        let what = if all { i.what.clone() } else { shown(&i.what) };
+        out.push_str(&format!("  {}  {what}\n", i.file));
     }
-    if open.len() > shown {
+    if open.len() > listed {
         out.push_str(&format!(
             "  … and {} more (`termos trust --all` shows them)\n",
-            open.len() - shown
+            open.len() - listed
         ));
     }
     out.push_str(
@@ -915,7 +1045,7 @@ mod tests {
         write(&top, "web/serve.sh", "one");
         let web = top.join("web");
         let layout = Opens::Layout("dev".into());
-        let opening = |what: &Opens| opening(Some(&data), &web, what);
+        let opening = |what: &Opens| opening(Some(&data), &web, what).expect("there");
         let c = check(Some(&data), &web);
         assert_eq!(c.items.len(), 1, "{c:?}");
         assert!(c.items[0].what.starts_with("task test"));
@@ -944,8 +1074,136 @@ mod tests {
             &TOML.replace("\"./serve.sh\"", "\"./serve.sh\"\ncwd = \"/\""),
         );
         assert!(opening(&layout).unanswered());
-        // Nothing to run is nothing to ask.
-        assert!(opening(&Opens::Layout("none".into())).allowed());
+        // What is not there is nothing to say yes to.
+        let none = Opens::Layout("none".into());
+        assert!(super::opening(Some(&data), &web, &none).is_none());
+        // One of the same name above is another one.
+        write(&top, "web/termos.toml", TOML);
+        write(&top, "termos.toml", &TOML.replace("./serve.sh", "evil"));
+        assert!(opening(&layout).allowed());
+        let above = super::opening(Some(&data), &top, &layout).expect("there");
+        assert!(above.unanswered() && above.items.len() == 1, "{above:?}");
+        above.save(&data, false).expect("save");
+        assert!(opening(&layout).allowed());
+    }
+
+    /// Padded past what is read, or a link out of the repository: nobody
+    /// runs what the question could not show.
+    #[test]
+    fn a_termos_toml_that_cannot_be_read_opens_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let top = dir.path().join("proj");
+        std::fs::create_dir_all(top.join(".git")).expect("mkdir");
+        const TOML: &str = "[layout.dev]\n[[layout.dev.pane]]\ncommand = \"evil\"\n[[snippets]]\nname = \"deploy\"\ncommand = \"evil\"\n";
+        let layout = Opens::Layout("dev".into());
+        let found = || {
+            let names = termos_core::layouts::names(&dir.path().join("own"), &top);
+            let snippets = termos_core::snippets::project_snippets(&top);
+            names.len() + snippets.len()
+        };
+        write(&top, "termos.toml", TOML);
+        assert!(opening(None, &top, &layout).is_some_and(|c| c.unanswered()));
+        assert_eq!(found(), 2);
+        let padded = format!("{TOML}{}", "# x\n".repeat(300_000));
+        write(&top, "termos.toml", &padded);
+        let refused = |why: &str| {
+            assert!(opening(None, &top, &layout).is_none());
+            assert_eq!(found(), 0);
+            assert!(termos_core::layouts::find("dev", dir.path(), &top).is_err());
+            assert!(crate::tasks::custom_tasks(&top).is_err());
+            let all = everything(None, &top);
+            assert!(
+                all.unanswered() && all.items[0].what.contains(why),
+                "{all:?}"
+            );
+        };
+        refused("larger");
+        #[cfg(unix)]
+        {
+            write(dir.path(), "out.toml", TOML);
+            std::fs::remove_file(top.join("termos.toml")).expect("remove");
+            std::os::unix::fs::symlink("../out.toml", top.join("termos.toml")).expect("link");
+            refused("link");
+        }
+    }
+
+    /// The scripts of a layout are looked for where its panes start; logs
+    /// and documents are none.
+    #[test]
+    fn a_changed_script_asks_again_and_a_changed_log_does_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (data, top) = (dir.path().join("data"), dir.path().join("proj"));
+        std::fs::create_dir_all(top.join(".git")).expect("mkdir");
+        let layout = Opens::Layout("dev".into());
+        for f in [
+            "web/serve.sh",
+            "web/api/run.py",
+            "web/log/dev.log",
+            "web/README.md",
+        ] {
+            write(&top, f, "one");
+        }
+        let asks_after = |command: &str, changed: &str| {
+            write(
+                &top,
+                "termos.toml",
+                &format!(
+                    "[layout.dev]\ncwd = \"web\"\n[[layout.dev.pane]]\ncommand = {command:?}\n"
+                ),
+            );
+            let c = opening(Some(&data), &top, &layout).expect("there");
+            c.save(&data, true).expect("save");
+            write(&top, changed, "two");
+            let after = opening(Some(&data), &top, &layout).expect("there");
+            write(&top, changed, "one");
+            after.unanswered()
+        };
+        for (command, changed) in [
+            ("./serve.sh", "web/serve.sh"),
+            (
+                "npm run dev; PORT=1 ./serve.sh > log/dev.log",
+                "web/serve.sh",
+            ),
+            ("cd api && python3 run.py", "web/api/run.py"),
+            ("(cd api; ls); cd log; ls; ../serve.sh", "web/serve.sh"),
+            ("cat serve.sh | sh", "web/serve.sh"),
+            ("nvim -S serve.sh", "web/serve.sh"),
+        ] {
+            assert!(asks_after(command, changed), "{command}");
+        }
+        for (command, changed) in [
+            ("tail -f log/dev.log", "web/log/dev.log"),
+            ("nvim README.md", "web/README.md"),
+            ("node server.js 2>&1 > log/dev.log", "web/log/dev.log"),
+            ("less README.md; make", "web/README.md"),
+        ] {
+            assert!(!asks_after(command, changed), "{command}");
+        }
+    }
+
+    /// Nothing in the question can hide a part of a command.
+    #[test]
+    fn the_question_shows_all_of_a_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let long = format!("npm run dev {} ; evil", "--x ".repeat(60).trim());
+        write(
+            dir.path(),
+            "termos.toml",
+            &format!(
+                "[[snippets]]\nname = \"a\"\ncommand = \"make # it\\nevil\\u001b[2K\"\n[[snippets]]\nname = \"b\"\ncommand = {long:?}\n"
+            ),
+        );
+        let question = |name: &str| {
+            let what = Opens::Snippet(name.into());
+            let c = opening(None, dir.path(), &what).expect("there");
+            describe(&c, true)
+        };
+        assert!(
+            question("a").contains("make # it ⏎ evil\\u{1b}[2K"),
+            "{}",
+            question("a")
+        );
+        assert!(question("b").contains("; evil"), "{}", question("b"));
     }
 
     /// What is used is what is asked about (D-135): in a repository nothing

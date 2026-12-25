@@ -631,6 +631,17 @@ pub struct RecordConfig {
     pub dir: Option<PathBuf>,
 }
 
+impl RecordConfig {
+    /// `dir`, whole: `~` is the home folder, and what is relative starts
+    /// from the config file's folder.
+    pub fn folder(&self, config_file: &Path) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?.to_string_lossy();
+        let base = config_file.parent().unwrap_or(Path::new("."));
+        let dir = crate::layouts::resolve_dir(base, Some(&dir));
+        Some(std::path::absolute(&dir).unwrap_or(dir))
+    }
+}
+
 fn de_share<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     let s = String::deserialize(d)?;
     crate::layouts::parse_size(&s)

@@ -123,7 +123,12 @@ impl AgentLauncher {
             helper: self.helper.clone(),
             config_file: self.config_file.clone(),
             home: self.home.clone(),
-            record_dir: ctx.config.record.dir.clone(),
+            record_dir: ctx.config.record.folder(
+                &self
+                    .config_file
+                    .clone()
+                    .unwrap_or_else(|| ctx.paths.config_file()),
+            ),
             journal: self.journal.clone(),
             registry: self.registry.clone(),
             provider: None,
