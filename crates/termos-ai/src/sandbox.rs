@@ -861,6 +861,8 @@ mod tests {
 
     /// A plugin's folder is in the state folder: that is hidden around it
     /// (D-135). Nor does a path that is not whole stop the sandbox.
+    // bubblewrap, which Windows does not have.
+    #[cfg(unix)]
     #[test]
     fn what_the_workspace_lives_in_is_hidden_around_it() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -893,7 +895,6 @@ mod tests {
         assert!(!text.contains("--tmpfs src"), "{text}");
         assert!(!argv(&state).contains(&format!("--tmpfs {}", state.display())));
         // Reached through a link: what it leads to is hidden.
-        #[cfg(unix)]
         {
             let (big, link) = (state.join("../big"), state.join("../recordings"));
             std::fs::create_dir(&big).expect("mkdir");

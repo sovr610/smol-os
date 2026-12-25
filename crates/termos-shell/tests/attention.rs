@@ -739,7 +739,7 @@ async fn asking_about_a_remote_command_and_an_agent_without_a_prompt() {
     })
     .await;
     h.type_text(
-        "sh -c \"printf '\\033]7;file://web1.invalid/srv/app\\007far-'; echo away; cat\"\n",
+        "sh -c \"printf '\\033]7;file://web1.invalid/srv/app\\007far-'; echo away; read x; echo came-''back\"\n",
     );
     h.wait_for("the other machine", |s, _| s.contains("far-away"))
         .await;
@@ -753,7 +753,11 @@ async fn asking_about_a_remote_command_and_an_agent_without_a_prompt() {
     );
     h.desktop.run("pane.focus-left".parse().expect("a command"));
     assert_eq!(h.desktop.focused(), Some(here));
-    h.key("C-c");
+    // Not with Ctrl-C, which throws away what is typed before the shell is
+    // back.
+    h.type_text("\n");
+    h.wait_for("this machine", |s, _| s.contains("came-back"))
+        .await;
     // Not ssh: what a shell on the other side of one prints.
     h.type_text(
         "sh -c \"printf '\\033]7;file://web1.invalid/srv/app\\007\\033]133;A\\007$ \\033]133;B\\007make deploy\\n\\033]133;C\\007error: x\\n\\033]133;D;2\\007\\033]133;A\\007'; cat\"\n",
