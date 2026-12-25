@@ -1377,6 +1377,44 @@ rewrite history.
 
 ---
 
+## D-129: The next milestones for coding with AI agents (M14a to M14g, proposed)
+- **Status:** Proposed (owner asked for the plan, 2026-12-25) · 2026-12-25
+- **Numbering:** D-118 to D-128 are used on the branch `claude/trusting-brahmagupta-s3s693` (M13a to M13e and M13g, built, not merged here).
+- **Context:** The owner asked how to make TermOS more useful for code and AI, then for a plan of the results and for them to be in the ROADMAP. Six researchers looked separately at the agent CLIs, competing products, protocols, evidence on code tools, developers' needs and TermOS's own gaps. Five sceptics then tried to disprove the findings. What they confirmed about TermOS today:
+  - A cloned repository's hooks, MCP servers and `[worktree] setup` run without a question in the harness and `termos worktree new`.
+  - The agents' sandbox leaves `.git` writable, and TermOS then runs git there without a sandbox.
+  - Codex 0.157 and Claude Code 2.1.326 to 2.1.345 changed things TermOS relied on. The daily check with the real CLIs has failed since 2026-12-11.
+  - A harness task is merged without a check. The review window opens only on TermOS's worktrees.
+  - A failing command cannot be handed to an agent, and task panels have no command blocks.
+  - A local model gets 4,096 tokens, which one file can fill.
+- **Decision:**
+  - **Seven proposed milestones**, planned in [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md):
+    - **M14a:** trust and repairs;
+    - **M14b:** build, test and failing commands;
+    - **M14c:** review where you work;
+    - **M14d:** checks and undo;
+    - **M14e:** status and waiting;
+    - **M14f:** first use and local models;
+    - **M14g:** longer unattended work.
+  - **The order** is by what is unsafe or broken, then by evidence: checking an agent's work has the most, a screen for many agents has little. M14e waits for the M13 branch. M14a's marks, M14b and M14c edit the same shell files, so that branch is best merged or rejected before them.
+  - **Not decided:** the designs are starting points. Each milestone's "Ask first" questions go to the owner before it starts, and the answers and the final design are logged then.
+  - **Rules for every M14 milestone:**
+    - text from others (output, logs, comments, a repository's files) is data, and in a window the user presses Enter;
+    - an approval comes only from a person's key or click, in a window or a signed-in client, never through the control socket, palette commands or TermOS's MCP server;
+    - project commands TermOS starts itself run through one runner, without credentials and with a masked log;
+    - changes to the registered hooks ship together, because Codex asks for trust again after each.
+  - **Planned milestones changed:**
+    - **M12e** no longer assumes one shared protocol. Claude Code stays the user's own program (D-111): the Agent Client Protocol reaches it only through Anthropic's Agent SDK, whose terms do not let other products offer claude.ai sign-in without approval.
+    - **M12d** keeps the network allowlist. It needs a socket inside the sandbox, not a proxy on the machine's own address.
+    - **M12c** keeps phone approvals for what the vendors' own remote control does not cover.
+  - **Earlier decisions these milestones will revisit,** each in its own entry: D-059 (conversations only grow; no Responses API), D-061 and D-108 (the whole workspace writable), D-065 and D-066 (4,096 tokens and the memory estimate), D-098 (no tool that waits), D-099 and D-100 (headless permissions), D-113 and D-114 (merged when a task ends), D-116 (hooks print nothing and return at once).
+- **Alternatives:**
+  - **A code index, debugger tools or an overview in every prompt:** the studies found little or no gain, or a loss.
+  - **The agent list first:** most people run one or two agents.
+  - **Letting llama.cpp choose the context:** one model could take nearly all of a machine's memory.
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |

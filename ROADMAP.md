@@ -1154,7 +1154,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 **Deliverables**
 - A web client: sessions over HTTPS, read-only share links, a phone-sized layout.
 - Remote attach with local rendering: a local client to a remote server over SSH, surviving sleep and network changes, TermOS's terminfo and `tos` set up on the remote host.
-- Approvals and "done" or "needs you" alerts on the phone for agents' tool calls.
+- Approvals and "done" or "needs you" alerts on the phone for agents' tool calls. (D-129: for what the vendors' own remote control does not cover, over M14e's methods.)
 
 ---
 
@@ -1164,7 +1164,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 **Deliverables**
 - GitHub Actions pinned by commit, starting with the signing workflow, kept current by Dependabot.
 - seccomp under the bubblewrap sandbox; a sandbox for agents' commands on macOS; plugins sandboxed on Windows.
-- A network allowlist for Claude Code, Codex and Gemini CLI panes (a local proxy, "allow once").
+- A network allowlist for Claude Code, Codex and Gemini CLI panes (a local proxy, "allow once"). (D-129: neither sandbox can reach a proxy on the machine's own address; on Linux it needs a socket bound into the sandbox.)
 
 ---
 
@@ -1179,6 +1179,8 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 - A bounded hand-off when a task moves between backends: a token-capped selection of the conversation plus what changed since that backend last took part.
 - Durable queued work (kept across restarts), interrupts with a time limit, and a `delegate_task` tool in TermOS's MCP server so the CLIs can hand sub-tasks to each other.
 - Tests that replay recorded CLI sessions through the real adapters.
+
+**Changed by D-129** ([plan](docs/plans/m14-code-and-ai.md#changes-to-planned-milestones)): Claude Code stays the user's own program (stream-json, its permission tool), Codex goes through its app-server, and the shared Agent Client Protocol is for agents whose vendor ships it. Failure kinds move to M14a and undo to M14d.
 
 ---
 
@@ -1259,6 +1261,91 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 - [ ] Packages for Homebrew, winget, Scoop, Debian and Ubuntu, Fedora, Arch (AUR) and Nix, each installed and run in CI; shell completions and a man page.
 - [ ] A signed gallery index of plugins, widgets, themes, layouts and saved commands; `termos gallery` and a Gallery window.
 - [ ] Settings export and import, never with secrets.
+
+---
+
+## M14a — Trust and repairs
+**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14a--trust-and-repairs)) · Ask first: how a repository is trusted, and what runs without it; Codex's shared background server in TermOS's panes; a secret found in a commit; Codex choosing skills by name only.
+
+**Deliverables**
+- [ ] One question before a repository's own hooks, MCP servers, `[worktree]` commands and `[tasks]` run, asked again when they change; untrusted runs go on without them. `termos trust`.
+- [ ] The sandbox keeps `.git` read-only, TermOS's own git calls cannot be redirected, and a command inside a command always asks.
+- [ ] Secrets are looked for before TermOS commits, merges or pushes an agent's work.
+- [ ] Codex: the full package, started without its shared server; its warnings no longer fail a task.
+- [ ] Claude Code: why a turn stopped, Esc, background work, switching accounts.
+- [ ] The harness reads plan limits and failures from the CLIs' own fields and keeps every result.
+- [ ] TermOS's agent windows and the harness raise "needs you" and "done".
+- [ ] Panes no longer inherit the outer terminal's variables; Gemini CLI's sign-in says whom it still serves; an MCP server that fails shows why.
+- [ ] The daily check with the real CLIs is green again, with an interactive Codex start.
+
+---
+
+## M14b — Build, test and failing commands
+**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14b--build-test-and-failing-commands)) · Ask first: reading mise's tasks or running mise; pasting to the agent or sending; how long logs are kept; language servers in Claude Code by default.
+
+**Deliverables**
+- [ ] A project's real tasks: mise, Makefile, justfile, every package script, pytest; "no tests" is not "failed".
+- [ ] Task panels print command marks, so their status and output can be copied and read; `termos task` returns the command's status.
+- [ ] `pane.ask-agent`: a failing command, its folder and its output handed to the agent.
+- [ ] One runner for project commands, with the whole output kept in a masked log that agents can search.
+- [ ] A Claude Code plugin for the language servers TermOS installs.
+- [ ] `worktree.new` gives its title to the agent and offers to bring uncommitted changes.
+
+---
+
+## M14c — Review where you work
+**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14c--review-where-you-work)) · Ask first: whether TermOS may commit in the user's own checkout; a list of what the agents did each day.
+
+**Deliverables**
+- [ ] The review window on any git folder, against the last commit or a base branch.
+- [ ] Comments reach an agent typed into a shell, and TermOS's own.
+- [ ] Read marks, files in order of attention, lock files folded, open in the editor at the line.
+
+---
+
+## M14d — Checks and undo
+**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14d--checks-and-undo)) · Ask first: what follows the third failed check; where snapshots are kept; checks where there is no sandbox.
+
+**Deliverables**
+- [ ] TermOS runs the project's checks after each harness edit and on demand; results are tied to the exact code; failures go back to the agent, at most three times.
+- [ ] An independent review whose findings go back to the author once.
+- [ ] Undo any agent's turn, or one file of it, from snapshots taken at each prompt.
+- [ ] Claude Code's own command sandbox in the harness.
+
+---
+
+## M14e — Status and waiting
+**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14e--status-and-waiting)) · Ask first: holding permission requests (changes D-116); sleep on battery while an agent works; the newer MCP version now or later. After the M13 branch is merged.
+
+**Deliverables**
+- [ ] Programs' own status (OSC 7501) on tabs, in the command center and passed on; `tos status`.
+- [ ] `tos run --wait`, `tos wait`, and the MCP tools `run_in_pane` and `wait_for_pane`; panes agents open stay until read.
+- [ ] One list of every agent in the command center, sorted by who needs you.
+- [ ] Allow and Deny for Claude Code and Codex from the command center, only ever by a person.
+- [ ] No idle sleep while an agent works.
+
+---
+
+## M14f — First use and local models
+**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14f--first-use-and-local-models)) · Ask first: whether TermOS's own agent is used enough to go before M14e; shortening old results (changes D-059).
+
+**Deliverables**
+- [ ] A start page instead of an error: a CLI, an API key or a local model.
+- [ ] A context size that fits agent work instead of 4,096 tokens, and a correct memory estimate.
+- [ ] Conversations that survive a full context.
+- [ ] `AGENTS.md`, `CLAUDE.md` and skills in TermOS's own agent, in trusted repositories.
+- [ ] OpenAI's Responses API.
+
+---
+
+## M14g — Longer unattended work
+**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14g--longer-unattended-work)) · Ask first: which of the three trials; Google's terms for the second.
+
+**Deliverables**
+- [ ] Following a pull request's checks and comments, sent to the agent on request.
+- [ ] Summaries of long conversations in TermOS's agent.
+- [ ] The harness's Claude Code inside TermOS's Linux sandbox.
+- [ ] Trials with a decision each: Codex on a local model, Antigravity CLI, the MCP client's newer version.
 
 ---
 
