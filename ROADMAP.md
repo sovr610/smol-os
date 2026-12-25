@@ -1228,7 +1228,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M13d — The image as a computer
-**Status:** 🚧 in progress: built, and tested in a terminal (`cargo xtask ci` green); the aarch64 image boots with it in QEMU (2026-12-25), the x86_64 one crashed at start until D-138 · Owner answers (D-123): the system user's password; no lock in a terminal; AMD firmware in every x86_64 image; lock after 10 minutes, suspend after 20 on battery. Design: D-124, ARCHITECTURE.md §5.9 and §14; user guide [bare-metal.md](docs/bare-metal.md).
+**Status:** 🚧 in progress: built, and tested in a terminal (`cargo xtask ci` green); both images boot with it in QEMU (2026-12-25; the x86_64 one needed D-138) · Owner answers (D-123): the system user's password; no lock in a terminal; AMD firmware in every x86_64 image; lock after 10 minutes, suspend after 20 on battery. Design: D-124, ARCHITECTURE.md §5.9 and §14; user guide [bare-metal.md](docs/bare-metal.md).
 
 **Deliverables**
 - [ ] A password set at first boot; a lock screen on a key, after idle, on suspend and lid close, optionally at start; other virtual terminals closed to it.
@@ -1239,19 +1239,19 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 - [ ] GPT disks for x86_64 and aarch64-virt, partitions found by label, new ids per installed disk.
 - [ ] AMD graphics firmware.
 
-**Still to do:** the x86_64 image booted by the `images` workflow; the QEMU tests the plan lists for the lock (keys sent with `sendkey` must not reach the desktop; wrong and right passwords), suspend and resume with S3, a USB stick added with `device_add`, and an installed disk's new ids. The GPT images boot in the existing UEFI and BIOS boot tests.
+**Still to do:** the QEMU tests the plan lists for the lock (keys sent with `sendkey` must not reach the desktop; wrong and right passwords), suspend and resume with S3, a USB stick added with `device_add`, and an installed disk's new ids. The GPT images boot in the existing UEFI and BIOS boot tests.
 
 ---
 
 ## M13e — The image's hardware
-**Status:** 🚧 in progress: built and tested here (`cargo xtask ci` green); the aarch64 image boots with it in QEMU (2026-12-25: its display, the volume read back, BlueZ answering), the x86_64 one crashed at start until D-138 · Owner answers (D-127): extend by default, PipeWire, Bluetooth audio in this milestone. Design: D-128, ARCHITECTURE.md §5.9, §6, §9 and §13; user guide [bare-metal.md](docs/bare-metal.md#bluetooth).
+**Status:** 🚧 in progress: built and tested here (`cargo xtask ci` green); both images boot with it in QEMU (2026-12-25: the display, the volume read back, BlueZ answering; the x86_64 one needed D-138) · Owner answers (D-127): extend by default, PipeWire, Bluetooth audio in this milestone. Design: D-128, ARCHITECTURE.md §5.9, §6, §9 and §13; user guide [bare-metal.md](docs/bare-metal.md#bluetooth).
 
 **Deliverables**
 - [ ] Every connected display driven, with hotplug, per-display mode and scale, a Displays page; extend or mirror.
 - [ ] Bluetooth: power, scan, pair, connect and forget, from the Network app.
 - [ ] Sound: volume and mute in the status line, media keys, a Sound page, an audible bell.
 
-**Still to do:** the x86_64 image booted by the `images` workflow, with the same checks as aarch64; two lit displays, plugging in and out, real Bluetooth keyboards, mice and headsets, and speakers, by hand, listed in bare-metal.md as they are tried; the Pi 4's latency with two displays.
+**Still to do:** two lit displays, plugging in and out, real Bluetooth keyboards, mice and headsets, and speakers, by hand, listed in bare-metal.md as they are tried; the Pi 4's latency with two displays.
 
 ---
 
