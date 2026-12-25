@@ -29,6 +29,8 @@ pub mod cli_agents;
 pub mod conversations;
 pub mod devroot;
 pub mod editor;
+#[cfg(windows)]
+pub mod job;
 pub mod lang;
 pub mod langs;
 pub mod leaks;
@@ -36,6 +38,7 @@ pub mod mise;
 pub mod packages;
 pub mod packages_app;
 pub mod review_app;
+pub mod run;
 pub mod skills;
 pub mod tasks;
 pub mod templates;

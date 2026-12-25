@@ -18,6 +18,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use termos_core::config::agents::TermosMcpConfig;
 use termos_core::journal::{self, Journal};
+use termos_core::runs::RunLogs;
 
 use crate::audit::{self, AuditLog, Event};
 use crate::redact::Redactor;
@@ -116,6 +117,8 @@ pub struct Server {
     audit: Option<AuditLog>,
     journal: Option<Arc<Journal>>,
     redactor: Redactor,
+    /// The outputs of runs (`read_output`).
+    logs: Option<RunLogs>,
     id: String,
     /// The client's name (`claude-code`, …), once it said hello.
     client: Option<String>,
@@ -161,6 +164,7 @@ impl Server {
             audit,
             journal,
             redactor: Redactor::new(),
+            logs: state_dir.map(RunLogs::new),
             id,
             client: None,
         }
@@ -511,6 +515,13 @@ impl Server {
                     Ok(self.redactor.text(&text.join("\n")))
                 }
             }
+            "read_output" => {
+                let (id, query) = crate::tools::output_query(args)?;
+                self.logs
+                    .as_ref()
+                    .ok_or("no outputs are kept here")?
+                    .read(&id, &query)
+            }
             "send_to_pane" => {
                 let pane = pane_arg()?;
                 if Some(pane) == self.context.pane {
@@ -655,6 +666,14 @@ const TOOLS: &[Tool] = &[
                 "required": ["pane"],
             })
         },
+    },
+    Tool {
+        name: "read_output",
+        title: "Read the output of a run",
+        description: crate::tools::READ_OUTPUT,
+        read_only: true,
+        destructive: false,
+        schema: crate::tools::read_output_schema,
     },
     Tool {
         name: "send_to_pane",

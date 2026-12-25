@@ -21,7 +21,7 @@ use termos_devkit::cli_agents::Tool;
 use termos_harness::backends::{ApiContext, Program, Programs};
 use termos_harness::plan::Plan;
 use termos_harness::route;
-use termos_harness::runner::{Context, Harness, Phase, RunView, TaskState};
+use termos_harness::runner::{CheckResult, Context, Harness, Phase, RunView, TaskState};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum HarnessCmd {
@@ -410,8 +410,11 @@ fn print_attempts(v: &RunView) {
             .map(|(a, r, f)| format!("+{a} -{r} in {f} file{}", if f == 1 { "" } else { "s" }))
             .unwrap_or_else(|| "no changes".into());
         let tests = match &t.check {
-            Some(c) if c.passed => "tests passed",
-            Some(_) => "tests failed",
+            Some(c) => match c.result {
+                CheckResult::Passed => "tests passed",
+                CheckResult::Failed => "tests failed",
+                CheckResult::NoTests => "no tests",
+            },
             None => "no test task",
         };
         println!(

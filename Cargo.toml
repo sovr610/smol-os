@@ -124,7 +124,7 @@ ignore = "0.4.34"
 globset = { version = "0.4.21", default-features = false }
 shlex = "2.0.1"
 # Redacting key-shaped text from audit records.
-regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-perl"] }
+regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 landlock = "0.4.7"
 # MCP client over stdio and streamable HTTP.
 rmcp = { version = "3.9.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }

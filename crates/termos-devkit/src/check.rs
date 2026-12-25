@@ -14,7 +14,6 @@
 //! 5. **debugger**: the debug adapter is started as nvim-dap starts it and
 //!    must answer the DAP `initialize` request.
 
-use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -200,12 +199,11 @@ fn task_steps(template: &Template, dir: &Path, mise: &mut dyn Runner) -> Vec<Ste
         }
         Err(e) => return vec![Step::new("build", Outcome::Failed(e))],
     };
-    let task: BTreeMap<&str, &String> =
-        project.tasks.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let task = |name: &str| project.task(name).map(|(_, t)| &t.command);
     let mut steps = Vec::new();
-    if let Some(cmd) = task.get("build") {
+    if let Some(cmd) = task("build") {
         let outcome = match mise.run(&exec_args(cmd), Some(dir)) {
-            Ok(true) => Outcome::Passed((*cmd).clone()),
+            Ok(true) => Outcome::Passed(cmd.clone()),
             Ok(false) => Outcome::Failed(format!("`{cmd}` failed")),
             Err(e) => Outcome::Failed(e.to_string()),
         };
@@ -215,7 +213,7 @@ fn task_steps(template: &Template, dir: &Path, mise: &mut dyn Runner) -> Vec<Ste
             return steps;
         }
     }
-    match task.get("run") {
+    match task("run") {
         Some(cmd) => {
             let expected = template
                 .prints
@@ -240,9 +238,9 @@ fn task_steps(template: &Template, dir: &Path, mise: &mut dyn Runner) -> Vec<Ste
             Outcome::Skipped("the project has no run task".into()),
         )),
     }
-    if let Some(cmd) = task.get("test") {
+    if let Some(cmd) = task("test") {
         let outcome = match mise.run(&exec_args(cmd), Some(dir)) {
-            Ok(true) => Outcome::Passed((*cmd).clone()),
+            Ok(true) => Outcome::Passed(cmd.clone()),
             Ok(false) => Outcome::Failed(format!("`{cmd}` failed")),
             Err(e) => Outcome::Failed(e.to_string()),
         };

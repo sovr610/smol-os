@@ -1501,6 +1501,18 @@ rewrite history.
 
 ---
 
+## D-133: M14b owner answers: mise's tasks are read, not run; a failing command is pasted; logs of 50 runs; language servers in Claude Code off by default
+- **Status:** Accepted (owner, 2026-12-25: "use your recommended answers for the M14b questions too"; the answers are the plan's recommendations) · 2026-12-25 · amends D-129
+- **Decision:**
+  - **mise's tasks:** TermOS reads `[tasks]` in the file. It does not run mise to list them, because that runs the project's code.
+  - **Asking an agent about a failing command:** the text is pasted into the agent's window. The user adds to it and presses Enter.
+  - **Logs of runs:** the last 50 are kept, 7 days at most.
+  - **Language servers in the Claude Code windows TermOS opens:** off by default, offered in Settings, because they use much memory.
+  - **The key:** prefix `e` ("explain").
+- **Also:** M14b starts when M14a is done, without a stop for review in between. The stop comes after M14b.
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |

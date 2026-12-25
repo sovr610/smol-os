@@ -37,6 +37,7 @@ pub mod outer_terminal;
 pub mod paths;
 pub mod proto;
 pub mod redact;
+pub mod runs;
 pub mod secret_env;
 pub mod transport;
 pub mod trust;

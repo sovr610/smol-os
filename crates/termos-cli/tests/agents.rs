@@ -672,8 +672,12 @@ fn the_appcontainer_confines_writes_reads_and_the_network() {
             "one.txt",
             "ps [IO.File]::WriteAllText('@\\one.txt', 'x'); [IO.File]::Delete('@\\one.txt')",
         ),
-        ("two.txt", "echo two> two.txt && del two.txt"),
-        ("inside.txt", "del inside.txt"),
+        (
+            r"sub\two.txt",
+            "mkdir sub && echo two> sub\\two.txt && del sub\\two.txt",
+        ),
+        (r"sub", "rmdir sub"),
+        ("inside.txt", "ps [IO.File]::Delete('@\\inside.txt')"),
     ] {
         let out = attack(&[], line);
         if ws.join(file).exists() || !out.status.success() {
@@ -691,7 +695,7 @@ fn the_appcontainer_confines_writes_reads_and_the_network() {
         left.is_empty(),
         "left: {left:#?}\n{}{}{}",
         acl(&ws),
-        acl(&ws.join("inside.txt")),
+        acl(&ws.join("sub")),
         acl(&git)
     );
 

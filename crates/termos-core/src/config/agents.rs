@@ -94,6 +94,7 @@ impl Default for AgentsConfig {
 pub const TERMOS_MCP_TOOLS: &[&str] = &[
     "list_panes",
     "read_pane",
+    "read_output",
     "send_to_pane",
     "open_pane",
     "open_file",

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Windows: each CLI runs in a job object, so stopping it stops everything
+//! Windows: each program TermOS runs and may have to stop (a project's
+//! command, an agent CLI) runs in a job object, so stopping it stops everything
 //! it started, as its own process group does on Unix (D-107).
 //!
 //! The CLI is started suspended, put in the job, and only then let run,
 //! so not even its first child can start outside the job.
 
 use std::io;
+use std::os::windows::io::RawHandle;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -16,7 +18,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
-pub(crate) use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+pub use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
 
 /// A handle kept as an integer, so the job can move between tasks.
 fn handle(h: usize) -> HANDLE {
@@ -24,18 +26,15 @@ fn handle(h: usize) -> HANDLE {
 }
 
 /// A job holding a CLI and whatever it starts.
-pub(crate) struct Job(usize);
+pub struct Job(usize);
 
 impl Job {
-    /// Puts `child`, started with [`CREATE_SUSPENDED`], into a new job,
+    /// Puts a process, started with [`CREATE_SUSPENDED`], into a new job,
     /// then lets it run. Without a job (one could not be made) the child
     /// still runs, and stopping it stops only the child: that is logged.
-    /// An error means the child could not be let run, and was stopped.
+    /// An error means the child could not be let run: the caller stops it.
     #[allow(unsafe_code)]
-    pub(crate) fn start(child: &mut tokio::process::Child) -> io::Result<Option<Job>> {
-        let (Some(process), Some(pid)) = (child.raw_handle(), child.id()) else {
-            return Err(io::Error::other("the program exited before it started"));
-        };
+    pub fn start(process: RawHandle, pid: u32) -> io::Result<Option<Job>> {
         // SAFETY: default security and no name; the handle is checked.
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         let job = if job.is_null() {
@@ -57,16 +56,13 @@ impl Job {
                 Some(job)
             }
         };
-        if let Err(e) = resume(pid) {
-            let _ = child.start_kill();
-            return Err(e);
-        }
+        resume(pid)?;
         Ok(job)
     }
 
     /// Stops every process in the job.
     #[allow(unsafe_code)]
-    pub(crate) fn terminate(&self) {
+    pub fn terminate(&self) {
         // SAFETY: the job handle is open while `self` lives.
         unsafe { TerminateJobObject(handle(self.0), 1) };
     }
@@ -133,12 +129,14 @@ fn resume(pid: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::io::AsRawHandle as _;
+    use std::os::windows::process::CommandExt as _;
     use std::time::Duration;
 
     /// Runs `outer.cmd`, which starts `inner.cmd` in the background and
     /// exits; `inner.cmd` writes a file after a few seconds. Stopping the
     /// job stops `inner.cmd` too, so the file never appears.
-    async fn background_survives(stop: bool) -> bool {
+    fn background_survives(stop: bool) -> bool {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("outer.cmd"),
@@ -150,29 +148,31 @@ mod tests {
             "@ping -n 4 127.0.0.1 >nul\r\n@echo late> marker.txt\r\n",
         )
         .expect("write");
-        let mut cmd = tokio::process::Command::new("cmd.exe");
+        let mut cmd = std::process::Command::new("cmd.exe");
         cmd.args(["/c", "outer.cmd"])
             .current_dir(dir.path())
             .creation_flags(CREATE_SUSPENDED);
         let mut child = cmd.spawn().expect("spawn");
-        let job = Job::start(&mut child).expect("runs").expect("a job");
-        let _ = child.wait().await;
+        let job = Job::start(child.as_raw_handle(), child.id())
+            .expect("runs")
+            .expect("a job");
+        let _ = child.wait();
         if stop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            std::thread::sleep(Duration::from_millis(500));
             job.terminate();
         }
-        tokio::time::sleep(Duration::from_secs(8)).await;
+        std::thread::sleep(Duration::from_secs(8));
         dir.path().join("marker.txt").exists()
     }
 
-    #[tokio::test]
-    async fn stopping_the_job_stops_what_the_program_started() {
+    #[test]
+    fn stopping_the_job_stops_what_the_program_started() {
         assert!(
-            background_survives(false).await,
+            background_survives(false),
             "the background script should finish when nothing stops it"
         );
         assert!(
-            !background_survives(true).await,
+            !background_survives(true),
             "the background script outlived the job"
         );
     }

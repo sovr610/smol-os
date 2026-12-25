@@ -1281,7 +1281,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14b — Build, test and failing commands
-**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14b--build-test-and-failing-commands)) · Ask first: reading mise's tasks or running mise; pasting to the agent or sending; how long logs are kept; language servers in Claude Code by default.
+**Status:** 🚧 in progress (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14b--build-test-and-failing-commands)) · Owner answers (D-133, the plan's recommendations, delegated): mise's tasks are read, not run; a failing command is pasted, not sent; logs of the last 50 runs, 7 days at most; language servers in Claude Code off by default; key: prefix `e`.
 
 **Deliverables**
 - [ ] A project's real tasks: mise, Makefile, justfile, every package script, pytest; "no tests" is not "failed".

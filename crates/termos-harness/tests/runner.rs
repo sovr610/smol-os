@@ -20,7 +20,7 @@ use termos_core::paths::Paths;
 use termos_harness::backends::{ApiContext, Program, Programs};
 use termos_harness::plan::Plan;
 #[cfg(unix)]
-use termos_harness::runner::TaskState;
+use termos_harness::runner::{CheckResult, TaskState};
 use termos_harness::runner::{Context, Harness, Phase, RunView};
 
 const T: Duration = Duration::from_secs(30);
@@ -949,7 +949,7 @@ fn best_of_n_runs_each_attempt_apart_tests_them_and_keeps_one() {
     type Seen = (
         String,
         Option<String>,
-        Option<bool>,
+        Option<CheckResult>,
         Option<(u32, u32, usize)>,
     );
     let seen: Vec<Seen> = v
@@ -959,7 +959,7 @@ fn best_of_n_runs_each_attempt_apart_tests_them_and_keeps_one() {
             (
                 t.task.id.clone(),
                 t.backend.clone(),
-                t.check.as_ref().map(|c| c.passed),
+                t.check.as_ref().map(|c| c.result),
                 t.changes,
             )
         })
@@ -970,19 +970,19 @@ fn best_of_n_runs_each_attempt_apart_tests_them_and_keeps_one() {
             (
                 "a1".into(),
                 Some("claude".into()),
-                Some(false),
+                Some(CheckResult::Failed),
                 Some((1, 1, 1))
             ),
             (
                 "a2".into(),
                 Some("claude".into()),
-                Some(true),
+                Some(CheckResult::Passed),
                 Some((1, 1, 1))
             ),
             (
                 "a3".into(),
                 Some("codex".into()),
-                Some(false),
+                Some(CheckResult::Failed),
                 Some((2, 1, 1))
             ),
         ]

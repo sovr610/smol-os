@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use termos_core::config::agents::SandboxMode;
+use termos_core::runs::{Query, RunLogs};
 
 use crate::mcp;
 use crate::policy::{Action, Decision, Policy, SessionApprovals};
@@ -55,6 +56,8 @@ pub struct Toolbox {
     pub mcp: mcp::Hub,
     /// No one there to approve: what the session may do by itself.
     pub headless: Headless,
+    /// Where the whole output of its commands is kept (`read_output`).
+    pub logs: Option<RunLogs>,
 }
 
 /// What a session with no one there to approve may do (D-098, D-100).
@@ -86,6 +89,7 @@ pub const EDIT_TOOLS: &[&str] = &[
     "write_file",
     "edit_file",
     "run_command",
+    "read_output",
 ];
 
 impl std::fmt::Debug for Toolbox {
@@ -158,6 +162,10 @@ enum Kind {
         line: String,
         timeout: Duration,
         network: bool,
+    },
+    Output {
+        id: String,
+        query: Query,
     },
     Fetch {
         url: String,
@@ -250,6 +258,7 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
                 "network": {"type": "boolean", "description": "The command needs the network (downloads, git fetch)"}
             }, "required": ["command"]}),
         ),
+        spec("read_output", READ_OUTPUT, read_output_schema()),
         spec(
             "fetch_url",
             "Fetch a web page or file over HTTP(S) and return its text (HTML tags removed). Redirects are reported, not followed.",
@@ -449,6 +458,16 @@ impl Toolbox {
                     preview,
                 )
             }
+            "read_output" => {
+                let (id, query) = output_query(args)?;
+                // Reading, like a file in the workspace: the session ran it,
+                // or was told of it.
+                (
+                    Kind::Output { id, query },
+                    vec![Action::Read(p.workspace.clone())],
+                    Preview::None,
+                )
+            }
             "fetch_url" => {
                 let url = str_arg(args, "url")?.trim().to_owned();
                 let host =
@@ -581,6 +600,11 @@ impl Toolbox {
                 limit,
             } => read_file(&self.show(path), path, *offset, *limit),
             Kind::List { path } => list_dir(path),
+            Kind::Output { id, query } => match self.logs.as_ref().map(|l| l.read(id, query)) {
+                Some(Ok(text)) => Output::ok(text),
+                Some(Err(e)) => Output::err(e),
+                None => Output::err("no outputs are kept here"),
+            },
             Kind::Search {
                 pattern,
                 path,
@@ -663,15 +687,37 @@ impl Toolbox {
             Ok(a) => a,
             Err(e) => return Output::err(e.to_string()),
         };
+        let mut log = self
+            .logs
+            .as_ref()
+            .map(|l| l.start(line, &self.policy.workspace, self.redactor.clone()));
         let mut out = run_on_pty(
             &argv,
             env,
             &self.policy.workspace,
             timeout,
-            on_output,
+            &mut |bytes: &[u8]| {
+                if let Some(l) = &mut log {
+                    l.write(bytes);
+                }
+                on_output(bytes);
+            },
             &self.redactor,
         )
         .await;
+        if let Some(log) = log {
+            let how = out.text.lines().next().unwrap_or_default().to_owned();
+            let kept = log.finish(&how, 0);
+            // Said only when the model has not seen it all.
+            if out.text.contains(LEFT_OUT)
+                && let Some(id) = kept.id
+            {
+                out.text.push_str(&format!(
+                    "\n[the whole output, {} lines: read_output with run {id:?}]",
+                    kept.lines
+                ));
+            }
+        }
         if out.is_error && shape.git_chained {
             out.text.push_str(
                 "\n[.git is read-only here: run a git command that changes the repository on its own, not chained with other programs]",
@@ -833,73 +879,47 @@ pub async fn run_on_pty(
     }
 }
 
-/// Terminal output as plain text: escape sequences removed, carriage
-/// returns overwrite the line (progress bars), backspaces erase.
+/// Terminal output as plain text ([`termos_core::runs::Plain`]).
 pub fn plain_text(bytes: &[u8]) -> String {
-    #[derive(PartialEq)]
-    enum St {
-        Text,
-        Esc,
-        Csi,
-        /// OSC, DCS, APC, PM, SOS: until BEL or ST.
-        Str,
-        StrEsc,
-    }
-    let text = String::from_utf8_lossy(bytes);
     let mut lines: Vec<String> = Vec::new();
-    let mut line = String::new();
-    let mut st = St::Text;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match st {
-            St::Text => match c {
-                '\x1b' => st = St::Esc,
-                '\n' => lines.push(std::mem::take(&mut line)),
-                '\r' => {
-                    if chars.peek() != Some(&'\n') {
-                        line.clear();
-                    }
-                }
-                '\x08' => {
-                    line.pop();
-                }
-                '\t' => line.push('\t'),
-                c if c.is_control() => {}
-                c => line.push(c),
-            },
-            St::Esc => {
-                st = match c {
-                    '[' => St::Csi,
-                    ']' | 'P' | '_' | '^' | 'X' => St::Str,
-                    _ => St::Text,
-                }
-            }
-            St::Csi => {
-                if ('\x40'..='\x7e').contains(&c) {
-                    st = St::Text;
-                }
-            }
-            St::Str => match c {
-                '\x07' => st = St::Text,
-                '\x1b' => st = St::StrEsc,
-                _ => {}
-            },
-            St::StrEsc => st = if c == '\\' { St::Text } else { St::Str },
-        }
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    let mut out = lines
-        .iter()
-        .map(|l| l.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut plain = termos_core::runs::Plain::default();
+    plain.feed(bytes, &mut |l| lines.push(l.to_owned()));
+    plain.finish(&mut |l| lines.push(l.to_owned()));
+    let mut out = lines.join("\n");
     while out.ends_with('\n') {
         out.pop();
     }
     out
 }
+
+/// What `read_output` is for: also in TermOS's MCP server.
+pub(crate) const READ_OUTPUT: &str = "Read or search the whole output of a command that TermOS ran (by its run id), when you were given only the end of it: the first error is often far above. With `search`, the lines that contain that text; without, lines from `from` on, or the last ones. Each line has its number.";
+
+pub(crate) fn read_output_schema() -> Value {
+    json!({"type": "object", "properties": {
+        "run": {"type": "string", "description": "The run's id"},
+        "search": {"type": "string", "description": "Only lines with this text (upper and lower case alike), e.g. error"},
+        "from": {"type": "integer", "minimum": 1, "description": "The first line to read"},
+        "lines": {"type": "integer", "minimum": 1, "maximum": termos_core::runs::MAX_READ, "description": "How many lines (default 200)"}
+    }, "required": ["run"]})
+}
+
+/// The arguments of `read_output`.
+pub(crate) fn output_query(args: &Value) -> Result<(String, Query), String> {
+    Ok((
+        str_arg(args, "run")?.trim().to_owned(),
+        Query {
+            from: opt_usize(args, "from"),
+            lines: opt_usize(args, "lines").unwrap_or(200),
+            search: opt_str(args, "search")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        },
+    ))
+}
+
+/// How a text whose start is missing says so.
+const LEFT_OUT: &str = "left out]\n";
 
 /// The end of `text`, at most `max` bytes, cut at a line.
 fn truncate_end(text: &str, max: usize) -> String {
@@ -1302,6 +1322,7 @@ mod tests {
             redactor: Redactor::new(),
             mcp: mcp::Hub::default(),
             headless: Headless::Off,
+            logs: None,
         }
     }
 
@@ -1586,6 +1607,42 @@ mod tests {
             assert!(out.text.starts_with(status), "{line}: {}", out.text);
             assert!(out.text.contains(want), "{line}: {}", out.text);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_long_output_is_kept_and_searched() {
+        let (dir, mut tb) = ws();
+        tb.policy.sandbox = SandboxMode::Off;
+        tb.logs = Some(RunLogs::new(&dir.path().join("state")));
+        let line = "echo 'error: the first one'; i=0; while [ $i -lt 9000 ]; do echo \"line $i\"; i=$((i+1)); done; exit 3";
+        let out = run(&tb, "run_command", json!({"command": line})).await;
+        assert!(out.text.starts_with("exit code 3"), "{}", out.text);
+        assert!(!out.text.contains("the first one"));
+        let id = out
+            .text
+            .split("read_output with run \"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .expect("the run's id")
+            .to_owned();
+        let found = run(&tb, "read_output", json!({"run": id, "search": "ERROR:"})).await;
+        assert!(!found.is_error);
+        assert!(
+            found.text.contains("     2  error: the first one"),
+            "{}",
+            found.text
+        );
+        let end = run(&tb, "read_output", json!({"run": id, "lines": 2})).await;
+        assert!(end.text.contains("line 8999\n") && end.text.contains("[exit code 3]"));
+        assert!(
+            run(&tb, "read_output", json!({"run": "nope"}))
+                .await
+                .is_error
+        );
+        // A short one is all there.
+        let out = run(&tb, "run_command", json!({"command": "echo hi"})).await;
+        assert_eq!(out.text, "exit code 0\nhi");
     }
 
     #[test]

@@ -129,10 +129,31 @@ pub struct TaskView {
 /// The project's test task, run on an attempt (best-of-N).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
-    pub passed: bool,
+    pub result: CheckResult,
     pub command: String,
     /// The end of what it printed.
     pub output: String,
+    /// The run whose whole output is kept (`read_output`).
+    pub log: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckResult {
+    Passed,
+    Failed,
+    /// The runner found none, and says so.
+    NoTests,
+}
+
+impl CheckResult {
+    /// "passed", for "Tests passed".
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::NoTests => "not found",
+        }
+    }
 }
 
 impl TaskView {
@@ -576,13 +597,17 @@ pub fn allowed_commands(config: &Config, project: &Path, trusted: bool) -> Vec<S
     if config.harness.allow_project_tasks
         && let Ok(Some(p)) = termos_devkit::tasks::find_as(project, trusted)
     {
-        for (name, command) in &p.tasks {
-            if !["build", "test", "lint", "check", "fmt", "format"].contains(&name.as_str()) {
+        use termos_devkit::tasks::Kind;
+        for (name, task) in &p.tasks {
+            if matches!(Kind::of(name), None | Some(Kind::Run)) {
                 continue;
             }
-            for seg in termos_ai::policy::classify(command).segments {
+            for seg in termos_ai::policy::classify(&task.command).segments {
                 out.push(seg.clone());
-                out.push(format!("{seg} *"));
+                // Not `make test deploy`, which runs `deploy` too.
+                if !termos_devkit::tasks::exact(&seg) {
+                    out.push(format!("{seg} *"));
+                }
             }
         }
     }

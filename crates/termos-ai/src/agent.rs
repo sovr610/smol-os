@@ -21,6 +21,7 @@ use termos_core::app::{AppAttention, AppWaker};
 use termos_core::config::agents::{AgentsConfig, Price, ProfileConfig, SecretStoreKind};
 use termos_core::journal::{self, Journal};
 use termos_core::paths::Paths;
+use termos_core::runs::RunLogs;
 use termos_term::{AlacrittyVt, VtBackend};
 use tokio::sync::mpsc;
 
@@ -891,6 +892,7 @@ impl Session {
             redactor,
             mcp: hub,
             headless: launch.headless.clone(),
+            logs: Some(RunLogs::new(&launch.paths.state_dir)),
         };
         // The session's identity, audit log and history.
         let (id, messages, usage, created) = match resumed {
@@ -1534,6 +1536,10 @@ fn summarize(call: &Call, tools: &Toolbox) -> String {
     match call.tool.as_str() {
         "read_file" => format!("read {}", show("path")),
         "list_dir" => format!("list {}", show("path")),
+        "read_output" => match arg("search") {
+            "" => format!("read the output of run {}", arg("run")),
+            text => format!("search {text:?} in the output of run {}", arg("run")),
+        },
         "search_code" => format!("search {:?} in {}", arg("pattern"), show("path")),
         "write_file" => format!("write {}", show("path")),
         "edit_file" => format!("edit {}", show("path")),

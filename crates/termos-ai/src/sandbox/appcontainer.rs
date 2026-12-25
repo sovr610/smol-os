@@ -168,9 +168,9 @@ mod sys {
         WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
-        REVOKE_ACCESS, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW,
-        TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+        ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
+        NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
+        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
@@ -179,14 +179,14 @@ mod sys {
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         AddAccessAllowedAceEx, AddAce, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid,
-        FreeSid, GetAce, GetAclInformation, GetLengthSid, INHERITED_ACE, InitializeAcl,
-        NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT, UNPROTECTED_DACL_SECURITY_INFORMATION,
-        WinCapabilityInternetClientSid,
+        FreeSid, GetAce, GetAclInformation, GetLengthSid, INHERIT_ONLY_ACE, INHERITED_ACE,
+        InitializeAcl, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, SUB_CONTAINERS_ONLY_INHERIT,
+        UNPROTECTED_DACL_SECURITY_INFORMATION, WinCapabilityInternetClientSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
@@ -286,9 +286,9 @@ mod sys {
             return Err(io::Error::from_raw_os_error(err as i32));
         }
         let rights = match access {
-            // Not FILE_DELETE_CHILD: it would let the container delete or
-            // rename a protected folder. Everything inside inherits
-            // DELETE, which is enough for the rest.
+            // Not FILE_DELETE_CHILD here: it would let the container delete
+            // or rename a protected folder. Everything inside inherits
+            // DELETE, and folders below get the right too (see below).
             Access::Write => FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
             Access::Read => FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
             Access::Protect => return set_protection(path, sid, !revoke),
@@ -323,6 +323,25 @@ mod sys {
         unsafe { LocalFree(sd as HLOCAL) };
         if err != 0 {
             return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        if access == Access::Write && !revoke && path.is_dir() {
+            // For the folders inside only: `cmd`'s `del` asks for it.
+            let below = EXPLICIT_ACCESS_W {
+                grfAccessPermissions: FILE_DELETE_CHILD,
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: SUB_CONTAINERS_ONLY_INHERIT | INHERIT_ONLY_ACE,
+                Trustee: ea.Trustee,
+            };
+            let mut both: *mut ACL = std::ptr::null_mut();
+            // SAFETY: one entry, the DACL just made, and a place for the
+            // new one, freed with LocalFree.
+            let err = unsafe { SetEntriesInAclW(1, &below, new, &mut both) };
+            // SAFETY: `new` came from SetEntriesInAclW and is replaced.
+            unsafe { LocalFree(new as HLOCAL) };
+            if err != 0 {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            new = both;
         }
         // SAFETY: a valid path and the new DACL; Windows passes inheritable
         // entries on to everything inside.

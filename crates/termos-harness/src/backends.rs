@@ -342,7 +342,7 @@ async fn run_cli(
     #[cfg(unix)]
     cmd.process_group(0);
     #[cfg(windows)]
-    cmd.creation_flags(crate::job::CREATE_SUSPENDED);
+    cmd.creation_flags(termos_devkit::job::CREATE_SUSPENDED);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -353,9 +353,15 @@ async fn run_cli(
         }
     };
     #[cfg(windows)]
-    let job = match crate::job::Job::start(&mut child) {
+    let job = match child
+        .raw_handle()
+        .zip(child.id())
+        .ok_or_else(|| std::io::Error::other("the program exited before it started"))
+        .and_then(|(process, pid)| termos_devkit::job::Job::start(process, pid))
+    {
         Ok(job) => job,
         Err(e) => {
+            let _ = child.start_kill();
             return Outcome {
                 text: format!("cannot start {}: {e}", program.path.display()),
                 ..Outcome::default()
@@ -525,7 +531,7 @@ async fn run_cli(
 /// Stops a CLI and everything it started: its process group on Unix, its
 /// job on Windows.
 #[cfg(windows)]
-async fn stop_child(child: &mut tokio::process::Child, job: &Option<crate::job::Job>) {
+async fn stop_child(child: &mut tokio::process::Child, job: &Option<termos_devkit::job::Job>) {
     if let Some(job) = job {
         job.terminate();
     }

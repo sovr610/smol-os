@@ -20,7 +20,7 @@ use termos_render::icons::Icon;
 use termos_render::theme::Theme;
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
-use crate::runner::{Harness, Phase, RunView, TaskState};
+use crate::runner::{CheckResult, Harness, Phase, RunView, TaskState};
 
 /// A one-line text field.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -840,7 +840,12 @@ impl HarnessApp {
                     parts.push("not committed".to_owned());
                 }
                 if let Some(ch) = &t.check {
-                    parts.push(if ch.passed { "tests ✓" } else { "tests ✗" }.to_owned());
+                    let mark = match ch.result {
+                        CheckResult::Passed => "tests ✓",
+                        CheckResult::Failed => "tests ✗",
+                        CheckResult::NoTests => "no tests",
+                    };
+                    parts.push(mark.to_owned());
                 }
                 if self.view.kept == Some(i) {
                     parts.push("★ kept".to_owned());
@@ -984,11 +989,7 @@ impl HarnessApp {
                 }
                 if let Some(ch) = &t.check {
                     lines.push((String::new(), text));
-                    lines.push(head(&format!(
-                        "Tests {}: {}",
-                        if ch.passed { "passed" } else { "failed" },
-                        ch.command
-                    )));
+                    lines.push(head(&format!("Tests {}: {}", ch.result.word(), ch.command)));
                     push_wrapped(&mut lines, &ch.output, muted);
                 }
                 lines.push((String::new(), text));

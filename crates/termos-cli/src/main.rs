@@ -788,41 +788,96 @@ fn task_command(name: Option<&str>, wait: bool) -> anyhow::Result<ExitCode> {
     };
     let Some(name) = name else {
         println!("{} ({}):", project.root.display(), project.kind);
-        for (n, cmd) in &project.tasks {
-            println!("  {n:<10} {cmd}");
+        let wide = |of: &dyn Fn(&str, &tasks::Task) -> usize, most: usize| {
+            let all = project.tasks.iter().map(|(n, t)| of(n, t));
+            all.max().unwrap_or(0).min(most)
+        };
+        let names = wide(&|n, _| n.chars().count(), 24);
+        let commands = wide(&|_, t| t.command.chars().count(), 48);
+        for (n, t) in &project.tasks {
+            println!("  {n:<names$}  {:<commands$}  {}", t.command, t.from);
+        }
+        if project.tasks.is_empty() {
+            println!("  no tasks");
+        }
+        for n in &project.notes {
+            println!("{n}");
         }
         return Ok(ExitCode::SUCCESS);
     };
-    let Some(cmd) = project.tasks.get(name) else {
+    let Some((name, task)) = project.task(name) else {
         let known: Vec<&str> = project.tasks.keys().map(String::as_str).collect();
         eprintln!(
             "termos: this {} project has no {name:?} task; it has {}",
             project.kind,
-            known.join(", ")
+            if known.is_empty() {
+                "none".to_owned()
+            } else {
+                known.join(", ")
+            }
         );
         return pause(ExitCode::FAILURE);
     };
-    println!("▶ {cmd}   (in {})", project.root.display());
+    let cmd = &task.command;
+    // In a panel the command is a block of its own, as in a shell: copied,
+    // read and marked as one (D-134). In a shell that marks its commands
+    // these would end the shell's own block.
+    let mark = |m: String| {
+        if wait {
+            print!("\x1b]{m}\x07");
+        }
+    };
+    println!("{} ({})", project.root.display(), task.from);
+    mark("133;A".into());
+    print!("▶ ");
+    mark("133;B".into());
+    mark(format!("633;E;{}", mark_text(cmd)));
+    println!("{cmd}");
+    mark("133;C".into());
+    std::io::stdout().flush().ok();
     let (program, args) = tasks::shell(cmd);
     let status = std::process::Command::new(program)
         .args(args)
         .current_dir(&project.root)
         .status();
-    let code = match status {
-        Ok(s) if s.success() => {
-            println!("\n✓ {name} finished");
-            ExitCode::SUCCESS
+    let code = status.as_ref().map_or(127, exit_code);
+    mark(format!("133;D;{code}"));
+    // What follows is TermOS's, not the command's output.
+    mark("133;A".into());
+    match status {
+        Ok(s) if s.success() => println!("\n✓ {name} finished"),
+        Ok(s) => println!("\n✗ {name} failed ({s})"),
+        Err(e) => println!("\n✗ cannot run the shell: {e}"),
+    }
+    pause(ExitCode::from(code))
+}
+
+/// A command line for OSC 633 `E`.
+fn mark_text(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    for c in command.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ';' => out.push_str("\\x3b"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\x{:02x}", u32::from(c))),
+            c => out.push(c),
         }
-        Ok(s) => {
-            println!("\n✗ {name} failed ({s})");
-            ExitCode::FAILURE
-        }
-        Err(e) => {
-            println!("\n✗ cannot run the shell: {e}");
-            ExitCode::FAILURE
-        }
-    };
-    pause(code)
+    }
+    out
+}
+
+/// A finished command's status as this program's own: what the command
+/// said, or 128 and the signal that ended it, as shells do.
+fn exit_code(s: &std::process::ExitStatus) -> u8 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(s) {
+        return u8::try_from(128 + signal).unwrap_or(1);
+    }
+    match s.code() {
+        // Windows' statuses can be larger: a failure stays one.
+        Some(c) => u8::try_from(c).unwrap_or(1),
+        None => 1,
+    }
 }
 
 /// `termos git`: lazygit, installed with mise when missing.

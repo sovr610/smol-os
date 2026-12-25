@@ -152,3 +152,10 @@ path = "fuzz_targets/repo_text.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "task_files"
+path = "fuzz_targets/task_files.rs"
+test = false
+doc = false
+bench = false

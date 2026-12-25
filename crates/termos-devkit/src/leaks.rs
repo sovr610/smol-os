@@ -170,7 +170,7 @@ fn added_range(s: &str) -> Option<(u32, u32)> {
 }
 
 /// The secrets in the ignored `.env` files of the main checkout.
-fn env_values(repo: &Path) -> Vec<(String, SecretString)> {
+pub(crate) fn env_values(repo: &Path) -> Vec<(String, SecretString)> {
     let listed = git(
         repo,
         &[

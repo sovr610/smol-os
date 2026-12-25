@@ -34,6 +34,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use termos_core::config::agents::SandboxMode;
+pub use termos_core::secret_env::{is_secret_env, secret_env_names};
 
 use crate::policy::Confinement;
 
@@ -448,51 +449,6 @@ fn private_tmp() -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Environment variables an agent's commands never inherit: anything
-/// named like a credential, agent and bus sockets, and TermOS's own.
-pub fn is_secret_env(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    const PARTS: &[&str] = &[
-        "KEY",
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "CREDENTIAL",
-        "_AUTH",
-        "AUTH_",
-        "COOKIE",
-        "SESSION",
-    ];
-    const NAMES: &[&str] = &[
-        "SSH_AUTH_SOCK",
-        "SSH_AGENT_PID",
-        "GPG_AGENT_INFO",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "TERMOS",
-        "KRB5CCNAME",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-    ];
-    NAMES.contains(&upper.as_str())
-        || upper.starts_with("TERMOS_PLUGIN")
-        || upper.starts_with("AWS_")
-        || upper.starts_with("AZURE_")
-        // Git's settings by environment: the values can be credentials,
-        // and git stops at a count without its keys, so all or none.
-        || upper == "GIT_CONFIG_COUNT"
-        || upper == "GIT_CONFIG_PARAMETERS"
-        || upper.starts_with("GIT_CONFIG_KEY_")
-        || upper.starts_with("GIT_CONFIG_VALUE_")
-        || PARTS.iter().any(|p| upper.contains(p))
-}
-
-/// The inherited variables to drop, from `vars`.
-pub fn secret_env_names(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
-    vars.filter(|(k, _)| is_secret_env(k))
-        .map(|(k, _)| k)
-        .collect()
-}
-
 /// `termos sandbox-exec [--probe] [--write PATH]… [--net] [--keep-env] -- PROGRAM ARGS…`:
 /// restricts itself with Landlock, drops secret-looking variables and
 /// runs the program in its place. Returns only on failure, with the exit
@@ -818,7 +774,7 @@ mod tests {
     #[test]
     fn a_repositorys_git_folder_stays_read_only() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let d = std::fs::canonicalize(dir.path()).expect("canon");
+        let d = crate::policy::canonical(dir.path());
         for p in ["ws/.git", "main/.git/worktrees/wt", "wt", "cache", "link"] {
             std::fs::create_dir_all(d.join(p)).expect("dir");
         }

@@ -8,15 +8,20 @@
 //! are discarded.
 
 use super::{
-    Arc, BTreeSet, Check, Context, Instant, Mutex, Outcome, Phase, RunView, Shared, TaskView,
-    attempt_all, blocking, events, open_records, planned_routes, watch,
+    Arc, BTreeSet, Check, CheckResult, Context, Instant, Mutex, Outcome, Phase, RunView, Shared,
+    TaskView, attempt_all, blocking, events, open_records, planned_routes, watch,
 };
 use crate::plan::Task;
 use crate::route;
 use termos_core::config::Config;
 use termos_core::config::harness::TaskKind;
+use termos_core::runs::RunLogs;
+use termos_devkit::run::{End, Run, Runner};
 use termos_devkit::worktrees::{self, NewWorktree, Repo, Store, Worktree};
 use tokio::sync::mpsc;
+
+/// The last lines of an attempt's tests that are shown.
+const TAIL: usize = 200;
 
 /// The most attempts at once.
 pub const MAX: usize = 8;
@@ -308,7 +313,7 @@ impl Attempt {
             &self.exhausted,
             &self.records,
             &[],
-            stop,
+            stop.clone(),
             &wt.path,
         )
         .await;
@@ -343,12 +348,8 @@ impl Attempt {
             self.shared
                 .update(|v| v.tasks[self.index].changes = Some(stat));
         }
-        if let Some(check) = check(&self.ctx, &wt).await {
-            self.note(format!(
-                "tests {}: {}",
-                if check.passed { "passed" } else { "failed" },
-                check.command
-            ));
+        if let Some(check) = check(&self.ctx, &wt, stop).await {
+            self.note(format!("tests {}: {}", check.result.word(), check.command));
             self.shared
                 .update(|v| v.tasks[self.index].check = Some(check));
         }
@@ -357,42 +358,59 @@ impl Attempt {
 }
 
 /// The project's test task (`termos task test`), run in the attempt's
-/// worktree with its ports; `None` when the project has none.
-async fn check(ctx: &Context, wt: &Worktree) -> Option<Check> {
+/// worktree with its ports; `None` when the project has none. `stop` stops it
+/// with the attempt.
+async fn check(ctx: &Context, wt: &Worktree, mut stop: watch::Receiver<bool>) -> Option<Check> {
     let trusted = termos_devkit::trust::check(ctx.data_dir.as_deref(), &wt.path).allowed();
     let command = termos_devkit::tasks::find_as(&wt.path, trusted)
         .ok()
         .flatten()?
-        .tasks
-        .get("test")?
-        .clone();
-    let (program, args) = termos_devkit::tasks::shell(&command);
+        .task("test")
+        .map(|(_, t)| t.command.clone())?;
+    let runner = Runner::new();
+    let stopper = runner.stopper();
+    let (dir, env, line) = (wt.path.clone(), wt.env(), command.clone());
+    let logs = RunLogs::new(&ctx.state_dir);
     let limit = std::time::Duration::from_secs(ctx.config.harness.task_minutes.max(1) * 60);
-    let run = tokio::process::Command::new(program)
-        .args(args)
-        .current_dir(&wt.path)
-        .envs(wt.env())
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let (passed, output) = match tokio::time::timeout(limit, run).await {
-        Ok(Ok(out)) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
-            (out.status.success(), text)
+    let mut run = tokio::task::spawn_blocking(move || {
+        runner.run(&Run {
+            command: &line,
+            dir: &dir,
+            env: &env,
+            limit,
+            logs: &logs,
+            tail: TAIL,
+        })
+    });
+    let ran = loop {
+        tokio::select! {
+            ran = &mut run => break ran.ok()?,
+            Ok(()) = stop.changed() => {
+                if *stop.borrow() {
+                    stopper.stop();
+                }
+            }
         }
-        Ok(Err(e)) => (false, format!("cannot run it: {e}")),
-        Err(_) => (
-            false,
-            format!("still running after {} minutes", limit.as_secs() / 60),
-        ),
     };
-    let lines: Vec<&str> = output.lines().collect();
-    let tail = lines[lines.len().saturating_sub(30)..].join("\n");
+    let mut output = ran.output.tail.join("\n");
+    match ran.end {
+        End::TimedOut => {
+            output.push_str(&format!("\nstopped after {} minutes", limit.as_secs() / 60))
+        }
+        End::Stopped => output.push_str("\nstopped"),
+        End::Exited(_) | End::NotStarted => {}
+    }
     Some(Check {
-        passed,
+        result: if ran.passed() {
+            CheckResult::Passed
+        } else if ran.no_tests(&command) {
+            CheckResult::NoTests
+        } else {
+            CheckResult::Failed
+        },
         command,
-        output: tail,
+        output: output.trim_start().to_owned(),
+        log: ran.output.id,
     })
 }
 
