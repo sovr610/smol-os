@@ -5536,6 +5536,7 @@ dependencies = [
  "globset",
  "insta",
  "ratatui-core",
+ "regex",
  "rustix",
  "secrecy",
  "serde",

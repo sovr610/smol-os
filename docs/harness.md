@@ -301,6 +301,10 @@ token.
   task worktrees use `--no-verify`; your hooks run when you commit, merge or
   open a pull request from the result. TermOS looks for credentials in them
   itself ([worktrees.md](worktrees.md#credentials)): when it finds one the
-  plan stops, and the task's worktree stays with the work in it.
+  plan stops.
+- **Work is not thrown away.** When a task's changes cannot be merged
+  (credentials, a repository inside, a second conflict), the plan stops, its
+  worktree stays, and the end of the run says where it is and how to go on.
+  `termos worktree restore` brings back what an unfinished task had done.
 - **Conflicts are resolved by rerunning.** A task that conflicts twice
   stops the plan; the harness does not resolve conflicts by hand.

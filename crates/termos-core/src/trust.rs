@@ -2,9 +2,9 @@
 //! Which repositories may run their own commands (D-131).
 //!
 //! A repository can bring hooks, MCP servers, setup commands and tasks
-//! that run as you. TermOS asks once and keeps the answer here, with a
-//! hash of what was asked about: something else to run is a new question.
-//! What a repository brings is found by `termos_devkit::trust`.
+//! that run as you. TermOS asks once and keeps the answer here, for the
+//! hash of each thing it asked about: something else to run is a new
+//! question. What a repository brings is found by `termos_devkit::trust`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 /// Answers kept for each repository: its branches may bring different
 /// things.
-const KEPT: usize = 16;
+const KEPT: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
@@ -52,19 +52,23 @@ impl TrustStore {
             .unwrap_or_default()
     }
 
-    /// What the user said about `hash` in `repo` (`None`: not asked).
-    pub fn answer(&self, repo: &Path, hash: &str) -> Option<bool> {
-        self.list()
+    /// What the user said about each of `hashes` in `repo` (`None`: not
+    /// asked).
+    pub fn answers(&self, repo: &Path, hashes: &[String]) -> Vec<Option<bool>> {
+        let known = self
+            .list()
             .into_iter()
-            .find(|e| e.repo == repo)?
-            .answers
-            .into_iter()
-            .rev()
-            .find(|a| a.hash == hash)
-            .map(|a| a.trusted)
+            .find(|e| e.repo == repo)
+            .map(|e| e.answers)
+            .unwrap_or_default();
+        hashes
+            .iter()
+            .map(|h| known.iter().rev().find(|a| a.hash == *h).map(|a| a.trusted))
+            .collect()
     }
 
-    pub fn set(&self, repo: &Path, hash: &str, trusted: bool) -> io::Result<()> {
+    /// Keeps one answer for everything in `hashes`.
+    pub fn set(&self, repo: &Path, hashes: &[String], trusted: bool) -> io::Result<()> {
         let mut all = self.list();
         if !all.iter().any(|e| e.repo == repo) {
             all.push(Entry {
@@ -73,11 +77,11 @@ impl TrustStore {
             });
         }
         if let Some(e) = all.iter_mut().find(|e| e.repo == repo) {
-            e.answers.retain(|a| a.hash != hash);
-            e.answers.push(Answer {
-                hash: hash.to_owned(),
+            e.answers.retain(|a| !hashes.contains(&a.hash));
+            e.answers.extend(hashes.iter().map(|hash| Answer {
+                hash: hash.clone(),
                 trusted,
-            });
+            }));
             let extra = e.answers.len().saturating_sub(KEPT);
             e.answers.drain(..extra);
         }
@@ -118,27 +122,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let s = TrustStore::new(&dir);
         let (a, b) = (Path::new("/a"), Path::new("/b"));
-        assert_eq!(s.answer(a, "1"), None);
-        s.set(a, "1", true).expect("set");
-        s.set(a, "2", false).expect("set");
-        s.set(b, "1", false).expect("set");
-        assert_eq!(s.answer(a, "1"), Some(true));
-        assert_eq!(s.answer(a, "2"), Some(false));
-        assert_eq!(s.answer(b, "1"), Some(false));
-        assert_eq!(s.answer(a, "3"), None);
+        let one = |x: &str| vec![x.to_owned()];
+        let answer = |repo: &Path, x: &str| s.answers(repo, &one(x))[0];
+        assert_eq!(answer(a, "1"), None);
+        s.set(a, &one("1"), true).expect("set");
+        s.set(a, &one("2"), false).expect("set");
+        s.set(b, &one("1"), false).expect("set");
+        assert_eq!(answer(a, "1"), Some(true));
+        assert_eq!(answer(a, "2"), Some(false));
+        assert_eq!(answer(b, "1"), Some(false));
+        assert_eq!(answer(a, "3"), None);
         // Another answer replaces the first; only so many are kept.
-        s.set(a, "2", true).expect("set");
-        assert_eq!(s.answer(a, "2"), Some(true));
-        for i in 0..KEPT {
-            s.set(a, &format!("n{i}"), true).expect("set");
-        }
-        assert_eq!(s.answer(a, "1"), None);
+        s.set(a, &one("2"), true).expect("set");
+        assert_eq!(answer(a, "2"), Some(true));
+        let many: Vec<String> = (0..KEPT).map(|i| format!("n{i}")).collect();
+        s.set(a, &many, true).expect("set");
+        assert_eq!(answer(a, "1"), None);
         assert!(s.forget(a).expect("forget"));
         assert!(!s.forget(a).expect("forget"));
         assert_eq!(s.list().len(), 1);
         // A damaged file: ask again.
         std::fs::write(dir.join("trust.json"), "{").expect("write");
-        assert_eq!(s.answer(b, "1"), None);
+        assert_eq!(answer(b, "1"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

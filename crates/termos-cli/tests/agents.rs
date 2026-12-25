@@ -642,11 +642,29 @@ fn the_appcontainer_confines_writes_reads_and_the_network() {
         "{out:?}"
     );
     let out = attack(&["--git"], "echo ok> .git\\once");
-    assert!(git.join("once").exists(), "{out:?}");
-    let _ = attack(&[], "echo x> .git\\twice");
-    assert!(!git.join("twice").exists(), "protected again");
-    let _ = attack(&[], "del inside.txt");
-    assert!(!ws.join("inside.txt").exists(), "the rest can be deleted");
+    assert!(out.status.success() && git.join("once").exists(), "{out:?}");
+    let out = attack(&[], "echo x> .git\\twice");
+    assert!(!git.join("twice").exists(), "protected again: {out:?}");
+    // It still runs, and may delete everything else.
+    let out = attack(&[], "echo two> second.txt && del second.txt inside.txt");
+    let left: Vec<_> = ["inside.txt", "second.txt"]
+        .into_iter()
+        .filter(|f| ws.join(f).exists())
+        .collect();
+    let acl = |p: &std::path::Path| {
+        let out = std::process::Command::new("icacls").arg(p).output();
+        out.map_or_else(
+            |e| e.to_string(),
+            |o| String::from_utf8_lossy(&o.stdout).into_owned(),
+        )
+    };
+    assert!(
+        left.is_empty(),
+        "{left:?} left: {out:?}\n{}{}{}",
+        acl(&ws),
+        acl(&ws.join("inside.txt")),
+        acl(&git)
+    );
 
     let secret = env.path().join("secret.txt");
     std::fs::write(&secret, "s3cret").expect("write");

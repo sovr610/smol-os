@@ -98,6 +98,9 @@ pub struct Outcome {
     pub ok: bool,
     /// The answer, or what went wrong.
     pub text: String,
+    /// The answers of its turns, the last one last: work left in the
+    /// background opens another turn. Empty with one answer.
+    pub answers: Vec<String>,
     /// A plan's usage or rate limit was reached.
     pub limit: bool,
     pub stopped: bool,
@@ -112,9 +115,9 @@ pub struct Outcome {
     pub account: Option<String>,
     /// What it was not allowed to do.
     pub denied: Vec<String>,
-    /// Its changes conflicted with the plan's branch, even on top of it
-    /// (worktrees, D-113), or have credentials in them (D-131): the plan
-    /// stops for the user.
+    /// Its changes are not in the plan's branch: they conflicted, even on
+    /// top of it (worktrees, D-113), or have credentials in them, or a
+    /// repository (D-131). The plan stops for the user.
     pub conflict: bool,
 }
 
@@ -155,10 +158,12 @@ fn project_rules(project: &Path) -> Option<String> {
     }
     for d in folders {
         for name in ["CLAUDE.md", ".claude/CLAUDE.md"] {
-            let Ok(text) = std::fs::read(d.join(name)) else {
+            // Not through a link out of the repository: it could name a
+            // file with keys, and this goes to the model.
+            let from = top.unwrap_or(project);
+            let Some(text) = termos_devkit::trust::read_inside(from, &d.join(name), 1 << 20) else {
                 continue;
             };
-            let text = String::from_utf8_lossy(&text);
             let room = MAX_RULES.saturating_sub(out.len());
             out.extend(text.chars().scan(0usize, |used, c| {
                 *used += c.len_utf8();
@@ -382,7 +387,9 @@ async fn run_cli(
     }
     let mut out = Outcome::default();
     let mut last_text = String::new();
-    let mut result: Option<(String, bool)> = None;
+    // Claude Code's results, one for each turn, and whether it failed.
+    let mut results: Vec<(String, bool)> = Vec::new();
+    let mut completed = false;
     let mut problem: Option<Failure> = None;
     let mut failures: Vec<String> = Vec::new();
     let deadline = tokio::time::sleep(a.timeout);
@@ -408,19 +415,10 @@ async fn run_cli(
                                 // Its estimate runs on; the rest is per turn.
                                 out.estimate = cost.or(out.estimate);
                                 out.denied.extend(denied);
-                                // Work left in the background opens another
-                                // turn, with an answer of its own: both count,
-                                // and how the last one ended.
-                                let text = match result.take() {
-                                    Some((before, _)) if text.is_empty() => before,
-                                    Some((before, false)) if before != text => {
-                                        format!("{before}\n\n{text}")
-                                    }
-                                    _ => text,
-                                };
-                                result = Some((text, error));
+                                results.push((text, error));
                             }
                             Event::Failed(m) => failures.push(m),
+                            Event::Completed => completed = true,
                             Event::Problem(p) => {
                                 // A plan's limit explains the errors after it.
                                 if problem != Some(Failure::Limit) {
@@ -443,8 +441,26 @@ async fn run_cli(
             }
         }
     }
+    // How its last turn ended decides; what it said before counts too.
+    let result = results.last().cloned();
+    if result.as_ref().is_some_and(|(_, error)| !error) {
+        results.retain(|(t, error)| !error && !t.is_empty());
+        out.answers = results.into_iter().map(|(t, _)| t).collect();
+        out.answers.dedup();
+    }
     if let Some(why) = ended_early {
         stop_child(&mut child, &job).await;
+        // It answered, and only something it left running (a dev server)
+        // kept it open.
+        if why == "timed out" && !out.answers.is_empty() {
+            progress(Progress::Text(
+                "it was done; what it left running was stopped".into(),
+            ));
+            out.ok = true;
+            out.text = out.answers.join("\n\n");
+            return out;
+        }
+        out.answers.clear();
         out.stopped = why == "stopped";
         out.text = if out.stopped {
             "stopped".into()
@@ -463,7 +479,9 @@ async fn run_cli(
         // Claude Code: its last line says it all.
         Some((text, error)) => {
             out.ok = !error && exit_ok;
-            out.text = if text.is_empty() && !exit_ok {
+            out.text = if out.ok {
+                out.answers.join("\n\n")
+            } else if text.is_empty() && !exit_ok {
                 tail(&errors)
             } else {
                 text
@@ -471,7 +489,9 @@ async fn run_cli(
         }
         // Codex (or a CLI that stopped before its last line).
         None => {
-            out.ok = exit_ok && failures.is_empty() && !last_text.is_empty();
+            // What Codex reported on the way (a lost connection, another
+            // model) did not matter when its turn was completed.
+            out.ok = exit_ok && (completed || failures.is_empty()) && !last_text.is_empty();
             out.text = if out.ok {
                 last_text
             } else if let Some(f) = failures.last() {

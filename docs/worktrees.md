@@ -127,13 +127,32 @@ M src/login.rs     +1 -1 │ @@ -1,3 +1,3 @@
 `termos worktree commit`, `merge` and `pr`, and the commits the harness
 makes, look at the lines being added first. TermOS stops when it finds:
 
-- a value from the project's ignored `.env` files (12 characters or more,
-  named like a secret or with a password in an address);
+- a value from the project's ignored `.env` files: 12 characters or more,
+  and named like a secret, or an address with a password in it, or a
+  webhook. Addresses on this computer and paths do not count;
 - a private key, or a key in the format of Anthropic, OpenAI, GitHub,
   GitLab, Slack, AWS, Google, Hugging Face, npm, Stripe or age.
 
 It names the file and line, never the value. In a terminal you can go on
 anyway; in a script `--allow-secrets` does.
+
+`merge` and `pr` look at every commit of the branch, because the history goes
+along: a key that a later commit took out is found too, and named with its
+commit. That commit has to be rewritten, not only the line.
+
+### Repositories inside a worktree
+
+TermOS does not look into a repository inside a worktree (a submodule, or an
+app that a tool started with `git init`): git would run programs that its
+settings name, and an agent may have written those.
+
+- **A new one that is no submodule** stops the commit, which would not have
+  its files. Delete its `.git`, or make it a submodule.
+- **A submodule that is checked out** keeps the worktree from being archived:
+  commits there that are not pushed would be lost. Push them, then
+  `termos worktree archive NAME --force`.
+- **`termos worktree pr`** stops when a submodule has commits its remote
+  lacks.
 
 ## Commands
 

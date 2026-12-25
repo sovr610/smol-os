@@ -16,7 +16,7 @@ use termos_core::config::Config;
 use termos_core::paths::Paths;
 use termos_devkit::leaks;
 use termos_devkit::worktrees::{
-    self, Forge, Merged, NewWorktree, ProjectSettings, Repo, State, Store, Worktree,
+    self, Forge, Merged, NewWorktree, ProjectSettings, Repo, State, Store, Worktree, WorktreeError,
 };
 
 #[derive(Debug, Subcommand)]
@@ -339,7 +339,7 @@ fn no_secrets(found: Vec<leaks::Leak>, allow: bool, doing: &str) -> anyhow::Resu
     }
     eprintln!("termos: there are credentials in the changes:");
     for l in found.iter().take(20) {
-        eprintln!("  {}:{}  {}", l.file, l.line, l.what);
+        eprintln!("  {}:{}  {}", l.file, l.line, l.describe());
     }
     if found.len() > 20 {
         eprintln!("  and {} more", found.len() - 20);
@@ -347,7 +347,10 @@ fn no_secrets(found: Vec<leaks::Leak>, allow: bool, doing: &str) -> anyhow::Resu
     if std::io::stdin().is_terminal() && confirm(&format!("{doing} them anyway?"))? {
         return Ok(());
     }
-    bail!("stopped; take them out, or pass --allow-secrets if they are meant to be there");
+    bail!(
+        "stopped; {}, or pass --allow-secrets if they are meant to be there",
+        leaks::advice(&found)
+    );
 }
 
 /// Copies the ignored files and runs the setup, as the project says; the
@@ -561,7 +564,14 @@ fn merge(store: &Store, config: &Config, wt: &Worktree, keep: bool) -> anyhow::R
         }
     }
     if config.worktrees.archive_merged && !keep {
-        let w = store.archive(wt, false)?;
+        let w = match store.archive(wt, false) {
+            Ok(w) => w,
+            Err(e @ WorktreeError::Inside(_)) => {
+                println!("termos: the worktree stays: {e}");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
         let deleted = store.delete_merged_branch(&w).is_ok();
         println!(
             "termos: archived {}{}",

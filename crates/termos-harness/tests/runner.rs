@@ -1140,6 +1140,22 @@ fn credentials_in_a_tasks_changes_stop_the_plan() {
     let text = format!("{:?}", v.tasks[0]);
     assert!(text.contains("a.txt:2 (API_KEY from .env)"), "{text}");
     assert!(text.contains("--allow-secrets"), "{text}");
+    // What the user reads first says where the work is, in full.
+    let TaskState::Failed(why) = &v.tasks[0].state else {
+        panic!("{text}");
+    };
+    let name = why
+        .split("worktree ")
+        .nth(1)
+        .and_then(|r| r.split(':').next())
+        .expect("its name");
+    assert!(
+        v.tasks[0]
+            .result
+            .as_deref()
+            .is_some_and(|r| r.contains(&format!("\n  termos worktree merge {name}\n"))),
+        "{text}"
+    );
     assert!(!text.contains("q8w7"), "never the value: {text}");
     // Nothing was committed anywhere, and the work is still there.
     assert!(!git(&project, &["log", "--all", "-p"]).contains("q8w7"));
@@ -1153,4 +1169,203 @@ fn credentials_in_a_tasks_changes_stop_the_plan() {
                     .is_ok_and(|t| t.contains("q8w7"))
         });
     assert!(kept, "{list}");
+}
+
+/// Runs a one-task plan whose agent does `work` (a shell script) in a
+/// repository; the end, and the project.
+#[cfg(unix)]
+fn one_edit(dir: &Path, work: &str) -> (RunView, PathBuf) {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(bin.join("answers")).expect("bin");
+    stand_in(&bin, "claude", &["task t1 "]);
+    std::fs::write(
+        bin.join("answers/claude-task t1 "),
+        claude_result("done", false),
+    )
+    .expect("w");
+    script(&bin.join("do-claude-task t1 "), work);
+    let ctx = context(dir, config(""), Arc::new(StandIns { bin }), false);
+    let project = ctx.project.clone();
+    repository(&project, &[("a.txt", "a\n")]);
+    let h = Harness::start(ctx).expect("start");
+    let plan: Plan =
+        serde_json::from_value(serde_json::json!({"goal": "g", "summary": "s", "tasks": [
+        {"id": "t1", "kind": "coding", "title": "a", "prompt": "one"}]}))
+        .expect("plan");
+    h.load(plan).expect("load");
+    h.run();
+    let v = wait(&h, "the run", |v| matches!(v.phase, Phase::Finished { .. }));
+    (v, project)
+}
+
+/// An agent that commits its work itself has done it all the same.
+#[cfg(unix)]
+#[test]
+fn work_the_agent_committed_itself_is_merged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (v, project) = one_edit(
+        dir.path(),
+        "echo b >> a.txt; git -c user.name=A -c user.email=a@b.test commit -qam mine\n",
+    );
+    assert_eq!(v.phase, Phase::Finished { failed: 0 }, "{:#?}", v.tasks);
+    let branch = v.worktree.expect("worktree").branch;
+    assert_eq!(
+        git(&project, &["show", &format!("{branch}:a.txt")]),
+        "a\nb\n"
+    );
+}
+
+/// Whatever stops the merge, the work stays where it is.
+#[cfg(unix)]
+#[test]
+fn work_that_cannot_be_merged_stays() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (v, project) = one_edit(
+        dir.path(),
+        "echo other > other.txt; mkdir web; cd web; git init -q -b main; echo 1 > app.js; git add -A; \
+         git -c user.name=A -c user.email=a@b.test commit -qm app\n",
+    );
+    assert_eq!(v.phase, Phase::Finished { failed: 1 }, "{:#?}", v.tasks);
+    let why = v.tasks[0].result.clone().expect("why");
+    assert!(why.contains("Delete web/.git"), "{why}");
+    let list = git(&project, &["worktree", "list", "--porcelain"]);
+    let kept = list
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .find(|w| Path::new(w).join("web/app.js").exists())
+        .unwrap_or_else(|| panic!("{list}"));
+    assert!(Path::new(kept).join("other.txt").exists());
+}
+
+/// One attempt with a stand-in that prints `lines`, then does `after`.
+#[cfg(unix)]
+fn attempt(
+    kind: BackendKind,
+    lines: &str,
+    after: &str,
+    timeout: Duration,
+    project: &Path,
+) -> termos_harness::backends::Outcome {
+    use termos_harness::{backends, route};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let name = if kind == BackendKind::Claude {
+        "claude"
+    } else {
+        "codex"
+    };
+    std::fs::write(dir.path().join("lines"), lines).expect("w");
+    let bin = dir.path().to_owned();
+    script(
+        &bin.join(name),
+        &format!("cat > \"$PWD/prompt\"; cat \"$(dirname \"$0\")/lines\"\n{after}\n"),
+    );
+    let backend = route::backends(&config(""))
+        .into_iter()
+        .find(|b| b.kind == kind)
+        .expect("backend");
+    let a = backends::Attempt {
+        choice: route::Choice {
+            backend,
+            model: None,
+        },
+        prompt: "do it".into(),
+        writes: true,
+        project: project.to_owned(),
+        commands: Vec::new(),
+        trusted: false,
+        timeout,
+    };
+    let (_never, stop) = tokio::sync::watch::channel(false);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(backends::run(
+            &a,
+            &StandIns { bin },
+            None,
+            Arc::new(|_| {}),
+            stop,
+        ))
+}
+
+#[cfg(unix)]
+#[test]
+fn the_last_turn_decides_and_earlier_answers_are_kept() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let two = |a: (&str, bool), b: (&str, bool)| {
+        let lines = claude_result(a.0, a.1) + &claude_result(b.0, b.1);
+        attempt(BackendKind::Claude, &lines, "", T, dir.path())
+    };
+    let out = two(("a draft", false), ("the plan", false));
+    assert!(out.ok);
+    assert_eq!(out.text, "a draft\n\nthe plan");
+    assert_eq!(out.answers, ["a draft", "the plan"]);
+    // Work left in the background said nothing more.
+    assert_eq!(two(("it", false), ("", false)).text, "it");
+    // The reason is the last turn's, and its words are the CLI's own.
+    let out = two(
+        ("Added the usage limit banner.", false),
+        ("API Error: 529 Overloaded", true),
+    );
+    assert!(!out.ok && !out.limit, "{out:?}");
+    assert_eq!(out.text, "API Error: 529 Overloaded");
+    let out = two(("x", false), ("You've hit your weekly limit", true));
+    assert!(out.limit, "{out:?}");
+}
+
+/// What Codex reports on the way is not the end of the task.
+#[cfg(unix)]
+#[test]
+fn a_codex_turn_that_completes_has_worked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let notice = concat!(
+        r#"{"type":"error","message":"Reconnecting... 1/5"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"type":"error","message":"model rerouted: a -> b"}}"#,
+        "\n"
+    );
+    let lines = format!("{notice}{}", codex_result("fixed"));
+    let out = attempt(BackendKind::Codex, &lines, "", T, dir.path());
+    assert!(out.ok, "{out:?}");
+    assert_eq!(out.text, "fixed");
+    let out = attempt(BackendKind::Codex, &lines, "exit 1", T, dir.path());
+    assert!(!out.ok, "{out:?}");
+    let out = attempt(BackendKind::Codex, notice, "", T, dir.path());
+    assert!(!out.ok, "{out:?}");
+}
+
+/// A dev server left running keeps `claude -p` open after its answer.
+#[cfg(unix)]
+#[test]
+fn an_answer_counts_when_the_time_runs_out_after_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let short = Duration::from_secs(2);
+    let run = |lines: &str| attempt(BackendKind::Claude, lines, "sleep 60", short, dir.path());
+    let out = run(&claude_result("all done", false));
+    assert!(out.ok, "{out:?}");
+    assert_eq!(out.text, "all done");
+    assert!(!run("").ok);
+}
+
+/// A repository's `CLAUDE.md` can be a link to a file with keys.
+#[cfg(unix)]
+#[test]
+fn rules_are_not_read_through_a_link_out_of_the_repository() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let project = dir.path().join("proj");
+    std::fs::create_dir_all(project.join(".claude")).expect("mkdir");
+    std::fs::write(dir.path().join("secret"), "KEY=q8w7e6").expect("w");
+    std::os::unix::fs::symlink("../secret", project.join("CLAUDE.md")).expect("link");
+    std::fs::write(project.join(".claude/CLAUDE.md"), "Use tabs.").expect("w");
+    attempt(
+        BackendKind::Claude,
+        &claude_result("ok", false),
+        "",
+        T,
+        &project,
+    );
+    let prompt = std::fs::read_to_string(project.join("prompt")).expect("prompt");
+    assert!(prompt.contains("Use tabs."), "{prompt}");
+    assert!(!prompt.contains("q8w7e6"), "{prompt}");
 }

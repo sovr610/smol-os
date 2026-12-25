@@ -60,6 +60,48 @@ fn hooks_are_added_to_every_cli_and_taken_out() {
     }
 }
 
+/// `Interrupt` is only for a Claude Code that knows it: not in settings
+/// that one the user installed reads too, whichever account shares them.
+#[cfg(unix)]
+#[test]
+fn the_interrupt_hook_stays_out_of_shared_settings() {
+    let env = common::Env::new("");
+    let ours = env.paths().data_dir.join("agents/claude");
+    std::fs::create_dir_all(ours.join("2.1.352")).expect("mkdir");
+    std::fs::write(ours.join("2.1.352/claude"), "#!/bin/sh\n").expect("write");
+    std::fs::write(ours.join("current"), "2.1.352\n").expect("write");
+    let theirs = env.path().join("theirs");
+    std::fs::create_dir_all(&theirs).expect("mkdir");
+    let settings = env.path().join(".claude/settings.json");
+    let run = |path: &Path, args: &[&str]| {
+        let out = env
+            .command_in(env.path(), args)
+            .env("PATH", path)
+            .output()
+            .expect("termos runs");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // TermOS's alone: it gets the hook.
+    run(&theirs, &["agent", "hooks", "claude"]);
+    assert!(read(&settings).contains("\"Interrupt\""));
+    // Another one on the PATH (never started here).
+    std::fs::write(theirs.join("claude"), "#!/bin/sh\nexit 1\n").expect("write");
+    run(&theirs, &["agent", "hooks", "claude"]);
+    assert!(!read(&settings).contains("\"Interrupt\""));
+    run(
+        &theirs,
+        &["account", "add", "claude", "work", "--no-sign-in"],
+    );
+    assert!(!read(&settings).contains("\"Interrupt\""));
+    let again = run(&theirs, &["agent", "hooks", "claude"]);
+    assert!(!again.contains("added"), "settled: {again}");
+}
+
 /// Outside TermOS a hook does nothing, quietly and successfully.
 #[test]
 fn a_hook_outside_termos_does_nothing() {
@@ -138,7 +180,8 @@ fn tos_reads_the_last_command() {
     let t = common::Termos::start_in(std::sync::Arc::clone(&env));
     t.wait_ready();
     t.send(b"echo alpha; echo beta; false\r");
-    t.wait_for("the command", T, |s| s.contains("beta"));
+    // The failed mark: the command has ended, not only been typed.
+    t.wait_for("the command", T, |s| s.contains("\u{2717} 1"));
     t.send(b"tos read --command\r");
     let screen = t.wait_for("tos's answer", T, |s| s.contains("[exit status 1]"));
     let text = screen.replace(' ', "");

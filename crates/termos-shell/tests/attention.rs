@@ -656,6 +656,11 @@ async fn an_app_window_that_waits_is_found() {
     assert!(h.desktop.waiting().is_empty());
     assert_eq!(says(&mut h, Some(NeedsYou("asks to run: make".into()))), 0);
     assert!(h.desktop.waiting().is_empty(), "the same question again");
+    // A key can bring the next question, with no work in the background
+    // to say so.
+    *wants.lock().expect("lock") = Some(NeedsYou("asks to run: rm".into()));
+    h.type_text("y");
+    assert_eq!(h.desktop.waiting().len(), 1);
 
     // Elsewhere: announced once, and found.
     assert_eq!(says(&mut h, None), 0);

@@ -120,6 +120,8 @@ pub struct TaskView {
     pub worktree: Option<String>,
     /// What it changed: lines added, removed, files.
     pub changes: Option<(u32, u32, usize)>,
+    /// Why its changes are not committed there (best-of-N).
+    pub held: Option<String>,
     /// The project's tests, run in its worktree.
     pub check: Option<Check>,
 }
@@ -152,6 +154,7 @@ impl TaskView {
             finished: None,
             worktree: None,
             changes: None,
+            held: None,
             check: None,
         }
     }
@@ -967,7 +970,14 @@ async fn make_plan(ctx: &Arc<Context>, shared: &Shared, goal: &str) -> bool {
         shared.update(|v| v.phase = Phase::Failed(format!("planning failed: {}", out.text)));
         return false;
     }
-    match plan::parse(goal, &out.text, h.max_tasks) {
+    // Its last answer that is a plan: an earlier turn may have had a draft.
+    let parsed = out
+        .answers
+        .iter()
+        .rev()
+        .find_map(|a| plan::parse(goal, a, h.max_tasks).ok())
+        .map_or_else(|| plan::parse(goal, &out.text, h.max_tasks), Ok);
+    match parsed {
         Ok(p) => {
             let routes = planned_routes(ctx, &p.tasks);
             let auto = h.auto_run > 0 && p.tasks.len() <= h.auto_run;
@@ -1185,9 +1195,22 @@ async fn run_in_tree(
         .await;
         let store = trees.store.clone();
         if !out.ok {
-            // Kept for a look (`termos worktree restore`).
+            // Kept for a look (`termos worktree restore`): what it did so
+            // far too, when that can be committed.
             let gone = wt.clone();
-            let _ = blocking(move || store.discard(&gone)).await;
+            let left = blocking(move || {
+                let some = worktrees::commit_all(&gone, "not finished")
+                    .and_then(|_| worktrees::moved(&gone))
+                    .unwrap_or(false);
+                store.discard(&gone).map(|_| some)
+            })
+            .await;
+            if left.is_ok_and(|some| some) {
+                note(format!(
+                    "what it did so far: `termos worktree restore {}`",
+                    wt.name
+                ));
+            }
             return (out, choice);
         }
         let message = format!("{}: {}", r.task.id, r.task.title);
@@ -1195,32 +1218,44 @@ async fn run_in_tree(
             let w = wt.clone();
             blocking(move || worktrees::commit_all(&w, &message)).await
         };
-        let merged = match committed {
-            Ok(None) => Ok(None),
-            Ok(Some(_)) => {
+        // The agent may have committed its work itself.
+        let some = match &committed {
+            Ok(None) => worktrees::moved(&wt),
+            Ok(Some(_)) | Err(_) => Ok(true),
+        };
+        let merged = match committed.and(some) {
+            Ok(false) => Ok(None),
+            Ok(true) => {
                 let _one = trees.merging.lock().await;
                 let w = wt.clone();
                 blocking(move || worktrees::merge_unattended(&w).map(Some)).await
             }
             Err(e) => Err(e),
         };
-        if let Err(e @ WorktreeError::Secrets(_)) = &merged {
-            // Its work stays, for the user to clean up or commit.
-            out.ok = false;
-            out.conflict = true;
-            out.text = format!(
-                "{e}. Nothing was merged. Its work is in the worktree {0}: take them out, or keep them with `termos worktree commit {0} --allow-secrets`, then `termos worktree merge {0} --allow-secrets`",
-                wt.name
-            );
-            return (out, choice);
+        // Its worktree goes only when its work is safe, or done again.
+        let done = match &merged {
+            Ok(_) => true,
+            Err(WorktreeError::Conflict { .. }) => attempt == 0,
+            Err(_) => false,
+        };
+        if done {
+            let gone = wt.clone();
+            let tidy = trees.store.clone();
+            let kept = blocking(move || {
+                if !worktrees::checked_out_inside(&gone)?.is_empty() {
+                    return Ok(true);
+                }
+                let gone = tidy.discard(&gone)?;
+                tidy.forget(&gone).map(|()| false)
+            })
+            .await;
+            if kept.is_ok_and(|k| k) {
+                note(format!(
+                    "the worktree {} stays: there is a repository inside, whose own commits may not be pushed",
+                    wt.name
+                ));
+            }
         }
-        let gone = wt.clone();
-        let tidy = trees.store.clone();
-        let _ = blocking(move || {
-            let gone = tidy.discard(&gone)?;
-            tidy.forget(&gone)
-        })
-        .await;
         match merged {
             Ok(None) => {
                 note("no changes to merge".into());
@@ -1239,11 +1274,10 @@ async fn run_in_tree(
             }
             Err(e) => {
                 out.ok = false;
-                out.conflict = matches!(e, WorktreeError::Conflict { .. });
-                out.text = format!(
-                    "its changes could not be merged into {}: {e}",
-                    trees.plan.branch
-                );
+                // The user decides; the tasks after it would work without
+                // its changes.
+                out.conflict = true;
+                out.text = not_merged(&e, &wt.name, &trees.plan.branch);
                 return (out, choice);
             }
         }
@@ -1254,6 +1288,36 @@ async fn run_in_tree(
         ..Outcome::default()
     };
     (out, None)
+}
+
+/// Why a task's work is not in the plan's branch: in short on the first
+/// line, then how to go on.
+fn not_merged(e: &WorktreeError, name: &str, branch: &str) -> String {
+    let (why, how) = match e {
+        WorktreeError::Secrets(l) => (
+            format!(
+                "credentials in its changes, {}",
+                termos_devkit::leaks::list(l)
+            ),
+            format!(
+                "Look at them there and {}, then:\n  termos worktree commit {name}\n  termos worktree merge {name}\nWhen they are meant to be there, add --allow-secrets to both.",
+                termos_devkit::leaks::advice(l)
+            ),
+        ),
+        WorktreeError::Conflict { .. } => (
+            format!("{e}, twice"),
+            format!(
+                "Settle it there (`git merge {branch}`), then:\n  termos worktree merge {name}"
+            ),
+        ),
+        e => (
+            format!("its changes could not be merged into {branch}: {e}"),
+            format!(
+                "When that is settled:\n  termos worktree commit {name}\n  termos worktree merge {name}"
+            ),
+        ),
+    };
+    format!("Not merged; its work is in the worktree {name}: {why}\n{how}")
 }
 
 /// What a task waits for: its dependencies, and (editing in place) every
@@ -1482,13 +1546,13 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
                     } else if out.stopped {
                         TaskState::Stopped
                     } else {
-                        TaskState::Failed(events::one_line(&out.text, 200))
+                        TaskState::Failed(events::one_line(&out.text, 300))
                     };
                 });
                 if out.conflict && !stopping {
-                    // Two attempts conflicted: the user decides (D-113).
+                    // Its work is not merged: the user decides (D-113).
                     stopping = true;
-                    records.note(format!("stopped: {}", events::one_line(&out.text, 300)));
+                    records.note(format!("stopped: {}", events::one_line(&out.text, 500)));
                 }
             }
             cmd = rx.recv() => match cmd {

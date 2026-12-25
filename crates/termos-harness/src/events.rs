@@ -60,8 +60,11 @@ pub enum Event {
         /// Tools it was not allowed to use.
         denied: Vec<String>,
     },
-    /// Codex's turn or stream failed.
+    /// Codex reported an error. Not always the end: it says so too when it
+    /// connects again.
     Failed(String),
+    /// Codex's turn ended as it should.
+    Completed,
     /// Claude Code said what kind of problem it ran into.
     Problem(Failure),
 }
@@ -283,13 +286,16 @@ pub fn codex_line(line: &str) -> Vec<Event> {
         Some("turn.completed") => {
             let u = v.get("usage").cloned().unwrap_or(Value::Null);
             let cached = n(&u, "cached_input_tokens");
-            vec![Event::Usage(Tokens {
-                // Codex counts cached input inside its input tokens.
-                input: n(&u, "input_tokens").saturating_sub(cached),
-                output: n(&u, "output_tokens"),
-                cache_read: cached,
-                cache_write: 0,
-            })]
+            vec![
+                Event::Usage(Tokens {
+                    // Codex counts cached input inside its input tokens.
+                    input: n(&u, "input_tokens").saturating_sub(cached),
+                    output: n(&u, "output_tokens"),
+                    cache_read: cached,
+                    cache_write: 0,
+                }),
+                Event::Completed,
+            ]
         }
         Some("turn.failed") => vec![Event::Failed(
             v.pointer("/error/message")
@@ -307,15 +313,23 @@ pub fn codex_line(line: &str) -> Vec<Event> {
 /// Whether a message says a plan's usage limit was reached, in words that
 /// mean nothing else.
 pub fn is_plan_limit(message: &str) -> bool {
-    let m = message.to_ascii_lowercase();
-    [
-        "usage limit",
-        "limit reached",
-        "hit your limit",
-        "reached your limit",
-    ]
-    .iter()
-    .any(|k| m.contains(k))
+    let m = message
+        .to_ascii_lowercase()
+        .replace('\u{2019}', "'")
+        // "Server is temporarily limiting requests (not your usage limit)",
+        // and a conversation that is too long.
+        .replace("not your usage limit", "")
+        .replace("context limit reached", "");
+    m.contains("usage limit")
+        || m.contains("limit reached")
+        // "You've hit your limit", "… your weekly limit", "… your Opus limit".
+        || ["hit your ", "reached your "].iter().any(|k| {
+            m.split(k).skip(1).any(|rest| {
+                rest.split(|c: char| !c.is_alphanumeric())
+                    .take(3)
+                    .any(|w| w == "limit")
+            })
+        })
 }
 
 /// Whether a failure is a plan's usage or rate limit, so the harness
@@ -375,8 +389,24 @@ mod tests {
         ));
         assert!(matches!(&item("")[..], [Event::Failed(_)]));
 
-        assert!(is_plan_limit("You've hit your limit · resets 3am"));
-        assert!(!is_plan_limit("429 Too Many Requests"));
+        for m in [
+            "You've hit your limit · resets 3am",
+            "You've hit your session limit · resets 3:45pm",
+            "You\u{2019}ve hit your weekly limit · resets Mon 12:00am",
+            "You've hit your Opus limit · resets 3:45pm",
+            "You've reached your usage limit",
+            "Claude AI usage limit reached|1700000000",
+        ] {
+            assert!(is_plan_limit(m), "{m}");
+        }
+        for m in [
+            "429 Too Many Requests",
+            "API Error: Server is temporarily limiting requests (not your usage limit)",
+            "Context limit reached · /compact or /clear to continue",
+            "You hit your target without a limit",
+        ] {
+            assert!(!is_plan_limit(m), "{m}");
+        }
     }
 
     // Lines as the CLIs print them, rebuilt from their documented formats.
@@ -465,6 +495,7 @@ not json at all
                     cache_read: 800,
                     cache_write: 0
                 }),
+                Event::Completed,
             ]
         );
         assert_eq!(

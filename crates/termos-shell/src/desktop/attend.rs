@@ -106,11 +106,13 @@ impl Desktop {
         }
     }
 
-    /// The app window `id` woke: announces what it wants, once, and takes
-    /// the mark away when it no longer does (D-132). In the window the user
-    /// is in it is only marked, without a toast.
-    pub(super) fn app_attention(&mut self, id: PaneId) {
-        let looking = self.focused() == Some(id) && !self.clients.is_empty();
+    /// The app window `id` woke, or the user did something in it
+    /// (`by_user`): announces what it wants, once, and takes the mark away
+    /// when it no longer does (D-132). In the window the user is in it is
+    /// only marked, without a toast.
+    pub(super) fn app_attention(&mut self, id: PaneId, by_user: bool) {
+        // While a client's input is handled it is not in `clients`.
+        let looking = self.focused() == Some(id) && (by_user || !self.clients.is_empty());
         let Some(pane) = self.panes.get_mut(&id) else {
             return;
         };

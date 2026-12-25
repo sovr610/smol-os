@@ -329,14 +329,15 @@ impl Attempt {
             by
         );
         let w = wt.clone();
-        let changed = blocking(move || {
-            worktrees::commit_all(&w, &message)?;
-            worktrees::changes(&w)
-        })
-        .await;
-        if let Err(e) = &changed {
-            self.note(format!("not committed: {e}"));
+        // What it changed counts too when it could not be committed.
+        let held = blocking(move || worktrees::commit_all(&w, &message)).await;
+        if let Err(e) = &held {
+            let why = format!("not committed: {e}");
+            self.note(why.clone());
+            self.shared.update(|v| v.tasks[self.index].held = Some(why));
         }
+        let w = wt.clone();
+        let changed = blocking(move || worktrees::changes(&w)).await;
         if let Ok(c) = &changed {
             let stat = (c.added(), c.removed(), c.files.len());
             self.shared

@@ -23,7 +23,8 @@ or a program sends a notification (OSC 9, 99 or 777, as `printf
   them off.
 
 Typing into the pane answers it, and the marks go. So does the agent
-moving on, or you stopping it with Esc (Claude Code 2.1.335 or newer).
+moving on, or you stopping it with Esc (in Claude Code, as far as
+[Limits](#limits) says).
 
 **TermOS's own agent and the harness** are marked the same way: an agent
 window that asks to run a command, a plan that waits for you, a run that
@@ -137,10 +138,11 @@ error[E0425]: cannot find value `x` in this scope
 - **The block of a command still running** ends at the cursor. A
   full-screen program (an editor, `less`) is not part of its output.
 - **Codex's hooks** run only after you trust them in Codex.
-- **A turn you stop with Esc** keeps its mark in Codex and Gemini CLI, and
-  in Claude Code when another, older one on your `PATH` shares its
-  settings: that one would show a warning at every start for a hook it
-  does not know.
+- **A turn you stop with Esc** loses its mark only in a Claude Code that
+  TermOS installed (2.1.335 or newer), and only when no other `claude` on
+  your `PATH` shares its settings: an older one would show a warning at
+  every start for a hook it does not know. In Codex, Gemini CLI and other
+  Claude Codes the mark stays until you type.
 - **System notifications** need a terminal that shows them (above).
   TermOS cannot tell what the terminal around tmux is.
 - **An agent restored in a shell** is typed into it with `tos`, which

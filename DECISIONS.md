@@ -1436,27 +1436,33 @@ rewrite history.
   - Found while fixing that: a repository made *inside* the worktree does the same through `git add`, `status` and `diff`, which run `status` in it with its own filters and `core.fsmonitor`. `diff.ignoreSubmodules` does not help, because the tree's `.gitmodules` overrides it.
 - **Decision:**
   - **Trust:**
-    - `termos_devkit::trust::check` lists what a repository would run (Claude Code's project settings, declarations in its skills, commands and agents, `.mcp.json`, `[worktree]` and `[tasks]`) and hashes it, with the scripts in the repository that hooks, servers and setup commands name.
-    - `termos_core::trust` keeps the answers by main checkout and hash (`<data>/trust.json`). A worktree shares its repository's answer only when that repository knows the worktree, so a folder cannot claim another's.
+    - `termos_devkit::trust::check` lists what a repository would run (Claude Code's project settings, declarations in its skills, commands and agents, `.mcp.json`, `[worktree]` and `[tasks]`) and hashes each thing, with the scripts in the repository that it names.
+    - `settings.local.json` counts whether git tracks it or not, except for the user's own permission rules: an agent can write it, and git does not list a file behind a link.
+    - What cannot be read or understood is asked about. Links out of the repository are not followed, for `CLAUDE.md` either: its text goes to the model.
+    - `termos_core::trust` keeps the answers by main checkout and hash (`<data>/trust.json`), one for each thing, so a worktree that lacks some of them is no new question. A worktree shares its repository's answer only when that repository knows the worktree, so a folder cannot claim another's.
     - The harness checks in `attempt_all`, in the folder the attempt starts in. Not trusted: `--setting-sources user`, `CLAUDE.md` as text in the prompt, and only the tasks TermOS detects. Read-only tasks never get MCP tools. Codex needs nothing, and is never given `--trust`.
     - The question comes before planning and best-of-N, and before a worktree's setup and servers. `--trust` answers in scripts; without it and a terminal, the answer is no for that run.
   - **The sandbox:**
     - `.git` (folder or worktree file) and the git folders it names stay read-only: `--ro-bind` over the writable workspace, and on Windows `.git` leaves the workspace's inheritance and the container gets reading only. (A deny entry does nothing: Windows skips those for a container.) Its write grant no longer includes deleting children.
-    - A command line that is only git and changes the repository runs with `.git` writable. It asks, unless `allow-commands` lists it.
+    - A command line that is only git and changes the repository runs with `.git` writable. It asks, unless `allow-commands` lists it. One with a redirection does not: `git log … >> .git/config` would pass a pattern such as `git log*`.
+    - Changing git's settings (`git config`, `-c`, `--git-dir`) always asks.
     - Writing under `.git` with the file tools always asks.
-    - A line that hides a command (`$(…)`, `sh -c`, `eval`, `xargs`) always asks, also with `command = "allow"`, as docs/agents.md already said.
+    - A line that hides a command (`$(…)`, `sh -c`, `| sh`, `eval`, `xargs`, `$X`) always asks, also with `command = "allow"`, as docs/agents.md already said. Shell words and wrappers (`(`, `then`, `timeout -k 5 1h`) are looked past; one with an option TermOS does not know asks.
   - **TermOS's git calls:**
     - `core.fsmonitor=false`, and no hooks in housekeeping. A merge the user asks for keeps their hooks; the harness's merges do not.
     - `Worktree::git_dir` comes from the main repository's list of worktrees, not from the file in the worktree.
     - `--ignore-submodules=dirty` on the command line. `stage_all` leaves repositories inside out of `git add` and records only their commit.
+    - Not looking into them means not knowing what is lost with them. So a commit with a new repository inside that is no submodule is refused, and a worktree with one checked out is not archived without `--force`.
     - `gh` and `glab` start in the main checkout, because they run `git status` where they start.
-  - **Credentials:** `termos_devkit::leaks` searches added lines for the values in the project's ignored `.env` files and for unmistakable key formats (`termos_core::redact::credential`).
-    - A finding stops commits, merges and pushes. In a plan the task's worktree stays, so no work is lost.
+  - **Credentials:** `termos_devkit::leaks` searches added lines for the values in the project's ignored `.env` files and for unmistakable key formats (`termos_core::redact::credential`), whatever `.gitattributes` says of the file.
+    - A finding stops commits, merges and pushes. Merges and pushes look at each commit, because the history goes along.
+    - In a plan, a task's worktree is removed only when its work is merged, or done again after a first conflict.
     - The looser patterns that mask logs are not used: they match ordinary code.
   - **Masking moved** from termos-ai to termos-core, for devkit and the shell (ARCHITECTURE §4).
   - **Git's settings by environment** (`GIT_CONFIG_COUNT` and its keys) are dropped together from agents' commands. Dropping only the keys made every git command there fail.
 - **Limits:**
-  - A repository made inside the workspace can still run programs for the git *the user* runs there. Hiding that needs a sandbox that forbids new `.git` folders, which bubblewrap has no way to say.
+  - A repository made inside the workspace can still run programs for the git *the user* runs there, and for TermOS's when the user starts the harness in that folder. Hiding that needs a sandbox that forbids new `.git` folders, which bubblewrap has no way to say.
+  - A git command allowed by pattern runs the project's hooks and filters with `.git` writable.
   - Agent CLIs in their own windows ask their own questions, and Gemini CLI by default does not.
 - **Alternatives:**
   - **Writing Claude Code's own trust record:** it would also trust the folder for the user's interactive sessions.
@@ -1471,19 +1477,20 @@ rewrite history.
 - **Decision:**
   - **Codex's window:**
     - The shim and agent windows pass `--no-daemon` (0.156 or newer) unless the user chose otherwise. Since 0.157 the window starts a shared server whose hooks and MCP servers have the environment of the pane that started it. `[agents] codex-daemon` keeps the server.
-    - TermOS installs OpenAI's whole package with its folders kept. The bare program cannot start the server ("no complete local package"), which ends a signed-in start.
+    - TermOS installs OpenAI's whole package with its folders kept, also over the bare program of the same version. The bare program cannot start the server ("no complete local package"), which ends a signed-in start.
     - That failure was read in Codex's source at 0.180.0, not seen. CI now starts the window on a terminal with another model provider, because a signed-out Codex would pass with the fault.
   - **Codex's skills:** since 0.176 the model sees skills' names without their descriptions. What TermOS's skills are for is now in its MCP server's instructions, which Codex gives the model. The user's Codex settings are left alone.
   - **Claude Code's hooks:**
     - `StopFailure` says why, in words. A 429 is not called a plan limit, because the hook does not say.
     - `Stop` with a subagent, workflow, teammate, cloud session or MCP task running is still working. With only commands running it is done and says so.
-    - `Interrupt` clears the marks. It is registered only when every Claude Code that reads those settings knows it.
+    - `Interrupt` clears the marks. It is registered only when TermOS installed the Claude Code that reads those settings, and no other one on `PATH` reads them. TermOS does not start the other one to ask its version.
   - **Switching accounts:** `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` only when the user carries a conversation to another account in TermOS. The variable is only in Claude Code's changelog, and this has not been tried with two real accounts.
   - **The harness:**
     - A plan's limit is `rate_limit_event` with status `rejected`, or words that mean nothing else. The word list stays for CLIs that do not say what failed.
-    - Every result of a run is kept. The last one decides whether it worked.
-    - Codex's warnings (`severity: "warning"`) no longer fail a task.
-  - **App windows:** `App::attention` (needs you, done) is read when a window wakes and feeds M12b's marks. A key, a paste or a click in the window takes the mark away.
+    - Every result of a run is kept. The last one decides whether it worked, and a plan is read from the last that has one.
+    - An answer counts when only something left running (a dev server) kept Claude Code open until the time limit.
+    - What Codex reports on the way (a warning, a new connection, another model) no longer fails a task that completes.
+  - **App windows:** `App::attention` (needs you, done) is read when a window opens, wakes or takes the user's input, and feeds M12b's marks. A key, a paste or a click in the window takes the mark away.
   - **Panes** no longer inherit what the outer terminal says of itself (`termos_core::outer_terminal`), nor do the harness's CLIs. `TERM_PROGRAM` is `TermOS`.
   - **Gemini CLI:** the sign-in says whom Google still serves with it. It stays for the licences.
   - **The daily check** no longer reads `claude mcp list` for a connection: Claude Code connects there only in trusted folders, and TermOS trusts none for the user (D-131). TermOS's audit log shows the connection of a real run.

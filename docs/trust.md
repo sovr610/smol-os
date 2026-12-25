@@ -8,12 +8,15 @@ once before it lets any of them run.
 
 | File | What it can run |
 | --- | --- |
-| `.claude/settings.json` (and `settings.local.json` when git tracks it) | hooks, variables, helper commands such as `apiKeyHelper` |
-| `.claude/skills`, `commands`, `agents` | hooks and MCP servers they declare |
-| `.mcp.json` | MCP servers |
+| `.claude/settings.json` and `settings.local.json` | hooks, variables, helper commands such as `apiKeyHelper` |
+| `.claude/skills`, `commands`, `agents`, also in folders below | hooks and MCP servers they declare |
+| `.mcp.json` | MCP servers, and the commands that make their headers |
 | `termos.toml` | `[worktree] setup` and `servers`, and `[tasks]`, which agents may run unattended |
 
-A repository with none of these is never asked about.
+A repository with none of these is never asked about. Neither are your own
+permission rules in `settings.local.json` (when git does not track it); its
+hooks are, because an agent can write that file too. What TermOS cannot read
+or understand is listed as such.
 
 The question comes the first time something would run them: a plan or
 best-of-N in the [harness](harness.md), or `termos worktree new`. It lists
@@ -27,17 +30,22 @@ Programs they start in turn are not listed. TermOS asks again when these change.
 Trust it? [y/N]
 ```
 
+A long command is cut, and says by how much. `termos trust --all` shows the
+whole list when it is long.
+
 - **Yes:** agents work there as they do when you start them yourself.
 - **No:** they work without the repository's own commands. Claude Code runs
-  with your settings only, and gets the project's `CLAUDE.md` as text. A
+  with your settings only, and gets the project's `CLAUDE.md` as text (not
+  when it is a link out of the repository). A
   worktree's setup and servers are not run, and `termos task` commands from
   `termos.toml` are not allowed for agents.
 
 ## When TermOS asks again
 
-The answer is for what was listed, and for the scripts in the repository
-that hooks, MCP servers and setup commands name. When any of that changes,
-after a pull or an agent's edit, it is a new question.
+The answer is kept for each thing by itself, with the scripts in the
+repository that a hook, an MCP server or a setup command names. When one of
+them changes, after a pull or an agent's edit, TermOS asks about that one.
+Until you answer, none of the repository's commands run.
 
 While a plan runs nobody is there to ask. Each task checks the folder it
 starts in: when an earlier task added a hook, the next one runs without the
@@ -49,6 +57,7 @@ A repository and its worktrees share one answer.
 
 ```sh
 termos trust            # what this repository would run, and your answer
+termos trust --all      # the same, however long the list
 termos trust --yes      # trust it   (--no: do not)
 termos trust --forget   # ask again
 termos trust --list     # every repository with an answer

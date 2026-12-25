@@ -735,7 +735,7 @@ impl HarnessApp {
         let (text, muted) = (Style::new().fg(c.fg), Style::new().fg(c.muted));
         let w = r.width.saturating_sub(2);
         let mut lines: Vec<(String, Style)> = Vec::new();
-        for i in &check.items {
+        for i in check.open() {
             for l in wrap(&format!("• {}: {}", i.file, i.what), w) {
                 lines.push((l, text));
             }
@@ -835,6 +835,9 @@ impl HarnessApp {
                 let mut parts = Vec::new();
                 if let Some((a, r, f)) = t.changes {
                     parts.push(format!("+{a} -{r} {f}f"));
+                }
+                if t.held.is_some() {
+                    parts.push("not committed".to_owned());
                 }
                 if let Some(ch) = &t.check {
                     parts.push(if ch.passed { "tests ✓" } else { "tests ✗" }.to_owned());
@@ -975,6 +978,9 @@ impl HarnessApp {
                         &format!("+{a} -{r} in {f} file{}{at}", if f == 1 { "" } else { "s" }),
                         text,
                     );
+                    if let Some(held) = &t.held {
+                        push_wrapped(&mut lines, held, Style::new().fg(c.warn));
+                    }
                 }
                 if let Some(ch) = &t.check {
                     lines.push((String::new(), text));

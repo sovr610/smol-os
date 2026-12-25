@@ -1330,6 +1330,8 @@ impl Desktop {
                 app_attention: None,
             },
         );
+        // It may open with a question; looked at once it has the focus.
+        let _ = self.pty_tx.try_send(PtyEvent::Wake(id));
     }
 
     /// The program `file.edit` runs (before the file): `$VISUAL` or
@@ -2298,6 +2300,7 @@ impl Desktop {
                 let effect = app.handle_paste(text);
                 self.seen_app(id);
                 self.app_effect(id, effect);
+                self.app_attention(id, true);
             }
         }
         self.dirty = true;
@@ -2419,6 +2422,8 @@ impl Desktop {
         if let Some(e) = effect {
             self.seen_app(id);
             self.app_effect(id, e);
+            // What it asks now, not what was answered.
+            self.app_attention(id, true);
         }
     }
 
@@ -3295,6 +3300,7 @@ impl Desktop {
                     self.seen_app(id);
                 }
                 self.app_effect(id, e);
+                self.app_attention(id, true);
             }
             None => {}
         }
@@ -3741,7 +3747,7 @@ impl Desktop {
                     self.wallpaper_woke();
                 } else if self.panes.contains_key(&id) {
                     self.dirty = true;
-                    self.app_attention(id);
+                    self.app_attention(id, false);
                 }
             }
             PtyEvent::Exited(id, code) => {

@@ -201,8 +201,10 @@ Whatever the profile allows, these **always ask** (and `deny` still refuses):
 - writing outside the workspace and `write-paths`, and reading or writing
   credentials (`~/.ssh`, `~/.aws`, keyrings…);
 - writing in a repository's `.git`;
+- changing git's settings (`git config`, `git -c`), which can name programs;
 - a command inside a command, which TermOS cannot check: `$(…)`,
-  backticks, `sh -c`, `eval`, `xargs`;
+  backticks, `sh -c`, `… | sh`, `eval`, `xargs`, `trap`, a variable as the
+  program;
 - anything on the network, except `fetch_url` to a domain in `domains` when
   `network = "allow"`;
 - every command, when the sandbox is missing or partial.
@@ -211,6 +213,14 @@ Whatever the profile allows, these **always ask** (and `deny` still refuses):
 A chained command (`a && b | c`) is allowed only if each part is, and one with
 a command inside it always asks. TermOS's own secrets
 file is never read or written by tools.
+
+TermOS reads these command lines; it does not follow what a program does. A
+script, a test or `python -c` can delete files without a question. The
+sandbox is what limits them.
+
+`git add*` or `git commit*` in `allow-commands` lets the agent run them
+without asking, with `.git` writable. The project's own git hooks and filters
+then run that way too.
 
 ## The sandbox
 
@@ -484,3 +494,5 @@ not see your other credentials. `termos agent presets` lists them.
   model's context; start a new one.
 - The agent sees text, not images.
 - On macOS commands are confirm-only (no sandbox).
+- Where `.git` is a link, a sandboxed command can replace the link; what it
+  leads to stays read-only.

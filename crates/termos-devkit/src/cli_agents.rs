@@ -566,6 +566,19 @@ pub fn installed(data_dir: &Path, tool: Tool) -> Option<Installed> {
     })
 }
 
+impl Installed {
+    /// Whether it is `release`, as TermOS installs it now: a Codex without
+    /// the rest of its package (TermOS before D-132) is not.
+    pub fn is(&self, release: &Release) -> bool {
+        self.version == release.version
+            && (!release.package
+                || self
+                    .path
+                    .parent()
+                    .is_some_and(|d| d.file_name().is_some_and(|n| n == "bin")))
+    }
+}
+
 /// The program in an installed version's folder: in a package's `bin`, or
 /// at its top.
 fn program_in(folder: &Path, tool: Tool) -> Option<PathBuf> {
@@ -1648,7 +1661,14 @@ mod tests {
 
         let f = fixture(pack(&["codex-package.json", "bin"]));
         let r = latest(&f, Tool::Codex, LINUX).expect("release");
+        // The same version, installed as the program alone, is replaced.
+        let bare = super::dir(&data, Tool::Codex);
+        std::fs::create_dir_all(bare.join("0.166.0")).expect("mkdir");
+        std::fs::write(bare.join("0.166.0").join(Tool::Codex.program()), b"x").expect("write");
+        std::fs::write(bare.join("current"), "0.166.0\n").expect("write");
+        assert!(!installed(&data, Tool::Codex).expect("installed").is(&r));
         let got = install(&f, &data, &r, &mut |_| {}).expect("installed");
+        assert!(got.is(&r));
         assert!(got.path.ends_with("0.166.0/bin/codex"));
         assert_eq!(installed(&data, Tool::Codex), Some(got.clone()));
         let folder = got.path.ancestors().nth(2).expect("the version's folder");

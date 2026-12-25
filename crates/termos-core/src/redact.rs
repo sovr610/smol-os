@@ -58,7 +58,7 @@ static CREDENTIALS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
         ),
         (
             "an OpenAI key",
-            r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{40,}",
+            r"\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{40,}|[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20})",
         ),
         (
             "a GitHub token",
@@ -86,7 +86,13 @@ static CREDENTIALS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
 pub fn credential(line: &str) -> Option<&'static str> {
     CREDENTIALS.iter().find_map(|(what, re)| {
         re.find_iter(line)
-            .any(|m| !is_placeholder(m.as_str()))
+            .any(|m| {
+                // `if (!s.startsWith("-----BEGIN PRIVATE KEY-----"))`
+                // looks for a key, it is none.
+                let only_header = m.as_str().starts_with("-----")
+                    && line[m.end()..].starts_with(['"', '\'', '`']);
+                !only_header && !is_placeholder(m.as_str())
+            })
             .then_some(*what)
     })
 }
@@ -212,6 +218,14 @@ mod tests {
             (made("ghp_", 36), "a GitHub token"),
             (made("glpat-", 20), "a GitLab token"),
             (made("hf_", 34), "a Hugging Face token"),
+            (
+                format!("sk-{0}T3BlbkFJ{0}", "aB3dE5gH7jK9mN1pQ2rS"),
+                "an OpenAI key",
+            ),
+            (
+                r#"k = "-----BEGIN PRIVATE KEY-----\nMIIE""#.into(),
+                "a private key",
+            ),
             ("id: AKIAQ3EGTX5M7PLKJW2N".into(), "an AWS access key"),
             ("-----BEGIN PRIVATE KEY-----".into(), "a private key"),
             (
@@ -229,6 +243,7 @@ mod tests {
             "OPENAI_API_KEY=sk-proj-your-api-key-goes-here-and-it-is-long-enough",
             "ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
             "-----BEGIN PUBLIC KEY-----",
+            r#"if (!text.startsWith("-----BEGIN PRIVATE KEY-----")) {"#,
         ] {
             assert_eq!(credential(line), None, "{line}");
         }

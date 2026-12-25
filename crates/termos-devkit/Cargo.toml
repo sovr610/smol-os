@@ -14,6 +14,7 @@ publish.workspace = true
 flate2.workspace = true
 globset.workspace = true
 ratatui-core.workspace = true
+regex.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

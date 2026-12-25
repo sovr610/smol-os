@@ -57,7 +57,7 @@ pub(crate) fn install_tool(
     let release = ca::release(&Curl, tool, platform, version)?;
     let had = ca::installed(&paths.data_dir, tool);
     if let Some(have) = &had
-        && have.version == release.version
+        && have.is(&release)
     {
         say(&format!("{} {} is installed", tool.title(), have.version));
         return Ok(have.clone());

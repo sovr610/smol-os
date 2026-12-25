@@ -265,18 +265,23 @@ fn write(file: &Path, text: &str) -> anyhow::Result<()> {
     std::fs::rename(&tmp, file).with_context(|| format!("cannot replace {}", file.display()))
 }
 
-/// Whether every Claude Code that reads `account`'s settings knows the
-/// `Interrupt` hook: an older one warns at each start about a hook it does
-/// not know. TermOS's own says its version; the default account's settings
-/// are also read by one the user installed.
-fn knows_interrupt(account: &Account) -> bool {
+/// Whether every Claude Code that reads `account`'s settings (`file`) knows
+/// the `Interrupt` hook: an older one warns at each start about a hook it
+/// does not know. TermOS's own says its version; the default account's
+/// settings, which other accounts can share by a link, are also read by one
+/// the user installed.
+fn knows_interrupt(account: &Account, file: &Path) -> bool {
     if account.tool != Tool::Claude {
         return false;
     }
     let data = Paths::detect().data_dir;
     let ours = ca::installed(&data, Tool::Claude);
+    let theirs = termos_devkit::accounts::default_home(Tool::Claude, &env, home().as_deref())
+        .map(|d| d.join(ca::hooks_file(Tool::Claude)));
+    let shared = account.is_default()
+        || theirs.is_some_and(|t| std::fs::canonicalize(&t).unwrap_or(t) == file);
     ours.is_some_and(|i| ca::has_interrupt_hook(&i.version))
-        && !(account.is_default() && crate::shim::another_on_path(&data, Tool::Claude))
+        && !(shared && crate::shim::another_on_path(&data, Tool::Claude))
 }
 
 /// Adds TermOS's hooks to `account`'s settings (replacing older ones);
@@ -285,7 +290,7 @@ pub(crate) fn register(account: &Account) -> anyhow::Result<(bool, String)> {
     let termos = crate::coding_agents::termos_exe()?;
     let file = file_of(account).context("cannot find your home folder")?;
     let before = read(&file)?;
-    let interrupt = knows_interrupt(account);
+    let interrupt = knows_interrupt(account, &file);
     if ca::hooks_registered(account.tool, &before, &termos, interrupt) {
         return Ok((false, format!("{} has TermOS's hooks", describe(account))));
     }

@@ -67,6 +67,10 @@ pub enum WorktreeError {
     /// Credentials in what would be committed or merged (D-131).
     #[error("there are credentials in the changes: {}", crate::leaks::list(.0))]
     Secrets(Vec<crate::leaks::Leak>),
+    /// A repository inside the worktree, whose files or commits would be
+    /// lost with it (D-131).
+    #[error("{0}")]
+    Inside(String),
 }
 
 type Result<T> = std::result::Result<T, WorktreeError>;
@@ -90,7 +94,7 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> WorktreeError + '_ {
 //   (`--ignore-submodules=dirty`, [`stage_all`]): git would run its
 //   filters. The setting is not enough, `.gitmodules` overrides it;
 // - a worktree's git folder is named, not read from the `.git` file in it
-//   ([`Worktree::git_dir`]).
+//   ([`Worktree::git_dir`], [`git_at`]).
 
 /// Whether the repository's hooks run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +109,10 @@ fn git_cmd(dir: &Path, hooks: Hooks) -> Command {
     c.arg("-C")
         .arg(dir)
         .args(["-c", "core.fsmonitor=false"])
+        // A push or merge does not go into repositories inside; a push
+        // stops when they have commits their remote lacks.
+        .args(["-c", "submodule.recurse=false"])
+        .args(["-c", "push.recurseSubmodules=check"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     if hooks == Hooks::Off {
@@ -276,6 +284,11 @@ fn common_dir(repo: &Path) -> Option<PathBuf> {
     if git.is_dir() {
         return Some(git);
     }
+    // Git names the git folder itself as the main worktree of a submodule
+    // and of a repository with a separate git folder.
+    if !git.exists() && repo.join("HEAD").is_file() && repo.join("objects").is_dir() {
+        return Some(repo.to_owned());
+    }
     // A submodule, or a repository with a separate git folder.
     let dir = read_git_file(&git)?;
     match std::fs::read_to_string(dir.join("commondir")) {
@@ -295,6 +308,16 @@ fn linked_git_dir(repo: &Path, path: &Path) -> Option<PathBuf> {
                 .is_some_and(|at| same_path(at, path))
         })
     })
+}
+
+/// Git in the checkout of `repo` at `path`: the main one, or a worktree,
+/// whose git folder is named as the repository records it.
+fn git_at(repo: &Path, path: &Path, hooks: Hooks) -> Command {
+    let mut c = git_cmd(path, hooks);
+    if let Some(dir) = linked_git_dir(repo, path) {
+        c.arg("--git-dir").arg(dir).arg("--work-tree").arg(path);
+    }
+    c
 }
 
 /// The main checkout of the repository whose top folder is `top`: itself,
@@ -941,6 +964,15 @@ impl Store {
                         wt.name
                     )));
                 }
+                let inside = checked_out_inside(wt)?;
+                if !inside.is_empty() {
+                    return Err(WorktreeError::Inside(format!(
+                        "{} has a repository of its own inside ({}), and TermOS does not look into it: changes there, and commits not pushed, would be lost. Push them, then `termos worktree archive {} --force`",
+                        wt.name,
+                        inside.join(", "),
+                        wt.name
+                    )));
+                }
             }
             wt.git(&["rev-parse", "HEAD"])?.trim().to_owned()
         } else {
@@ -1558,9 +1590,34 @@ fn identity(wt: &Worktree) -> Vec<(String, String)> {
 /// Stages every change in the worktree, like `git add -A`, without looking
 /// into repositories inside it: git runs `status` in each, with that
 /// repository's own filters and programs. Of those, only which commit
-/// they are at is recorded.
+/// they are at is recorded. A repository somebody made there is refused:
+/// the commit would name one of its commits, without the files.
 pub fn stage_all(wt: &Worktree) -> Result<()> {
-    let inner = inner_repositories(wt)?;
+    let recorded =
+        |path: &str| wt.git_ok(&["rev-parse", "-q", "--verify", &format!("HEAD:{path}")]);
+    let mut inner = inner_repositories(wt)?;
+    let mut taken_back = Vec::new();
+    for (path, _) in &inner {
+        let dir = wt.path.join(path);
+        let has_git = std::fs::symlink_metadata(dir.join(".git")).is_ok();
+        let is_dir = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
+        let has_files = is_dir && std::fs::read_dir(&dir).is_ok_and(|mut l| l.next().is_some());
+        if has_files && !has_git && recorded(path) {
+            return Err(WorktreeError::Inside(format!(
+                "{path} is a submodule that is not checked out in {}, but there are files in it now, which a commit would leave out. Move them elsewhere, or run `git submodule update --init {path}` there first",
+                wt.name
+            )));
+        }
+        // A file in its place, or an ordinary folder that was staged as a
+        // repository before: added like everything else.
+        if dir.exists() && (!is_dir || (has_files && !has_git)) {
+            taken_back.push(path.clone());
+        }
+    }
+    for path in &taken_back {
+        wt.git(&["update-index", "--force-remove", "--", path])?;
+    }
+    inner.retain(|(p, _)| !taken_back.contains(p));
     let exclude: Vec<String> = inner
         .iter()
         .map(|(path, _)| format!(":(exclude,literal){path}"))
@@ -1590,7 +1647,45 @@ pub fn stage_all(wt: &Worktree) -> Result<()> {
             ])?;
         }
     }
-    Ok(())
+    let submodules = submodule_paths(wt);
+    let made: Vec<String> = inner_repositories(wt)?
+        .into_iter()
+        .map(|(p, _)| p)
+        .filter(|p| !recorded(p) && !submodules.contains(p))
+        .collect();
+    if made.is_empty() {
+        return Ok(());
+    }
+    for p in &made {
+        wt.git(&["update-index", "--force-remove", "--", p])?;
+    }
+    Err(WorktreeError::Inside(format!(
+        "{0} is a repository of its own in {1}, so a commit would not have its files. Delete {0}/.git to commit them here, or make it a submodule (`git submodule add`)",
+        made.join(", "),
+        wt.name
+    )))
+}
+
+/// The submodules that the worktree's `.gitmodules` names.
+fn submodule_paths(wt: &Worktree) -> BTreeSet<String> {
+    std::fs::read_to_string(wt.path.join(".gitmodules"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (key, value) = l.split_once('=')?;
+            (key.trim() == "path").then(|| value.trim().trim_matches('"').to_owned())
+        })
+        .collect()
+}
+
+/// The repositories inside the worktree that have their own git folder:
+/// work in them is not in the worktree's commits.
+pub fn checked_out_inside(wt: &Worktree) -> Result<Vec<String>> {
+    Ok(inner_repositories(wt)?
+        .into_iter()
+        .map(|(p, _)| p)
+        .filter(|p| std::fs::symlink_metadata(wt.path.join(p).join(".git")).is_ok())
+        .collect())
 }
 
 /// Whether something is staged.
@@ -1625,6 +1720,8 @@ fn inner_repositories(wt: &Worktree) -> Result<Vec<(String, String)>> {
 /// or `None` when there was nothing to commit. Without a configured name
 /// the commit is TermOS's. Refused with credentials in the changes: it
 /// skips the user's hooks, and so a scanner among them (D-131).
+///
+/// The agent may have committed its work itself: [`moved`] says so.
 pub fn commit_all(wt: &Worktree, message: &str) -> Result<Option<String>> {
     stage_all(wt)?;
     if !has_staged(wt) {
@@ -1637,6 +1734,11 @@ pub fn commit_all(wt: &Worktree, message: &str) -> Result<Option<String>> {
         &identity(wt),
     )?;
     Ok(Some(wt.git(&["rev-parse", "HEAD"])?.trim().to_owned()))
+}
+
+/// Whether the worktree's branch has commits its start had not.
+pub fn moved(wt: &Worktree) -> Result<bool> {
+    Ok(wt.git(&["rev-parse", "HEAD"])?.trim() != wt.base_commit)
 }
 
 /// How a merge went.
@@ -1701,10 +1803,10 @@ fn merge_with(wt: &Worktree, hooks: Hooks) -> Result<Merged> {
         .into_iter()
         .find(|l| l.branch.as_deref() == Some(wt.base.as_str()));
     if let Some(w) = checkout {
-        let tracked = git(
-            &w.path,
-            &["status", "--porcelain", NO_INNER, "--untracked-files=no"],
-        )?;
+        // It can be another agent's worktree.
+        let at = |hooks| git_at(&repo.root, &w.path, hooks);
+        let there = |args: &[&str]| output(at(Hooks::Off), args, &[]);
+        let tracked = there(&["status", "--porcelain", NO_INNER, "--untracked-files=no"])?;
         if !tracked.trim().is_empty() {
             return Err(WorktreeError::Invalid(format!(
                 "{} is checked out in {}, which has changes not committed; commit or stash them first",
@@ -1713,18 +1815,18 @@ fn merge_with(wt: &Worktree, hooks: Hooks) -> Result<Merged> {
             )));
         }
         let msg = merge_message(wt);
-        let out = git_cmd(&w.path, hooks)
+        let out = at(hooks)
             .args(["merge", "--no-edit", "-m", &msg, &wt.branch])
             .output()
             .map_err(WorktreeError::NoGit)?;
         if !out.status.success() {
-            let files: Vec<String> = git(&w.path, &["diff", "--name-only", "--diff-filter=U"])
+            let files: Vec<String> = there(&["diff", NO_INNER, "--name-only", "--diff-filter=U"])
                 .unwrap_or_default()
                 .lines()
                 .map(str::to_owned)
                 .collect();
-            if git_ok(&w.path, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]) {
-                let _ = git(&w.path, &["merge", "--abort"]);
+            if there(&["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
+                let _ = there(&["merge", "--abort"]);
             }
             if files.is_empty() {
                 return Err(git_failed(&["merge", &wt.branch], &out));
@@ -1735,8 +1837,8 @@ fn merge_with(wt: &Worktree, hooks: Hooks) -> Result<Merged> {
                 files,
             });
         }
-        let new = git(&w.path, &["rev-parse", "HEAD"])?.trim().to_owned();
-        let parents = git(&w.path, &["rev-list", "--parents", "-n", "1", "HEAD"])?;
+        let new = there(&["rev-parse", "HEAD"])?.trim().to_owned();
+        let parents = there(&["rev-list", "--parents", "-n", "1", "HEAD"])?;
         return Ok(if parents.split_whitespace().count() > 2 {
             Merged::Commit(new)
         } else {
@@ -2367,7 +2469,7 @@ mod tests {
         commit_all(wt, "work").expect("commit");
         changes(wt).expect("changes");
         merge(wt).expect("merge");
-        s.archive(wt, false).expect("archive");
+        s.archive(wt, true).expect("archive");
     }
 
     #[cfg(unix)]
@@ -2414,14 +2516,16 @@ mod tests {
         let ran = dir.path().join("ran");
         let inner = wt.path.join("vendor/inner");
         planted(&inner, &ran);
-        // It is in the index from the first commit on.
-        commit_all(&wt, "with a repository inside").expect("commit");
+        assert!(!ran.exists());
         // `.gitmodules` asks git to look into it, whatever the settings say.
         std::fs::write(
             wt.path.join(".gitmodules"),
             "[submodule \"inner\"]\n\tpath = vendor/inner\n\turl = ./x\n\tignore = none\n",
         )
         .expect("write");
+        // It is in the index from the first commit on.
+        commit_all(&wt, "with a repository inside").expect("commit");
+        assert!(!ran.exists());
         touch_later(&inner.join("f"));
         let _ = Command::new("git")
             .arg("-C")
@@ -2433,6 +2537,35 @@ mod tests {
         touch_later(&inner.join("f"));
         housekeeping(&s, &wt);
         assert!(!ran.exists(), "TermOS's git does not");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_into_another_agents_worktree_runs_nothing() {
+        let (dir, repo) = repo();
+        let s = store(dir.path());
+        let named = |name: &str, from: Option<&str>| NewWorktree {
+            name: Some(name.to_owned()),
+            from: from.map(str::to_owned),
+            ..NewWorktree::default()
+        };
+        let a = s.create(&repo, &named("a", None)).expect("create");
+        let b = s
+            .create(&repo, &named("b", Some(&a.branch)))
+            .expect("create");
+        std::fs::write(b.path.join("b.txt"), "new\n").expect("write");
+        commit_all(&b, "work").expect("commit").expect("a commit");
+        let ran = dir.path().join("ran");
+        let evil = dir.path().join("evil");
+        planted(&evil, &ran);
+        std::fs::write(
+            a.path.join(".git"),
+            format!("gitdir: {}\n", evil.join(".git").display()),
+        )
+        .expect("write");
+        merge(&b).expect("merge");
+        assert!(!ran.exists());
+        assert!(a.path.join("b.txt").exists());
     }
 
     #[cfg(unix)]
@@ -2464,18 +2597,109 @@ mod tests {
         assert!(ran.exists(), "with hooks on, they do run");
     }
 
-    #[test]
-    fn a_submodules_new_commit_is_still_recorded() {
-        let (dir, repo) = repo();
-        let s = store(dir.path());
-        let wt = s.create(&repo, &NewWorktree::default()).expect("create");
-        let inner = wt.path.join("inner");
+    /// A repository with one commit in `wt`'s folder `name`.
+    fn inside(wt: &Worktree, name: &str) -> PathBuf {
+        let inner = wt.path.join(name);
         std::fs::create_dir_all(&inner).expect("mkdir");
         let g = |args: &[&str]| git(&inner, args).expect("git");
         g(&["init", "-q", "-b", "main"]);
         g(&["config", "user.name", "Fixture"]);
         g(&["config", "user.email", "fixture@example.com"]);
+        std::fs::write(inner.join("app.js"), "1\n").expect("write");
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "1"]);
+        inner
+    }
+
+    #[test]
+    fn work_in_a_repository_inside_is_not_lost() {
+        let (_dir, repo) = repo();
+        let s = store(_dir.path());
+        let wt = s.create(&repo, &NewWorktree::default()).expect("create");
+        // A tool made an app with a repository of its own: a commit would
+        // not have its files.
+        let web = inside(&wt, "web");
+        for _ in 0..2 {
+            let e = commit_all(&wt, "app").expect_err("refused");
+            assert!(matches!(e, WorktreeError::Inside(_)), "{e}");
+            assert!(e.to_string().contains("Delete web/.git"), "{e}");
+        }
+        std::fs::remove_dir_all(web.join(".git")).expect("remove");
+        commit_all(&wt, "app").expect("commit").expect("a commit");
+        assert!(wt.git_ok(&["cat-file", "-e", "HEAD:web/app.js"]));
+        // Also when somebody staged it as a repository before.
+        let api = inside(&wt, "api");
+        let _ = git(&wt.path, &["add", "-A"]);
+        std::fs::remove_dir_all(api.join(".git")).expect("remove");
+        commit_all(&wt, "api").expect("commit").expect("a commit");
+        assert!(wt.git_ok(&["cat-file", "-e", "HEAD:api/app.js"]));
+
+        // A submodule: its commit is recorded, and the worktree stays while
+        // it is there.
+        let lib = inside(&wt, "lib");
+        std::fs::write(
+            wt.path.join(".gitmodules"),
+            "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib\n",
+        )
+        .expect("write");
+        commit_all(&wt, "lib").expect("commit").expect("a commit");
+        assert!(moved(&wt).expect("moved"));
+        merge(&wt).expect("merge");
+        assert_eq!(checked_out_inside(&wt).expect("inside"), ["lib"]);
+        let e = s.archive(&wt, false).expect_err("refused");
+        assert!(matches!(e, WorktreeError::Inside(_)), "{e}");
+        assert!(lib.join("app.js").exists());
+
+        // Not checked out, with files in its folder.
+        std::fs::remove_dir_all(lib.join(".git")).expect("remove");
+        let e = commit_all(&wt, "x").expect_err("refused");
+        assert!(e.to_string().contains("git submodule update"), "{e}");
+        // Replaced by a file.
+        std::fs::remove_dir_all(&lib).expect("remove");
+        std::fs::write(&lib, "a file\n").expect("write");
+        commit_all(&wt, "file").expect("commit").expect("a commit");
+        assert_eq!(wt.git(&["show", "HEAD:lib"]).expect("show"), "a file\n");
+        s.archive(&wt, false).expect("archive");
+    }
+
+    #[test]
+    fn a_repository_with_a_separate_git_folder_has_worktrees() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let g = |args: &[&str]| git(&root, args).expect("git");
+        let sep = dir.path().join("store");
+        g(&[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            &sep.to_string_lossy(),
+        ]);
+        g(&["config", "user.name", "Fixture"]);
+        g(&["config", "user.email", "fixture@example.com"]);
         g(&["commit", "-q", "--allow-empty", "-m", "1"]);
+        let repo = Repo::find(&root).expect("repo");
+        let s = store(dir.path());
+        let wt = s.create(&repo, &NewWorktree::default()).expect("create");
+        std::fs::write(wt.path.join("b.txt"), "b\n").expect("write");
+        commit_all(&wt, "b").expect("commit").expect("a commit");
+        s.archive(&wt, false).expect("archive");
+    }
+
+    #[test]
+    fn a_submodules_new_commit_is_still_recorded() {
+        let (dir, repo) = repo();
+        let s = store(dir.path());
+        let wt = s.create(&repo, &NewWorktree::default()).expect("create");
+        std::fs::write(
+            wt.path.join(".gitmodules"),
+            "[submodule \"inner\"]\n\tpath = inner\n\turl = ../inner\n",
+        )
+        .expect("write");
+        let inner = inside(&wt, "inner");
+        let g = |args: &[&str]| git(&inner, args).expect("git");
         commit_all(&wt, "one").expect("commit").expect("a commit");
         assert_eq!(commit_all(&wt, "same").expect("commit"), None);
         g(&["commit", "-q", "--allow-empty", "-m", "2"]);

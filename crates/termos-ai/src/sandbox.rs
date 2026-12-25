@@ -215,11 +215,13 @@ fn protected(writable: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for w in writable {
         let git = w.join(".git");
-        // A link could be replaced whatever is mounted on its target.
-        if !std::fs::symlink_metadata(&git).is_ok_and(|m| m.is_dir() || m.is_file()) {
+        let Ok(meta) = std::fs::symlink_metadata(&git) else {
             continue;
-        }
-        for p in std::iter::once(git.clone()).chain(git_folders(&git)) {
+        };
+        // Of a link only its target: the link can be replaced whatever is
+        // mounted there.
+        let itself = (!meta.is_symlink()).then(|| git.clone());
+        for p in itself.into_iter().chain(git_folders(&git)) {
             let inside = writable.iter().any(|w| p.starts_with(w));
             let asked = writable.iter().any(|w| w.starts_with(&p));
             if inside && !asked && !out.contains(&p) {
@@ -230,14 +232,17 @@ fn protected(writable: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// The git folders a `.git` file leads to: the worktree's own and the one
-/// it shares with the main checkout. None for a `.git` folder.
-fn git_folders(git: &Path) -> Vec<PathBuf> {
+/// The git folders a `.git` file or link leads to: the worktree's own and
+/// the one it shares with the main checkout. None for a `.git` folder.
+pub(crate) fn git_folders(git: &Path) -> Vec<PathBuf> {
     let named = |file: &Path, prefix: &str| -> Option<PathBuf> {
         let text = std::fs::read_to_string(file).ok()?;
         let to = text.strip_prefix(prefix)?.trim();
         std::fs::canonicalize(file.parent()?.join(to)).ok()
     };
+    if git.is_dir() && git.is_symlink() {
+        return std::fs::canonicalize(git).into_iter().collect();
+    }
     if !git.is_file() {
         return Vec::new();
     }

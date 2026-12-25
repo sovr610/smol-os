@@ -30,6 +30,9 @@ pub(crate) struct TrustArgs {
     /// Every repository with an answer.
     #[arg(long)]
     list: bool,
+    /// Show everything it brings, however much.
+    #[arg(long)]
+    all: bool,
 }
 
 pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<ExitCode> {
@@ -40,12 +43,13 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
             println!("No repository has been asked about yet.");
         }
         for e in all {
-            let latest = e.answers.last().is_some_and(|a| a.trusted);
-            println!(
-                "{:<12} {}",
-                if latest { "trusted" } else { "not trusted" },
-                e.repo.display()
-            );
+            let yes = e.answers.iter().filter(|a| a.trusted).count();
+            let what = match yes {
+                0 => "not trusted",
+                n if n == e.answers.len() => "trusted",
+                _ => "in part",
+            };
+            println!("{what:<12} {}", e.repo.display());
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -77,17 +81,16 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
     } else if a.no {
         false
     } else {
-        print!("{}", trust::describe(&check));
-        match check.answer {
-            Some(true) => println!("You trust it (`--no` or `--forget` changes that)."),
-            Some(false) => println!("You do not trust it (`--yes` or `--forget` changes that)."),
-            None if !std::io::stdin().is_terminal() => {
-                println!("Not answered yet (`--yes` or `--no` answers).");
-            }
-            None => {
-                let yes = ask("Trust it?")?;
-                save(&check, paths, yes)?;
-            }
+        print!("{}", trust::describe(&check, a.all));
+        if check.allowed() {
+            println!("You trust it (`--no` or `--forget` changes that).");
+        } else if !check.unanswered() {
+            println!("You do not trust it (`--yes` or `--forget` changes that).");
+        } else if std::io::stdin().is_terminal() {
+            let yes = ask("Trust it?")?;
+            save(&check, paths, yes)?;
+        } else {
+            println!("Not answered yet (`--yes` or `--no` answers).");
         }
         return Ok(ExitCode::SUCCESS);
     };
@@ -132,7 +135,7 @@ pub(crate) fn settle(paths: &Paths, dir: &Path, trust: bool) -> anyhow::Result<b
         return Ok(true);
     }
     if check.unanswered() {
-        eprint!("{}", trust::describe(&check));
+        eprint!("{}", trust::describe(&check, false));
         if std::io::stdin().is_terminal() {
             let yes = ask("Trust it?")?;
             save(&check, paths, yes)?;

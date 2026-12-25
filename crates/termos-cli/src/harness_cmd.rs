@@ -422,6 +422,9 @@ fn print_attempts(v: &RunView) {
             tests,
             t.worktree.as_deref().unwrap_or("(no worktree)")
         );
+        if let Some(held) = &t.held {
+            println!("      {held}");
+        }
     }
     println!();
     println!(
@@ -502,15 +505,16 @@ fn run_to_end(h: &Harness, rx: &std::sync::mpsc::Receiver<()>) -> anyhow::Result
             w.name
         );
     }
-    for t in v.tasks.iter().filter(|t| t.state == TaskState::Done) {
+    for t in &v.tasks {
+        // A failure's text says where its work is and how to go on.
+        let how = match t.state {
+            TaskState::Done => t.by.as_deref().unwrap_or(""),
+            TaskState::Failed(_) => "failed",
+            _ => continue,
+        };
         if let Some(r) = &t.result {
             println!();
-            println!(
-                "── {} {} ({})",
-                t.task.id,
-                t.task.title,
-                t.by.as_deref().unwrap_or("")
-            );
+            println!("── {} {} ({how})", t.task.id, t.task.title);
             println!("{}", r.trim());
         }
     }

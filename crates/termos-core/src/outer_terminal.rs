@@ -32,9 +32,13 @@ pub fn is_about_it(name: &str) -> bool {
         "ALACRITTY_SOCKET",
         "ALACRITTY_LOG",
         // Set by Claude Code for its commands: one started in a pane would
-        // take itself for a child of it.
+        // take itself for a child of it, and its conversation would not be
+        // listed or continued.
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_PID",
     ];
     const FAMILIES: &[&str] = &[
         "ITERM_",
@@ -69,6 +73,8 @@ mod tests {
             "ZELLIJ_SESSION_NAME",
             "GHOSTTY_RESOURCES_DIR",
             "CLAUDECODE",
+            "CLAUDE_CODE_CHILD_SESSION",
+            "CLAUDE_CODE_SESSION_ID",
         ] {
             assert!(is_about_it(name), "{name}");
         }

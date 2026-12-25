@@ -161,16 +161,44 @@ fn interactive_codex(args: &[String]) -> bool {
         "unarchive",
         "update",
     ];
-    let options = args.iter().take_while(|a| *a != "--");
-    if options.clone().any(|a| {
+    // The options that take a value, before a command.
+    const VALUES: &[&str] = &[
+        "-m",
+        "--model",
+        "-p",
+        "--profile",
+        "-s",
+        "--sandbox",
+        "-C",
+        "--cd",
+        "-a",
+        "--ask-for-approval",
+        "-c",
+        "--config",
+        "-i",
+        "--image",
+        "--add-dir",
+        "--local-provider",
+        "--enable",
+        "--disable",
+        "--remote-auth-token-env",
+    ];
+    let mut args = args.iter().take_while(|a| *a != "--");
+    // The first word that is neither an option nor the value of one: a
+    // command, or the prompt.
+    let mut word = None;
+    while let Some(a) = args.next() {
         let name = a.split('=').next().unwrap_or(a);
-        CHOOSES.contains(&name)
-    }) {
-        return false;
+        if CHOOSES.contains(&name) {
+            return false;
+        }
+        if VALUES.contains(&a.as_str()) {
+            args.next();
+        } else if !a.starts_with('-') && word.is_none() {
+            word = Some(a.as_str());
+        }
     }
-    // An option's value may come first, so anywhere: without the flag
-    // Codex only does what it does by itself.
-    !options.into_iter().any(|a| COMMANDS.contains(&a.as_str()))
+    word.is_none_or(|w| !COMMANDS.contains(&w))
 }
 
 /// The version of the Codex at `program`: TermOS knows its own; another
@@ -398,6 +426,10 @@ mod tests {
             "fork abc",
             "-m x resume",
             "-- exec",
+            // A folder, a profile or a session named like a command.
+            "-C app fix-it",
+            "--profile review",
+            "resume agents",
         ] {
             assert!(i(yes), "{yes}");
         }
