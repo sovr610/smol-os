@@ -306,6 +306,7 @@ fn ask_command(
         helper: std::env::current_exe().ok(),
         config_file: Some(config_path.to_owned()),
         home: home(),
+        record_dir: config.record.dir.clone(),
         journal: Some(std::sync::Arc::new(termos_core::journal::Journal::new(
             &paths.state_dir,
             config.center.keep_days,
@@ -857,6 +858,8 @@ fn external_command(
     let here = std::env::current_dir()?;
     let helper = std::env::current_exe().ok();
     let caps = sandbox::probe_now(helper.as_deref());
+    let private =
+        sandbox::private_from_clis(paths, config.record.dir.as_deref(), home().as_deref());
     let argv = external::command_line(
         preset,
         args,
@@ -864,6 +867,7 @@ fn external_command(
         home().as_deref(),
         &caps,
         helper.as_deref(),
+        &private,
     )
     .map_err(|e| anyhow::anyhow!(e))?;
     if preset.sandbox {
@@ -960,7 +964,11 @@ pub(crate) fn audit_command(action: &AuditCmd, paths: &Paths) -> anyhow::Result<
     Ok(ExitCode::SUCCESS)
 }
 
-pub(crate) fn sandbox_command(action: &SandboxCmd, paths: &Paths) -> anyhow::Result<ExitCode> {
+pub(crate) fn sandbox_command(
+    action: &SandboxCmd,
+    paths: &Paths,
+    config_path: &Path,
+) -> anyhow::Result<ExitCode> {
     if let SandboxCmd::Reset = action {
         #[cfg(windows)]
         {
@@ -996,6 +1004,7 @@ pub(crate) fn sandbox_command(action: &SandboxCmd, paths: &Paths) -> anyhow::Res
             let here = std::env::current_dir()?;
             let workspace = workspace.clone().unwrap_or_else(|| here.clone());
             let home = home();
+            let config = Config::load(config_path).unwrap_or_default();
             let mut hidden: Vec<PathBuf> = home
                 .iter()
                 .flat_map(|h| {
@@ -1008,8 +1017,11 @@ pub(crate) fn sandbox_command(action: &SandboxCmd, paths: &Paths) -> anyhow::Res
                 hidden.push(PathBuf::from(run));
             }
             hidden.push(paths.runtime_dir.clone());
-            hidden.push(history::dir(&paths.state_dir));
-            hidden.push(audit::dir(&paths.state_dir));
+            hidden.extend(sandbox::private_folders(
+                paths,
+                config.record.dir.as_deref(),
+                home.as_deref(),
+            ));
             hidden.push(termos_ai::secrets::file_path(&paths.data_dir));
             hidden.extend(hide.iter().cloned());
             let spec = sandbox::Spec {

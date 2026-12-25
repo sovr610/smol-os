@@ -113,6 +113,7 @@ fn context(dir: &Path, config: Config, programs: Arc<dyn Programs>, api: bool) -
             helper: None,
             config_file: None,
             home: Some(dir.join("home")),
+            record_dir: None,
             journal: None,
         }),
         config,

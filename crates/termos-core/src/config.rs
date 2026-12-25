@@ -1209,7 +1209,7 @@ codex-daemon = false          # let Codex windows share its background server
 # [agents.termos-mcp]
 # register = true
 # deny = []                   # e.g. ["read_pane", "send_to_pane"]
-# deny-commands = ["session.quit", "client.detach", "workspace.kill", "pane.kill"]
+# deny-commands = ["session.quit", "client.detach", "workspace.kill", "pane.kill", "system.*", "session.lock", "clock.zone", "workspace.sync", "pane.sync", "pane.record", "layout.open", "snippet.run"]
 # Their hooks, which mark an agent that needs you or finished (docs/attention.md).
 # [agents.hooks]
 # register = true

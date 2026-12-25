@@ -18,7 +18,7 @@
 //! - [`outer_terminal`]: what the terminal around TermOS says of itself.
 //! - [`redact`]: keeping secrets out of logs, records and commits.
 //! - [`trust`]: which repositories may run their own commands. [`git`]:
-//!   looking at one that may not.
+//!   looking at one that may not. [`project`]: whose settings count.
 //! - [`app`]: the in-process [`app::App`] trait for windows drawn by Rust
 //!   code with ratatui widgets.
 //! - [`layouts`], [`snippets`], [`ssh_config`] and [`cast`]: layout files,
@@ -42,6 +42,7 @@ pub mod log;
 pub mod models_endpoint;
 pub mod outer_terminal;
 pub mod paths;
+pub mod project;
 pub mod proto;
 pub mod redact;
 pub mod runs;

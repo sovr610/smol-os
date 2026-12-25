@@ -892,7 +892,8 @@ pub fn detect_here(dir: &Path) -> Option<Project> {
     })
 }
 
-/// `[tasks]` from a `termos.toml` in `dir`.
+/// `[tasks]` from a `termos.toml` in `dir`; `None` when it has none (it can
+/// be there for its layouts only).
 pub fn custom_tasks(dir: &Path) -> Result<Option<Tasks>, String> {
     let path = dir.join("termos.toml");
     let text = match std::fs::read_to_string(&path) {
@@ -903,7 +904,7 @@ pub fn custom_tasks(dir: &Path) -> Result<Option<Tasks>, String> {
     let table: toml::Table =
         toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let Some(listed) = table.get("tasks") else {
-        return Ok(Some(Tasks::new()));
+        return Ok(None);
     };
     let listed = listed
         .as_table()
@@ -927,14 +928,16 @@ pub fn find(start: &Path) -> Result<Option<Project>, String> {
 /// repository is trusted: `[tasks]` in its `termos.toml` are its own
 /// commands (D-131).
 pub fn find_as(start: &Path, trusted: bool) -> Result<Option<Project>, String> {
-    for d in start.ancestors() {
-        let custom = if trusted { custom_tasks(d)? } else { None };
-        let detected = detect_here(d);
+    // Not from above its repository, where the question about its commands
+    // does not look (D-135).
+    for d in termos_core::project::folders(start) {
+        let custom = if trusted { custom_tasks(&d)? } else { None };
+        let detected = detect_here(&d);
         if custom.is_none() && detected.is_none() {
             continue;
         }
         let mut p = detected.unwrap_or_else(|| Project {
-            root: d.to_owned(),
+            root: d,
             kind: "custom",
             tasks: Tasks::new(),
             notes: Vec::new(),
@@ -969,6 +972,18 @@ mod tests {
             std::fs::write(p, text).expect("write");
         }
         dir
+    }
+
+    /// Layouts alone do not make a folder a project (D-135).
+    #[test]
+    fn a_termos_toml_without_tasks_does_not_hide_the_project() {
+        let d = project(&[
+            ("Cargo.toml", ""),
+            ("web/termos.toml", "[layout.web]\n[[layout.web.pane]]\n"),
+        ]);
+        let p = find(&d.path().join("web")).expect("ok").expect("a project");
+        assert_eq!((p.kind, p.root.as_path()), ("cargo", d.path()));
+        assert!(p.tasks.contains_key("test"));
     }
 
     #[test]

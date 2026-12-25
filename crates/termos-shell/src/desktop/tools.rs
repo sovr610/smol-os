@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use termos_core::cast;
-use termos_core::ids::PaneId;
+use termos_core::ids::{ClientId, PaneId};
 use termos_core::input::{KeyEvent, decode::KeyAlternates, decode::KeyKind};
 use termos_core::layouts::{self, Layout, PaneSpec, Split, WorkspaceSpec};
 use termos_core::snippets::{self, Snippet, Where};
 use termos_core::ssh_config;
+use termos_core::trust::Opens;
 use termos_render::grid::Rect;
 use termos_term::input::{encode_key_event, encode_paste};
 use termos_wm::layout::{Dir, Node};
@@ -21,6 +22,7 @@ use termos_wm::workspace::{MIN_FLOAT_H, SplitHow, Workspace};
 
 use super::{Desktop, Pane, PaneKind, home_dir};
 use crate::anim;
+use crate::commands::Command;
 use crate::notify::Level;
 use crate::prompt::Prompt;
 use crate::snapshot::{self, ShellKind};
@@ -113,6 +115,22 @@ fn relative(path: &Path, base: &Path) -> Option<String> {
     )
 }
 
+/// The question about a project's own commands, in a window.
+#[derive(Debug)]
+pub(super) struct AskingProject {
+    window: PaneId,
+    /// The pane that had the focus.
+    back: Option<PaneId>,
+    client: Option<ClientId>,
+    root: PathBuf,
+    what: Opens,
+    then: Command,
+}
+
+fn not_trusted(what: &str) -> String {
+    format!("this project's {what} is not trusted (`termos trust --yes` there changes that)")
+}
+
 impl Desktop {
     // ----- layout files ---------------------------------------------------
 
@@ -127,8 +145,31 @@ impl Desktop {
             .or_else(|| self.focused_cwd())
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        let (layout, root) = match layouts::find(name, &self.opts.paths.layouts_dir(), &base) {
-            Ok(found) => found,
+        let own = self.opts.paths.layouts_dir();
+        let mut found = layouts::find(name, &own, &base);
+        if let Ok(f) = &found
+            && f.project
+        {
+            // The project's own commands (D-135).
+            let what = Opens::Layout(name.to_owned());
+            match self.project_opens(&f.root, &what) {
+                Some(true) => {}
+                Some(false) => {
+                    found = layouts::find_own(name, &own, &base);
+                    if found.is_err() {
+                        self.notify(Level::Warn, not_trusted(&format!("layout {name}")));
+                        return;
+                    }
+                }
+                None => {
+                    let root = f.root.clone();
+                    self.ask_project(&root, &what, Command::LayoutOpen(arg.to_owned()));
+                    return;
+                }
+            }
+        }
+        let (layout, root) = match found {
+            Ok(f) => (f.layout, f.root),
             Err(e) => {
                 self.notify(Level::Error, e.to_string());
                 return;
@@ -146,6 +187,57 @@ impl Desktop {
         }
         self.layout_changed = true;
         self.dirty = true;
+    }
+
+    // ----- a project's own commands ----------------------------------------
+
+    /// The user's answer about what the `termos.toml` in `root` names
+    /// (`None`: ask).
+    fn project_opens(&self, root: &Path, what: &Opens) -> Option<bool> {
+        let (launcher, cwd) = self.launch_context()?;
+        let ctx = termos_core::app::LaunchContext {
+            config: &self.config,
+            paths: &self.opts.paths,
+            cwd: cwd.as_deref(),
+            socket: self.opts.server_socket.as_deref(),
+            session: &self.session.name,
+        };
+        launcher.project_opens(root, what, &ctx)
+    }
+
+    /// A window with all it would run and the question; `then` runs after a
+    /// yes ([`Desktop::project_answered`]).
+    fn ask_project(&mut self, root: &Path, what: &Opens, then: Command) {
+        let back = self.focused();
+        let area = self.layout_area();
+        let (what_arg, root_arg) = (what.to_string(), root.display().to_string());
+        let args = ["trust", "--open", &what_arg, &root_arg];
+        let Some(window) = self.open_termos_window(&args, "trust this project?", area) else {
+            return;
+        };
+        self.asking = Some(AskingProject {
+            window,
+            back,
+            client: self.current,
+            root: root.to_owned(),
+            what: what.clone(),
+            then,
+        });
+    }
+
+    /// The window `id` closed: when it was the question and the answer was
+    /// yes, on with what was asked for, where it was asked.
+    pub(super) fn project_answered(&mut self, id: PaneId) {
+        let Some(a) = self.asking.take_if(|a| a.window == id) else {
+            return;
+        };
+        if self.project_opens(&a.root, &a.what) != Some(true) {
+            return;
+        }
+        if a.back.is_some_and(|b| self.has_pane(b)) {
+            let _ = self.focus_pane(a.back);
+        }
+        self.run_as(a.client, a.then);
     }
 
     /// Builds a workspace from `spec` (folders relative to `root`) and
@@ -363,7 +455,7 @@ impl Desktop {
     }
 
     /// The layouts `layout.open` finds from the focused pane's folder.
-    pub(super) fn layout_names(&self) -> Vec<String> {
+    pub(super) fn layout_names(&self) -> Vec<(String, bool)> {
         let dir = self
             .focused_cwd()
             .or_else(|| std::env::current_dir().ok())
@@ -513,7 +605,8 @@ impl Desktop {
         self.dirty = true;
     }
 
-    /// The other panes what is typed into `id` also goes to.
+    /// The other panes what is typed into `id` also goes to. Not one whose
+    /// agent asked something: an Enter meant for a shell would answer it.
     fn sync_targets(&self, id: PaneId) -> Vec<PaneId> {
         if !self.sync.contains(&id) {
             return Vec::new();
@@ -522,6 +615,7 @@ impl Desktop {
             .iter()
             .copied()
             .filter(|p| *p != id && self.is_term(*p))
+            .filter(|p| self.panes.get(p).is_some_and(|p| !p.asked))
             .collect()
     }
 
@@ -564,13 +658,15 @@ impl Desktop {
 
     // ----- saved commands --------------------------------------------------
 
-    /// The config's snippets, then the focused pane's project's.
-    pub(super) fn all_snippets(&self) -> Vec<Snippet> {
-        let mut all = self.config.snippets.clone();
+    /// The config's snippets, then the focused pane's project's, each with
+    /// the folder it is from.
+    pub(super) fn all_snippets(&self) -> Vec<(Snippet, Option<PathBuf>)> {
+        let own = self.config.snippets.iter().cloned();
+        let mut all: Vec<(Snippet, Option<PathBuf>)> = own.map(|s| (s, None)).collect();
         if let Some(dir) = self.focused_cwd() {
-            for s in snippets::project_snippets(&dir) {
-                if !all.iter().any(|a| a.name == s.name) {
-                    all.push(s);
+            for (s, root) in snippets::project_snippets(&dir) {
+                if !all.iter().any(|(a, _)| a.name == s.name) {
+                    all.push((s, Some(root)));
                 }
             }
         }
@@ -579,10 +675,26 @@ impl Desktop {
 
     /// `snippet.run NAME`: asks for its parameters, then types it.
     pub(super) fn run_snippet(&mut self, name: &str) {
-        match self.all_snippets().into_iter().find(|s| s.name == name) {
-            Some(s) => self.ask_snippet(s, Vec::new()),
-            None => self.notify(Level::Warn, format!("no saved command named {name}")),
+        let found = self.all_snippets().into_iter();
+        let Some((s, project)) = found.into_iter().find(|(s, _)| s.name == name) else {
+            self.notify(Level::Warn, format!("no saved command named {name}"));
+            return;
+        };
+        if let Some(root) = project {
+            let what = Opens::Snippet(name.to_owned());
+            match self.project_opens(&root, &what) {
+                Some(true) => {}
+                Some(false) => {
+                    self.notify(Level::Warn, not_trusted(&format!("saved command {name}")));
+                    return;
+                }
+                None => {
+                    self.ask_project(&root, &what, Command::SnippetRun(name.to_owned()));
+                    return;
+                }
+            }
         }
+        self.ask_snippet(s, Vec::new());
     }
 
     /// Asks for the next parameter not given yet, or types the command.
@@ -653,11 +765,36 @@ impl Desktop {
             self.notify(Level::Warn, "no terminal pane to type the command into");
             return;
         };
-        self.paste_into(id, &line);
-        if s.run {
-            self.write_to_pane(id, b"\r".to_vec());
+        if let Err(e) = self.type_line(id, &line, s.run) {
+            self.notify(Level::Warn, e);
         }
         self.dirty = true;
+    }
+
+    /// Types a saved command into `id` as text, whatever is in it; `enter`:
+    /// and runs it. More than one line needs a program that takes pastes:
+    /// others would run each line as it comes.
+    pub(crate) fn type_line(&mut self, id: PaneId, text: &str, enter: bool) -> Result<(), String> {
+        let Some(PaneKind::Term { vt, .. }) = self.panes.get(&id).map(|p| &p.kind) else {
+            return Err(format!("pane {id} is not a terminal"));
+        };
+        let modes = vt.modes();
+        let text: String = text
+            .trim_end_matches(['\r', '\n'])
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect();
+        if text.contains('\n') && !modes.bracketed_paste && !enter {
+            return Err(
+                "this command has more than one line, and the program in the pane would run each at once"
+                    .into(),
+            );
+        }
+        self.write_to_pane(id, encode_paste(&text, &modes));
+        if enter {
+            self.write_to_pane(id, b"\r".to_vec());
+        }
+        Ok(())
     }
 
     // ----- SSH hosts -------------------------------------------------------
@@ -697,6 +834,7 @@ impl Desktop {
                 {
                     if let Some(p) = self.panes.get_mut(&id) {
                         p.name = Some(host.to_owned());
+                        p.remote = Some((host.to_owned(), None));
                     }
                     self.remember_host(host);
                     self.layout_changed = true;

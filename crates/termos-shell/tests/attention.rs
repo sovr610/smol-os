@@ -682,6 +682,66 @@ async fn an_app_window_that_waits_is_found() {
     // Finished: a quiet mark.
     assert_eq!(says(&mut h, Some(Done("All done here.".into()))), 0);
     assert_eq!(h.desktop.waiting().len(), 1);
+
+    // In front, but the user's terminal is not (another program is, or the
+    // console is locked): nobody is looking (D-135).
+    run(&mut h, "agent.waiting");
+    assert_eq!(h.desktop.focused(), Some(app));
+    assert_eq!(says(&mut h, None), 0);
+    h.desktop.handle_client(C, ClientMsg::Focus(false));
+    assert_eq!(says(&mut h, Some(NeedsYou("asks to run: ls".into()))), 1);
+    assert_eq!(says(&mut h, None), 0);
+    assert_eq!(says(&mut h, Some(Done("Done meanwhile.".into()))), 0);
+    assert_eq!(h.desktop.waiting().len(), 1);
+}
+
+/// A command that failed on another machine is not taken for one here, and an
+/// agent in a layout's pane without a prompt is found (D-135).
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn asking_about_a_remote_command_and_an_agent_without_a_prompt() {
+    let mut h = Harness::new(None, "", |_| {});
+    let layouts = h.dir.path().join("config/layouts");
+    std::fs::create_dir_all(&layouts).expect("mkdir");
+    let got_file = h.dir.path().join("got");
+    // The shell stays in front of what it starts.
+    let agent = format!(
+        "stty raw -echo; printf '\\033[?2004hrea''dy'; cat > {}; echo ended",
+        got_file.display()
+    );
+    std::fs::write(
+        layouts.join("two.toml"),
+        format!("[[pane]]\nfocus = true\n[[pane]]\nsplit = \"right\"\nexec = true\ncommand = {agent:?}\n"),
+    )
+    .expect("write");
+    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.desktop.run("layout.open two".parse().expect("a command"));
+    h.wait_for("the stand-in", |s, _| s.contains("ready")).await;
+    let here = h.desktop.focused().expect("a pane");
+    let there = {
+        let panes = h.desktop.session().active().panes();
+        *panes.iter().find(|p| **p != here).expect("two panes")
+    };
+    h.event(there, EventKind::Started, "");
+    // Not ssh: what a shell on the other side of one prints.
+    h.type_text(
+        "sh -c \"printf '\\033]7;file://web1.invalid/srv/app\\007\\033]133;A\\007$ \\033]133;B\\007make deploy\\n\\033]133;C\\007error: x\\n\\033]133;D;2\\007\\033]133;A\\007'; cat\"\n",
+    );
+    h.wait_for("the block", |_, d| {
+        let last = d.last_command(None, true).ok().flatten();
+        last.is_some_and(|b| b.exit == Some(2))
+    })
+    .await;
+    h.desktop.run("pane.ask-agent".parse().expect("a command"));
+    let got = || std::fs::read_to_string(&got_file).unwrap_or_default();
+    h.wait_for("the paste", |_, _| got().ends_with("\x1b[201~"))
+        .await;
+    let text = got();
+    assert!(
+        text.contains("in /srv/app on web1.invalid, over SSH, not on this machine:"),
+        "{text:?}"
+    );
+    assert_eq!(h.desktop.focused(), Some(there));
 }
 
 /// `pane.ask-agent` (D-134): a failed command goes into the prompt of the

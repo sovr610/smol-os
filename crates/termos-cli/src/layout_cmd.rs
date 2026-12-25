@@ -93,8 +93,8 @@ pub(crate) fn layout_command(
                     "no layouts: save one with `termos layout save NAME`, or see `termos layout edit NAME`"
                 );
             }
-            for n in names {
-                println!("{n}");
+            for (n, project) in names {
+                println!("{n}{}", if project { "\t(this project)" } else { "" });
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -145,14 +145,17 @@ pub(crate) fn layout_command(
 /// `termos snippet …`.
 pub(crate) fn snippet_command(
     action: &SnippetCmd,
+    paths: &Paths,
     config_path: &Path,
     t: &Target,
 ) -> anyhow::Result<ExitCode> {
     let config = Config::load(config_path)?;
-    let mut all = config.snippets;
-    for s in termos_core::snippets::project_snippets(&here()) {
-        if !all.iter().any(|a| a.name == s.name) {
-            all.push(s);
+    let own = config.snippets.into_iter();
+    let mut all: Vec<(termos_core::snippets::Snippet, Option<PathBuf>)> =
+        own.map(|s| (s, None)).collect();
+    for (s, root) in termos_core::snippets::project_snippets(&here()) {
+        if !all.iter().any(|(a, _)| a.name == s.name) {
+            all.push((s, Some(root)));
         }
     }
     match action {
@@ -160,8 +163,13 @@ pub(crate) fn snippet_command(
             if all.is_empty() {
                 println!("no saved commands: add [[snippets]] to your config or a termos.toml");
             }
-            for s in &all {
-                println!("{}\t{}", s.name, s.command);
+            for (s, project) in &all {
+                let from = if project.is_some() {
+                    "\t(this project)"
+                } else {
+                    ""
+                };
+                println!("{}\t{}{from}", s.name, s.command);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -170,9 +178,21 @@ pub(crate) fn snippet_command(
             params,
             no_run,
         } => {
-            let s = all.iter().find(|s| s.name == *name).with_context(|| {
+            let (s, project) = all.iter().find(|(s, _)| s.name == *name).with_context(|| {
                 format!("no saved command named {name} (`termos snippet list`)")
             })?;
+            if let Some(root) = project
+                && !crate::trust_cmd::settle_opening(
+                    paths,
+                    root,
+                    &termos_core::trust::Opens::Snippet(name.clone()),
+                )?
+            {
+                bail!(
+                    "`{name}` is this project's own command, and it is not trusted (`termos trust --open 'snippet:{name}' {}` asks)",
+                    root.display()
+                );
+            }
             let mut values = Vec::new();
             for p in params {
                 let (k, v) = p
@@ -188,11 +208,13 @@ pub(crate) fn snippet_command(
             if !missing.is_empty() {
                 bail!("give {} as NAME=VALUE", missing.join(", "));
             }
-            let mut text = termos_core::snippets::fill(&s.command, &values);
-            if s.run && !no_run {
-                text.push('\r');
-            }
-            let mut req = json!({ "text": text, "session": t.session });
+            let text = termos_core::snippets::fill(&s.command, &values);
+            let mut req = json!({
+                "text": text,
+                "session": t.session,
+                "paste": true,
+                "enter": s.run && !no_run,
+            });
             if let Some(p) = crate::tos::pane_id() {
                 req["pane"] = Value::from(p);
             }

@@ -53,7 +53,8 @@ What was installed is recorded in TermOS's state folder
 - **Checked:** a download must match the SHA-256 its entry gives, and be
   what its kind says (a theme file, a layout TermOS reads, a WebAssembly
   module), before anything is written.
-- **Contained:** themes and layouts are data. Widgets run in the WASM
+- **Contained:** themes are data. A layout names commands, which run as you
+  when you open it; installing one prints them. Widgets run in the WASM
   sandbox (D-051): no network, no files beyond the folders their
   `[widgets.NAME] dirs` grant, which installing does not set.
 - **Reviewed:** entries are added by pull request to the gallery's

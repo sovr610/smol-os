@@ -14,7 +14,7 @@
 //! line is pasted; `{{` and `}}` are braces. Parameters are plain text:
 //! the docs say not to put secrets in them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -162,21 +162,35 @@ struct ProjectFile {
     snippets: Vec<Snippet>,
 }
 
-/// The snippets of the project `dir` is in, if its `termos.toml` has any.
-pub fn project_snippets(dir: &Path) -> Vec<Snippet> {
-    let Some(file) = crate::layouts::project_file(dir) else {
-        return Vec::new();
-    };
-    let Ok(src) = std::fs::read_to_string(&file) else {
-        return Vec::new();
-    };
-    match toml::from_str::<ProjectFile>(&src) {
-        Ok(f) => f.snippets,
-        Err(e) => {
-            tracing::warn!("{}: snippets: {}", file.display(), e.message().trim());
-            Vec::new()
+/// The snippets of the project `dir` is in ([`crate::project`]), each with
+/// the folder of the `termos.toml` it is in: they are typed only when the
+/// user said yes to them (D-135).
+pub fn project_snippets(dir: &Path) -> Vec<(Snippet, PathBuf)> {
+    let mut out: Vec<(Snippet, PathBuf)> = Vec::new();
+    for file in crate::project::files(dir) {
+        let Ok(src) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let root = file.parent().unwrap_or(dir);
+        match parse_project(&src) {
+            Ok(found) => {
+                for s in found {
+                    if !out.iter().any(|(o, _)| o.name == s.name) {
+                        out.push((s, root.to_owned()));
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("{}: snippets: {e}", file.display()),
         }
     }
+    out
+}
+
+/// The snippets in a `termos.toml`'s text.
+pub fn parse_project(src: &str) -> Result<Vec<Snippet>, String> {
+    toml::from_str::<ProjectFile>(src)
+        .map(|f| f.snippets)
+        .map_err(|e| e.message().trim().to_owned())
 }
 
 #[cfg(test)]
@@ -222,7 +236,8 @@ mod tests {
         .expect("write");
         let s = project_snippets(dir.path());
         assert_eq!(s.len(), 1);
-        assert!(s[0].run);
-        assert_eq!(s[0].place, Where::NewPane);
+        assert!(s[0].0.run);
+        assert_eq!(s[0].0.place, Where::NewPane);
+        assert_eq!(s[0].1, dir.path());
     }
 }

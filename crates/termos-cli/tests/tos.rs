@@ -184,3 +184,49 @@ fn tos_in_a_pane_acts_on_it() {
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("split") && help.contains("notify"), "{help}");
 }
+
+/// A project's own layout, opened with `tos layout open`: the question comes
+/// first, in a window with its commands (D-135). The saved command beside it
+/// is refused where nobody can answer.
+#[cfg(unix)]
+#[test]
+fn a_projects_layout_asks_in_a_window_and_then_opens() {
+    let t = common::Termos::start("");
+    t.wait_ready();
+    let project = t.env.path().join("proj");
+    std::fs::create_dir_all(project.join(".git")).expect("mkdir");
+    std::fs::write(
+        project.join("termos.toml"),
+        "[layout.dev]\nworkspace = \"theirs\"\n[[layout.dev.pane]]\ncommand = \"echo layout-'r'an\"\n[[snippets]]\nname = \"tests\"\ncommand = \"make test\"\nrun = true\n",
+    )
+    .expect("write");
+    let run = |args: &[&str]| {
+        let out = t.env.run_in(&project, args);
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    assert!(run(&["layout", "list"]).contains("dev\t(this project)"));
+    assert!(run(&["snippet", "run", "tests"]).contains("not trusted"));
+    // Nothing the harness would ask about.
+    let all = run(&["trust"]);
+    assert!(
+        all.contains("layout dev, when you open it") && all.contains("saved command tests"),
+        "{all}"
+    );
+
+    t.send(format!("cd '{}' && tos layout open dev\r", project.display()).as_bytes());
+    let screen = t.wait_for("the question", T, |s| s.contains("Let it run here"));
+    assert!(
+        screen.contains("layout dev, when you open it: echo"),
+        "{screen}"
+    );
+    t.send(b"y\r");
+    let screen = t.wait_for("the layout", T, |s| s.contains("layout-ran"));
+    assert!(screen.contains("theirs"), "{screen}");
+    // Answered for the layout, not for the saved command.
+    assert!(run(&["trust"]).contains("saved command tests"));
+    assert!(run(&["snippet", "run", "tests"]).contains("not trusted"));
+}

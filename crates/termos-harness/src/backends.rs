@@ -66,6 +66,8 @@ pub struct ApiContext {
     pub helper: Option<PathBuf>,
     pub config_file: Option<PathBuf>,
     pub home: Option<PathBuf>,
+    /// Where pane recordings go, if the config says so.
+    pub record_dir: Option<PathBuf>,
     pub journal: Option<Arc<Journal>>,
 }
 
@@ -577,6 +579,7 @@ async fn run_api(
         helper: api.helper.clone(),
         config_file: api.config_file.clone(),
         home: api.home.clone(),
+        record_dir: api.record_dir.clone(),
         journal: api.journal.clone(),
         registry: None,
         provider: b.provider.clone(),

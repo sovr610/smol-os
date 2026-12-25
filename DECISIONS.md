@@ -1848,6 +1848,39 @@ rewrite history.
 
 ---
 
+## D-135: M13 merged, and what each side's rules mean for the other
+- **Status:** Accepted (lead; the owner chose to merge before M14c, 2026-12-25) · 2026-12-25 · amends D-117, D-118, D-120, D-122, D-126, D-131, D-134
+- **Context:** M13a to M13e and M13g (D-118 to D-128) were built on a branch of their own, which D-129 calls "not merged here". It is merged now. The code fitted together: 12 files conflicted, nearly all of them additions beside each other. Three reviewers then looked for places where one side breaks the other's rules, and for bugs of either.
+- **Decision:**
+  - **A project's own layouts and saved commands ask first.** D-131 asks before a repository's commands run; `[layout.NAME]` and `[[snippets]]` in a `termos.toml` ran without it, a project's layout even in place of the user's own.
+    - They are items of `termos_devkit::trust` with a mark (`Opens`), left out of what the harness and worktrees ask about: nobody opens them there.
+    - Opening one with no answer shows a window with every command (`termos trust --open`), and goes on after a yes (`Launcher::project_opens`). After a no the user's own layout of that name opens.
+    - The palette and the lists say which are the project's.
+  - **One place says which `termos.toml` count** (`termos_core::project`): up to the top of the git repository, and outside one as long as the folders have one owner. Tasks, layouts, snippets and the question all use it. Before, a file above a clone gave it tasks that the question never saw.
+  - **A `termos.toml` without `[tasks]`** no longer hides the project around it.
+  - **Looking at a repository nobody vouched for** (`termos_core::git::look`): Files asked git for the status of every folder it showed, and git ran the file monitor, filters and hooks that the folder's settings named. Now the repository's own filters are set aside, hooks and the monitor are off, nothing is written or fetched, and submodules are not looked into. A filter whose name cannot be passed on the command line means no marks.
+  - **Archives in Files:** members put into a folder that is in use replace nothing, go through no link and into no `.git`. Files on their way to another program are in a new folder only the user can read.
+  - **What agents' commands can read:** the sandbox hides TermOS's whole state folder (recordings, the log and run outputs were open), a configured recordings folder and the accounts' sign-ins. An agent CLI in the sandbox keeps its account, and what its TermOS MCP server needs.
+  - **What agents can do through `run_command`:** power, lock, clock, typing into several panes, recording, layout files and saved commands are in the default `deny-commands`.
+  - **Notices quote commands masked**, on the screen and in the log.
+  - **Typing into several panes** leaves out a pane whose agent asked something. D-120 had it answered along; an Enter meant for a shell then allows what the agent asks.
+  - **Looking means the terminal is in front:** app windows and quiet marks now go by M13a's focus reports, and a console that locks reports that it is not.
+  - **One notice for one event:** an agent run as a command is announced by its own hooks only, and a task's panel not again when it closes.
+  - **`pane.ask-agent`** names the machine a command ran on, when it was not this one, and gives no folder of this one. An agent in a layout's pane without a prompt is found.
+  - **Saved commands are typed as text** from the command line too (`pane.send-text` with `paste`): more than one line only where the program takes pastes, or to be run.
+  - **Settings:** an export looks at the values, not at lines that look alike (`keyring:NAME` and `max-tokens` are fine, a key after `--api-key` is not). An import shows each setting with its old value and marks those that run a program or loosen what agents may do, and asks before a layout with commands.
+  - **`tos layout open`** and `tos settings export` reach the `termos` commands of those names.
+- **Limits:**
+  - A task the user starts (`termos task test`) runs what the repository says without a question, as `make test` does.
+  - `git::look` reads the settings and then runs git: one that changes them in between could win that race. It would have to run as the user already, or in a sandbox that may write `.git`, which D-131 does not allow.
+  - The lock screen's part is tested by reading only: there is no display device here.
+- **Alternatives:**
+  - **The user's own layout first, without a question:** it closes the swap, but a project's layout under a new name would still run unasked.
+  - **Asking about layouts with everything else:** the harness would then stop for commands it never runs.
+  - **No git marks outside trusted repositories:** safe, but the column would be empty for nearly everyone.
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |

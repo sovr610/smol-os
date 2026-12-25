@@ -220,6 +220,17 @@ pub trait Launcher: Send + Sync {
         Err("worktrees are not part of this build".into())
     }
 
+    /// The user's answer about what the `termos.toml` in `root` names, to
+    /// open it (D-135). `None`: not asked yet, or not since it changed.
+    fn project_opens(
+        &self,
+        _root: &std::path::Path,
+        _what: &crate::trust::Opens,
+        _ctx: &LaunchContext<'_>,
+    ) -> Option<bool> {
+        None
+    }
+
     /// What a new pane in `dir` gets when `dir` is in a worktree: its
     /// name, branch and ports (D-114). Empty elsewhere.
     fn worktree_env(

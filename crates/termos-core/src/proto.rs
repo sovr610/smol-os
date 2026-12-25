@@ -23,7 +23,9 @@ use crate::input::{KeyEvent, MouseEvent};
 ///   `ServerMsg::KeyboardFlags`).
 /// - 5: system notifications (`ServerMsg::Notify`).
 /// - 6: links (`Cell::link`, `FrameUpdate::links`, `ServerMsg::Open`;
-///   M13a, D-118).
+///   M13a, D-118), `ServerMsg::Lock` and `Suspend` (M13d, D-124).
+/// - 7: `ClientMsg::Command` and `Bye`, `ServerMsg::Reconfigure` (M13e,
+///   D-128).
 pub const PROTOCOL_VERSION: u32 = 7;
 
 /// A frame for one client: the cells that changed since the last frame this

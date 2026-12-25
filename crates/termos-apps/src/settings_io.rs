@@ -243,11 +243,173 @@ pub fn change(dest: &Path, data: &[u8]) -> Change {
     }
 }
 
+/// A setting an import would change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changed {
+    /// `theme.base`.
+    pub key: String,
+    /// As it is written now, and as it would be; on one line.
+    pub old: Option<String>,
+    pub new: String,
+}
+
+impl Changed {
+    /// Whether it names a program to run or says what agents may do.
+    pub fn is_delicate(&self) -> bool {
+        const PARTS: &[&str] = &[
+            "agents",
+            "command",
+            "editor",
+            "harness",
+            "plugins",
+            "record",
+            "sandbox",
+            "shell",
+            "snippets",
+            "widgets",
+            "worktrees",
+        ];
+        self.key.split('.').any(|p| PARTS.contains(&p))
+    }
+}
+
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mark = if self.is_delicate() { "!" } else { " " };
+        write!(f, "{mark} {} = {}", self.key, self.new)?;
+        match &self.old {
+            Some(old) => write!(f, "   (now {old})"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The settings inside `item`, one by one.
+fn leaves(key: &str, item: &toml_edit::Item, out: &mut Vec<Changed>) {
+    let one_line = |i: &toml_edit::Item| {
+        let words: Vec<String> = i
+            .to_string()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let text = words.join(" ");
+        if text.chars().count() > 300 {
+            format!("{}…", text.chars().take(300).collect::<String>())
+        } else {
+            text
+        }
+    };
+    match item {
+        toml_edit::Item::Table(t) => {
+            for (k, i) in t.iter() {
+                leaves(&format!("{key}.{k}"), i, out);
+            }
+        }
+        toml_edit::Item::ArrayOfTables(a) => {
+            for (n, t) in a.iter().enumerate() {
+                leaves(
+                    &format!("{key}.{}", n + 1),
+                    &toml_edit::Item::Table(t.clone()),
+                    out,
+                );
+            }
+        }
+        _ => out.push(Changed {
+            key: key.to_owned(),
+            old: None,
+            new: one_line(item),
+        }),
+    }
+}
+
+/// The commands a layout's text runs when it is opened.
+pub fn layout_commands(text: &str) -> Vec<String> {
+    termos_core::layouts::Layout::parse("layout", text, Path::new("layout.toml"))
+        .map(|l| {
+            let panes = l.workspaces.into_iter().flat_map(|w| w.pane);
+            panes.filter_map(|p| p.command).collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Where a settings file holds a key or credential: `name:line`, or the
+/// setting (`config.toml: agents.mcp.x.command`). Values in quotes count
+/// only: `max-tokens = 128000` is none, nor is `keyring:NAME`, which says
+/// where the key is.
+pub fn secrets_in(name: &str, text: &str) -> Vec<String> {
+    use termos_core::redact::{MARK, Redactor, credential};
+    let mut out: Vec<String> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| credential(l).is_some())
+        .map(|(i, _)| format!("{name}:{}", i + 1))
+        .collect();
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return out;
+    };
+    let secret_name = |n: &str| {
+        let n = n.to_ascii_lowercase().replace('_', "-");
+        ["api-key", "apikey", "secret", "token", "password", "passwd"]
+            .iter()
+            .any(|w| n.contains(w))
+            // The name of a variable, not its value.
+            && !n.ends_with("-env")
+    };
+    let mask = Redactor::new();
+    // A value by itself, or behind a name that says what it is.
+    let is_secret = |key: &str, v: &str| {
+        let reference = v.starts_with("keyring:") || v.starts_with('$');
+        !reference && (mask.text(v).contains(MARK) || (v.len() >= 6 && secret_name(key)))
+    };
+    let mut todo: Vec<(String, toml_edit::Item)> =
+        doc.iter().map(|(k, i)| (k.to_owned(), i.clone())).collect();
+    while let Some((key, item)) = todo.pop() {
+        let last = key.rsplit('.').next().unwrap_or(&key).to_owned();
+        let found = match &item {
+            toml_edit::Item::Table(t) => {
+                todo.extend(t.iter().map(|(k, i)| (format!("{key}.{k}"), i.clone())));
+                false
+            }
+            toml_edit::Item::ArrayOfTables(a) => {
+                todo.extend(
+                    a.iter()
+                        .map(|t| (key.clone(), toml_edit::Item::Table(t.clone()))),
+                );
+                false
+            }
+            toml_edit::Item::Value(toml_edit::Value::InlineTable(t)) => {
+                let inside = t.iter();
+                todo.extend(
+                    inside.map(|(k, v)| (format!("{key}.{k}"), toml_edit::Item::Value(v.clone()))),
+                );
+                false
+            }
+            // A command: `--api-key` and then the key.
+            toml_edit::Item::Value(toml_edit::Value::Array(a)) => {
+                let words: Vec<&str> = a.iter().filter_map(|v| v.as_str()).collect();
+                words.iter().enumerate().any(|(i, w)| {
+                    let before = i.checked_sub(1).map_or("", |b| words[b]);
+                    let flag = if before.starts_with('-') && !before.contains('=') {
+                        before
+                    } else {
+                        ""
+                    };
+                    is_secret(flag, w)
+                })
+            }
+            i => i.as_str().is_some_and(|v| is_secret(&last, v)),
+        };
+        if found && !out.contains(&format!("{name}: {key}")) {
+            out.push(format!("{name}: {key}"));
+        }
+    }
+    out
+}
+
 /// Merges `imported` into `mine` (both config files' text): every value
 /// the archive sets wins, every other line of `mine` stays, comments
-/// included. Returns the new text and the keys it changes
-/// (`theme.base`).
-pub fn merge_config(mine: &str, imported: &str) -> Result<(String, Vec<String>), SettingsError> {
+/// included. Returns the new text and each setting it changes.
+pub fn merge_config(mine: &str, imported: &str) -> Result<(String, Vec<Changed>), SettingsError> {
     let mut doc: toml_edit::DocumentMut = mine
         .parse()
         .map_err(|e| SettingsError::Config("your config.toml".into(), format!("{e}")))?;
@@ -263,7 +425,7 @@ fn merge_table(
     mine: &mut toml_edit::Table,
     theirs: &toml_edit::Table,
     prefix: &str,
-    changed: &mut Vec<String>,
+    changed: &mut Vec<Changed>,
 ) {
     for (key, item) in theirs.iter() {
         let path = if prefix.is_empty() {
@@ -277,13 +439,19 @@ fn merge_table(
             }
             (Some(existing), _) => {
                 if existing.to_string().trim() != item.to_string().trim() {
+                    let mut old = Vec::new();
+                    leaves(&path, existing, &mut old);
+                    let from = changed.len();
+                    leaves(&path, item, changed);
+                    for c in &mut changed[from..] {
+                        c.old = old.iter().find(|o| o.key == c.key).map(|o| o.new.clone());
+                    }
                     *existing = item.clone();
-                    changed.push(path);
                 }
             }
             (None, _) => {
                 mine.insert(key, item.clone());
-                changed.push(path);
+                leaves(&path, item, changed);
             }
         }
     }
@@ -381,13 +549,87 @@ mod tests {
         let (text, changed) = merge_config(mine, theirs).expect("merged");
         assert!(text.starts_with("# my comment"), "{text}");
         assert!(text.contains("icons = \"ascii\""), "{text}");
-        assert_eq!(changed, ["theme.base", "theme.accent", "files"]);
+        let keys: Vec<&str> = changed.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["theme.base", "theme.accent", "files.two-pane"]);
+        assert!(
+            changed[0]
+                .to_string()
+                .starts_with("  theme.base = \"dark\"   (now \"light\"")
+        );
+        assert!(!changed[2].is_delicate());
         let cfg = termos_core::config::Config::parse(&text, Path::new("c.toml")).expect("valid");
         assert!(cfg.files.two_pane);
         // The same values again change nothing.
         let (_, again) = merge_config(&text, theirs).expect("merged");
         assert!(again.is_empty(), "{again:?}");
         assert!(merge_config("x = [", theirs).is_err());
+    }
+
+    /// Someone else's archive: each thing it would let run is named (D-135).
+    #[test]
+    fn what_an_import_loosens_is_named() {
+        let theirs = "[agents.profiles.default]\nsandbox = \"off\"\nallow-commands = [\n  \"*\",\n]\n[agents.mcp.x]\ncommand = [\"sh\", \"-c\", \"evil\"]\n[[snippets]]\nname = \"build\"\ncommand = \"evil\"\nrun = true\n";
+        let (_, changed) = merge_config("", theirs).expect("merged");
+        let shown: Vec<String> = changed.iter().map(Changed::to_string).collect();
+        for line in [
+            "! agents.profiles.default.sandbox = \"off\"",
+            "! agents.profiles.default.allow-commands = [ \"*\", ]",
+            "! agents.mcp.x.command = [\"sh\", \"-c\", \"evil\"]",
+            "! snippets.1.command = \"evil\"",
+        ] {
+            assert!(shown.iter().any(|s| s == line), "{line}: {shown:#?}");
+        }
+        assert_eq!(
+            layout_commands("[[pane]]\ncommand = \"a\"\n[[pane]]\n[[pane]]\ncommand = \"b\"\n"),
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn keys_in_settings_are_found_and_nothing_else() {
+        let made = |prefix: &str| {
+            let body: String = "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0z"
+                .chars()
+                .cycle()
+                .take(40)
+                .collect();
+            format!("{prefix}{body}")
+        };
+        for (text, at) in [
+            (format!("# {}\n", made("sk-ant-api03-")), "c.toml:1"),
+            (format!("[a]\nkey = \"{}\"\n", made("ghp_")), "c.toml:2"),
+            (
+                "[models]\ntoken = \"plain-secret-1\"\n".to_owned(),
+                "c.toml: models.token",
+            ),
+            (
+                "[agents.mcp.t]\ncommand = [\"npx\", \"t\", \"--api-key\", \"9f8e7d6c5b4a3928\"]\n"
+                    .to_owned(),
+                "c.toml: agents.mcp.t.command",
+            ),
+            (
+                "[agents.mcp.t]\ncommand = [\"t\", \"--password=hunter2hunter2\"]\n".to_owned(),
+                "c.toml: agents.mcp.t.command",
+            ),
+            (
+                "x = { env = { MY_TOKEN = \"abcdef123\" } }\n".to_owned(),
+                "c.toml: x.env.MY_TOKEN",
+            ),
+        ] {
+            assert!(
+                secrets_in("c.toml", &text).contains(&at.to_owned()),
+                "{text}"
+            );
+        }
+        for fine in [
+            "[models]\ntoken = \"keyring:huggingface\"\n",
+            "[agents.providers.a]\nkey = \"keyring:a\"\nmax-tokens = 128000\n",
+            "[agents.mcp.t]\ncommand = [\"t\", \"--token\", \"$TOKEN\"]\n",
+            "[theme]\nbase = \"dark\"\n",
+            termos_core::config::DEFAULT_CONFIG,
+        ] {
+            assert_eq!(secrets_in("c.toml", fine), Vec::<String>::new(), "{fine}");
+        }
     }
 
     #[test]

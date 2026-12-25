@@ -28,7 +28,7 @@ pub(crate) const NAME: &str = "tos";
     version,
     about = "Use TermOS from the shell of a TermOS pane",
     after_help = "Every `termos` command works too: tos lang install go, tos task run, \
-                  tos create rust-cli app, tos edit main.rs, tos git, tos ls."
+                  tos create rust-cli app, tos layout open dev, tos git, tos ls."
 )]
 struct Tos {
     #[command(subcommand)]
@@ -122,8 +122,12 @@ enum TosCmd {
     Usage,
     /// The coding harness, in this folder; with a goal, it plans it.
     Harness { goal: Vec<String> },
-    /// Settings.
-    Settings,
+    /// Settings; `tos settings export|import` as `termos settings`.
+    #[command(disable_help_flag = true)]
+    Settings {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        rest: Vec<String>,
+    },
     /// The clipboard history.
     Clipboard,
     /// The network window.
@@ -161,9 +165,19 @@ enum TosCmd {
     },
     /// Pick a theme: dark, light, high-contrast or auto.
     Theme { name: String },
-    /// Pick a layout: tiled, even-horizontal, even-vertical, main-vertical
-    /// or main-horizontal.
-    Layout { name: String },
+    /// Arrange the panes: tiled, even-horizontal, even-vertical,
+    /// main-vertical or main-horizontal. Or layout files, as `termos
+    /// layout`: open, save, list, edit.
+    #[command(disable_help_flag = true)]
+    Layout {
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "NAME"
+        )]
+        rest: Vec<String>,
+    },
     /// Go to a workspace by number, or `new`, `next`, `prev`.
     Workspace { which: String },
     /// Show this pane, its session and server.
@@ -332,13 +346,34 @@ pub(crate) fn main() -> ExitCode {
     }
 }
 
+fn with_first(first: &str, rest: &[String]) -> Vec<String> {
+    std::iter::once(first.to_owned())
+        .chain(rest.iter().cloned())
+        .collect()
+}
+
+/// `tos layout tiled`, not one of `termos layout`'s verbs.
+fn is_arrangement(rest: &[String]) -> bool {
+    !matches!(
+        rest.first().map(String::as_str),
+        Some("open" | "save" | "list" | "edit" | "help" | "-h" | "--help")
+    )
+}
+
 fn run(tos: Tos) -> anyhow::Result<ExitCode> {
     let Some(cmd) = tos.cmd else {
         use clap::CommandFactory;
         Tos::command().print_help()?;
         return Ok(ExitCode::SUCCESS);
     };
-    if let TosCmd::Termos(args) = cmd {
+    // Verbs of `tos` that are `termos` commands too.
+    let termos = match &cmd {
+        TosCmd::Termos(args) => Some(args.clone()),
+        TosCmd::Settings { rest } if !rest.is_empty() => Some(with_first("settings", rest)),
+        TosCmd::Layout { rest } if !is_arrangement(rest) => Some(with_first("layout", rest)),
+        _ => None,
+    };
+    if let Some(args) = termos {
         return crate::run_cli(std::iter::once("termos".to_owned()).chain(args));
     }
     let t = target()?;
@@ -468,7 +503,7 @@ fn run(tos: Tos) -> anyhow::Result<ExitCode> {
                 format!("harness.open {goal}")
             })?;
         }
-        TosCmd::Settings => named("settings.open")?,
+        TosCmd::Settings { .. } => named("settings.open")?,
         TosCmd::Clipboard => named("clipboard.open")?,
         TosCmd::Network => named("network.open")?,
         TosCmd::Updates => named("update.open")?,
@@ -528,7 +563,7 @@ fn run(tos: Tos) -> anyhow::Result<ExitCode> {
             )?;
         }
         TosCmd::Theme { name } => named(&format!("theme.select {name}"))?,
-        TosCmd::Layout { name } => named(&format!("layout.select {name}"))?,
+        TosCmd::Layout { rest } => named(&format!("layout.select {}", rest.join(" ")))?,
         TosCmd::Workspace { which } => match which.as_str() {
             "new" => named("workspace.new")?,
             "next" => named("workspace.next")?,

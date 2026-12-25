@@ -79,6 +79,14 @@ pub struct Pane {
     pub title: String,
     /// Working directory reported by the program (OSC 7).
     pub cwd: Option<PathBuf>,
+    /// The other machine a shell here is on, and its folder there, if it
+    /// said so ([`Desktop::remote_of`]).
+    remote: Option<(String, Option<PathBuf>)>,
+    /// It runs a program instead of an interactive shell: when that ends,
+    /// no prompt is there to take what is typed.
+    own_program: bool,
+    /// When its agent's end of a turn was announced (D-115).
+    told: Option<Instant>,
     pub size: (u16, u16),
     /// Rang the bell while not visible.
     pub bell: bool,
@@ -559,6 +567,8 @@ pub struct Desktop {
     /// (`pane.notify-when-done`), with when a pane without shell
     /// integration counts as done: 5 s after its last output (D-118).
     armed: BTreeMap<PaneId, Option<Instant>>,
+    /// The question about a project's own commands that is open (D-135).
+    asking: Option<tools::AskingProject>,
     /// The drop-down terminal, and the pane that had the focus before it
     /// showed (D-120).
     quick: Option<PaneId>,
@@ -725,6 +735,7 @@ impl Desktop {
             path_cache: std::collections::HashMap::new(),
             search_wake: None,
             armed: BTreeMap::new(),
+            asking: None,
             quick: None,
             quick_back: None,
             sync: std::collections::BTreeSet::new(),
@@ -1322,6 +1333,11 @@ impl Desktop {
         let mut spec =
             SpawnSpec::shell(self.config.shell_program(self.opts.env_shell.clone()), w, h);
         let shell = program.is_none();
+        let own_program = program.as_ref().is_some_and(|(p, args)| {
+            let name = std::path::Path::new(p).file_name();
+            let line = |a: &String| matches!(a.as_str(), "-c" | "-Command" | "/C");
+            !name.is_some_and(|n| ask::is_shell(&n.to_string_lossy())) || args.iter().any(line)
+        });
         if let Some((program, args)) = program {
             spec.program = program;
             spec.args = args;
@@ -1387,6 +1403,9 @@ impl Desktop {
                 attention: None,
                 hooked: None,
                 asked: false,
+                remote: None,
+                own_program,
+                told: None,
                 app_attention: None,
             },
         );
@@ -1540,6 +1559,9 @@ impl Desktop {
                 attention: None,
                 hooked: None,
                 asked: false,
+                remote: None,
+                own_program: false,
+                told: None,
                 app_attention: None,
             },
         );
@@ -2242,7 +2264,8 @@ impl Desktop {
     }
 
     fn notify(&mut self, level: Level, text: impl Into<String>) {
-        let text = text.into();
+        // It goes to the log too, and can quote a command (D-017).
+        let text = termos_core::redact::Redactor::new().text(&text.into());
         match level {
             Level::Error => tracing::error!("{text}"),
             Level::Warn => tracing::warn!("{text}"),
@@ -2643,6 +2666,8 @@ impl Desktop {
             ClientMsg::Paste(text) => self.on_paste(&text),
             ClientMsg::Focus(focused) => {
                 self.ui.focused = focused;
+                // What is on the screen is seen now.
+                self.dirty |= focused;
                 if let Some(id) = self.focused()
                     && let Some(Pane {
                         kind: PaneKind::Term { vt, pty },
@@ -3026,6 +3051,17 @@ impl Desktop {
             }
             _ => Err(format!("pane {id} is not a terminal")),
         }
+    }
+
+    /// Types `text` into a pane as text ([`Desktop::type_line`]).
+    pub fn paste_text(
+        &mut self,
+        pane: Option<PaneId>,
+        text: &str,
+        enter: bool,
+    ) -> Result<(), String> {
+        let id = self.target_pane(pane)?;
+        self.type_line(id, text, enter)
     }
 
     /// The last `lines` lines of a terminal pane's text (history and
@@ -3669,6 +3705,7 @@ impl Desktop {
                 | Command::FileOpen(_)
                 | Command::FileEdit(_)
                 | Command::FileOpenSystem(_)
+                | Command::ClockZone(_)
                 | Command::LayoutOpen(_)
                 | Command::LayoutSave(_)
                 | Command::SnippetRun(_)
@@ -3701,21 +3738,28 @@ impl Desktop {
                 hint: self.keys.key_for(&cmd).unwrap_or_default(),
             });
         }
-        // Layouts, saved commands and SSH hosts by name (D-120).
-        let named: Vec<Command> = self
-            .layout_names()
-            .into_iter()
-            .map(Command::LayoutOpen)
-            .chain(
-                self.all_snippets()
-                    .into_iter()
-                    .map(|s| Command::SnippetRun(s.name)),
-            )
-            .chain(self.ssh_hosts().into_iter().map(Command::SshOpen))
-            .collect();
-        for cmd in named {
+        // Layouts, saved commands and SSH hosts by name (D-120); of the
+        // project's own it says so (D-135).
+        let layouts = self.layout_names().into_iter().map(|(name, project)| {
+            let from = if project { " (this project)" } else { "" };
+            (Command::LayoutOpen(name), from.to_owned())
+        });
+        let snippets = self.all_snippets().into_iter().map(|(s, project)| {
+            let from = match project {
+                Some(_) => format!(
+                    " (this project): {}",
+                    crate::attention::short(&s.command, 40)
+                ),
+                None => String::new(),
+            };
+            (Command::SnippetRun(s.name), from)
+        });
+        let hosts = self.ssh_hosts().into_iter();
+        let hosts = hosts.map(|h| (Command::SshOpen(h), String::new()));
+        let named: Vec<(Command, String)> = layouts.chain(snippets).chain(hosts).collect();
+        for (cmd, from) in named {
             items.push(PaletteItem {
-                label: cmd.description(),
+                label: format!("{}{from}", cmd.description()),
                 command: cmd.to_string(),
                 hint: String::new(),
             });
@@ -4283,8 +4327,11 @@ impl Desktop {
                         }
                         VtEvent::Cwd(p) => {
                             pane.cwd = Some(p);
+                            pane.remote = None;
                             self.layout_changed = true;
                         }
+                        // Not a folder of this machine.
+                        VtEvent::RemoteCwd(host, p) => pane.remote = Some((host, Some(p))),
                     }
                 }
                 for n in notices {
@@ -4318,8 +4365,11 @@ impl Desktop {
             }
             PtyEvent::Exited(id, code) => {
                 if self.panes.contains_key(&id) {
+                    let task = self.task_panes.values().any(|p| *p == id);
                     self.close_pane(id);
-                    if let Some(c) = code.filter(|c| *c != 0) {
+                    self.project_answered(id);
+                    // A task's panel has said it, and waited for Enter.
+                    if let Some(c) = code.filter(|c| *c != 0 && !task) {
                         self.notify(Level::Warn, format!("pane {id} exited with status {c}"));
                     }
                 }
@@ -4668,9 +4718,14 @@ impl Desktop {
             }
         }
         let focus = self.focused();
-        // The active workspace's panes have been seen: clear their bells
-        // and finished turns.
-        for id in self.session.active().panes() {
+        // The active workspace's panes have been seen, when this client's
+        // terminal is in front: clear their bells and finished turns.
+        let seen = if self.ui.focused {
+            self.session.active().panes()
+        } else {
+            Vec::new()
+        };
+        for id in seen {
             if let Some(p) = self.panes.get_mut(&id) {
                 p.bell = false;
                 if p.attention.as_ref().is_some_and(|a| a.need.quiet()) {

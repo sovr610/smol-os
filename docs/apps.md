@@ -84,12 +84,18 @@ honour `.gitignore`, and look in hidden files only when they are shown
 
 **Archives** (zip, tar, tar.gz, tar.zst) open like folders, read-only:
 `Enter` goes in, `h` goes up and out. Opening a file inside one extracts it
-to a temporary folder first. Names that would leave the folder they are
-extracted into (`../`, absolute paths) are left out, and so are links.
+to a temporary folder first, which only you can read. A whole archive goes into
+a new folder. What you mark inside one goes into the folder shown, and stays
+there: names that would leave it (`../`, absolute paths, a way through a link)
+are left out, and so are links and anything for a `.git` folder. A file that is
+there already is kept, and Files says how many.
 
 **Git:** in a repository, a column shows each entry's state: `M` changed,
 `A` added, `R` renamed, `D` deleted, `U` in conflict, `?` untracked, `!`
-ignored. A folder shows the strongest state inside it.
+ignored. A folder shows the strongest state inside it. Changes inside a
+submodule are not shown. Nothing in the repository runs for this, whatever its
+git settings say: a filter of its own (not yours, such as git-lfs) is left out,
+so a file it changes can show as `M`.
 
 **Bulk rename:** mark the entries, press `F2`: their names open in your
 editor, one numbered line each. Change the names (keep every line and its

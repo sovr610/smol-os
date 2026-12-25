@@ -2,9 +2,14 @@
 //! Archives in the file manager (M13c, D-122): zip, tar, tar.gz and
 //! tar.zst browsed like folders (read-only), extracted, and zips made.
 //!
-//! Names that would leave the folder they are extracted into (absolute
-//! paths, `..`) are refused, as in D-112; links and device files are
-//! skipped.
+//! What an archive brings stays in the folder it is extracted into, and is
+//! new there (D-135):
+//! - names that would leave it (absolute paths, `..`) are refused, as in
+//!   D-112, and so is a way through a link that is there already;
+//! - links and device files are skipped;
+//! - a file that is there stays as it is;
+//! - members put into a folder that exists do not go into its `.git`,
+//!   which can make git run programs.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
@@ -177,8 +182,36 @@ pub fn children<'a>(members: &'a [Member], inner: &str) -> Vec<&'a Member> {
 pub struct Extracted {
     pub files: usize,
     /// Members left out: links, devices, names that would leave the
-    /// folder.
+    /// folder or go into a repository's own.
     pub skipped: usize,
+    /// Members left out because a file of that name is there.
+    pub there: usize,
+}
+
+/// A repository's own folder, however a file system lets it be spelled.
+fn is_git_folder(part: &std::ffi::OsStr) -> bool {
+    let name = part.to_string_lossy();
+    let name = name.trim_end_matches(['.', ' ']);
+    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("git~1")
+}
+
+/// Makes the folders for `rel` in `dest` (all of it with `whole`, else but
+/// the last part) and says where it goes. `None`: something that is no
+/// folder is on the way, a link for one.
+fn way_to(dest: &Path, rel: &Path, whole: bool) -> io::Result<Option<PathBuf>> {
+    let parts: Vec<&std::ffi::OsStr> = rel.iter().collect();
+    let folders = if whole { parts.len() } else { parts.len() - 1 };
+    let mut at = dest.to_owned();
+    for part in &parts[..folders] {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(_) => std::fs::create_dir(&at)?,
+        }
+    }
+    at.extend(&parts[folders..]);
+    Ok(Some(at))
 }
 
 /// Whether member `name` is wanted: everything, or under one of `only`.
@@ -203,15 +236,33 @@ pub fn extract(
     let kind = kind_of(path).ok_or_else(|| Error::Format(path.display().to_string()))?;
     std::fs::create_dir_all(dest)?;
     let strip = strip.trim_matches('/');
+    let into_old = only.is_some();
     let target = |name: &str| -> Option<PathBuf> {
         let rel = if strip.is_empty() {
             name
         } else {
             name.strip_prefix(strip)?.strip_prefix('/')?
         };
-        safe_relative(rel).map(|r| dest.join(r))
+        safe_relative(rel).filter(|r| !(into_old && r.iter().any(is_git_folder)))
     };
     let mut done = Extracted::default();
+    let mut put = |rel: &Path, from: &mut dyn Read| -> Result<(), Error> {
+        let Some(to) = way_to(dest, rel, false)? else {
+            done.skipped += 1;
+            return Ok(());
+        };
+        // Never over a file, nor through a link: only where nothing is.
+        match File::options().write(true).create_new(true).open(&to) {
+            Ok(mut out) => {
+                io::copy(from, &mut out)?;
+                done.files += 1;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => done.there += 1,
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    };
+    let mut left_out = 0;
     match kind {
         Kind::Zip => {
             let mut z = zip::ZipArchive::new(File::open(path)?)
@@ -223,23 +274,16 @@ pub fn extract(
                     continue;
                 }
                 let Some(to) = target(&name).filter(|_| f.enclosed_name().is_some()) else {
-                    done.skipped += 1;
+                    left_out += 1;
                     continue;
                 };
                 if f.is_dir() {
-                    std::fs::create_dir_all(&to)?;
-                    continue;
+                    left_out += usize::from(way_to(dest, &to, true)?.is_none());
+                } else if f.is_symlink() {
+                    left_out += 1;
+                } else {
+                    put(&to, &mut f)?;
                 }
-                if f.is_symlink() {
-                    done.skipped += 1;
-                    continue;
-                }
-                if let Some(parent) = to.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut out = File::create(&to)?;
-                io::copy(&mut f, &mut out)?;
-                done.files += 1;
             }
         }
         _ => {
@@ -252,24 +296,20 @@ pub fn extract(
                     continue;
                 }
                 let Some(to) = target(&name) else {
-                    done.skipped += 1;
+                    left_out += 1;
                     continue;
                 };
                 if t.is_dir() {
-                    std::fs::create_dir_all(&to)?;
+                    left_out += usize::from(way_to(dest, &to, true)?.is_none());
                 } else if t.is_file() {
-                    if let Some(parent) = to.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let mut out = File::create(&to)?;
-                    io::copy(&mut e, &mut out)?;
-                    done.files += 1;
+                    put(&to, &mut e)?;
                 } else {
-                    done.skipped += 1;
+                    left_out += 1;
                 }
             }
         }
     }
+    done.skipped += left_out;
     Ok(done)
 }
 
@@ -421,10 +461,71 @@ mod tests {
             done,
             Extracted {
                 files: 1,
-                skipped: 1
+                skipped: 1,
+                there: 0,
             }
         );
         assert!(out.join("ok/file.txt").is_file());
         assert!(!dir.path().join("evil.txt").exists());
+    }
+
+    /// Members put into a folder that is in use: nothing of the user's is
+    /// replaced, followed or turned into git's settings (D-135).
+    #[cfg(unix)]
+    #[test]
+    fn what_an_archive_brings_stays_and_replaces_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("src");
+        for (f, text) in [
+            ("README.md", "archive"),
+            ("out/keys", "archive"),
+            (".git/config", "archive"),
+            ("sub/.GIT/hooks/x", "archive"),
+            ("new/a.txt", "fine"),
+        ] {
+            std::fs::create_dir_all(src.join(f).parent().expect("a folder")).expect("mkdir");
+            std::fs::write(src.join(f), text).expect("write");
+        }
+        let work = dir.path().join("work");
+        let secret = dir.path().join("secret");
+        for d in [&work.join(".git"), &secret] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(work.join("README.md"), "mine").expect("write");
+        std::fs::write(work.join(".git/config"), "mine").expect("write");
+        std::os::unix::fs::symlink(&secret, work.join("out")).expect("link");
+        std::os::unix::fs::symlink(secret.join("made"), work.join("new-link")).expect("link");
+
+        let members: Vec<PathBuf> = std::fs::read_dir(&src)
+            .expect("dir")
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        let zip = dir.path().join("a.zip");
+        make_zip(&members, &zip).expect("zip");
+        let tar = dir.path().join("a.tar");
+        let mut b = tar::Builder::new(File::create(&tar).expect("create"));
+        b.append_dir_all("", &src).expect("tar");
+        b.finish().expect("finish");
+        for archive in [&zip, &tar] {
+            let only: Vec<String> = ["README.md", "out", ".git", "sub", "new"]
+                .map(String::from)
+                .to_vec();
+            let done = extract(archive, &work, Some(&only), "").expect("extracted");
+            assert!(done.files <= 1 && done.there >= 1, "{done:?}");
+            // The two in `.git` folders and the one through the link; the
+            // folders of the same names count as well.
+            assert!(done.skipped >= 3, "{done:?}");
+            let read = |f: &str| std::fs::read_to_string(work.join(f)).expect("read");
+            assert_eq!(read("README.md"), "mine");
+            assert_eq!(read(".git/config"), "mine");
+            assert_eq!(read("new/a.txt"), "fine");
+            assert!(!work.join("sub/.GIT").exists());
+            assert_eq!(std::fs::read_dir(&secret).expect("dir").count(), 0);
+        }
+        // Into a folder of its own, everything.
+        let whole = dir.path().join("whole");
+        let done = extract(&zip, &whole, None, "").expect("extracted");
+        assert_eq!((done.files, done.skipped, done.there), (5, 0, 0));
     }
 }

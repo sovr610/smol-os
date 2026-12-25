@@ -99,8 +99,8 @@ the session: what is on screen and the history.
 ## When a long command finishes
 
 With TermOS's shell integration (bash, zsh, fish, PowerShell; see
-[attention.md](attention.md#command-blocks)), TermOS knows when each
-command starts and ends. A command that ran at least **15 seconds** and
+[attention.md](attention.md#command-blocks)), and in task panels, TermOS knows
+when each command starts and ends. A command that ran at least **15 seconds** and
 finishes in a pane no one is looking at (another workspace, or your
 terminal is in the background) says so:
 
@@ -111,7 +111,9 @@ terminal is in the background) says so:
 - **a failure** is also a **system notification**, where your terminal
   shows them (`[notifications] system`). A success is not.
 
-`[notifications] long-command` sets the seconds (`0` turns it off).
+`[notifications] long-command` sets the seconds (`0` turns it off). Keys and
+passwords in the command are masked. An agent run as a command (`claude -p`)
+says itself how it ended, so there is no second notice.
 
 ### Tell me when it is done
 

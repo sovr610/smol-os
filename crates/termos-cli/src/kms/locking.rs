@@ -172,6 +172,11 @@ impl Console {
         tracing::info!("locking the screen");
         self.lock = Some(Lock::new(Mode::Unlock));
         self.repeat = None;
+        // Nobody sees the desktop: what happens there is announced and
+        // waits (D-118).
+        for o in &self.outputs {
+            let _ = o.send(termos_core::proto::ClientMsg::Focus(false));
+        }
         if let Some(f) = &self.settings.locked_file
             && let Err(e) = std::fs::write(f, b"")
         {
@@ -211,6 +216,9 @@ impl Console {
         self.last_input = Instant::now();
         for o in &mut self.outputs {
             o.screen.repaint();
+            if was_locked {
+                let _ = o.send(termos_core::proto::ClientMsg::Focus(true));
+            }
         }
         self.show()
     }

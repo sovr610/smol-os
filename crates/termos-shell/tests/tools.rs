@@ -31,9 +31,50 @@ struct Harness {
     dir: tempfile::TempDir,
 }
 
+/// The user's answers about a project's own commands, as the `termos`
+/// binary's launcher gives them: in a file, which the stand-in for `termos
+/// trust` writes.
+#[cfg(unix)]
+struct Answers(std::path::PathBuf);
+
+#[cfg(unix)]
+impl termos_core::app::Launcher for Answers {
+    fn open(
+        &self,
+        _kind: termos_core::app::LaunchKind,
+        _arg: &str,
+        _ctx: &termos_core::app::LaunchContext<'_>,
+    ) -> Result<Box<dyn termos_core::app::App>, String> {
+        Err("not here".into())
+    }
+
+    fn project_opens(
+        &self,
+        _root: &Path,
+        _what: &termos_core::trust::Opens,
+        _ctx: &termos_core::app::LaunchContext<'_>,
+    ) -> Option<bool> {
+        let answer = std::fs::read_to_string(&self.0).ok()?;
+        Some(answer.trim() == "y")
+    }
+}
+
 impl Harness {
     fn new(extra: &str) -> Self {
+        Self::with(extra, |_| (None, None))
+    }
+
+    fn with(
+        extra: &str,
+        parts: impl FnOnce(
+            &Path,
+        ) -> (
+            Option<std::sync::Arc<dyn termos_core::app::Launcher>>,
+            Option<std::path::PathBuf>,
+        ),
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
+        let (launcher, termos_exe) = parts(dir.path());
         let paths = Paths {
             config_dir: dir.path().join("config"),
             state_dir: dir.path().join("state"),
@@ -50,7 +91,7 @@ impl Harness {
         let (tx, pty_rx) = mpsc::channel(1024);
         let opts = DesktopOptions {
             clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
-            termos_exe: None,
+            termos_exe,
             session_name: "test".into(),
             config_path: paths.config_file(),
             paths: paths.clone(),
@@ -58,7 +99,7 @@ impl Harness {
             pane_ids: termos_core::ids::PaneIds::new(),
             pane_env: common::pane_env(),
             cwd: Some(dir.path().to_owned()),
-            launcher: None,
+            launcher,
             server_socket: None,
             power: false,
         };
@@ -92,6 +133,7 @@ impl Harness {
         for c in text.chars() {
             let k = match c {
                 '\n' => KeyEvent::plain(KeyCode::Enter),
+                '\u{8}' => KeyEvent::plain(KeyCode::Backspace),
                 c => KeyEvent::ch(c),
             };
             self.desktop.handle_client(C, ClientMsg::Key(k));
@@ -227,6 +269,105 @@ async fn a_layout_opens_saves_and_opens_again_the_same() {
     assert_eq!(after, before, "{saved}");
 }
 
+/// A project's own layouts and saved commands run after a yes only; after a
+/// no the user's own of the same name is used (D-135).
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_projects_own_commands_ask_first() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut h = Harness::with("", |dir| {
+        let (answer, exe) = (dir.join("answer"), dir.join("termos"));
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\necho \"asked: $1 $2 $3\"\nread a\necho \"$a\" > '{}'\n",
+                answer.display()
+            ),
+        )
+        .expect("write");
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        (Some(std::sync::Arc::new(Answers(answer))), Some(exe))
+    });
+    let answer = h.dir.path().join("answer");
+    let project = h.dir.path().join("proj");
+    std::fs::create_dir_all(&project).expect("mkdir");
+    std::fs::write(
+        project.join("termos.toml"),
+        "[layout.dev]\nworkspace = \"theirs\"\n[[layout.dev.pane]]\ncommand = \"touch layout-ran\"\n[[snippets]]\nname = \"tests\"\ncommand = \"touch {name:snippet}-ran\"\nrun = true\n",
+    )
+    .expect("write");
+    let layouts = h.paths.layouts_dir();
+    std::fs::create_dir_all(&layouts).expect("mkdir");
+    std::fs::write(layouts.join("dev.toml"), "workspace = \"mine\"\n[[pane]]\n").expect("write");
+    h.wait_for("a prompt", |s, _| !s.trim().is_empty()).await;
+    h.type_text(&format!("cd '{}'\n", project.display()));
+    let start = h.desktop.focused().expect("a pane");
+    let names = |h: &Harness| -> Vec<String> {
+        let all = h.desktop.session().workspaces.iter();
+        all.map(|w| w.name.clone()).collect()
+    };
+    let open = format!("layout.open dev {}", project.display());
+
+    // No: nothing runs, and from then on the user's own opens.
+    h.run(&open);
+    h.wait_for("the question", |s, _| {
+        s.contains("asked: trust --open layout:dev")
+    })
+    .await;
+    assert_eq!(names(&h).len(), 1);
+    h.type_text("n\n");
+    h.wait_for("the window to close", |s, _| !s.contains("asked:"))
+        .await;
+    assert_eq!(names(&h).len(), 1);
+    h.run(&open);
+    h.wait_for("the user's own", |_, d| d.session().workspaces.len() == 2)
+        .await;
+    assert_eq!(names(&h)[1], "mine");
+    assert!(!project.join("layout-ran").exists());
+
+    // Yes: it goes on by itself, and is not asked again.
+    std::fs::remove_file(&answer).expect("remove");
+    h.run(&open);
+    h.wait_for("the question", |s, _| s.contains("asked:"))
+        .await;
+    h.type_text("y\n");
+    let ran = project.join("layout-ran");
+    h.wait_for("the project's", |_, _| ran.exists()).await;
+    assert_eq!(names(&h)[2], "theirs");
+
+    // A saved command goes where it was asked for, its parameter first.
+    std::fs::remove_file(&answer).expect("remove");
+    h.desktop.focus_pane(Some(start)).expect("focus");
+    h.run("snippet.run tests");
+    h.wait_for("the question", |s, _| {
+        s.contains("asked: trust --open snippet:tests")
+    })
+    .await;
+    h.type_text("y\n");
+    h.wait_for("the parameter", |s, _| s.contains("(tests) name: snippet"))
+        .await;
+    assert_eq!(h.desktop.focused(), Some(start));
+    h.type_text("\n");
+    let ran = project.join("snippet-ran");
+    h.wait_for("the command", |_, _| ran.exists()).await;
+
+    // More than one line, and a shell that would run each: not typed.
+    let e = h.desktop.paste_text(None, "touch one\ntouch two\n", false);
+    assert!(e.is_err_and(|e| e.contains("more than one line")));
+    // Its last line end is no Enter.
+    h.desktop
+        .paste_text(None, "touch three\n", false)
+        .expect("typed");
+    h.wait_for("the line", |s, _| s.contains("touch three"))
+        .await;
+    h.type_text("\u{8}\u{8}\u{8}\u{8}\u{8}four\n");
+    let four = project.join("four");
+    h.wait_for("the command", |_, _| four.exists()).await;
+    for f in ["one", "two", "three"] {
+        assert!(!project.join(f).exists(), "{f}");
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn bad_layouts_say_why() {
     let mut h = Harness::new("");
@@ -296,6 +437,27 @@ async fn typing_reaches_every_synced_pane_until_it_stops() {
     h.type_text(&format!("{}\n", common::echo_split("synced", "-ok")));
     h.wait_for("the output in all three", |s, _| {
         count_output(s, "synced-ok") == 3
+    })
+    .await;
+    // An agent's open question is not answered by what is typed for others.
+    let asks = h.desktop.focused().map(|f| {
+        let panes = h.desktop.session().active().panes();
+        *panes.iter().find(|p| **p != f).expect("another pane")
+    });
+    h.desktop
+        .agent_event(termos_shell::attention::AgentEvent {
+            pane: asks.expect("a pane").0,
+            cli: "claude".into(),
+            kind: termos_shell::attention::EventKind::NeedsYou,
+            message: "Allow Bash?".into(),
+            conversation: None,
+            account: None,
+            cwd: None,
+        })
+        .expect("a pane");
+    h.type_text(&format!("{}\n", common::echo_split("not", "-asked")));
+    h.wait_for("the output in two", |s, _| {
+        count_output(s, "not-asked") == 2
     })
     .await;
     h.run("workspace.sync");

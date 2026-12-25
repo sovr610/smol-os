@@ -49,7 +49,7 @@ far each can be trusted.
 | **M14b** | Build, test and failing commands: a project's real tasks, task panels that agents can read, "send this to the agent", language servers for Claude Code | M | M5a, M12b, M14a |
 | **M14c** | Review where you work: the review window on any folder, comments that reach any agent, read marks, the order files are shown in | M | M12a |
 | **M14d** | Checks and undo: TermOS runs the tests itself before work counts as done; any agent's turn can be undone | L | M14a, M14b, M14c |
-| **M14e** | Status and waiting: agents' own status reports, waiting for a command, one list of every agent, approvals from the command center | L | M10c, M12b, M14a, M14b, the M13 branch |
+| **M14e** | Status and waiting: agents' own status reports, waiting for a command, one list of every agent, approvals from the command center | L | M10c, M12b, M13a, M14a, M14b |
 | **M14f** | First use and local models: a start page, a context that fits agent work, project rules, OpenAI's Responses API | L | M6, M7, M14a |
 | **M14g** | Longer unattended work: following a pull request, summaries of long conversations, the harness's Linux sandbox, and three trials | L | M14b, M14d, M14f |
 
@@ -70,16 +70,10 @@ and a half.
 They can interleave with M12c to M12e and M13, except that M12c's phone
 approvals need M14e, M12e needs M14a, and as below.
 
-**The M13 branch:** `claude/trusting-brahmagupta-s3s693` has M13a to M13e
-and M13g built and is not merged. It uses decisions D-118 to D-128, so
-this plan starts at D-129.
-- **M14a's marks, M14b and M14c** edit the same shell files, so the
-  branch is best merged or rejected before them. It is possible without:
-  someone then resolves the conflicts.
-- **The rest of M14a** touches nothing it changed.
-- **M14e must come after it.** Both change the attention code and the
-  frontend protocol, and that branch already has the "command finished"
-  events that waiting needs.
+**M13:** M13a to M13e and M13g (D-118 to D-128) were built on a branch of
+their own and merged after M14b (D-135). M14e builds on them: the "command
+finished" events that waiting needs, the attention marks and frontend
+protocol 7.
 
 ## Shared ground
 
@@ -446,8 +440,7 @@ plugins look for other names, and TermOS keeps its servers off `PATH`
    at most.
 4. **Language servers in Claude Code windows by default?** Recommended:
    off, offered in Settings, because of the memory.
-5. **The key?** Recommended: prefix `e` ("explain"), which is free here and
-   on the M13 branch.
+5. **The key?** Recommended: prefix `e` ("explain"), which is free.
 
 ---
 
@@ -570,8 +563,7 @@ unchanged; two agents in one folder.
 ## M14e — Status and waiting
 
 **Goal:** agents say what they are doing in the terminal itself, an agent
-can wait for a command, and one list shows who needs you. After the M13
-branch is merged.
+can wait for a command, and one list shows who needs you.
 
 - **Programs' own status (OSC 7501).** Claude Code and Codex send it
   already. TermOS answers whether it supports it, shows working, blocked,

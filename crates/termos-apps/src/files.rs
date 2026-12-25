@@ -445,6 +445,32 @@ enum Done {
     Found(String, bool, Result<Vec<findfiles::Found>, String>),
 }
 
+/// A new folder for files on their way to another program, which only the
+/// user can read and nobody else can have made (D-135).
+fn private_folder() -> std::io::Result<PathBuf> {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let name: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("termos-files-{name}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    }
+    // The user's own temporary folder is private there.
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Removes a file in a [`private_folder`], and the folder.
+fn done_with(file: &Path) {
+    let _ = std::fs::remove_file(file);
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// The worker: jobs in order, except that only the newest preview
 /// request is served (moving quickly through a list asks for many).
 fn worker(jobs: Receiver<Job>, done: Sender<Done>, waker: Arc<Mutex<Option<AppWaker>>>) {
@@ -884,19 +910,22 @@ impl FileManager {
                 }
                 Done::Extracted(dest, r) => {
                     self.message = Some(match r {
-                        Ok(x) if x.skipped > 0 => (
-                            format!(
-                                "extracted {} to {} ({} left out: links, devices or names that leave it)",
-                                x.files,
-                                dest.display(),
-                                x.skipped
-                            ),
-                            false,
-                        ),
-                        Ok(x) => (
-                            format!("extracted {} to {}", x.files, dest.display()),
-                            false,
-                        ),
+                        Ok(x) => {
+                            let mut text = format!("extracted {} to {}", x.files, dest.display());
+                            if x.there > 0 {
+                                text.push_str(&format!(
+                                    "; {} there already, kept as they are",
+                                    x.there
+                                ));
+                            }
+                            if x.skipped > 0 {
+                                text.push_str(&format!(
+                                    "; {} left out (links, devices, `.git`, or names that leave the folder)",
+                                    x.skipped
+                                ));
+                            }
+                            (text, x.there > 0)
+                        }
                         Err(e) => (format!("cannot extract: {e}"), true),
                     });
                     self.after_writing(&dest);
@@ -1619,9 +1648,14 @@ impl FileManager {
             return Some(AppEffect::Redraw);
         }
         let file = a.file.clone();
-        let dest = std::env::temp_dir()
-            .join(format!("termos-archive-{}", std::process::id()))
-            .join(archive::stem(&file));
+        // A folder of its own each time: what is there is never replaced.
+        let dest = match private_folder() {
+            Ok(d) => d.join(archive::stem(&file)),
+            Err(e) => {
+                self.message = Some((format!("cannot open it: {e}"), true));
+                return Some(AppEffect::Redraw);
+            }
+        };
         self.message = Some((format!("extracting {}…", e.name), false));
         self.send(Job::ExtractOpen { file, member, dest });
         Some(AppEffect::Redraw)
@@ -1812,15 +1846,18 @@ impl FileManager {
             self.message = Some(("mark two or more entries of this folder".into(), true));
             return AppEffect::Redraw;
         }
-        let file = std::env::temp_dir().join(format!(
-            "termos-rename-{}-{}.txt",
-            std::process::id(),
-            self.generation
-        ));
-        if let Err(e) = std::fs::write(&file, rename::names_file(&names)) {
-            self.message = Some((format!("cannot write {}: {e}", file.display()), true));
-            return AppEffect::Redraw;
-        }
+        let written = private_folder().and_then(|d| {
+            let file = d.join("rename.txt");
+            std::fs::write(&file, rename::names_file(&names))?;
+            Ok(file)
+        });
+        let file = match written {
+            Ok(f) => f,
+            Err(e) => {
+                self.message = Some((format!("cannot write the names: {e}"), true));
+                return AppEffect::Redraw;
+            }
+        };
         self.renaming = Some(BulkRename {
             dir: self.dir.clone(),
             names,
@@ -1848,7 +1885,7 @@ impl FileManager {
             Ok(changes) if changes.is_empty() => {
                 self.mode = Mode::Browse;
                 self.renaming = None;
-                let _ = std::fs::remove_file(&r.file);
+                done_with(&r.file);
                 self.message = Some(("no name changed".into(), false));
             }
             Ok(changes) => self.mode = Mode::ConfirmBulk(changes),
@@ -1861,7 +1898,7 @@ impl FileManager {
         let Some(r) = self.renaming.take() else {
             return;
         };
-        let _ = std::fs::remove_file(&r.file);
+        done_with(&r.file);
         self.message = Some(match rename::apply(&r.dir, changes) {
             Ok(done) => {
                 let n = done.len();
@@ -2273,7 +2310,7 @@ impl App for FileManager {
                 KeyCode::Esc => {
                     self.mode = Mode::Browse;
                     if let Some(r) = self.renaming.take() {
-                        let _ = std::fs::remove_file(r.file);
+                        done_with(&r.file);
                     }
                     self.message = Some(("nothing renamed".into(), false));
                     AppEffect::Redraw

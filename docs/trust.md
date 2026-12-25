@@ -1,8 +1,9 @@
 # Repositories you trust
 
 A repository can bring commands of its own that run as you: hooks and MCP
-servers for Claude Code, setup commands and tasks for TermOS. TermOS asks
-once before it lets any of them run.
+servers for Claude Code; setup commands, tasks, layouts and saved commands for
+TermOS. TermOS asks once before it lets any of them run. (Not about a task you
+start yourself: see [the end](#what-it-does-not-cover).)
 
 ## What is asked about
 
@@ -12,6 +13,7 @@ once before it lets any of them run.
 | `.claude/skills`, `commands`, `agents`, also in folders below | hooks and MCP servers they declare |
 | `.mcp.json` | MCP servers, and the commands that make their headers |
 | `termos.toml` | `[worktree] setup` and `servers`, and `[tasks]`, which agents may run unattended |
+| `termos.toml` | `[layout.NAME]`: its panes' commands, and `[[snippets]]`: the command ([layouts.md](layouts.md)). Asked when you open one, not before |
 
 A repository with none of these is never asked about. Neither are your own
 permission rules in `settings.local.json` (when git does not track it); its
@@ -43,7 +45,7 @@ whole list when it is long.
 ## When TermOS asks again
 
 The answer is kept for each thing by itself, with the scripts in the
-repository that a hook, an MCP server or a setup command names. When one of
+repository that a hook, an MCP server, a setup command or a layout names. When one of
 them changes, after a pull or an agent's edit, TermOS asks about that one.
 Until you answer, none of the repository's commands run.
 
@@ -52,6 +54,16 @@ starts in: when an earlier task added a hook, the next one runs without the
 repository's commands, and its log says so.
 
 A repository and its worktrees share one answer.
+
+**Layouts and saved commands** in a `termos.toml` run only when you open one
+by name, so the question comes then, in a window that shows every command. After
+a yes the layout opens; after a no your own layout of the same name opens, if
+you have one. The palette and `termos layout list` say which ones are the
+project's.
+
+**Which `termos.toml`:** the one in the folder and those above it, up to the top
+of its git repository. Outside a repository, up to the first folder of another
+owner, so nothing in `/tmp` or on a shared drive counts for a project of yours.
 
 ## Commands
 
@@ -76,6 +88,8 @@ The answers are in `~/.local/share/termos/trust.json`.
 
 ## What it does not cover
 
+- **A task you start yourself:** `termos task test`, or "Test this project" in
+  the menu, runs what the repository says, as `make test` would.
 - **The project's code itself.** An agent that runs a project's tests runs
   its code, trusted or not. The [sandbox](agents.md#the-sandbox) is for that.
 - **Claude Code, Codex and Gemini CLI in windows of their own.** They ask

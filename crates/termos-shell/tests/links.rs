@@ -359,6 +359,45 @@ async fn long_commands_say_so_where_no_one_looks() {
         "{:?}",
         h.outbox
     );
+    // Its command line can hold a password: not in the toast, which goes to
+    // the log too (D-017).
+    h.run("workspace.select 0");
+    h.type_text("sleep 2; true --password=hunter2hunter2\n");
+    h.run("workspace.select 1");
+    h.wait_for("the command with a password", |_, d| {
+        ends("--password=[redacted]", d)
+    })
+    .await;
+    // An agent run as a command says itself how it ended (D-115).
+    h.run("workspace.select 0");
+    let pane = h.desktop.focused().expect("a pane");
+    h.type_text("sleep 2; echo agent-en''ded\n");
+    h.run("workspace.select 1");
+    h.wait_for("it to run", |_, d| {
+        let last = d.last_command(Some(pane), false).ok().flatten();
+        last.is_some_and(|b| {
+            b.command.contains("agent-en") && b.state == termos_term::blocks::BlockState::Running
+        })
+    })
+    .await;
+    h.desktop
+        .agent_event(termos_shell::attention::AgentEvent {
+            pane: pane.0,
+            cli: "claude".into(),
+            kind: termos_shell::attention::EventKind::Done,
+            message: "All done.".into(),
+            conversation: None,
+            account: None,
+            cwd: None,
+        })
+        .expect("a pane");
+    h.wait_for("its end", |_, d| {
+        let last = d.last_command(Some(pane), true).ok().flatten();
+        last.is_some_and(|b| b.output.iter().any(|l| l == "agent-ended"))
+    })
+    .await;
+    let toast = h.desktop.toast().unwrap_or_default().to_owned();
+    assert!(!toast.contains("agent-en"), "{toast}");
     // A short command while looking is not announced; asked for, it is.
     h.run("workspace.select 0");
     h.screen();

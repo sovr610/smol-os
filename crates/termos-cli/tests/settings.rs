@@ -105,7 +105,7 @@ fn settings_move_and_secrets_stay() {
     let out = termos(o, &["settings", "export", &refused.to_string_lossy()], "");
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("config.toml:3"),
+        String::from_utf8_lossy(&out.stderr).contains("config.toml: agents.providers.openai.key"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

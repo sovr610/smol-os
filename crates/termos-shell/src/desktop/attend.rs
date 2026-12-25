@@ -109,12 +109,16 @@ impl Desktop {
         hooked.running = ev.kind != EventKind::Ended;
         // To know it by. In the background it does not have the terminal.
         if let PaneKind::Term { pty, .. } = &pane.kind
-            && (!pty.own_program_in_front()
+            && (pane.own_program
+                || !pty.own_program_in_front()
                 || pty.foreground_name().is_some_and(|n| !ask::is_shell(&n)))
         {
             hooked.group = pty.foreground_group();
         }
         pane.asked = ev.kind == EventKind::NeedsYou;
+        if matches!(ev.kind, EventKind::Failed | EventKind::Done) {
+            pane.told = Some(Instant::now());
+        }
         let message = attention::short(&ev.message, MESSAGE_CHARS);
         match ev.kind {
             EventKind::NeedsYou | EventKind::Failed => self.needs_you(id, &ev.cli, &message),
@@ -147,7 +151,7 @@ impl Desktop {
     /// only marked, without a toast.
     pub(super) fn app_attention(&mut self, id: PaneId, by_user: bool) {
         // While a client's input is handled it is not in `clients`.
-        let looking = self.focused() == Some(id) && (by_user || !self.clients.is_empty());
+        let looking = self.focused() == Some(id) && (by_user || self.pane_seen(id));
         let Some(pane) = self.panes.get_mut(&id) else {
             return;
         };
@@ -279,6 +283,13 @@ impl Desktop {
         if !asked && !(long && !self.pane_seen(id)) {
             return;
         }
+        // An agent run as a command (`claude -p`): its own hooks announced
+        // how its turn ended, loud or quiet as that is (D-115).
+        let told = self.panes.get(&id).and_then(|p| p.told);
+        let slack = Duration::from_millis(500);
+        if !asked && told.is_some_and(|t| t.elapsed() <= f.ran + slack) {
+            return;
+        }
         let command = self.block_command(id, f.block);
         // `tos notify --when-done` typed on its own asks about the next
         // command, not itself.
@@ -300,9 +311,13 @@ impl Desktop {
         ran: Option<Duration>,
     ) {
         let place = self.place_of(id);
+        // Masked before it is cut: a key can be known by its length.
         let what = command.map_or_else(
             || "a command".to_owned(),
-            |c| format!("`{}`", attention::short(c, COMMAND_CHARS)),
+            |c| {
+                let c = termos_core::redact::Redactor::new().text(c);
+                format!("`{}`", attention::short(&c, COMMAND_CHARS))
+            },
         );
         let after = ran
             .map(|d| format!(" after {}", took(d)))

@@ -449,6 +449,37 @@ fn private_tmp() -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// What TermOS keeps about the user, which is no business of agents' commands
+/// (D-135): its whole state folder (conversations, audit logs, recordings of
+/// panes, its log, outputs of other runs, saved sessions), where recordings
+/// go instead (`[record] dir`), and the accounts' sign-ins.
+pub fn private_folders(
+    paths: &termos_core::paths::Paths,
+    record_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = vec![paths.state_dir.clone(), paths.data_dir.join("accounts")];
+    out.extend(record_dir.map(|d| crate::policy::expand_home(d, home)));
+    out
+}
+
+/// The same for an agent CLI in the sandbox, whose sign-in is among them,
+/// and whose TermOS MCP server keeps its audit log and reads runs.
+pub fn private_from_clis(
+    paths: &termos_core::paths::Paths,
+    record_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = vec![
+        paths.recordings_dir(),
+        paths.log_dir(),
+        paths.state_dir.join("sessions"),
+        crate::history::dir(&paths.state_dir),
+    ];
+    out.extend(record_dir.map(|d| crate::policy::expand_home(d, home)));
+    out
+}
+
 /// `termos sandbox-exec [--probe] [--write PATH]… [--net] [--keep-env] -- PROGRAM ARGS…`:
 /// restricts itself with Landlock, drops secret-looking variables and
 /// runs the program in its place. Returns only on failure, with the exit
@@ -768,6 +799,29 @@ mod tests {
             cwd: dir.join("ws"),
             keep_env: false,
             git_writable: false,
+        }
+    }
+
+    /// What TermOS keeps about the user (D-135).
+    #[test]
+    fn agents_do_not_see_what_termos_keeps() {
+        let paths = termos_core::paths::Paths {
+            config_dir: "/c".into(),
+            state_dir: "/s".into(),
+            runtime_dir: "/r".into(),
+            data_dir: "/d".into(),
+        };
+        let (record, home) = (Some(Path::new("~/rec")), Some(Path::new("/h")));
+        let all = private_folders(&paths, record, home);
+        for p in ["/s", "/d/accounts", "/h/rec"] {
+            assert!(all.contains(&PathBuf::from(p)), "{p}: {all:?}");
+        }
+        // An agent CLI needs its account, its server the runs and the audit
+        // log.
+        let cli = private_from_clis(&paths, record, home);
+        assert!(cli.contains(&"/s/recordings".into()) && cli.contains(&"/s/log".into()));
+        for p in ["/s/runs/x.log", "/s/audit/x", "/d/accounts/claude"] {
+            assert!(!cli.iter().any(|h| Path::new(p).starts_with(h)), "{p}");
         }
     }
 

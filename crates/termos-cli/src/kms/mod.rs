@@ -829,6 +829,9 @@ impl Console {
                 cols,
                 rows,
             })?;
+            if self.lock.is_some() {
+                o.send(ClientMsg::Focus(false))?;
+            }
             self.outputs.push(o);
         }
         if self.outputs.is_empty() {

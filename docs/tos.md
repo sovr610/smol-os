@@ -101,7 +101,9 @@ tos create rust-cli hello
 ```
 
 `tos edit FILE`, `tos git`, `tos ls`, `tos agent …` and the rest behave like
-their `termos` versions.
+their `termos` versions. Two names are both: `tos layout tiled` arranges the
+panes and `tos layout open|save|list|edit` is `termos layout`; `tos settings`
+opens Settings and `tos settings export|import` is `termos settings`.
 
 ## How it works
 

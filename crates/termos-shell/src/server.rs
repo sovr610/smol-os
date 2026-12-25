@@ -2521,6 +2521,12 @@ impl Server {
             text: Option<String>,
             #[serde(default)]
             keys: Vec<String>,
+            /// `text` is a saved command: typed as text, whatever is in it,
+            /// and run with `enter` only.
+            #[serde(default)]
+            paste: bool,
+            #[serde(default)]
+            enter: bool,
         }
         let p: P = req.params_as()?;
         let key = match (p.session.as_deref(), p.pane) {
@@ -2560,9 +2566,12 @@ impl Server {
                 let text = p
                     .text
                     .ok_or_else(|| RpcError::invalid_params("`text` is required"))?;
-                e.desktop
-                    .send_text(pane, &text)
-                    .map_err(RpcError::not_found)?;
+                if p.paste {
+                    e.desktop.paste_text(pane, &text, p.enter)
+                } else {
+                    e.desktop.send_text(pane, &text)
+                }
+                .map_err(RpcError::not_found)?;
             }
         }
         Ok(json!({ "ok": true }))

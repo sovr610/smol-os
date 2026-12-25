@@ -12,8 +12,9 @@ commands they start with.
 - `~/.config/termos/layouts/NAME.toml` (Windows:
   `%APPDATA%\termos\layouts\NAME.toml`), its tables at the top;
 - `[layout.NAME]` in a project's `termos.toml`, found from the folder you
-  open it in or any folder above. A project's layout comes before one of
-  yours with the same name.
+  open it in up to the top of its repository. TermOS asks before its commands
+  run, once and again when they change ([trust.md](trust.md)). A project's
+  layout comes before one of yours with the same name, unless you said no to it.
 
 ```toml
 # ~/.config/termos/layouts/dev.toml
@@ -118,7 +119,8 @@ to a smaller set, or takes it out.
   accent colour.
 - Each pane gets the keys in its own program's encoding.
 - Mouse events and app windows are never synced.
-- A synced pane waiting for you (an agent's question) is answered too.
+- A pane whose agent has an open question is left out until you answer it
+  there: an Enter meant for a shell would allow what it asks.
 
 ## Saved commands
 
@@ -132,13 +134,17 @@ run = true                 # press Enter after typing it (default false)
 where = "pane"             # pane (the focused one) | new-pane | float
 ```
 
-- **The palette** lists them as `snippet: NAME` (`snippet.run NAME`).
+- **The palette** lists them as `snippet: NAME` (`snippet.run NAME`), and the
+  project's own with their command. Those ask before the first use
+  ([trust.md](trust.md)); your own of the same name comes first.
 - Each `{param}` or `{param:default}` is asked for in the status line, in
   order, its default typed in; then the line is pasted (so the shell
   takes it as text) and, with `run`, Enter is pressed. `{{` and `}}` are
   braces.
 - `termos snippet list` and `termos snippet run NAME [param=value…]` do it
   from a shell, typing into the pane they run in.
+- A command of more than one line is typed only into a program that takes
+  pastes (most shells do), or with `run`: others would run each line at once.
 
 Parameters are plain text, typed into a shell: **do not put secrets in
 them** or in the commands.

@@ -261,6 +261,9 @@ pub struct Launch {
     /// The config file the server reads (passed on to the model router).
     pub config_file: Option<PathBuf>,
     pub home: Option<PathBuf>,
+    /// Where pane recordings go, if the config says so: hidden from its
+    /// commands.
+    pub record_dir: Option<PathBuf>,
     /// The command center's history: usage, tool decisions, start and end
     /// (D-093).
     pub journal: Option<Arc<Journal>>,
@@ -1487,8 +1490,8 @@ async fn read_secret(
 }
 
 /// What the sandbox hides: credentials in the home folder, the runtime
-/// folder (D-Bus, ssh-agent and TermOS sockets), TermOS's saved
-/// conversations and audit logs, and the secrets file.
+/// folder (D-Bus, ssh-agent and TermOS sockets), what TermOS keeps about
+/// the user, and the secrets file.
 fn hidden_paths(launch: &Launch, secrets_file: &std::path::Path) -> Vec<PathBuf> {
     let mut hidden: Vec<PathBuf> = launch
         .home
@@ -1503,8 +1506,11 @@ fn hidden_paths(launch: &Launch, secrets_file: &std::path::Path) -> Vec<PathBuf>
         hidden.push(PathBuf::from(run));
     }
     hidden.push(launch.paths.runtime_dir.clone());
-    hidden.push(history::dir(&launch.paths.state_dir));
-    hidden.push(audit::dir(&launch.paths.state_dir));
+    hidden.extend(crate::sandbox::private_folders(
+        &launch.paths,
+        launch.record_dir.as_deref(),
+        launch.home.as_deref(),
+    ));
     hidden.push(secrets_file.to_owned());
     hidden
 }

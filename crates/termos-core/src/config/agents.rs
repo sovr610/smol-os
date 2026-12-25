@@ -122,19 +122,31 @@ pub struct TermosMcpConfig {
     pub deny_commands: Vec<String>,
 }
 
+/// What agents may not run through TermOS's MCP server unless the config says
+/// otherwise: ending things, the computer's power and clock, locking, what
+/// makes the user's keys go elsewhere, recording, and commands kept in files,
+/// which would run outside an agent's sandbox (D-135).
+pub const DENIED_COMMANDS: &[&str] = &[
+    "session.quit",
+    "client.detach",
+    "workspace.kill",
+    "pane.kill",
+    "system.*",
+    "session.lock",
+    "clock.zone",
+    "workspace.sync",
+    "pane.sync",
+    "pane.record",
+    "layout.open",
+    "snippet.run",
+];
+
 impl Default for TermosMcpConfig {
     fn default() -> Self {
         Self {
             register: true,
             deny: Vec::new(),
-            deny_commands: [
-                "session.quit",
-                "client.detach",
-                "workspace.kill",
-                "pane.kill",
-            ]
-            .map(String::from)
-            .to_vec(),
+            deny_commands: DENIED_COMMANDS.iter().map(|c| (*c).to_owned()).collect(),
         }
     }
 }

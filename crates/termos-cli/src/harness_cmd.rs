@@ -154,6 +154,7 @@ fn context(
             helper: std::env::current_exe().ok(),
             config_file: Some(config_path.to_owned()),
             home: crate::coding_agents::home(),
+            record_dir: config.record.dir.clone(),
             journal: Some(Arc::clone(&journal)),
         }),
         programs: Arc::new(ShimPrograms {

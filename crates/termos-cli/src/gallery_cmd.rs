@@ -238,7 +238,14 @@ pub(crate) fn gallery_command(
                 Some(Kind::Widget) => {
                     out!("it shows in the status line once the config reloads (prefix r)")
                 }
-                Some(Kind::Layout) => out!("open it: termos layout open {name}"),
+                Some(Kind::Layout) => {
+                    let file = paths.layouts_dir().join(format!("{name}.toml"));
+                    let text = std::fs::read_to_string(file).unwrap_or_default();
+                    for c in settings_io::layout_commands(&text) {
+                        out!("it runs: {c}");
+                    }
+                    out!("open it: termos layout open {name}");
+                }
                 None => {}
             }
         }
@@ -281,17 +288,6 @@ fn write_secret(path: &Path, text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lines of `text` holding something shaped like a key or credential
-/// (`termos_ai`'s redaction patterns), by number.
-pub(crate) fn secret_lines(text: &str) -> Vec<usize> {
-    let r = termos_ai::redact::Redactor::new();
-    text.lines()
-        .enumerate()
-        .filter(|(_, l)| r.text(l) != *l)
-        .map(|(i, _)| i + 1)
-        .collect()
-}
-
 pub(crate) fn settings_command(
     cmd: &SettingsCmd,
     paths: &Paths,
@@ -320,14 +316,12 @@ fn run_settings(cmd: &SettingsCmd, paths: &Paths, config: &Path) -> anyhow::Resu
             let mut problems = Vec::new();
             for (name, data) in &files {
                 if let Ok(text) = std::str::from_utf8(data) {
-                    for n in secret_lines(text) {
-                        problems.push(format!("{name}:{n}"));
-                    }
+                    problems.extend(settings_io::secrets_in(name, text));
                 }
             }
             if !problems.is_empty() {
                 bail!(
-                    "these lines look like keys or credentials, so nothing was exported: {}. \
+                    "these look like keys or credentials, so nothing was exported: {}. \
                      Keep keys in the keyring (`termos secret set`, then `keyring:NAME` in the config)",
                     problems.join(", ")
                 );
@@ -382,7 +376,13 @@ fn import(
                 out!("config.toml: nothing to change");
                 continue;
             }
-            out!("config.toml would change: {}", changed.join(", "));
+            out!("config.toml would change:");
+            for c in &changed {
+                out!("{c}");
+            }
+            if changed.iter().any(settings_io::Changed::is_delicate) {
+                out!("(!: it names a program to run, or says what agents may do)");
+            }
             Config::parse(&merged, config)
                 .map_err(|e| anyhow::anyhow!("the merged config would not be valid: {e}"))?;
             if yes || ask("Merge them into your config.toml (your comments are kept)?") {
@@ -397,8 +397,20 @@ fn import(
         let Some(dest) = src.destination(name) else {
             continue;
         };
-        match settings_io::change(&dest, data) {
+        let change = settings_io::change(&dest, data);
+        let commands = if name.starts_with("layouts/") && change != Change::Same {
+            settings_io::layout_commands(&String::from_utf8_lossy(data))
+        } else {
+            Vec::new()
+        };
+        for c in &commands {
+            out!("! {name} runs when you open it: {c}");
+        }
+        match change {
             Change::Same => {}
+            Change::New if !commands.is_empty() && !yes && !ask(&format!("Add {name}?")) => {
+                out!("{name}: left out");
+            }
             Change::New => {
                 if let Some(dir) = dest.parent() {
                     std::fs::create_dir_all(dir)?;
@@ -449,16 +461,4 @@ fn import(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keys_in_settings_are_found() {
-        let text = "[agents]\nkey = \"keyring:openai\"\napi-key = \"sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n";
-        assert_eq!(secret_lines(text), [3]);
-        assert!(secret_lines("[theme]\nbase = \"dark\"\n").is_empty());
-    }
 }

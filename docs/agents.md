@@ -249,6 +249,8 @@ On Linux, `run_command` runs under **bubblewrap**:
   `.git` writable, when it is not chained with other programs;
 - `~/.ssh`, `~/.gnupg`, `~/.aws`, keyrings and similar folders hidden, and the
   runtime folder (D-Bus, ssh-agent and TermOS's own sockets) hidden;
+- what TermOS keeps about you hidden: conversations, audit logs, pane
+  recordings, its log, the outputs of other runs, the accounts' sign-ins;
 - no network unless the call asked for it and you agreed.
 
 Inside it, TermOS adds a **Landlock** ruleset: writes only beneath the
@@ -429,11 +431,16 @@ so they can work with your desktop:
   [agents.termos-mcp]
   register = true        # termos agent install registers it
   deny = []              # tools they may not use, e.g. ["read_pane", "send_to_pane"]
-  deny-commands = ["session.quit", "client.detach", "workspace.kill", "pane.kill"]
+  deny-commands = [      # the default
+    "session.quit", "client.detach", "workspace.kill", "pane.kill",
+    "system.*", "session.lock", "clock.zone",
+    "workspace.sync", "pane.sync", "pane.record",
+    "layout.open", "snippet.run",
+  ]
   ```
 
   A denied tool is not offered at all; `deny-commands` takes names, and
-  `name.*` covers a group.
+  `name.*` covers a group. Your list replaces the default one.
 - **Recorded:** every call goes to an audit log like the agent windows'
   (`termos audit list` shows `mcp-…` logs, with arguments redacted), and to
   the command center's history (tool names and decisions only).

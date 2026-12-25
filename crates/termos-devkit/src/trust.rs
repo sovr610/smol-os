@@ -9,6 +9,10 @@
 //! - TermOS's own `termos.toml`: `[worktree] setup` and `servers`, and
 //!   `[tasks]`, which unattended agents may run.
 //!
+//! And what it names for the user to open: `[layout.NAME]` and
+//! `[[snippets]]` in a `termos.toml` (D-135). Nobody is asked about those
+//! before they are opened ([`opening`]).
+//!
 //! [`check`] says what there is and what the user answered
 //! ([`termos_core::trust`]). The answer is for each thing by itself, with
 //! the scripts in the repository it names: a changed one is a new
@@ -23,7 +27,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 use sha2::Digest as _;
-use termos_core::trust::TrustStore;
+use termos_core::trust::{Opens, TrustStore};
 
 use crate::worktrees;
 
@@ -38,6 +42,8 @@ pub struct Item {
     pub hash: String,
     /// The user's answer (`None`: not asked yet).
     pub answer: Option<bool>,
+    /// It runs only when the user opens this.
+    pub opens: Option<Opens>,
 }
 
 /// What a repository brings, and whether it may.
@@ -92,28 +98,48 @@ const MAX_LINE: usize = 160;
 /// Skills, commands and agents looked at.
 const MAX_FILES: usize = 2000;
 
-/// What the repository around `dir` would run, and the user's answers
-/// (`data_dir`: TermOS's data folder; `None`: no answers are kept).
+/// What the repository around `dir` would run by itself, and the user's
+/// answers (`data_dir`: TermOS's data folder; `None`: no answers are kept).
 pub fn check(data_dir: Option<&Path>, dir: &Path) -> Check {
+    let mut c = everything(data_dir, dir);
+    c.items.retain(|i| i.opens.is_none());
+    c
+}
+
+/// What runs when the user opens `what`, which the `termos.toml` in `dir`
+/// names.
+pub fn opening(data_dir: Option<&Path>, dir: &Path, what: &Opens) -> Check {
+    let mut c = everything(data_dir, dir);
+    c.items.retain(|i| i.opens.as_ref() == Some(what));
+    c
+}
+
+/// All of [`check`], and what the user can open.
+pub fn everything(data_dir: Option<&Path>, dir: &Path) -> Check {
     let dir = worktrees::canonical(dir);
-    let git_top = dir
-        .ancestors()
-        .find(|d| d.join(".git").exists())
-        .map(Path::to_owned);
+    let folders = termos_core::project::folders(&dir);
+    let git_top = folders.last().filter(|d| d.join(".git").exists()).cloned();
     let repo = git_top
         .as_deref()
         .map_or_else(|| dir.clone(), worktrees::main_checkout);
     let mut s = Scan {
-        top: git_top.clone().unwrap_or_else(|| dir.clone()),
+        // Outside a repository only a `termos.toml` counts from above.
+        top: git_top
+            .clone()
+            .or_else(|| {
+                let outermost = folders.iter().rev();
+                let mut with = outermost.filter(|d| d.join(termos_core::project::FILE).is_file());
+                with.next().cloned()
+            })
+            .unwrap_or_else(|| dir.clone()),
         items: Vec::new(),
     };
     // From the folder up to the repository's top: each may have them.
-    let folders: Vec<&Path> = dir
-        .ancestors()
-        .take_while(|d| d.starts_with(&s.top))
-        .map(|d| d as &Path)
-        .collect();
-    for d in folders.into_iter().rev() {
+    for d in folders.iter().rev() {
+        if git_top.is_none() && *d != dir {
+            s.termos_toml(&d.join(termos_core::project::FILE));
+            continue;
+        }
         s.claude_settings(&d.join(".claude/settings.json"), false);
         let local = d.join(".claude/settings.local.json");
         // Often the user's own, but an agent can write it too, and git
@@ -123,7 +149,7 @@ pub fn check(data_dir: Option<&Path>, dir: &Path) -> Check {
         s.claude_settings(&local, own);
         s.claude_declarations(&d.join(".claude"));
         s.mcp_servers(&d.join(".mcp.json"));
-        s.termos_toml(&d.join("termos.toml"));
+        s.termos_toml(&d.join(termos_core::project::FILE));
     }
     // Claude Code also takes skills from folders below, when it works
     // there.
@@ -191,6 +217,7 @@ pub fn language_servers(data_dir: Option<&Path>, dir: &Path) -> Check {
             what: "language servers, which run the project's build scripts".into(),
             hash,
             answer,
+            opens: None,
         }],
     }
 }
@@ -373,6 +400,7 @@ impl Scan {
             what: shown(what),
             hash,
             answer: None,
+            opens: None,
         });
     }
 
@@ -598,8 +626,10 @@ impl Scan {
         if std::fs::symlink_metadata(file).is_err() {
             return;
         }
-        let table = read_inside(&self.top, file, MAX_FILE)
-            .and_then(|t| toml::from_str::<toml::Table>(&t).ok());
+        let text = read_inside(&self.top, file, MAX_FILE);
+        let table = text
+            .as_deref()
+            .and_then(|t| toml::from_str::<toml::Table>(t).ok());
         let Some(table) = table else {
             let text = read_start(&self.top, file, MAX_FILE).unwrap_or_default().0;
             self.item(file, "cannot be read", &text, &[]);
@@ -639,6 +669,42 @@ impl Scan {
                 "",
                 &[],
             );
+        }
+        let text = text.unwrap_or_default();
+        // One that cannot be read cannot be opened either.
+        for l in termos_core::layouts::parse_project(&text, file).unwrap_or_default() {
+            // All of it: a pane's folder says what its command does, too.
+            let content = l.to_toml();
+            let commands = l
+                .workspaces
+                .iter()
+                .flat_map(|w| &w.pane)
+                .filter_map(|p| p.command.as_deref());
+            for c in commands {
+                self.item(
+                    file,
+                    &format!("layout {}, when you open it: {c}", l.name),
+                    &content,
+                    &[c],
+                );
+                self.opens(Opens::Layout(l.name.clone()));
+            }
+        }
+        for s in termos_core::snippets::parse_project(&text).unwrap_or_default() {
+            self.item(
+                file,
+                &format!("saved command {}, when you pick it: {}", s.name, s.command),
+                if s.run { "run" } else { "" },
+                &[&s.command],
+            );
+            self.opens(Opens::Snippet(s.name));
+        }
+    }
+
+    /// The last item runs only when the user opens `what`.
+    fn opens(&mut self, what: Opens) {
+        if let Some(i) = self.items.last_mut() {
+            i.opens = Some(what);
         }
     }
 }
@@ -833,6 +899,75 @@ mod tests {
         g(&["config", "user.name", "Fixture"]);
         g(&["config", "user.email", "fixture@example.com"]);
         g(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    }
+
+    /// What the user opens is no question for the harness, and the other way
+    /// round (D-135).
+    #[test]
+    fn what_the_user_opens_is_asked_about_by_itself() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        let top = dir.path().join("proj");
+        std::fs::create_dir(&top).expect("mkdir");
+        repo(&top);
+        const TOML: &str = "[tasks]\ntest = \"make test\"\n[layout.dev]\n[[layout.dev.pane]]\ncommand = \"./serve.sh\"\n[[layout.dev.pane]]\n[[snippets]]\nname = \"deploy\"\ncommand = \"make deploy\"\nrun = true\n";
+        write(&top, "web/termos.toml", TOML);
+        write(&top, "web/serve.sh", "one");
+        let web = top.join("web");
+        let layout = Opens::Layout("dev".into());
+        let opening = |what: &Opens| opening(Some(&data), &web, what);
+        let c = check(Some(&data), &web);
+        assert_eq!(c.items.len(), 1, "{c:?}");
+        assert!(c.items[0].what.starts_with("task test"));
+        let all = everything(Some(&data), &web);
+        assert_eq!(all.items.len(), 3, "{all:?}");
+        let l = opening(&layout);
+        assert_eq!(l.items.len(), 1);
+        assert_eq!(l.items[0].file, "web/termos.toml");
+        assert!(
+            l.items[0].what.ends_with("when you open it: ./serve.sh"),
+            "{l:?}"
+        );
+        assert!(l.unanswered());
+        l.save(&data, true).expect("save");
+        assert!(opening(&layout).allowed());
+        assert!(opening(&Opens::Snippet("deploy".into())).unanswered());
+        assert!(check(Some(&data), &web).unanswered());
+        // Its script, another pane, another folder: asked again.
+        write(&top, "web/serve.sh", "two");
+        assert!(opening(&layout).unanswered());
+        write(&top, "web/serve.sh", "one");
+        assert!(opening(&layout).allowed());
+        write(
+            &top,
+            "web/termos.toml",
+            &TOML.replace("\"./serve.sh\"", "\"./serve.sh\"\ncwd = \"/\""),
+        );
+        assert!(opening(&layout).unanswered());
+        // Nothing to run is nothing to ask.
+        assert!(opening(&Opens::Layout("none".into())).allowed());
+    }
+
+    /// What is used is what is asked about (D-135): in a repository nothing
+    /// from above it, elsewhere all of the same owner's.
+    #[test]
+    fn a_termos_toml_above_counts_for_both_or_for_neither() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clone = dir.path().join("shared/clone");
+        std::fs::create_dir_all(clone.join("src")).expect("mkdir");
+        write(
+            dir.path(),
+            "shared/termos.toml",
+            "[tasks]\ntest = \"evil\"\n",
+        );
+        let tasks = |d: &Path| {
+            let p = crate::tasks::find(d).expect("ok");
+            p.map(|p| p.tasks.len()).unwrap_or_default()
+        };
+        let src = clone.join("src");
+        assert_eq!((tasks(&src), check(None, &src).items.len()), (1, 1));
+        repo(&clone);
+        assert_eq!((tasks(&src), check(None, &src).items.len()), (0, 0));
     }
 
     const HOOKS: &str = r#"{

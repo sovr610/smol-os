@@ -46,7 +46,8 @@ Never close the user's panes.
 - **A file, by its kind**, opened in TermOS's viewer: pictures, Markdown,
   folders (in the file manager), text (in the user's editor). Use the
   `open_file` tool, or run `tos open PATH`. `tos open https://…` opens a web
-  address in the user's browser.
+  address in the user's browser. At a line: `run_command` with
+  `file.edit PATH:LINE`.
 - **A notification** when something long finishes or needs their attention:
   `notify` (with `level` `info`, `warn` or `error`), or
   `tos notify --level warn "the build is slow today"`. Keep it to one short
@@ -59,8 +60,9 @@ Never close the user's panes.
 `run_command` (or `tos` verbs) runs the commands of TermOS's palette, e.g.
 `layout.select tiled`, `monitor.open`, `markdown.open README.md`,
 `files.open .`, `center.open` (AI agents and the system, live). TermOS
-refuses some, such as quitting or closing panes. Change the user's layout or
-workspaces only when they ask.
+refuses some: quitting, closing panes, the computer's power and lock, typing
+into several panes at once, recording, layout files and saved commands. Change
+the user's layout or workspaces only when they ask.
 
 Useful `tos` verbs: `tos split right -- CMD`, `tos float -- CMD`, `tos zoom`,
 `tos title NAME`, `tos layout NAME`, `tos workspace new`, `tos files [DIR]`,

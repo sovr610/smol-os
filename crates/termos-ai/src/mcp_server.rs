@@ -732,7 +732,9 @@ const TOOLS: &[Tool] = &[
         title: "Run a TermOS command",
         description: "Runs a TermOS command as from its palette, e.g. `layout.select tiled`, \
                       `monitor.open`, `pane.split-right`, `markdown.open README.md`, \
-                      `task.test`. Some (quitting, closing) are not allowed.",
+                      `task.test`. Some are not allowed: quitting, closing, power and \
+                      lock, typing into several panes, recording, layout files and \
+                      saved commands.",
         read_only: false,
         destructive: true,
         schema: || {

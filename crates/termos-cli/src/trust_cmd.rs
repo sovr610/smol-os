@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use anyhow::Context as _;
 use termos_core::paths::Paths;
-use termos_core::trust::TrustStore;
+use termos_core::trust::{Opens, TrustStore};
 use termos_devkit::trust::{self, Check};
 use termos_devkit::worktrees::Worktree;
 
@@ -33,6 +33,10 @@ pub(crate) struct TrustArgs {
     /// Show everything it brings, however much.
     #[arg(long)]
     all: bool,
+    /// Ask only about this layout or saved command of its `termos.toml`
+    /// (`layout:NAME`, `snippet:NAME`): the desktop does when you open one.
+    #[arg(long, value_name = "WHAT", conflicts_with_all = ["forget", "list"])]
+    open: Option<Opens>,
 }
 
 pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<ExitCode> {
@@ -76,7 +80,18 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
     let dir = dir
         .canonicalize()
         .with_context(|| format!("cannot open {}", dir.display()))?;
-    let check = trust::check(Some(&paths.data_dir), &dir);
+    if let Some(what) = &a.open {
+        let check = trust::opening(Some(&paths.data_dir), &dir, what);
+        if a.yes || a.no {
+            save(&check, paths, a.yes)?;
+        } else if check.allowed() {
+            println!("You let it run already (`--no` changes that).");
+        } else {
+            ask_opening(&check, paths)?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let check = trust::everything(Some(&paths.data_dir), &dir);
     if a.forget {
         if store.forget(&check.repo)? {
             println!("termos: forgot the answer for {}", check.repo.display());
@@ -188,6 +203,23 @@ pub(crate) fn settle(paths: &Paths, dir: &Path, trust: bool) -> anyhow::Result<b
         eprintln!("termos: going on without them (`--trust`, or `termos trust` first)");
     }
     Ok(false)
+}
+
+fn ask_opening(check: &Check, paths: &Paths) -> anyhow::Result<bool> {
+    print!("{}", trust::describe(check, true));
+    let yes = ask("Let it run here, now and later?")?;
+    save(check, paths, yes)?;
+    Ok(yes)
+}
+
+/// Whether the user lets `what`, which the `termos.toml` in `root` names,
+/// run (D-135); asks when that is open and there is a terminal.
+pub(crate) fn settle_opening(paths: &Paths, root: &Path, what: &Opens) -> anyhow::Result<bool> {
+    let check = trust::opening(Some(&paths.data_dir), root, what);
+    if check.unanswered() && std::io::stdin().is_terminal() {
+        return ask_opening(&check, paths);
+    }
+    Ok(check.allowed())
 }
 
 /// Whether the language servers `names` may run for an agent, asking once

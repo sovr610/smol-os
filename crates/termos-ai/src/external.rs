@@ -118,7 +118,7 @@ pub fn presets(config: &BTreeMap<String, ExternalAgentConfig>) -> BTreeMap<Strin
 }
 
 /// The command line for `preset` in `workspace`: the program itself, or
-/// the sandbox around it.
+/// the sandbox around it, which also hides `private`.
 pub fn command_line(
     preset: &Preset,
     extra_args: &[String],
@@ -126,6 +126,7 @@ pub fn command_line(
     home: Option<&Path>,
     caps: &crate::sandbox::Capabilities,
     helper: Option<&Path>,
+    private: &[PathBuf],
 ) -> Result<Vec<String>, String> {
     if preset.command.is_empty() {
         return Err(format!(
@@ -150,6 +151,7 @@ pub fn command_line(
                 .iter()
                 .map(move |s| h.join(s))
         })
+        .chain(private.iter().cloned())
         .filter(|h| {
             !writable
                 .iter()
@@ -216,6 +218,7 @@ mod tests {
             None,
             &caps,
             None,
+            &[],
         )
         .expect("line");
         assert_eq!(line, ["codex", "--help"]);

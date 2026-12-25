@@ -39,9 +39,9 @@ questions (DECISIONS.md, "Open questions").
 | M12c | Remote access: a web client with share links, remote attach with local rendering, approvals on the phone (D-111) | ⏳ |
 | M12d | Hardening: pinned Actions, seccomp, a macOS sandbox, a network allowlist for agent CLIs (D-111) | ⏳ |
 | M12e | Harness v2, from T3 Code's design: long-lived two-way sessions with the CLIs, capability-based fallbacks, per-task checkpoints (proposed) | ⏳ |
-| M13a | Links, hints, search and finished commands: programs' links and paths clickable, hint mode, search across panes, alerts when a long command finishes (D-117, D-118) | 🚧 |
-| M13b | Layouts and workspace tools: layout files, a drop-down terminal, typing into several panes, saved commands, SSH hosts, pane recording (D-117, D-119, D-120) | 🚧 |
-| M13c | Processes and files: a process manager; bookmarks, two panes, search, archives, git status, bulk rename and disk usage in Files (D-117, D-121, D-122) | 🚧 |
+| M13a | Links, hints, search and finished commands: programs' links and paths clickable, hint mode, search across panes, alerts when a long command finishes (D-117, D-118) | 🔍 |
+| M13b | Layouts and workspace tools: layout files, a drop-down terminal, typing into several panes, saved commands, SSH hosts, pane recording (D-117, D-119, D-120) | 🔍 |
+| M13c | Processes and files: a process manager; bookmarks, two panes, search, archives, git status, bulk rename and disk usage in Files (D-117, D-121, D-122) | 🔍 |
 | M13d | The image as a computer: lock screen, power menu, battery, brightness and lid, clock and time zones, USB drives, GPT disks, AMD graphics (D-117, D-123, D-124) | 🚧 |
 | M13e | The image's hardware: several displays and hotplug, Bluetooth, sound (D-117, D-127, D-128) | 🚧 |
 | M13f | Accessibility and translations: a screen-reader mode, speech on the console, the interface in other languages (D-117) | ⏳ |
@@ -1192,7 +1192,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M13a — Links, hints, search and finished commands
-**Status:** 🔍 ready for review: built and tested (`cargo xtask ci` green) · Owner answers (D-118): the plan's: links open on the client's machine; a finished long command is loud for failures only; `u` for hints and `/` for search. Design: D-118, ARCHITECTURE.md §5.1, §6, §7 and §8; user guide [links.md](docs/links.md).
+**Status:** 🔍 ready for review: built and tested (`cargo xtask ci` green); merged with M13b to M13e and M13g after M14b (D-135) · Owner answers (D-118): the plan's: links open on the client's machine; a finished long command is loud for failures only; `u` for hints and `/` for search. Design: D-118, ARCHITECTURE.md §5.1, §6, §7 and §8; user guide [links.md](docs/links.md).
 
 **Deliverables**
 - [x] Programs' links (OSC 8) kept in the grid, sent to the outer terminal and opened with Ctrl+click; TermOS's own anchors and unsafe schemes left out.
@@ -1274,6 +1274,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 - [ ] Settings export and import, never with secrets.
 
 **Still to do:** a release (or rehearsal) to run the package jobs; the owner's accounts and secrets for the tap, bucket, winget and the AUR (docs/releasing.md); the gallery's repository, its key (`termos gallery keygen`, then `KEYS`) and first entries; `nix flake lock`.
+
 ---
 
 ## M14a — Trust and repairs
@@ -1327,7 +1328,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14e — Status and waiting
-**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14e--status-and-waiting)) · Ask first: holding permission requests (changes D-116); sleep on battery while an agent works; the newer MCP version now or later. After the M13 branch is merged.
+**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14e--status-and-waiting)) · Ask first: holding permission requests (changes D-116); sleep on battery while an agent works; the newer MCP version now or later.
 
 **Deliverables**
 - [ ] Programs' own status (OSC 7501) on tabs, in the command center and passed on; `tos status`.

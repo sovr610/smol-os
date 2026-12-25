@@ -66,6 +66,7 @@ impl Windows {
                 helper,
                 config_file,
                 home,
+                record_dir: ctx.config.record.dir.clone(),
                 journal: Some(Arc::clone(&self.journal)),
             }),
             config: ctx.config.clone(),
@@ -179,6 +180,16 @@ impl Launcher for Windows {
             },
             note,
         })
+    }
+
+    fn project_opens(
+        &self,
+        root: &std::path::Path,
+        what: &termos_core::trust::Opens,
+        ctx: &LaunchContext<'_>,
+    ) -> Option<bool> {
+        let c = termos_devkit::trust::opening(Some(&ctx.paths.data_dir), root, what);
+        (!c.unanswered()).then(|| c.allowed())
     }
 
     fn worktree_env(

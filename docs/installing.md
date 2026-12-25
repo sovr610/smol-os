@@ -66,10 +66,14 @@ Or from the desktop: Settings → **Export settings**, **Import settings**.
   again from the gallery), and the names of your AI accounts.
 - **Never in it:** API keys, the secrets file, the keyring, agents'
   sign-ins, conversations, histories, logs or saved sessions. If a file
-  holds something shaped like a key (one pasted into the config by hand),
-  the export stops and says which line: keep keys in the keyring
-  (`termos secret set NAME`, then `keyring:NAME` in the config).
-- **Importing** shows what each file would change. The config is merged
+  holds a key or a password (pasted into the config by hand, or after
+  `--api-key` in an MCP server's command), the export stops and says where:
+  keep keys in the keyring (`termos secret set NAME`, then `keyring:NAME` in
+  the config).
+- **Importing** shows each setting it would change, with the value you have. A
+  `!` marks those that name a program to run or say what agents may do: read
+  them when the file is someone else's. It asks before it adds a layout that
+  runs commands, and shows them. The config is merged
   into yours: the archive's values win, and everything else of yours stays,
   comments included. A layout or theme you already have and that differs
   is replaced only if you say so (`--yes` replaces without asking). AI

@@ -36,6 +36,37 @@ pub struct TrustStore {
     file: PathBuf,
 }
 
+/// What a project's own `termos.toml` brings that runs when the user opens
+/// it by name (D-135). Until then nobody has to be asked about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opens {
+    /// `[layout.NAME]`: its panes' commands.
+    Layout(String),
+    /// `[[snippets]]` of this name: the command.
+    Snippet(String),
+}
+
+impl std::fmt::Display for Opens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Opens::Layout(n) => write!(f, "layout:{n}"),
+            Opens::Snippet(n) => write!(f, "snippet:{n}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Opens {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.split_once(':') {
+            Some(("layout", n)) if !n.is_empty() => Ok(Opens::Layout(n.to_owned())),
+            Some(("snippet", n)) if !n.is_empty() => Ok(Opens::Snippet(n.to_owned())),
+            _ => Err(format!("`{s}` is not layout:NAME or snippet:NAME")),
+        }
+    }
+}
+
 impl TrustStore {
     pub fn new(data_dir: &Path) -> Self {
         Self {

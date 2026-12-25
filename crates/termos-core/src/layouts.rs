@@ -289,13 +289,6 @@ pub fn parse_project(src: &str, path: &Path) -> Result<Vec<Layout>, LayoutError>
         .collect()
 }
 
-/// The nearest `termos.toml` in `dir` or a folder above it.
-pub fn project_file(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors()
-        .map(|d| d.join("termos.toml"))
-        .find(|p| p.is_file())
-}
-
 /// Whether `name` can be a layout's file name.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -306,27 +299,53 @@ pub fn valid_name(name: &str) -> bool {
         && !name.starts_with('.')
 }
 
-/// A layout found by name: the project's (from `dir` up) first, then the
-/// user's file. The folder its relative paths start from comes with it:
-/// the project's, or `dir` for the user's.
-pub fn find(name: &str, layouts_dir: &Path, dir: &Path) -> Result<(Layout, PathBuf), LayoutError> {
-    if let Some(file) = project_file(dir) {
+/// A layout found by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub layout: Layout,
+    /// The folder its relative paths start from: the project's, or the one
+    /// it is opened in.
+    pub root: PathBuf,
+    /// It is in the project's `termos.toml`, not the user's own: its
+    /// commands run only when the user said yes (D-135).
+    pub project: bool,
+}
+
+/// A layout found by name: the project's ([`crate::project`]) first, then
+/// the user's file.
+pub fn find(name: &str, layouts_dir: &Path, dir: &Path) -> Result<Found, LayoutError> {
+    for file in crate::project::files(dir) {
         let src = std::fs::read_to_string(&file).map_err(|e| LayoutError::Io {
             path: file.clone(),
             message: e.to_string(),
         })?;
         let root = file.parent().map_or_else(|| dir.to_owned(), Path::to_owned);
-        if let Some(l) = parse_project(&src, &file)?
+        if let Some(layout) = parse_project(&src, &file)?
             .into_iter()
             .find(|l| l.name == name)
         {
-            return Ok((l, root));
+            return Ok(Found {
+                layout,
+                root,
+                project: true,
+            });
         }
     }
+    find_own(name, layouts_dir, dir)
+}
+
+/// The user's own layout of this name, whatever the project has.
+pub fn find_own(name: &str, layouts_dir: &Path, dir: &Path) -> Result<Found, LayoutError> {
     if valid_name(name) {
         let file = layouts_dir.join(format!("{name}.toml"));
         match std::fs::read_to_string(&file) {
-            Ok(src) => return Ok((Layout::parse(name, &src, &file)?, dir.to_owned())),
+            Ok(src) => {
+                return Ok(Found {
+                    layout: Layout::parse(name, &src, &file)?,
+                    root: dir.to_owned(),
+                    project: false,
+                });
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(LayoutError::Io {
@@ -342,17 +361,20 @@ pub fn find(name: &str, layouts_dir: &Path, dir: &Path) -> Result<(Layout, PathB
     ))
 }
 
-/// Every layout's name: the project's (from `dir` up), then the user's.
-pub fn names(layouts_dir: &Path, dir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = project_file(dir)
-        .and_then(|f| {
-            let src = std::fs::read_to_string(&f).ok()?;
-            parse_project(&src, &f).ok()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .map(|l| l.name)
-        .collect();
+/// Every layout's name, and whether it is the project's: those first, then
+/// the user's.
+pub fn names(layouts_dir: &Path, dir: &Path) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for f in crate::project::files(dir) {
+        let layouts = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|src| parse_project(&src, &f).ok());
+        for l in layouts.unwrap_or_default() {
+            if !out.iter().any(|(n, _)| *n == l.name) {
+                out.push((l.name, true));
+            }
+        }
+    }
     if let Ok(entries) = std::fs::read_dir(layouts_dir) {
         let mut mine: Vec<String> = entries
             .flatten()
@@ -360,10 +382,10 @@ pub fn names(layouts_dir: &Path, dir: &Path) -> Vec<String> {
                 let name = e.file_name().to_string_lossy().into_owned();
                 name.strip_suffix(".toml").map(str::to_owned)
             })
-            .filter(|n| valid_name(n) && !out.contains(n))
+            .filter(|n| valid_name(n) && !out.iter().any(|(o, _)| o == n))
             .collect();
         mine.sort();
-        out.extend(mine);
+        out.extend(mine.into_iter().map(|n| (n, false)));
     }
     out
 }
@@ -493,12 +515,18 @@ command = "tail -f syslog"
         std::fs::create_dir_all(&mine).expect("mkdir");
         std::fs::write(mine.join("dev.toml"), "workspace = \"mine\"\n[[pane]]\n").expect("write");
         std::fs::write(mine.join("ops.toml"), "[[pane]]\n").expect("write");
-        let (l, root) = find("dev", &mine, &deep).expect("found");
-        assert_eq!(l.workspaces[0].name.as_deref(), Some("proj"));
-        assert_eq!(root, project);
-        let (l, root) = find("ops", &mine, &deep).expect("found");
-        assert_eq!(l.name, "ops");
-        assert_eq!(root, deep);
+        let f = find("dev", &mine, &deep).expect("found");
+        assert_eq!(f.layout.workspaces[0].name.as_deref(), Some("proj"));
+        assert_eq!((f.root, f.project), (project.clone(), true));
+        let f = find_own("dev", &mine, &deep).expect("found");
+        assert_eq!(f.layout.workspaces[0].name.as_deref(), Some("mine"));
+        assert!(!f.project);
+        let f = find("ops", &mine, &deep).expect("found");
+        assert_eq!(f.layout.name, "ops");
+        assert_eq!((f.root, f.project), (deep.clone(), false));
+        // A nearer file without layouts does not hide them.
+        std::fs::write(project.join("src/termos.toml"), "[tasks]\nx = \"y\"\n").expect("write");
+        assert!(find("dev", &mine, &deep).expect("found").project);
         assert!(matches!(
             find("none", &mine, &deep),
             Err(LayoutError::NotFound(..))
@@ -507,7 +535,10 @@ command = "tail -f syslog"
             find("../x", &mine, &deep),
             Err(LayoutError::NotFound(..))
         ));
-        assert_eq!(names(&mine, &deep), vec!["dev", "ops"]);
+        assert_eq!(
+            names(&mine, &deep),
+            [("dev".to_owned(), true), ("ops".to_owned(), false)]
+        );
     }
 
     #[test]

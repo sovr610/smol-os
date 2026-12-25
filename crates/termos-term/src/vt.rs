@@ -32,6 +32,9 @@ pub enum VtEvent {
     Clipboard(String),
     /// OSC 7: the program's working directory changed.
     Cwd(PathBuf),
+    /// The same from a shell on another machine (over SSH): its name, and
+    /// the folder there.
+    RemoteCwd(String, PathBuf),
     /// OSC 9, 99 or 777: the program asks for the user (D-116).
     Notify(crate::signals::Notice),
     /// A command the shell marked finished (OSC 133 `D` after `C`),
@@ -391,8 +394,9 @@ fn default_rgb(index: usize) -> VtRgb {
 
 /// Finds OSC 7 (`ESC ] 7 ; file://host/path` BEL|ST) in a chunk. Shells
 /// emit the whole sequence in one write, so a sequence split across reads
-/// is simply missed (the `/proc` fallback still applies on Linux).
-fn scan_osc7(bytes: &[u8]) -> Option<PathBuf> {
+/// is simply missed (the `/proc` fallback still applies on Linux). The
+/// host's name and the folder there.
+fn scan_osc7(bytes: &[u8]) -> Option<(String, PathBuf)> {
     let start = bytes.windows(4).rposition(|w| w == b"\x1b]7;")? + 4;
     let rest = &bytes[start..];
     let end = rest
@@ -401,10 +405,12 @@ fn scan_osc7(bytes: &[u8]) -> Option<PathBuf> {
         .unwrap_or(rest.len());
     let uri = std::str::from_utf8(&rest[..end]).ok()?;
     let after_scheme = uri.strip_prefix("file://")?;
-    let path = percent_decode(&after_scheme[after_scheme.find('/')?..]);
+    let (host, path) = after_scheme.split_at(after_scheme.find('/')?);
+    let path = percent_decode(path);
     // Any program's output can hold this, and the folder is shown and
     // handed on.
-    (!path.chars().any(char::is_control)).then(|| PathBuf::from(path))
+    let plain = |s: &str| !s.chars().any(char::is_control);
+    (plain(host) && plain(&path)).then(|| (host.to_owned(), PathBuf::from(path)))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -523,8 +529,13 @@ impl AlacrittyVt {
 
 impl VtBackend for AlacrittyVt {
     fn advance(&mut self, bytes: &[u8]) {
-        if let Some(cwd) = scan_osc7(bytes) {
-            self.pending.push(VtEvent::Cwd(cwd));
+        if let Some((host, cwd)) = scan_osc7(bytes) {
+            let here = crate::links::is_local_host(&host, crate::links::local_host().as_deref());
+            self.pending.push(if here {
+                VtEvent::Cwd(cwd)
+            } else {
+                VtEvent::RemoteCwd(host, cwd)
+            });
         }
         let mut pieces = Vec::new();
         self.intercept.feed(bytes, &mut pieces);
@@ -1766,10 +1777,16 @@ mod tests {
     #[test]
     fn osc7_reports_cwd() {
         let mut vt = AlacrittyVt::new(10, 2, 0);
-        vt.advance(b"\x1b]7;file://host/home/u/my%20dir\x07");
+        let dir = PathBuf::from("/home/u/my dir");
+        for host in ["", "localhost"] {
+            vt.advance(format!("\x1b]7;file://{host}/home/u/my%20dir\x07").as_bytes());
+            assert!(vt.take_events().contains(&VtEvent::Cwd(dir.clone())));
+        }
+        // A shell on another machine.
+        vt.advance(b"\x1b]7;file://web1.invalid/home/u/my%20dir\x07");
         assert!(
             vt.take_events()
-                .contains(&VtEvent::Cwd(PathBuf::from("/home/u/my dir")))
+                .contains(&VtEvent::RemoteCwd("web1.invalid".into(), dir))
         );
         assert_eq!(scan_osc7(b"no osc here"), None);
     }
@@ -1880,7 +1897,7 @@ mod tests {
     fn a_folder_with_control_characters_is_not_taken() {
         assert_eq!(
             scan_osc7(b"\x1b]7;file://h/a%20b\x07"),
-            Some(PathBuf::from("/a b"))
+            Some(("h".to_owned(), PathBuf::from("/a b")))
         );
         assert_eq!(scan_osc7(b"\x1b]7;file://h/tmp%1b[201~%0dx\x07"), None);
     }
