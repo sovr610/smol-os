@@ -1915,6 +1915,19 @@ rewrite history.
 
 ---
 
+## D-138: Buildroot's Lua is patched to name the maths library
+- **Status:** Accepted (lead) · 2026-12-25 · amends D-074, D-128
+- **Context:** The first builds of the images with M13e's sound showed that TermOS crashed at every start on x86_64, before it drew anything; the aarch64 image was fine.
+  - WirePlumber needs Lua. libinput's build finds Lua and links it for plugins TermOS does not use, so `termos` loads `liblua.so` too.
+  - Buildroot's patch that makes a shared Lua links it with no library, so it does not say that it needs `libm`. The dynamic linker may then bind its `sin()` before `libm` is ready. On x86-64 that function is chosen for the processor while it is bound, and that crashes.
+- **Decision:** a patch in the external tree (`br2-external/patches/lua`) links `liblua.so` with `-lm`. A hook in `external.mk` applies it, since `BR2_GLOBAL_PATCH_DIR` is each board's own. When it no longer fits a newer Lua, the build stops there.
+- **Checked:** with Lua 5.4.8, Buildroot's flags and a library in between as libinput is, the same message and crash without the patch, and none with it.
+- **Alternatives:**
+  - **libinput without Lua:** WirePlumber and anything else that loads Lua would keep the flaw.
+  - **Loading `libm` first in TermOS:** the order is the dynamic linker's, not the program's.
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |

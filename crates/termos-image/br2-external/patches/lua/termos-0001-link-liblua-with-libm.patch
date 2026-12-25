@@ -1,0 +1,24 @@
+Link the shared library with the maths library it uses
+
+Buildroot's 0002-shared-libs-for-lua.patch links liblua.so with no library
+at all, so it does not say that it needs libm. The dynamic linker may then
+bind liblua's sin() before libm is ready. On x86-64, where sin() is chosen
+for the processor when it is bound (an IFUNC), that crashes every program
+that loads liblua, with
+
+  Relink `liblua.so.5.4.8' with `libm.so.6' for IFUNC symbol `sin'
+
+TermOS loads it through libinput, whose build finds Lua by itself.
+
+Upstream: not sent yet
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -69,7 +69,7 @@
+ 	$(RANLIB) $@
+ 
+ $(LUA_SO): $(CORE_O) $(LIB_O)
+-	$(CC) -o $@.$(PKG_VERSION) -shared -Wl,-soname="$@.$(PKG_VERSION)" $?
++	$(CC) -o $@.$(PKG_VERSION) -shared -Wl,-soname="$@.$(PKG_VERSION)" $? -lm
+ 	ln -fs $@.$(PKG_VERSION) $@
+ 
+ ifneq (dynamic,$(BUILDMODE))
