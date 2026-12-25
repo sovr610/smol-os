@@ -1641,6 +1641,9 @@ impl Desktop {
         }
         ws.set_focus(first);
         self.session.add(ws);
+        if let Some(note) = layout.note {
+            self.notify(Level::Warn, note);
+        }
     }
 
     /// A review's comments for the agent of a worktree (D-114): pasted into

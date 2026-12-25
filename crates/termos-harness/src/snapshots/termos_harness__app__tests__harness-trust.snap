@@ -1,0 +1,28 @@
+---
+source: crates/termos-harness/src/app.rs
+expression: render(&mut a)
+---
+ Goal › add retries                                                                        [Plan ⏎]
+ This project brings commands of its own. May they run?
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ • .claude/settings.json: hook SessionStart: ./start.sh
+ • termos.toml: task test, which agents may run: sh check.sh
+
+ Yes: agents work here as they do when you start them, with all of this.
+ No: they work without it. A CLAUDE.md is still passed on, as text.
+ Programs these start in turn are not listed. TermOS asks again when any of it changes.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ [Yes, trust it y] [No, without n] [Cancel Esc]

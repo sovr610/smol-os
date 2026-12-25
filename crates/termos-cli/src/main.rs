@@ -30,6 +30,7 @@ mod shim;
 mod skills_cmd;
 mod term_input;
 mod tos;
+mod trust_cmd;
 mod tryboot;
 mod update;
 mod wifi;
@@ -214,6 +215,9 @@ enum Cmd {
         #[command(subcommand)]
         action: worktree_cmd::WorktreeCmd,
     },
+    /// Whether a repository may run its own hooks, MCP servers, setup
+    /// commands and tasks when agents work there.
+    Trust(trust_cmd::TrustArgs),
     /// TermOS's MCP server, for Claude Code and Codex CLI.
     Mcp {
         #[command(subcommand)]
@@ -465,6 +469,7 @@ fn run_cli(args: impl IntoIterator<Item = String>) -> anyhow::Result<ExitCode> {
             *wait,
             worktree_cmd::worktree_command(action, &paths, &config_path),
         ),
+        Some(Cmd::Trust(args)) => trust_cmd::trust_command(args, &paths),
         Some(Cmd::Audit { action }) => agents::audit_command(action, &paths),
         Some(Cmd::Sandbox { action }) => agents::sandbox_command(action, &paths),
         Some(Cmd::Model { action }) => models::model_command(action, &paths, &config_path),
@@ -609,6 +614,7 @@ fn run(cli: &Cli, paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Resu
             | Cmd::Harness { .. }
             | Cmd::Account { .. }
             | Cmd::Worktree { .. }
+            | Cmd::Trust(_)
             | Cmd::Audit { .. }
             | Cmd::Sandbox { .. }
             | Cmd::Model { .. }

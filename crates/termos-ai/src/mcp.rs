@@ -177,6 +177,7 @@ async fn spawn_stdio(cfg: &McpServerConfig, launch: &Launch<'_>) -> Result<Clien
         network: cfg.network,
         cwd: launch.workspace.to_owned(),
         keep_env: false,
+        git_writable: false,
     };
     let argv = sandbox::wrap(&spec, launch.caps, launch.mode, launch.helper, &cfg.command)
         .map_err(|e| e.to_string())?;

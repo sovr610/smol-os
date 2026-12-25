@@ -78,7 +78,22 @@ const CONFIG: &str = "[worktrees]\nport-range = [47000, 47999]\nports = 4\n";
 fn worktrees_are_made_merged_archived_and_restored() {
     let env = common::Env::new(CONFIG);
     let root = project(&env);
-    let out = run(&env, &root, &["worktree", "new", "--title", "Add docs"]);
+    // The project's setup is its own command: not from a script without
+    // an answer (D-131).
+    let out = run(&env, &root, &["worktree", "new", "asked"]);
+    assert!(
+        out.contains("termos.toml  runs in a new worktree: echo")
+            && out.contains("the setup was not run"),
+        "{out}"
+    );
+    run(&env, &root, &["worktree", "discard", "asked", "--yes"]);
+    let out = run(
+        &env,
+        &root,
+        &["worktree", "new", "--title", "Add docs", "--trust"],
+    );
+    assert!(out.contains("is trusted"), "{out}");
+    assert!(run(&env, &root, &["trust", "--list"]).contains("trusted"));
     assert!(
         out.contains("worktree add-docs on termos/add-docs (from main)"),
         "{out}"
@@ -302,6 +317,18 @@ fn a_worktree_opens_as_a_workspace_with_its_ports() {
 
     let t = common::Termos::start_in(std::sync::Arc::clone(&env));
     t.wait_ready();
+    // The server is the repository's own command: not before it is trusted
+    // (D-131).
+    run(&env, &root, &["worktree", "new", "wt0", "--no-setup"]);
+    assert!(
+        env.run(&["msg", "worktree.open", r#"{"arg": "wt0"}"#])
+            .status
+            .success()
+    );
+    t.wait_for("why the server is not there", T, |s| {
+        s.contains("servers were not started") && !s.contains("serving-on")
+    });
+    run(&env, &root, &["trust", "--yes"]);
     assert!(
         env.run(&["msg", "worktree.open", r#"{"arg": "wt1"}"#])
             .status
@@ -455,4 +482,33 @@ fn review_comments_reach_the_agent() {
             last.starts_with("Review comments") && last.contains("- a.txt: and add a test")
         })
     });
+}
+
+/// Credentials stop a commit, a merge and a push unless they are let
+/// through (D-131).
+#[test]
+fn credentials_do_not_leave_a_worktree_unnoticed() {
+    let env = common::Env::new(CONFIG);
+    let root = project(&env);
+    std::fs::write(root.join(".env"), "API_KEY=q8w7e6r5t4y3u2\n").expect("write");
+    let out = run(&env, &root, &["worktree", "new", "keys", "--no-setup"]);
+    let wt = out
+        .lines()
+        .find_map(|l| l.split(" in ").nth(1))
+        .map(PathBuf::from)
+        .expect("the folder");
+    std::fs::write(wt.join("a.txt"), "one\nkey = q8w7e6r5t4y3u2\n").expect("write");
+    let err = fails(&env, &wt, &["worktree", "commit", "-m", "x"]);
+    assert!(err.contains("a.txt:2  API_KEY from .env"), "{err}");
+    assert!(!err.contains("q8w7"), "{err}");
+    run(
+        &env,
+        &wt,
+        &["worktree", "commit", "-m", "x", "--allow-secrets"],
+    );
+    let err = fails(&env, &wt, &["worktree", "merge"]);
+    assert!(err.contains("API_KEY from .env"), "{err}");
+    let err = fails(&env, &wt, &["worktree", "pr"]);
+    assert!(err.contains("API_KEY from .env"), "{err}");
+    run(&env, &wt, &["worktree", "merge", "--allow-secrets"]);
 }

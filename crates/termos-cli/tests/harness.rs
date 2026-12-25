@@ -249,6 +249,7 @@ fn best_of_n_lists_attempts_side_by_side() {
         "best",
         "--with",
         "claude,codex",
+        "--trust",
         "--project",
         &p,
         "make",

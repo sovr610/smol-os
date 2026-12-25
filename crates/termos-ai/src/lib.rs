@@ -28,7 +28,7 @@ pub mod mcp;
 pub mod mcp_server;
 pub mod policy;
 pub mod provider;
-pub mod redact;
+pub use termos_core::redact;
 pub mod registry;
 pub mod sandbox;
 pub mod secrets;

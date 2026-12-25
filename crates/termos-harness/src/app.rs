@@ -112,9 +112,20 @@ enum Button {
     Review,
     /// Best-of-N: keep the selected attempt, discard the others.
     Keep,
+    /// The project may run its own hooks, servers and tasks (D-131).
+    Trust,
+    /// It may not; the agents work without them.
+    Without,
     Save,
     Cancel,
     Task(usize),
+}
+
+/// What waits for the answer about the project's own commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Then {
+    Plan(String),
+    Best(String, Vec<(String, usize)>),
 }
 
 /// The harness window.
@@ -129,6 +140,8 @@ pub struct HarnessApp {
     scroll: u16,
     buttons: Vec<(TuiRect, Button)>,
     message: Option<(String, bool)>,
+    /// The question before the first agent starts, and what follows it.
+    ask: Option<(termos_devkit::trust::Check, Then)>,
     started: Instant,
 }
 
@@ -228,11 +241,11 @@ impl HarnessApp {
             scroll: 0,
             buttons: Vec::new(),
             message: None,
+            ask: None,
             started: Instant::now(),
         };
         if !goal.trim().is_empty() {
-            app.h.plan(goal);
-            app.focus = Focus::Tasks;
+            app.begin(Then::Plan(goal.trim().to_owned()));
         }
         app
     }
@@ -242,9 +255,39 @@ impl HarnessApp {
     pub fn open_best(h: Harness, prompt: &str, spec: Vec<(String, usize)>) -> Self {
         let mut app = Self::open(h, "");
         app.goal = Field::with(prompt.trim());
-        app.h.best(prompt, spec);
-        app.focus = Focus::Tasks;
+        app.begin(Then::Best(prompt.to_owned(), spec));
         app
+    }
+
+    /// Starts `then`, after asking about the project's own commands when
+    /// that has not been answered yet.
+    fn begin(&mut self, then: Then) {
+        self.focus = Focus::Tasks;
+        let check = self.h.trust();
+        if check.unanswered() {
+            self.scroll = 0;
+            self.ask = Some((check, then));
+        } else {
+            self.start(then);
+        }
+    }
+
+    fn start(&mut self, then: Then) {
+        match then {
+            Then::Plan(goal) => self.h.plan(&goal),
+            Then::Best(prompt, spec) => self.h.best(&prompt, spec),
+        }
+    }
+
+    fn answer(&mut self, trusted: bool) {
+        let Some((check, then)) = self.ask.take() else {
+            return;
+        };
+        // What was shown is what is trusted, not what is there by now.
+        if let Err(e) = self.h.set_trust(&check, trusted) {
+            self.say(format!("The answer could not be kept: {e}"), true);
+        }
+        self.start(then);
     }
 
     fn reviewing(&self) -> bool {
@@ -286,10 +329,9 @@ impl HarnessApp {
                 } else if self.running() {
                     self.say("Wait for this one, or stop it (S)", true);
                 } else {
-                    self.h.plan(&goal);
-                    self.focus = Focus::Tasks;
                     self.selected = 0;
                     self.message = None;
+                    self.begin(Then::Plan(goal));
                 }
             }
             Button::Run if self.reviewing() => {
@@ -311,6 +353,12 @@ impl HarnessApp {
                     }
                 });
                 self.edited(r);
+            }
+            Button::Trust => self.answer(true),
+            Button::Without => self.answer(false),
+            Button::Cancel if self.ask.is_some() => {
+                self.ask = None;
+                self.focus = Focus::Goal;
             }
             Button::Cancel => self.focus = Focus::Tasks,
             Button::Kind if self.reviewing() => {
@@ -482,6 +530,10 @@ impl HarnessApp {
         let spin =
             SPINNER[(now.saturating_duration_since(self.started).as_millis() / 250 % 4) as usize];
         let (status, colour) = match &self.view.phase {
+            _ if self.ask.is_some() => (
+                "This project brings commands of its own. May they run?".to_owned(),
+                c.warn,
+            ),
             Phase::Idle => (
                 "Say what should be done; a model plans it, you approve the plan.".to_owned(),
                 c.muted,
@@ -583,6 +635,15 @@ impl HarnessApp {
                 body.height.min(self.view.tasks.len() as u16 + 1)
             },
         );
+        if self.ask.is_some() {
+            self.draw_question(buf, body, theme);
+            self.draw_footer(
+                buf,
+                TuiRect::new(area.x, area.bottom() - 1, area.width, 1),
+                theme,
+            );
+            return;
+        }
         self.draw_tasks(buf, list, theme, now);
         let detail = if wide {
             for y in body.top()..body.bottom() {
@@ -665,6 +726,40 @@ impl HarnessApp {
         buf.set_string(x, y, label, tui_style(theme.overlay_key));
         self.buttons.push((TuiRect::new(x, y, w, 1), b));
         x + w + 1
+    }
+
+    /// What the project would run, and what each answer means.
+    fn draw_question(&mut self, buf: &mut Buffer, r: TuiRect, theme: &Theme) {
+        let c = &theme.colors;
+        let Some((check, _)) = &self.ask else { return };
+        let (text, muted) = (Style::new().fg(c.fg), Style::new().fg(c.muted));
+        let w = r.width.saturating_sub(2);
+        let mut lines: Vec<(String, Style)> = Vec::new();
+        for i in &check.items {
+            for l in wrap(&format!("• {}: {}", i.file, i.what), w) {
+                lines.push((l, text));
+            }
+        }
+        lines.push((String::new(), muted));
+        for s in [
+            "Yes: agents work here as they do when you start them, with all of this.",
+            "No: they work without it. A CLAUDE.md is still passed on, as text.",
+            "Programs these start in turn are not listed. TermOS asks again when any of it changes.",
+        ] {
+            for l in wrap(s, w) {
+                lines.push((l, muted));
+            }
+        }
+        let max = lines.len().saturating_sub(usize::from(r.height)) as u16;
+        self.scroll = self.scroll.min(max);
+        for (row, (l, style)) in lines
+            .iter()
+            .skip(usize::from(self.scroll))
+            .take(usize::from(r.height))
+            .enumerate()
+        {
+            buf.set_string(r.x + 1, r.y + row as u16, fit(l, w), tui_style(*style));
+        }
     }
 
     fn draw_tasks(&mut self, buf: &mut Buffer, r: TuiRect, theme: &Theme, now: Instant) {
@@ -945,6 +1040,11 @@ impl HarnessApp {
             return;
         }
         let buttons: &[(&str, Button)] = match (&self.view.phase, self.focus) {
+            _ if self.ask.is_some() => &[
+                ("Yes, trust it y", Button::Trust),
+                ("No, without n", Button::Without),
+                ("Cancel Esc", Button::Cancel),
+            ],
             (_, Focus::Prompt) => &[("Save ⏎", Button::Save), ("Cancel Esc", Button::Cancel)],
             (Phase::Review, _) => &[
                 ("Run r", Button::Run),
@@ -988,6 +1088,7 @@ impl HarnessApp {
             x = self.button(buf, x, y, &text, *b, theme);
         }
         let hint = match self.focus {
+            _ if self.ask.is_some() => "",
             Focus::Goal => "Tab: tasks · q: close",
             _ => "Tab: goal · q: close",
         };
@@ -1056,6 +1157,9 @@ impl App for HarnessApp {
     }
 
     fn handle_paste(&mut self, text: &str) -> AppEffect {
+        if self.ask.is_some() {
+            return AppEffect::None;
+        }
         let one_line = text.replace(['\r', '\n'], " ");
         match self.focus {
             Focus::Goal => self.goal.insert(&one_line),
@@ -1070,6 +1174,22 @@ impl App for HarnessApp {
 
     fn handle_key(&mut self, k: KeyEvent) -> AppEffect {
         self.message = None;
+        if self.ask.is_some() {
+            return match k.code {
+                KeyCode::Char('y') if k.mods.is_empty() => self.act(Button::Trust),
+                KeyCode::Char('n') if k.mods.is_empty() => self.act(Button::Without),
+                KeyCode::Esc => self.act(Button::Cancel),
+                KeyCode::Down | KeyCode::PageDown => {
+                    self.scroll = self.scroll.saturating_add(3);
+                    AppEffect::Redraw
+                }
+                KeyCode::Up | KeyCode::PageUp => {
+                    self.scroll = self.scroll.saturating_sub(3);
+                    AppEffect::Redraw
+                }
+                _ => AppEffect::None,
+            };
+        }
         match self.focus {
             Focus::Goal => match k.code {
                 KeyCode::Enter => return self.act(Button::Plan),
@@ -1271,6 +1391,55 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn a_projects_own_commands_are_asked_about_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".claude")).expect("mkdir");
+        std::fs::write(
+            project.join(".claude/settings.json"),
+            r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "./start.sh"}]}]}}"#,
+        )
+        .expect("write");
+        std::fs::write(
+            project.join("termos.toml"),
+            "[tasks]\ntest = \"sh check.sh\"\n",
+        )
+        .expect("write");
+        let open = || {
+            let h = Harness::start(Context {
+                config: Config::default(),
+                programs: Arc::new(OnlyClaude),
+                api: None,
+                state_dir: dir.path().join("state"),
+                data_dir: Some(dir.path().join("data")),
+                journal: None,
+                project: project.clone(),
+            })
+            .expect("start");
+            HarnessApp::open(h, "add retries")
+        };
+        let mut a = open();
+        insta::assert_snapshot!("harness-trust", render(&mut a));
+        assert_eq!(
+            a.view.phase,
+            Phase::Idle,
+            "nothing starts before the answer"
+        );
+        // Only the answer's keys do anything.
+        a.handle_key(KeyEvent::ch('r'));
+        a.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert!(a.ask.is_some());
+        a.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert!(a.ask.is_none());
+        assert!(a.h.trust().unanswered(), "Esc is not an answer");
+        let mut a = open();
+        a.handle_key(KeyEvent::ch('y'));
+        assert!(a.h.trust().allowed());
+        // Not asked again.
+        assert!(open().ask.is_none());
     }
 
     #[test]

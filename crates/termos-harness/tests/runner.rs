@@ -703,7 +703,9 @@ fn repository(project: &Path, files: &[(&str, &str)]) {
     git(project, &["config", "user.email", "fixture@example.com"]);
     git(project, &["config", "commit.gpgsign", "false"]);
     for (name, body) in files {
-        std::fs::write(project.join(name), body).expect("write");
+        let file = project.join(name);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(file, body).expect("write");
     }
     git(project, &["add", "-A"]);
     git(project, &["commit", "-q", "-m", "first"]);
@@ -935,6 +937,8 @@ fn best_of_n_runs_each_attempt_apart_tests_them_and_keeps_one() {
     );
     let data = paths(dir.path()).data_dir;
     let h = Harness::start(ctx).expect("start");
+    // The project's `[tasks]` run only when it is trusted (D-131).
+    h.set_trust(&h.trust(), true).expect("trust");
     h.best("make a.txt good", spec);
     let v = wait(&h, "the attempts", |v| {
         matches!(v.phase, Phase::Finished { .. })
@@ -1010,4 +1014,143 @@ fn best_of_n_runs_each_attempt_apart_tests_them_and_keeps_one() {
         "good\n"
     );
     assert!(kept.origin.starts_with("best:"));
+}
+
+/// A project's own hooks, servers and tasks reach Claude Code only once
+/// the user said yes, and a hook that a task adds does not run in the next
+/// one (D-131).
+#[cfg(unix)]
+#[test]
+fn a_projects_own_commands_need_an_answer() {
+    const HOOK: &str =
+        r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "true"}]}]}}"#;
+    for trusted in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(bin.join("answers")).expect("bin");
+        stand_in(&bin, "claude", &["task t1 ", "task t2 "]);
+        for t in ["t1", "t2"] {
+            std::fs::write(
+                bin.join("answers").join(format!("claude-task {t} ")),
+                claude_result("done", false),
+            )
+            .expect("w");
+        }
+        // The first task adds a hook.
+        script(
+            &bin.join("do-claude-task t1 "),
+            "sed 's/SessionStart/Stop/' .claude/settings.json > s && mv s .claude/settings.json\n",
+        );
+        let ctx = context(
+            dir.path(),
+            config(""),
+            Arc::new(StandIns { bin: bin.clone() }),
+            false,
+        );
+        repository(
+            &ctx.project,
+            &[
+                (".claude/settings.json", HOOK),
+                ("CLAUDE.md", "Always use tabs.\n"),
+                ("termos.toml", "[tasks]\ntest = \"sh check.sh\"\n"),
+                ("a.txt", "a\n"),
+            ],
+        );
+        let h = Harness::start(ctx).expect("start");
+        let check = h.trust();
+        assert!(check.unanswered());
+        assert_eq!(check.items.len(), 2, "{:?}", check.items);
+        if trusted {
+            h.set_trust(&check, true).expect("trust");
+        }
+        let plan: Plan =
+            serde_json::from_value(serde_json::json!({"goal": "g", "summary": "s", "tasks": [
+            {"id": "t1", "kind": "coding", "title": "a", "prompt": "one"},
+            {"id": "t2", "kind": "coding", "title": "b", "prompt": "two", "depends_on": ["t1"]}]}))
+            .expect("plan");
+        h.load(plan).expect("load");
+        h.run();
+        let v = wait(&h, "the run", |v| matches!(v.phase, Phase::Finished { .. }));
+        assert_eq!(v.phase, Phase::Finished { failed: 0 }, "{:#?}", v.tasks);
+        let calls = std::fs::read_to_string(bin.join("calls")).expect("calls");
+        let call = |t: &str| {
+            calls
+                .lines()
+                .find(|l| l.contains(&format!("task {t} ")))
+                .unwrap_or_else(|| panic!("{t}: {calls}"))
+        };
+        let prompts = std::fs::read_to_string(bin.join("prompts-claude")).expect("prompts");
+        let prompt = |t: &str| {
+            prompts
+                .split("=====")
+                .find(|p| p.contains(&format!("task {t} ")))
+                .expect("a prompt")
+        };
+        const USER_ONLY: &str = "--setting-sources user";
+        assert_eq!(call("t1").contains(USER_ONLY), !trusted, "{calls}");
+        assert_eq!(call("t1").contains("Bash(sh check.sh)"), trusted, "{calls}");
+        assert_eq!(prompt("t1").contains("Always use tabs."), !trusted);
+        // Not what was asked about any more.
+        assert!(call("t2").contains(USER_ONLY), "{calls}");
+        assert!(prompt("t2").contains("Always use tabs."));
+        assert!(
+            v.tasks[1].log.iter().any(|l| l.contains("termos trust")),
+            "{:?}",
+            v.tasks[1].log
+        );
+    }
+}
+
+/// An agent's work with a key from `.env` in it is not committed: the plan
+/// stops, and the work stays in its worktree (D-131).
+#[cfg(unix)]
+#[test]
+fn credentials_in_a_tasks_changes_stop_the_plan() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(bin.join("answers")).expect("bin");
+    stand_in(&bin, "claude", &["task t1 "]);
+    std::fs::write(
+        bin.join("answers/claude-task t1 "),
+        claude_result("done", false),
+    )
+    .expect("w");
+    script(
+        &bin.join("do-claude-task t1 "),
+        "echo 'let key = \"q8w7e6r5t4y3u2\";' >> a.txt\n",
+    );
+    let ctx = context(
+        dir.path(),
+        config(""),
+        Arc::new(StandIns { bin: bin.clone() }),
+        false,
+    );
+    let project = ctx.project.clone();
+    repository(&project, &[("a.txt", "a\n"), (".gitignore", ".env\n")]);
+    std::fs::write(project.join(".env"), "API_KEY=q8w7e6r5t4y3u2\n").expect("w");
+    let h = Harness::start(ctx).expect("start");
+    let plan: Plan =
+        serde_json::from_value(serde_json::json!({"goal": "g", "summary": "s", "tasks": [
+        {"id": "t1", "kind": "coding", "title": "a", "prompt": "one"}]}))
+        .expect("plan");
+    h.load(plan).expect("load");
+    h.run();
+    let v = wait(&h, "the run", |v| matches!(v.phase, Phase::Finished { .. }));
+    assert_eq!(v.phase, Phase::Finished { failed: 1 }, "{:#?}", v.tasks);
+    let text = format!("{:?}", v.tasks[0]);
+    assert!(text.contains("a.txt:2 (API_KEY from .env)"), "{text}");
+    assert!(text.contains("--allow-secrets"), "{text}");
+    assert!(!text.contains("q8w7"), "never the value: {text}");
+    // Nothing was committed anywhere, and the work is still there.
+    assert!(!git(&project, &["log", "--all", "-p"]).contains("q8w7"));
+    let list = git(&project, &["worktree", "list", "--porcelain"]);
+    let kept = list
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .any(|w| {
+            Path::new(w) != project
+                && std::fs::read_to_string(Path::new(w).join("a.txt"))
+                    .is_ok_and(|t| t.contains("q8w7"))
+        });
+    assert!(kept, "{list}");
 }

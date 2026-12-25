@@ -17,6 +17,9 @@
 //! - [`devroot`]: the dev rootfs, Debian 13 entered without root (D-110);
 //! - [`packages`], [`packages_app`]: packages from mise, the dev rootfs,
 //!   the host and Podman, and the package manager app (D-110);
+//! - [`leaks`]: credentials in what an agent would commit (D-131);
+//! - [`trust`]: what a repository would run by itself, and the question
+//!   before it does (D-131);
 //! - [`worktrees`], [`review_app`]: a git worktree per task, with its
 //!   ports and setup, and its review window (D-114).
 
@@ -28,6 +31,7 @@ pub mod devroot;
 pub mod editor;
 pub mod lang;
 pub mod langs;
+pub mod leaks;
 pub mod mise;
 pub mod packages;
 pub mod packages_app;
@@ -35,4 +39,5 @@ pub mod review_app;
 pub mod skills;
 pub mod tasks;
 pub mod templates;
+pub mod trust;
 pub mod worktrees;

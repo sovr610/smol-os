@@ -77,6 +77,9 @@ servers = ["npm run dev", "npm run worker"] # each in a pane of its own
   Tracked files are already there.
 - `servers` start when the worktree opens as a workspace.
 
+`setup` and `servers` are the repository's own commands: TermOS asks once
+before it runs them ([trust.md](trust.md)).
+
 ## Reviewing
 
 `worktree.review` (◆ Menu → AI agents → **Review this worktree**) opens the
@@ -118,6 +121,19 @@ M src/login.rs     +1 -1 │ @@ -1,3 +1,3 @@
 | **Discard** | Removes its folder and its branch, changes included (it asks first). |
 | **Restore** | Checks an archived or discarded worktree out again, with new ports. TermOS keeps each one's last commit as `refs/termos/archive/<name>`, so a discarded branch comes back too. |
 | **Forget** | Drops an archived or discarded worktree for good. |
+
+### Credentials
+
+`termos worktree commit`, `merge` and `pr`, and the commits the harness
+makes, look at the lines being added first. TermOS stops when it finds:
+
+- a value from the project's ignored `.env` files (12 characters or more,
+  named like a secret or with a password in an address);
+- a private key, or a key in the format of Anthropic, OpenAI, GitHub,
+  GitLab, Slack, AWS, Google, Hugging Face, npm, Stripe or age.
+
+It names the file and line, never the value. In a terminal you can go on
+anyway; in a script `--allow-secrets` does.
 
 ## Commands
 

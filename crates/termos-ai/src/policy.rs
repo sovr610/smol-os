@@ -257,6 +257,11 @@ impl Policy {
                 if self.sensitive.iter().any(|s| path.starts_with(s)) {
                     return always_ask("it holds keys or credentials");
                 }
+                if in_git_folder(path) {
+                    return always_ask(
+                        "it changes the repository itself (.git), which can make git run programs",
+                    );
+                }
                 if !self.writable(path) {
                     return always_ask("it writes outside the workspace");
                 }
@@ -323,14 +328,23 @@ impl Policy {
             Confinement::Partial => return always_ask("commands are only partly sandboxed here"),
             Confinement::None => return always_ask("commands run without a sandbox here"),
         }
-        let allowed = !shape.substitution
-            && !shape.segments.is_empty()
+        if shape.substitution {
+            return always_ask("it runs a command inside a command, which TermOS cannot check");
+        }
+        let allowed = !shape.segments.is_empty()
             && shape
                 .segments
                 .iter()
                 .all(|s| self.allow_commands.iter().any(|p| glob_match(p, s)));
         if allowed {
             return Decision::Allow("the profile's allow-commands".into());
+        }
+        if shape.git_write {
+            // Runs with `.git` writable (D-131).
+            return Decision::Ask {
+                why: "it changes the repository (.git)".into(),
+                remember: true,
+            };
         }
         by_rule(self.rules.command, ToolClass::Command)
     }
@@ -399,9 +413,15 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 pub struct CommandShape {
     /// The simple commands it chains (`a && b | c` → three), normalized.
     pub segments: Vec<String>,
-    /// `$(…)`, backticks or process substitution: something runs that no
-    /// segment shows.
+    /// Something runs that no segment shows: `$(…)`, backticks, process
+    /// substitution, or a shell given a line (`sh -c`, `eval`, `xargs`).
     pub substitution: bool,
+    /// It is git alone, and changes the repository (`git add`, `git
+    /// commit`): it needs `.git` writable.
+    pub git_write: bool,
+    /// Such a git command chained with other programs, for which `.git`
+    /// stays read-only: one of them could change its settings meanwhile.
+    pub git_chained: bool,
     /// Why it must always ask, if it must.
     pub dangerous: Vec<String>,
 }
@@ -537,6 +557,8 @@ pub fn classify(line: &str) -> CommandShape {
         &mut next_piped,
     );
     let mut prev_downloads = false;
+    let mut git_writes = false;
+    let mut only_git = true;
     for (words, piped) in words_per_segment.iter().zip(&pipe_into) {
         shape.segments.push(words.join(" "));
         let (program, args) = program_and_args(words);
@@ -547,7 +569,17 @@ pub fn classify(line: &str) -> CommandShape {
             push_unique(&mut shape.dangerous, "it runs a downloaded script");
         }
         prev_downloads = matches!(program.as_str(), "curl" | "wget" | "fetch" | "http" | "xh");
+        if hides_a_command(&program, &args) {
+            shape.substitution = true;
+        }
+        if program == "git" {
+            git_writes |= !git_reads(&args);
+        } else {
+            only_git = false;
+        }
     }
+    shape.git_write = git_writes && only_git;
+    shape.git_chained = git_writes && !only_git;
     shape
 }
 
@@ -596,6 +628,82 @@ fn program_and_args(words: &[String]) -> (String, Vec<String>) {
             continue;
         }
         return (name, rest[1..].to_vec());
+    }
+}
+
+/// Whether `path` is in a repository's `.git`, or is a worktree's `.git`
+/// file.
+fn in_git_folder(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+}
+
+/// Whether a program runs a command line it is given, which the segments
+/// do not show.
+fn hides_a_command(program: &str, args: &[String]) -> bool {
+    match program {
+        "eval" | "xargs" | "parallel" => true,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => args
+            .iter()
+            .take_while(|a| a.starts_with('-') || a.starts_with('+'))
+            .any(|a| a == "--command" || (!a.starts_with("--") && a.contains('c'))),
+        "cmd" | "cmd.exe" => args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("/k")),
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => args.iter().any(|a| {
+            let a = a.to_ascii_lowercase();
+            a.starts_with("-c") || a.starts_with("-e")
+        }),
+        _ => false,
+    }
+}
+
+/// Whether a git command only reads the repository. One TermOS does not
+/// know, or with settings of its own (`-c`, which can name a program),
+/// counts as changing it.
+fn git_reads(args: &[String]) -> bool {
+    let mut rest = args.iter().map(String::as_str);
+    let sub = loop {
+        match rest.next() {
+            Some("-C") => {
+                rest.next();
+            }
+            Some("--no-pager" | "-P" | "--no-optional-locks" | "--literal-pathspecs") => {}
+            Some("--version" | "--help" | "-h" | "-v") | None => return true,
+            Some(a) if a.starts_with('-') => return false,
+            Some(a) => break a,
+        }
+    };
+    let rest: Vec<&str> = rest.collect();
+    let first = rest.first().copied().unwrap_or("");
+    let has = |any: &[&str]| rest.iter().any(|a| any.contains(a));
+    match sub {
+        "status" | "diff" | "log" | "show" | "blame" | "annotate" | "grep" | "describe"
+        | "rev-parse" | "rev-list" | "ls-files" | "ls-tree" | "cat-file" | "shortlog"
+        | "name-rev" | "merge-base" | "merge-tree" | "for-each-ref" | "show-ref"
+        | "show-branch" | "whatchanged" | "check-ignore" | "check-attr" | "count-objects"
+        | "diff-tree" | "diff-index" | "diff-files" | "range-diff" | "cherry" | "var"
+        | "version" | "help" => !rest.iter().any(|a| a.starts_with("--output")),
+        "branch" => {
+            rest.is_empty()
+                || has(&["--list", "-l", "-a", "-r", "-v", "-vv", "--show-current"])
+                    && rest.iter().all(|a| a.starts_with('-'))
+                || matches!(
+                    first,
+                    "--list" | "-l" | "--contains" | "--merged" | "--no-merged"
+                )
+        }
+        "tag" => rest.is_empty() || matches!(first, "-l" | "--list" | "--contains" | "-n"),
+        "remote" => rest.is_empty() || matches!(first, "-v" | "--verbose" | "get-url"),
+        "config" => matches!(
+            first,
+            "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "get" | "list"
+        ),
+        "stash" | "worktree" | "notes" => matches!(first, "list" | "show"),
+        "reflog" => rest.is_empty() || first == "show",
+        "submodule" => matches!(first, "status" | "summary"),
+        "bisect" => first == "log",
+        _ => false,
     }
 }
 
@@ -955,6 +1063,115 @@ mod tests {
             Confinement::None,
         );
         assert!(asks_always(&weak.decide(&cmd("ls"), &a)));
+    }
+
+    #[test]
+    fn a_hidden_command_asks_even_when_commands_are_allowed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = ProfileConfig {
+            tools: ToolRules {
+                command: Rule::Allow,
+                ..ToolRules::default()
+            },
+            allow_commands: vec!["*".into()],
+            ..ProfileConfig::default()
+        };
+        let p = policy(dir.path(), profile, Confinement::Full);
+        let a = approvals();
+        for line in [
+            "echo $(rm -rf src)",
+            "echo `rm -rf src`",
+            "cat <(rm -rf src)",
+            "sh -c 'rm -rf src'",
+            "bash -lc 'rm -rf src'",
+            "env FOO=1 sh -c 'rm -rf src'",
+            "eval 'rm -rf src'",
+            "ls | xargs rm -rf",
+            "ls && sh -ec ls",
+        ] {
+            assert!(asks_always(&p.decide(&cmd(line), &a)), "{line}");
+        }
+        for line in ["ls -la", "sh build.sh", "bash --version", "echo '$(x)'"] {
+            assert!(
+                matches!(p.decide(&cmd(line), &a), Decision::Allow(_)),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn changing_the_repository_asks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let allow_all = ToolRules {
+            command: Rule::Allow,
+            write: Rule::Allow,
+            ..ToolRules::default()
+        };
+        let p = policy(
+            dir.path(),
+            ProfileConfig {
+                tools: allow_all,
+                allow_commands: vec!["git commit*".into()],
+                ..ProfileConfig::default()
+            },
+            Confinement::Full,
+        );
+        let a = approvals();
+        let shape = |line: &str| {
+            let s = classify(line);
+            (s.git_write, s.git_chained)
+        };
+        for line in [
+            "git status --porcelain",
+            "git --no-pager diff HEAD~1",
+            "git -C sub log -3",
+            "git branch",
+            "git branch -a",
+            "git stash list",
+            "git config --get user.name",
+            "git log | head",
+            "git status && git diff",
+        ] {
+            assert_eq!(shape(line), (false, false), "{line}");
+            assert!(
+                matches!(p.decide(&cmd(line), &a), Decision::Allow(_)),
+                "{line}"
+            );
+        }
+        for line in [
+            "git add -A",
+            "git branch new",
+            "git branch -m old new",
+            "git config core.fsmonitor ./x",
+            "git -c core.fsmonitor=./x status",
+            "git status && git add .",
+            "git some-alias",
+        ] {
+            assert_eq!(shape(line), (true, false), "{line}");
+            assert!(
+                matches!(
+                    p.decide(&cmd(line), &a),
+                    Decision::Ask { remember: true, .. }
+                ),
+                "{line}"
+            );
+        }
+        // Another program beside it: `.git` stays read-only.
+        assert_eq!(shape("make && git add -A"), (false, true));
+        // Allowed by name in the profile.
+        assert!(matches!(
+            p.decide(&cmd("git commit -m x"), &a),
+            Decision::Allow(_)
+        ));
+        // Writing the files directly always asks.
+        for f in [".git/config", ".git", "vendor/x/.git/hooks/pre-commit"] {
+            let path = p.resolve(f);
+            assert!(asks_always(&p.decide(&Action::Write(path), &a)), "{f}");
+        }
+        assert!(matches!(
+            p.decide(&Action::Write(p.resolve(".gitignore")), &a),
+            Decision::Allow(_)
+        ));
     }
 
     #[test]

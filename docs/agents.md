@@ -200,13 +200,16 @@ Whatever the profile allows, these **always ask** (and `deny` still refuses):
   the system;
 - writing outside the workspace and `write-paths`, and reading or writing
   credentials (`~/.ssh`, `~/.aws`, keyrings…);
+- writing in a repository's `.git`;
+- a command inside a command, which TermOS cannot check: `$(…)`,
+  backticks, `sh -c`, `eval`, `xargs`;
 - anything on the network, except `fetch_url` to a domain in `domains` when
   `network = "allow"`;
 - every command, when the sandbox is missing or partial.
 
 `allow-commands` patterns match the whole command line (`*` matches anything).
 A chained command (`a && b | c`) is allowed only if each part is, and one with
-a command substitution (`$(…)`, backticks) always asks. TermOS's own secrets
+a command inside it always asks. TermOS's own secrets
 file is never read or written by tools.
 
 ## The sandbox
@@ -216,6 +219,10 @@ On Linux, `run_command` runs under **bubblewrap**:
 - new mount, PID, IPC and network namespaces;
 - the whole system read-only; the workspace and `write-paths` read-write; a
   private `/tmp`;
+- the repository's `.git` read-only: what is in it can make git run
+  programs, and you and TermOS run git outside the sandbox. A git command
+  that changes the repository (`git commit`) asks, and then runs with
+  `.git` writable, when it is not chained with other programs;
 - `~/.ssh`, `~/.gnupg`, `~/.aws`, keyrings and similar folders hidden, and the
   runtime folder (D-Bus, ssh-agent and TermOS's own sockets) hidden;
 - no network unless the call asked for it and you agreed.
@@ -228,6 +235,7 @@ sockets of processes outside.
 termos sandbox status                  # what this machine offers
 termos sandbox run -- make test        # a command in the sandbox, this folder writable
 termos sandbox run --net -- cargo fetch
+termos sandbox run --git -- git commit -am x   # .git writable for this one
 ```
 
 Install bubblewrap (`apt install bubblewrap`, `dnf install bubblewrap`). On
@@ -250,7 +258,7 @@ sandbox:
   toolchains on your `PATH` inside your profile (`~/.cargo`, mise's data and
   similar, and `~/.rustup`), read-only; the rest of your profile, keys
   included, is out of reach;
-- they write only the workspace and `write-paths`;
+- they write only the workspace and `write-paths`, and not its `.git`;
 - there is no network unless the call asked for it and you agreed;
 - `termos sandbox run --read DIR` gives another folder, read-only.
 

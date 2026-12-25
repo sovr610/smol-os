@@ -243,7 +243,7 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
         ),
         spec(
             "run_command",
-            "Run a shell command in the workspace, in a sandbox: only the workspace is writable and there is no network unless you set network=true (which the user must approve). Returns the exit code and output.",
+            "Run a shell command in the workspace, in a sandbox: only the workspace is writable and there is no network unless you set network=true (which the user must approve). `.git` is read-only: run a git command that changes the repository on its own, not chained with others. Returns the exit code and output.",
             json!({"type": "object", "properties": {
                 "command": {"type": "string"},
                 "timeout_secs": {"type": "integer", "description": "Default 120, at most 1800"},
@@ -641,6 +641,7 @@ impl Toolbox {
         on_output: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Output {
         let (argv, env) = shell_command(line);
+        let shape = crate::policy::classify(line);
         let spec = sandbox::Spec {
             workspace: self.policy.workspace.clone(),
             writable: self.policy.write_paths.clone(),
@@ -649,6 +650,7 @@ impl Toolbox {
             network,
             cwd: self.policy.workspace.clone(),
             keep_env: false,
+            git_writable: shape.git_write,
         };
         let mode = self.policy.sandbox;
         let argv = match sandbox::wrap(
@@ -661,7 +663,7 @@ impl Toolbox {
             Ok(a) => a,
             Err(e) => return Output::err(e.to_string()),
         };
-        run_on_pty(
+        let mut out = run_on_pty(
             &argv,
             env,
             &self.policy.workspace,
@@ -669,7 +671,13 @@ impl Toolbox {
             on_output,
             &self.redactor,
         )
-        .await
+        .await;
+        if out.is_error && shape.git_chained {
+            out.text.push_str(
+                "\n[.git is read-only here: run a git command that changes the repository on its own, not chained with other programs]",
+            );
+        }
+        out
     }
 }
 

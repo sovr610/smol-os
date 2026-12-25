@@ -164,6 +164,7 @@ pub fn command_line(
         network: preset.network,
         cwd: workspace.to_owned(),
         keep_env: true,
+        git_writable: false,
     };
     crate::sandbox::wrap(
         &spec,

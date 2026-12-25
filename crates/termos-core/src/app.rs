@@ -222,6 +222,8 @@ pub struct WorktreeLayout {
     pub agent: Option<String>,
     /// Commands each started in a shell pane of their own.
     pub servers: Vec<String>,
+    /// Something to tell the user (its servers were not started: why).
+    pub note: Option<String>,
 }
 
 /// An account of an agent CLI (Claude Code, Codex), for the menus.

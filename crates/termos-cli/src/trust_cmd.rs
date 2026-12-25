@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `termos trust`: which repositories may run their own hooks, MCP
+//! servers, setup commands and tasks (D-131), and the question before
+//! `termos worktree new` and `termos harness` let one.
+
+use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::Context as _;
+use termos_core::paths::Paths;
+use termos_core::trust::TrustStore;
+use termos_devkit::trust::{self, Check};
+use termos_devkit::worktrees::Worktree;
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct TrustArgs {
+    /// The project (default: the current folder).
+    #[arg(value_name = "DIR")]
+    dir: Option<PathBuf>,
+    /// Trust it without asking.
+    #[arg(long, short, conflicts_with_all = ["no", "forget", "list"])]
+    yes: bool,
+    /// Do not trust it: agents work there without its own commands.
+    #[arg(long, conflicts_with_all = ["forget", "list"])]
+    no: bool,
+    /// Forget the answer; TermOS asks again.
+    #[arg(long, conflicts_with = "list")]
+    forget: bool,
+    /// Every repository with an answer.
+    #[arg(long)]
+    list: bool,
+}
+
+pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<ExitCode> {
+    let store = TrustStore::new(&paths.data_dir);
+    if a.list {
+        let all = store.list();
+        if all.is_empty() {
+            println!("No repository has been asked about yet.");
+        }
+        for e in all {
+            let latest = e.answers.last().is_some_and(|a| a.trusted);
+            println!(
+                "{:<12} {}",
+                if latest { "trusted" } else { "not trusted" },
+                e.repo.display()
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let dir = match &a.dir {
+        Some(d) => d.clone(),
+        None => std::env::current_dir()?,
+    };
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("cannot open {}", dir.display()))?;
+    let check = trust::check(Some(&paths.data_dir), &dir);
+    if a.forget {
+        if store.forget(&check.repo)? {
+            println!("termos: forgot the answer for {}", check.repo.display());
+        } else {
+            println!("termos: there was no answer for {}", check.repo.display());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if check.items.is_empty() {
+        println!(
+            "{} brings no commands of its own: nothing to ask about.",
+            check.repo.display()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let answer = if a.yes {
+        true
+    } else if a.no {
+        false
+    } else {
+        print!("{}", trust::describe(&check));
+        match check.answer {
+            Some(true) => println!("You trust it (`--no` or `--forget` changes that)."),
+            Some(false) => println!("You do not trust it (`--yes` or `--forget` changes that)."),
+            None if !std::io::stdin().is_terminal() => {
+                println!("Not answered yet (`--yes` or `--no` answers).");
+            }
+            None => {
+                let yes = ask("Trust it?")?;
+                save(&check, paths, yes)?;
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    save(&check, paths, answer)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn save(check: &Check, paths: &Paths, trusted: bool) -> anyhow::Result<()> {
+    check
+        .save(&paths.data_dir, trusted)
+        .context("cannot keep the answer")?;
+    println!(
+        "termos: {} {}",
+        check.repo.display(),
+        if trusted {
+            "is trusted"
+        } else {
+            "is not trusted: agents work there without its own commands"
+        }
+    );
+    Ok(())
+}
+
+fn ask(question: &str) -> anyhow::Result<bool> {
+    print!("{question} [y/N] ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+}
+
+/// Whether the project at `dir` may run its own commands, asking when that
+/// is open: `trust` (`--trust`) says yes; in a terminal the user does;
+/// elsewhere it may not, and TermOS says so.
+pub(crate) fn settle(paths: &Paths, dir: &Path, trust: bool) -> anyhow::Result<bool> {
+    let check = trust::check(Some(&paths.data_dir), dir);
+    if check.allowed() {
+        return Ok(true);
+    }
+    if trust {
+        save(&check, paths, true)?;
+        return Ok(true);
+    }
+    if check.unanswered() {
+        eprint!("{}", trust::describe(&check));
+        if std::io::stdin().is_terminal() {
+            let yes = ask("Trust it?")?;
+            save(&check, paths, yes)?;
+            return Ok(yes);
+        }
+        eprintln!("termos: going on without them (`--trust`, or `termos trust` first)");
+    }
+    Ok(false)
+}
+
+/// The folders a worktree's own commands come from: its own, and the main
+/// checkout when only that one has a `termos.toml`.
+fn sources(wt: &Worktree) -> Vec<&Path> {
+    let mut v = vec![wt.path.as_path()];
+    if !wt.path.join("termos.toml").exists() && wt.repo.join("termos.toml").exists() {
+        v.push(&wt.repo);
+    }
+    v
+}
+
+/// [`settle`] for a worktree's setup and servers.
+pub(crate) fn settle_worktree(paths: &Paths, wt: &Worktree, trust: bool) -> anyhow::Result<bool> {
+    for dir in sources(wt) {
+        if !settle(paths, dir, trust)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether a worktree's setup and servers may run, as answered.
+pub(crate) fn worktree_trusted(paths: &Paths, wt: &Worktree) -> bool {
+    sources(wt)
+        .into_iter()
+        .all(|d| trust::check(Some(&paths.data_dir), d).allowed())
+}

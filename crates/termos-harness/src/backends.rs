@@ -85,6 +85,10 @@ pub struct Attempt {
     pub project: PathBuf,
     /// Commands it may run (patterns), for tasks that change files.
     pub commands: Vec<String>,
+    /// The project may run its own hooks and MCP servers (D-131). Claude
+    /// Code runs them in `-p` without asking; Codex does not in a project
+    /// it does not trust.
+    pub trusted: bool,
     pub timeout: Duration,
 }
 
@@ -109,7 +113,8 @@ pub struct Outcome {
     /// What it was not allowed to do.
     pub denied: Vec<String>,
     /// Its changes conflicted with the plan's branch, even on top of it
-    /// (worktrees, D-113): the plan stops for the user.
+    /// (worktrees, D-113), or have credentials in them (D-131): the plan
+    /// stops for the user.
     pub conflict: bool,
 }
 
@@ -126,7 +131,46 @@ pub enum Progress {
 type LineReader = fn(&str) -> Vec<Event>;
 
 /// The tools Claude Code may not use in a read-only task.
-const CLAUDE_EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"];
+const CLAUDE_EDIT_TOOLS: &[&str] = &[
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "Bash",
+    // An MCP server's tools may change anything.
+    "mcp__*",
+];
+
+/// The most of a project's rules passed as text.
+const MAX_RULES: usize = 32 * 1024;
+
+/// The project's `CLAUDE.md`, for a prompt: Claude Code does not read it
+/// itself when the project's settings are left out.
+fn project_rules(project: &Path) -> Option<String> {
+    let mut out = String::new();
+    let top = project.ancestors().find(|d| d.join(".git").exists());
+    let mut folders = vec![project];
+    if let Some(t) = top.filter(|t| *t != project) {
+        folders.insert(0, t);
+    }
+    for d in folders {
+        for name in ["CLAUDE.md", ".claude/CLAUDE.md"] {
+            let Ok(text) = std::fs::read(d.join(name)) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&text);
+            let room = MAX_RULES.saturating_sub(out.len());
+            out.extend(text.chars().scan(0usize, |used, c| {
+                *used += c.len_utf8();
+                (*used <= room).then_some(c)
+            }));
+            out.push('\n');
+        }
+    }
+    (!out.trim().is_empty()).then(|| {
+        format!("\n\nThe project's CLAUDE.md, its conventions for work on it:\n<project-rules>\n{out}</project-rules>\n")
+    })
+}
 
 /// A command pattern as a Claude Code permission rule: `cargo test*` →
 /// `Bash(cargo test:*)`, `make` → `Bash(make)`. `None` for a pattern it
@@ -148,12 +192,23 @@ pub fn claude_rule(pattern: &str) -> Option<String> {
 }
 
 /// `claude`'s arguments for an attempt (the prompt goes on stdin).
-pub fn claude_args(model: Option<&str>, writes: bool, commands: &[String]) -> Vec<String> {
+/// Without `trusted`, only the user's own settings count: the project's
+/// hooks, variables and MCP servers stay out (TermOS's hooks and server
+/// are in the user's).
+pub fn claude_args(
+    model: Option<&str>,
+    writes: bool,
+    commands: &[String],
+    trusted: bool,
+) -> Vec<String> {
     let mut a: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
         .map(String::from)
         .to_vec();
     if let Some(m) = model {
         a.extend(["--model".into(), m.to_owned()]);
+    }
+    if !trusted {
+        a.extend(["--setting-sources".into(), "user".into()]);
     }
     if writes {
         a.extend(["--permission-mode".into(), "acceptEdits".into()]);
@@ -217,13 +272,20 @@ pub async fn run(
             };
             let (args, parse): (Vec<String>, LineReader) = if b.kind == BackendKind::Claude {
                 (
-                    claude_args(model, a.writes, &a.commands),
+                    claude_args(model, a.writes, &a.commands, a.trusted),
                     events::claude_line,
                 )
             } else {
                 (codex_args(model, a.writes, &a.project), events::codex_line)
             };
-            let mut out = run_cli(&program, &args, a, parse, &progress, stop).await;
+            let mut prompt = a.prompt.clone();
+            if b.kind == BackendKind::Claude
+                && !a.trusted
+                && let Some(rules) = project_rules(&a.project)
+            {
+                prompt.push_str(&rules);
+            }
+            let mut out = run_cli(&program, &args, a, prompt, parse, &progress, stop).await;
             out.account = program.account;
             out
         }
@@ -247,6 +309,7 @@ async fn run_cli(
     program: &Program,
     args: &[String],
     a: &Attempt,
+    prompt: String,
     parse: LineReader,
     progress: &Arc<dyn Fn(Progress) + Send + Sync>,
     mut stop: watch::Receiver<bool>,
@@ -259,7 +322,10 @@ async fn run_cli(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        // Their hooks would report to the pane the harness was started
+        // in, as if its own agent waited (D-116).
+        .env_remove("TERMOS_PANE");
     for v in &program.unset {
         cmd.env_remove(v);
     }
@@ -291,7 +357,6 @@ async fn run_cli(
     #[cfg(not(windows))]
     let job = ();
     if let Some(mut stdin) = child.stdin.take() {
-        let prompt = a.prompt.clone();
         tokio::spawn(async move {
             let _ = stdin.write_all(prompt.as_bytes()).await;
             let _ = stdin.shutdown().await;
@@ -553,6 +618,7 @@ mod tests {
             Some("fixture"),
             true,
             &["cargo test*".into(), "go * x".into()],
+            true,
         );
         assert_eq!(
             w,
@@ -569,7 +635,9 @@ mod tests {
                 "Bash(cargo test:*)"
             ]
         );
-        let r = claude_args(None, false, &["cargo test*".into()]);
+        let r = claude_args(None, false, &["cargo test*".into()], false);
+        assert!(r.windows(2).any(|w| w == ["--setting-sources", "user"]));
+        assert!(r.contains(&"mcp__*".to_owned()));
         assert!(r.windows(2).any(|w| w == ["--permission-mode", "default"]));
         assert!(r.contains(&"--disallowedTools".to_owned()) && r.contains(&"Bash".to_owned()));
         assert!(!r.contains(&"--model".to_owned()));

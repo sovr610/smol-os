@@ -1428,6 +1428,43 @@ rewrite history.
 
 ---
 
+## D-131: Trusted repositories, the sandbox and `.git`, credentials in commits
+- **Status:** Accepted (lead; owner answers D-130) · 2026-12-25 · amends D-060, D-061, D-100, D-108, D-113, D-114
+- **Context:** Checked before the work started:
+  - `claude -p` in a repository nobody trusted ran its hooks and MCP servers, and the harness starts it that way.
+  - With write access to a worktree only, a `.git` file naming a prepared folder made plain `git add -A` run a planted program.
+  - Found while fixing that: a repository made *inside* the worktree does the same through `git add`, `status` and `diff`, which run `status` in it with its own filters and `core.fsmonitor`. `diff.ignoreSubmodules` does not help, because the tree's `.gitmodules` overrides it.
+- **Decision:**
+  - **Trust:**
+    - `termos_devkit::trust::check` lists what a repository would run (Claude Code's project settings, declarations in its skills, commands and agents, `.mcp.json`, `[worktree]` and `[tasks]`) and hashes it, with the scripts in the repository that hooks, servers and setup commands name.
+    - `termos_core::trust` keeps the answers by main checkout and hash (`<data>/trust.json`). A worktree shares its repository's answer only when that repository knows the worktree, so a folder cannot claim another's.
+    - The harness checks in `attempt_all`, in the folder the attempt starts in. Not trusted: `--setting-sources user`, `CLAUDE.md` as text in the prompt, and only the tasks TermOS detects. Read-only tasks never get MCP tools. Codex needs nothing, and is never given `--trust`.
+    - The question comes before planning and best-of-N, and before a worktree's setup and servers. `--trust` answers in scripts; without it and a terminal, the answer is no for that run.
+  - **The sandbox:**
+    - `.git` (folder or worktree file) and the git folders it names stay read-only: `--ro-bind` over the writable workspace, and on Windows a deny entry for the container, whose write grant no longer includes deleting children.
+    - A command line that is only git and changes the repository runs with `.git` writable. It asks, unless `allow-commands` lists it.
+    - Writing under `.git` with the file tools always asks.
+    - A line that hides a command (`$(…)`, `sh -c`, `eval`, `xargs`) always asks, also with `command = "allow"`, as docs/agents.md already said.
+  - **TermOS's git calls:**
+    - `core.fsmonitor=false`, and no hooks in housekeeping. A merge the user asks for keeps their hooks; the harness's merges do not.
+    - `Worktree::git_dir` comes from the main repository's list of worktrees, not from the file in the worktree.
+    - `--ignore-submodules=dirty` on the command line. `stage_all` leaves repositories inside out of `git add` and records only their commit.
+    - `gh` and `glab` start in the main checkout, because they run `git status` where they start.
+  - **Credentials:** `termos_devkit::leaks` searches added lines for the values in the project's ignored `.env` files and for unmistakable key formats (`termos_core::redact::credential`).
+    - A finding stops commits, merges and pushes. In a plan the task's worktree stays, so no work is lost.
+    - The looser patterns that mask logs are not used: they match ordinary code.
+  - **Masking moved** from termos-ai to termos-core, for devkit and the shell (ARCHITECTURE §4).
+  - **Git's settings by environment** (`GIT_CONFIG_COUNT` and its keys) are dropped together from agents' commands. Dropping only the keys made every git command there fail.
+- **Limits:**
+  - A repository made inside the workspace can still run programs for the git *the user* runs there. Hiding that needs a sandbox that forbids new `.git` folders, which bubblewrap has no way to say.
+  - Agent CLIs in their own windows ask their own questions, and Gemini CLI by default does not.
+- **Alternatives:**
+  - **Writing Claude Code's own trust record:** it would also trust the folder for the user's interactive sessions.
+  - **`claude --bare`:** it still applies the project's `env` and helpers, and drops TermOS's own hooks.
+  - **Running TermOS's git inside the sandbox:** it needs `.git` writable, and does not exist on macOS.
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |

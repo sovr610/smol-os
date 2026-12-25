@@ -379,6 +379,24 @@ impl Harness {
         &self.ctx.config
     }
 
+    /// What the project would run by itself, and the user's answer: asked
+    /// before the first plan, which a CLI may make (D-131).
+    pub fn trust(&self) -> termos_devkit::trust::Check {
+        termos_devkit::trust::check(self.ctx.data_dir.as_deref(), &self.ctx.project)
+    }
+
+    /// Keeps the user's answer to [`Harness::trust`].
+    pub fn set_trust(
+        &self,
+        check: &termos_devkit::trust::Check,
+        trusted: bool,
+    ) -> Result<(), String> {
+        match &self.ctx.data_dir {
+            Some(d) => check.save(d, trusted).map_err(|e| e.to_string()),
+            None => Err("there is nowhere to keep the answer".into()),
+        }
+    }
+
     /// Makes a plan for `goal` (replacing one not yet run).
     pub fn plan(&self, goal: &str) {
         let _ = self.tx.send(Command::Plan(goal.trim().to_owned()));
@@ -548,11 +566,12 @@ fn planned_routes(ctx: &Context, tasks: &[Task]) -> Vec<Route> {
 }
 
 /// The commands tasks that change files may run: the settings' and the
-/// project's own build, test, lint, check and format tasks.
-pub fn allowed_commands(config: &Config, project: &Path) -> Vec<String> {
+/// project's build, test, lint, check and format tasks (the repository's
+/// own `[tasks]` only when it is `trusted`, D-131).
+pub fn allowed_commands(config: &Config, project: &Path, trusted: bool) -> Vec<String> {
     let mut out: Vec<String> = config.harness.allow_commands.clone();
     if config.harness.allow_project_tasks
-        && let Ok(Some(p)) = termos_devkit::tasks::find(project)
+        && let Ok(Some(p)) = termos_devkit::tasks::find_as(project, trusted)
     {
         for (name, command) in &p.tasks {
             if !["build", "test", "lint", "check", "fmt", "format"].contains(&name.as_str()) {
@@ -826,16 +845,37 @@ async fn attempt_all(
                 progress_shared.update(|v| v.tasks[i].note(line));
             }
         });
+        // In the folder it starts in, just before: an earlier task may
+        // have added a hook there (D-131).
+        let trust = termos_devkit::trust::check(ctx.data_dir.as_deref(), project);
+        let trusted = trust.allowed();
+        if !trusted {
+            let why = if trust.unanswered() {
+                "you have not been asked about what it runs now"
+            } else {
+                "you said no"
+            };
+            let line = format!(
+                "without the project's own hooks, servers and tasks: {why} (`termos trust`)"
+            );
+            records.note(format!("{task_id}: {line}"));
+            shared.update(|v| match index {
+                Some(i) => v.tasks[i].note(line),
+                None if !v.notes.contains(&line) => v.notes.push(line),
+                None => {}
+            });
+        }
         let attempt = Attempt {
             choice: choice.clone(),
             prompt: prompt.clone(),
             writes: kind.writes(),
             project: project.to_owned(),
             commands: if kind.writes() {
-                allowed_commands(&ctx.config, project)
+                allowed_commands(&ctx.config, project, trusted)
             } else {
                 Vec::new()
             },
+            trusted,
             timeout: Duration::from_secs(ctx.config.harness.task_minutes.max(1) * 60),
         };
         let out = backends::run(
@@ -1160,10 +1200,20 @@ async fn run_in_tree(
             Ok(Some(_)) => {
                 let _one = trees.merging.lock().await;
                 let w = wt.clone();
-                blocking(move || worktrees::merge(&w).map(Some)).await
+                blocking(move || worktrees::merge_unattended(&w).map(Some)).await
             }
             Err(e) => Err(e),
         };
+        if let Err(e @ WorktreeError::Secrets(_)) = &merged {
+            // Its work stays, for the user to clean up or commit.
+            out.ok = false;
+            out.conflict = true;
+            out.text = format!(
+                "{e}. Nothing was merged. Its work is in the worktree {0}: take them out, or keep them with `termos worktree commit {0} --allow-secrets`, then `termos worktree merge {0} --allow-secrets`",
+                wt.name
+            );
+            return (out, choice);
+        }
         let gone = wt.clone();
         let tidy = trees.store.clone();
         let _ = blocking(move || {

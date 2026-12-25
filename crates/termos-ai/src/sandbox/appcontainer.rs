@@ -95,25 +95,35 @@ pub(crate) fn toolchain_folders(path: &[PathBuf], profile: &Path) -> Vec<PathBuf
     out
 }
 
+/// What the container may do with a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Read,
+    Write,
+    /// Not write, in a folder it may write (a repository's `.git`, D-131).
+    Protect,
+}
+
 /// A grant TermOS made, as recorded for `termos sandbox reset`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Grant {
-    pub write: bool,
+    pub access: Access,
     pub path: PathBuf,
 }
 
-/// The record's lines: `w` or `r`, a tab, the path.
+/// The record's lines: `w`, `r` or `p` (protected), a tab, the path.
 pub(crate) fn parse_grants(text: &str) -> Vec<Grant> {
     text.lines()
         .filter_map(|l| {
             let (kind, path) = l.split_once('\t')?;
-            let write = match kind {
-                "w" => true,
-                "r" => false,
+            let access = match kind {
+                "w" => Access::Write,
+                "r" => Access::Read,
+                "p" => Access::Protect,
                 _ => return None,
             };
             Some(Grant {
-                write,
+                access,
                 path: PathBuf::from(path),
             })
         })
@@ -123,17 +133,24 @@ pub(crate) fn parse_grants(text: &str) -> Vec<Grant> {
 pub(crate) fn grant_line(g: &Grant) -> String {
     format!(
         "{}\t{}\n",
-        if g.write { "w" } else { "r" },
+        match g.access {
+            Access::Write => "w",
+            Access::Read => "r",
+            Access::Protect => "p",
+        },
         g.path.display()
     )
 }
 
 /// Whether `want` is covered by what is already granted (the same or a
-/// containing folder, with write if `want` needs it).
+/// containing folder, with write if `want` needs it). A protected path
+/// is only covered by itself.
 pub(crate) fn covered(granted: &[Grant], want: &Grant) -> bool {
-    granted
-        .iter()
-        .any(|g| want.path.starts_with(&g.path) && (g.write || !want.write))
+    granted.iter().any(|g| match want.access {
+        Access::Protect => g == want,
+        Access::Write => g.access == Access::Write && want.path.starts_with(&g.path),
+        Access::Read => g.access != Access::Protect && want.path.starts_with(&g.path),
+    })
 }
 
 #[cfg(windows)]
@@ -151,8 +168,8 @@ mod sys {
         WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
-        NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW,
+        ConvertSidToStringSidW, DENY_ACCESS, EXPLICIT_ACCESS_W, GetNamedSecurityInfoW,
+        NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
         SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::Isolation::{
@@ -165,7 +182,9 @@ mod sys {
         SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinCapabilityInternetClientSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC,
+        WRITE_OWNER,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
@@ -184,7 +203,7 @@ mod sys {
         UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
-    use super::{Grant, command_line, container_name, covered, grant_line, parse_grants};
+    use super::{Access, Grant, command_line, container_name, covered, grant_line, parse_grants};
 
     /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`.
     const ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
@@ -244,7 +263,7 @@ mod sys {
 
     /// Adds (or with `revoke`, removes) the container's access to `path`.
     #[allow(unsafe_code)]
-    fn set_access(path: &Path, sid: &Sid, write: bool, revoke: bool) -> io::Result<()> {
+    fn set_access(path: &Path, sid: &Sid, access: Access, revoke: bool) -> io::Result<()> {
         let wpath = wide(path.as_os_str());
         let mut old: *mut ACL = std::ptr::null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -264,18 +283,35 @@ mod sys {
         if err != 0 {
             return Err(io::Error::from_raw_os_error(err as i32));
         }
-        let rights = if write {
-            FILE_GENERIC_READ
-                | FILE_GENERIC_WRITE
-                | FILE_GENERIC_EXECUTE
-                | DELETE
-                | FILE_DELETE_CHILD
-        } else {
-            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+        let rights = match access {
+            // Not FILE_DELETE_CHILD: it would let the container delete or
+            // rename a protected folder. Everything inside inherits
+            // DELETE, which is enough for the rest.
+            Access::Write => FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
+            Access::Read => FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            // Denied. Only what changes something: FILE_GENERIC_WRITE has
+            // rights that reading needs too.
+            Access::Protect => {
+                FILE_WRITE_DATA
+                    | FILE_APPEND_DATA
+                    | FILE_WRITE_EA
+                    | FILE_WRITE_ATTRIBUTES
+                    | FILE_DELETE_CHILD
+                    | DELETE
+                    | WRITE_DAC
+                    | WRITE_OWNER
+            }
         };
         let ea = EXPLICIT_ACCESS_W {
             grfAccessPermissions: if revoke { 0 } else { rights },
-            grfAccessMode: if revoke { REVOKE_ACCESS } else { GRANT_ACCESS },
+            grfAccessMode: if revoke {
+                REVOKE_ACCESS
+            } else if access == Access::Protect {
+                DENY_ACCESS
+            } else {
+                // Replaces what an earlier TermOS granted here.
+                SET_ACCESS
+            },
             grfInheritance: if path.is_dir() {
                 SUB_CONTAINERS_AND_OBJECTS_INHERIT
             } else {
@@ -328,11 +364,24 @@ mod sys {
     fn ensure_grants(state_dir: &Path, sid: &Sid, wanted: &[Grant]) -> io::Result<()> {
         let file = grants_file(state_dir);
         let mut granted = parse_grants(&std::fs::read_to_string(&file).unwrap_or_default());
+        let before = granted.clone();
         for g in wanted {
             if covered(&granted, g) || !g.path.exists() {
                 continue;
             }
-            match set_access(&g.path, sid, g.write, false) {
+            // A folder an earlier TermOS granted has the right to delete
+            // what is in it, protected or not: granted again without.
+            if g.access == Access::Protect
+                && let Some(old) = before
+                    .iter()
+                    .find(|b| b.access == Access::Write && g.path.starts_with(&b.path))
+                && !granted
+                    .iter()
+                    .any(|p| p.access == Access::Protect && p.path.starts_with(&old.path))
+            {
+                set_access(&old.path, sid, Access::Write, false)?;
+            }
+            match set_access(&g.path, sid, g.access, false) {
                 Ok(()) => {
                     if let Some(dir) = file.parent() {
                         std::fs::create_dir_all(dir)?;
@@ -346,7 +395,7 @@ mod sys {
                 }
                 // The workspace must be granted; a toolchain folder that
                 // cannot be (another user's, a protected one) is left out.
-                Err(e) if g.write => {
+                Err(e) if g.access != Access::Read => {
                     return Err(io::Error::other(format!(
                         "cannot give the sandbox {}: {e}",
                         g.path.display()
@@ -384,7 +433,7 @@ mod sys {
                     done += 1;
                     continue;
                 }
-                match set_access(&g.path, &sid, g.write, true) {
+                match set_access(&g.path, &sid, g.access, true) {
                     Ok(()) => done += 1,
                     Err(e) => eprintln!("cannot take back {}: {e}", g.path.display()),
                 }
@@ -461,12 +510,53 @@ mod sys {
         state_dir: &Path,
         argv: &[String],
         wanted: &[Grant],
+        unprotect: &[PathBuf],
         net: bool,
         env: &[(OsString, OsString)],
     ) -> io::Result<u32> {
         let sid = container(&container_name(state_dir))?;
         ensure_grants(state_dir, &sid, wanted)?;
+        // Writable for this command only (a git command the user agreed
+        // to). The record goes first: if this helper is stopped halfway,
+        // the next command protects it again.
+        for path in unprotect {
+            forget_protection(state_dir, path)?;
+            set_access(path, &sid, Access::Protect, true)?;
+        }
+        let code = run_contained(&sid, argv, net, env);
+        let again: Vec<Grant> = unprotect
+            .iter()
+            .map(|path| Grant {
+                access: Access::Protect,
+                path: path.clone(),
+            })
+            .collect();
+        ensure_grants(state_dir, &sid, &again)?;
+        code
+    }
 
+    /// Takes `path`'s protection out of the record.
+    fn forget_protection(state_dir: &Path, path: &Path) -> io::Result<()> {
+        let file = grants_file(state_dir);
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let kept: String = parse_grants(&text)
+            .iter()
+            .filter(|g| !(g.access == Access::Protect && g.path == path))
+            .map(grant_line)
+            .collect();
+        if kept == text {
+            return Ok(());
+        }
+        std::fs::write(&file, kept)
+    }
+
+    #[allow(unsafe_code)]
+    fn run_contained(
+        sid: &Sid,
+        argv: &[String],
+        net: bool,
+        env: &[(OsString, OsString)],
+    ) -> io::Result<u32> {
         // The network, if asked for.
         let mut cap_sid = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
         let mut size = SECURITY_MAX_SID_SIZE;
@@ -693,16 +783,25 @@ mod tests {
 
         let granted = parse_grants("w\tC:\\ws\nr\tC:\\Users\\me\\.cargo\nx\tbad\nnot a line\n");
         assert_eq!(granted.len(), 2);
-        let want = |write, p: &str| Grant {
-            write,
+        let want = |access, p: &str| Grant {
+            access,
             path: PathBuf::from(p),
         };
+        use Access::{Protect, Read, Write};
         assert_eq!(grant_line(&granted[0]), "w\tC:\\ws\n");
         if cfg!(windows) {
-            assert!(covered(&granted, &want(true, r"C:\ws\sub")));
-            assert!(covered(&granted, &want(false, r"C:\Users\me\.cargo\bin")));
-            assert!(!covered(&granted, &want(true, r"C:\Users\me\.cargo")));
+            assert!(covered(&granted, &want(Write, r"C:\ws\sub")));
+            assert!(covered(&granted, &want(Read, r"C:\Users\me\.cargo\bin")));
+            assert!(!covered(&granted, &want(Write, r"C:\Users\me\.cargo")));
         }
-        assert!(!covered(&granted, &want(false, "C:\\other")));
+        assert!(!covered(&granted, &want(Read, "C:\\other")));
+        // Protection is recorded for itself; it covers nothing else.
+        let git = want(Protect, "C:\\ws\\.git");
+        assert!(!covered(&granted, &git));
+        let line = grant_line(&git);
+        assert_eq!(line, "p\tC:\\ws\\.git\n");
+        let granted = parse_grants(&line);
+        assert!(covered(&granted, &git));
+        assert!(!covered(&granted, &want(Read, "C:\\ws\\.git")));
     }
 }

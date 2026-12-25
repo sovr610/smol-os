@@ -182,12 +182,16 @@ discard the others with `termos worktree discard NAME --yes`.
 
 ## What the agents may do
 
+Before the first plan in a repository that brings hooks, MCP servers or
+tasks of its own, TermOS asks whether they may run
+([trust.md](trust.md)).
+
 No one is there to approve anything while a plan runs, so the harness gives
 each backend a fixed set of permissions:
 
 | Backend | Tasks that change files | Read-only tasks |
 | --- | --- | --- |
-| Claude Code (`claude -p`) | `--permission-mode acceptEdits`, and `--allowedTools` for the allowed commands | editing and shell tools taken away (`--disallowedTools`) |
+| Claude Code (`claude -p`) | `--permission-mode acceptEdits`, and `--allowedTools` for the allowed commands | editing, shell and MCP tools taken away (`--disallowedTools`) |
 | Codex CLI (`codex exec`) | its `workspace-write` sandbox: the project writable, no network | its `read-only` sandbox |
 | API (TermOS's agent) | read and change files in the project; run only the allowed commands, in TermOS's sandbox | read, list and search files |
 
@@ -295,6 +299,8 @@ token.
   repository (each in a worktree).
 - **Task commits skip your hooks.** The commits the harness makes in its
   task worktrees use `--no-verify`; your hooks run when you commit, merge or
-  open a pull request from the result.
+  open a pull request from the result. TermOS looks for credentials in them
+  itself ([worktrees.md](worktrees.md#credentials)): when it finds one the
+  plan stops, and the task's worktree stays with the work in it.
 - **Conflicts are resolved by rerunning.** A task that conflicts twice
   stops the plan; the harness does not resolve conflicts by hand.

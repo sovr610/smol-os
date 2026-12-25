@@ -198,6 +198,10 @@ pub(crate) enum SandboxCmd {
         /// Pass the environment on unchanged.
         #[arg(long)]
         keep_env: bool,
+        /// Let the command change the repository: `.git` is read-only
+        /// otherwise.
+        #[arg(long)]
+        git: bool,
         /// The writable folder (default: the current one, where the
         /// command starts either way).
         #[arg(long, value_name = "DIR")]
@@ -926,6 +930,7 @@ pub(crate) fn sandbox_command(action: &SandboxCmd, paths: &Paths) -> anyhow::Res
             hide,
             keep,
             keep_env,
+            git,
             workspace,
             command,
         } => {
@@ -956,6 +961,7 @@ pub(crate) fn sandbox_command(action: &SandboxCmd, paths: &Paths) -> anyhow::Res
                 network: *net,
                 cwd: here,
                 keep_env: *keep_env,
+                git_writable: *git,
             };
             let mut argv = sandbox::wrap(
                 &spec,

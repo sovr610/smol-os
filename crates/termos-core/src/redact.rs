@@ -6,6 +6,10 @@
 //! replaces the values of the keys this session resolved, and text shaped
 //! like a credential (API keys, bearer tokens, private key blocks,
 //! `password=…` assignments), with `[redacted]`.
+//!
+//! [`credential`] is stricter, for a check that stops a commit (D-131): only
+//! shapes that are a credential and nothing else. Hiding too much of a log
+//! does no harm; a false alarm on every commit teaches people to skip it.
 
 use std::sync::LazyLock;
 
@@ -40,6 +44,73 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("a valid built-in pattern")
 });
+
+/// Shapes that are only ever a credential, and what each is.
+static CREDENTIALS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    [
+        (
+            "a private key",
+            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----",
+        ),
+        (
+            "an Anthropic key",
+            r"\bsk-ant-[A-Za-z0-9]+-[A-Za-z0-9_\-]{32,}",
+        ),
+        (
+            "an OpenAI key",
+            r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{40,}",
+        ),
+        (
+            "a GitHub token",
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})",
+        ),
+        ("a GitLab token", r"\bglpat-[A-Za-z0-9_\-]{20,}"),
+        (
+            "a Slack token",
+            r"\bxox[abeoprs]-[0-9]{8,}-[A-Za-z0-9\-]{16,}",
+        ),
+        ("an AWS access key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+        ("a Google API key", r"\bAIza[0-9A-Za-z_\-]{35}\b"),
+        ("a Hugging Face token", r"\bhf_[A-Za-z0-9]{34,}\b"),
+        ("an npm token", r"\bnpm_[A-Za-z0-9]{36}\b"),
+        ("a Stripe key", r"\b[rs]k_live_[A-Za-z0-9]{20,}"),
+        ("an age secret key", r"\bAGE-SECRET-KEY-1[0-9A-Z]{50,}"),
+    ]
+    .into_iter()
+    .map(|(what, p)| (what, Regex::new(p).expect("a valid built-in pattern")))
+    .collect()
+});
+
+/// What kind of credential is in `line`, if one is there beyond doubt.
+/// Documentation's examples (`AKIAIOSFODNN7EXAMPLE`) are not.
+pub fn credential(line: &str) -> Option<&'static str> {
+    CREDENTIALS.iter().find_map(|(what, re)| {
+        re.find_iter(line)
+            .any(|m| !is_placeholder(m.as_str()))
+            .then_some(*what)
+    })
+}
+
+/// Whether a value only stands for a secret (`your-api-key-here`).
+pub fn is_placeholder(value: &str) -> bool {
+    let v = value.to_ascii_lowercase();
+    [
+        "example",
+        "your-",
+        "your_",
+        "changeme",
+        "change-me",
+        "change_me",
+        "placeholder",
+        "xxxx",
+        "....",
+        "dummy",
+        "fixture",
+    ]
+    .iter()
+    .any(|p| v.contains(p))
+        || v.chars().collect::<std::collections::BTreeSet<_>>().len() < 5
+}
 
 /// Redacts known secret values and credential-shaped text.
 #[derive(Default, Clone)]
@@ -124,6 +195,44 @@ impl Redactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_real_credentials_stop_a_commit() {
+        let made = |prefix: &str, n: usize| {
+            let body: String = "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0z"
+                .chars()
+                .cycle()
+                .take(n)
+                .collect();
+            format!("let k = \"{prefix}{body}\";")
+        };
+        for (line, what) in [
+            (made("sk-ant-api03-", 90), "an Anthropic key"),
+            (made("sk-proj-", 48), "an OpenAI key"),
+            (made("ghp_", 36), "a GitHub token"),
+            (made("glpat-", 20), "a GitLab token"),
+            (made("hf_", 34), "a Hugging Face token"),
+            ("id: AKIAQ3EGTX5M7PLKJW2N".into(), "an AWS access key"),
+            ("-----BEGIN PRIVATE KEY-----".into(), "a private key"),
+            (
+                "-----BEGIN OPENSSH PRIVATE KEY-----".into(),
+                "a private key",
+            ),
+        ] {
+            assert_eq!(credential(&line), Some(what), "{line}");
+        }
+        for line in [
+            "let token = parse_token(input)?;",
+            "password: String,",
+            ".sk-circle-fade-in-animation-delay { }",
+            "aws_access_key_id = AKIAIOSFODNN7EXAMPLE",
+            "OPENAI_API_KEY=sk-proj-your-api-key-goes-here-and-it-is-long-enough",
+            "ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "-----BEGIN PUBLIC KEY-----",
+        ] {
+            assert_eq!(credential(line), None, "{line}");
+        }
+    }
 
     #[test]
     fn known_values_and_shapes() {

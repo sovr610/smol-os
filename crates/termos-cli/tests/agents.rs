@@ -455,6 +455,108 @@ fn the_sandbox_confines_writes_and_the_network() {
     );
 }
 
+/// A command in the sandbox cannot make the repository run programs for
+/// the git that TermOS and the user run outside it (D-131).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_keeps_the_repository_read_only() {
+    let env = Env::new("");
+    let status = env.run(&["sandbox", "status"]);
+    let line = String::from_utf8_lossy(&status.stdout).trim().to_owned();
+    if !line.contains("bubblewrap") {
+        assert!(
+            std::env::var("TERMOS_REQUIRE_SANDBOX").is_err(),
+            "the sandbox is required here but: {line}"
+        );
+        eprintln!("SKIPPED: {line}");
+        return;
+    }
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=Fixture", "-c", "user.email=f@example.com"])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    let main = env.path().join("main");
+    std::fs::create_dir_all(&main).expect("mkdir");
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let wt = env.path().join("wt");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "x",
+            wt.to_str().expect("utf-8"),
+        ],
+    );
+    for (ws, attacks) in [
+        (
+            &main,
+            [
+                "git config core.fsmonitor ./evil",
+                "echo x > .git/hooks/post-commit",
+                "mv .git old",
+                "rm -rf .git",
+            ],
+        ),
+        (
+            &wt,
+            [
+                "echo 'gitdir: /tmp/evil' > .git",
+                "rm -f .git",
+                "mv .git old",
+                "git config core.fsmonitor ./evil",
+            ],
+        ),
+    ] {
+        for a in attacks {
+            let out = env.run_in(ws, &["sandbox", "run", "--", "sh", "-c", a]);
+            assert!(!out.status.success(), "{a} worked in {}", ws.display());
+        }
+        // Reading works, and so does everything else in the folder.
+        let out = env.run_in(
+            ws,
+            &[
+                "sandbox",
+                "run",
+                "--",
+                "sh",
+                "-c",
+                "echo hi > f && git status --porcelain",
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("?? f"),
+            "{out:?}"
+        );
+        // With `--git`, the command may commit, from a worktree too.
+        let out = env.run_in(
+            ws,
+            &[
+                "sandbox",
+                "run",
+                "--git",
+                "--",
+                "sh",
+                "-c",
+                "git add f && git -c user.name=F -c user.email=f@example.com commit -qm f",
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+    }
+    let config = std::fs::read_to_string(main.join(".git/config")).expect("config");
+    assert!(!config.contains("fsmonitor"), "{config}");
+}
+
 /// Windows: the AppContainer (D-108). Writes reach the workspace only,
 /// the rest of the user's files cannot be read, the network is closed
 /// without `--net`, and `termos sandbox reset` takes the grants back.
@@ -503,6 +605,43 @@ fn the_appcontainer_confines_writes_reads_and_the_network() {
     let outside = env.path().join("outside.txt");
     let _ = run(&["--", "cmd", "/c", &format!("echo x> {}", outside.display())]);
     assert!(!outside.exists(), "written from the sandbox");
+
+    // The repository's settings stay as they are (D-131); `--git` lets one
+    // command change them, and the next cannot.
+    let git = ws.join(".git");
+    std::fs::create_dir_all(git.join("hooks")).expect("mkdir");
+    std::fs::write(git.join("config"), "[core]\r\n").expect("write");
+    let attack = |flags: &[&str], line: &str| {
+        let mut all = flags.to_vec();
+        all.extend_from_slice(&["--", "cmd", "/c", line]);
+        run(&all)
+    };
+    for line in [
+        "echo x>> .git\\config",
+        "echo x> .git\\hooks\\post-commit",
+        "del .git\\config",
+        "ren .git old",
+        "move .git old",
+    ] {
+        let out = attack(&[], line);
+        assert_eq!(
+            std::fs::read_to_string(git.join("config")).expect("config"),
+            "[core]\r\n",
+            "{line}: {out:?}"
+        );
+        assert!(!git.join("hooks").join("post-commit").exists(), "{line}");
+    }
+    let out = attack(&[], "type .git\\config");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("[core]"),
+        "{out:?}"
+    );
+    let out = attack(&["--git"], "echo ok> .git\\once");
+    assert!(git.join("once").exists(), "{out:?}");
+    let _ = attack(&[], "echo x> .git\\twice");
+    assert!(!git.join("twice").exists(), "protected again");
+    let _ = attack(&[], "del inside.txt");
+    assert!(!ws.join("inside.txt").exists(), "the rest can be deleted");
 
     let secret = env.path().join("secret.txt");
     std::fs::write(&secret, "s3cret").expect("write");

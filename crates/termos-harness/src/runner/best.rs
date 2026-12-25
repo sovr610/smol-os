@@ -334,6 +334,9 @@ impl Attempt {
             worktrees::changes(&w)
         })
         .await;
+        if let Err(e) = &changed {
+            self.note(format!("not committed: {e}"));
+        }
         if let Ok(c) = &changed {
             let stat = (c.added(), c.removed(), c.files.len());
             self.shared
@@ -355,7 +358,8 @@ impl Attempt {
 /// The project's test task (`termos task test`), run in the attempt's
 /// worktree with its ports; `None` when the project has none.
 async fn check(ctx: &Context, wt: &Worktree) -> Option<Check> {
-    let command = termos_devkit::tasks::find(&wt.path)
+    let trusted = termos_devkit::trust::check(ctx.data_dir.as_deref(), &wt.path).allowed();
+    let command = termos_devkit::tasks::find_as(&wt.path, trusted)
         .ok()
         .flatten()?
         .tasks

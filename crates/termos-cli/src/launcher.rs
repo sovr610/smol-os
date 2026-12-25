@@ -159,11 +159,24 @@ impl Launcher for Windows {
             WorktreeAgent::None => None,
             other => Some(other.name().to_owned()),
         };
+        // The repository's own commands (D-131).
+        let trusted = crate::trust_cmd::worktree_trusted(ctx.paths, &wt);
+        let note = (!trusted && !settings.servers.is_empty()).then(|| {
+            format!(
+                "{}'s servers were not started: this repository's commands are not trusted (`termos trust` there)",
+                wt.name
+            )
+        });
         Ok(WorktreeLayout {
             name: wt.name,
             path: wt.path,
             agent,
-            servers: settings.servers,
+            servers: if trusted {
+                settings.servers
+            } else {
+                Vec::new()
+            },
+            note,
         })
     }
 

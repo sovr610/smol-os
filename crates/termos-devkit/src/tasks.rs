@@ -241,9 +241,16 @@ pub fn custom_tasks(dir: &Path) -> Result<Option<BTreeMap<String, String>>, Stri
 
 /// The project around `start`: the nearest folder up that is one.
 pub fn find(start: &Path) -> Result<Option<Project>, String> {
+    find_as(start, true)
+}
+
+/// [`find`], with only the tasks TermOS works out itself unless the
+/// repository is trusted: `[tasks]` in its `termos.toml` are its own
+/// commands (D-131).
+pub fn find_as(start: &Path, trusted: bool) -> Result<Option<Project>, String> {
     let mut dir = Some(start);
     while let Some(d) = dir {
-        let custom = custom_tasks(d)?;
+        let custom = if trusted { custom_tasks(d)? } else { None };
         let detected = detect_here(d);
         if custom.is_some() || detected.is_some() {
             let (kind, mut tasks) = detected.unwrap_or(("custom", BTreeMap::new()));

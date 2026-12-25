@@ -64,6 +64,9 @@ pub enum WorktreeError {
         base: String,
         files: Vec<String>,
     },
+    /// Credentials in what would be committed or merged (D-131).
+    #[error("there are credentials in the changes: {}", crate::leaks::list(.0))]
+    Secrets(Vec<crate::leaks::Leak>),
 }
 
 type Result<T> = std::result::Result<T, WorktreeError>;
@@ -77,23 +80,54 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> WorktreeError + '_ {
 
 // ---------------------------------------------------------------- git
 
+// TermOS runs git in folders an agent writes, outside the agent's sandbox.
+// Git can be told to run programs by what is in such a folder, so (D-131):
+// - `core.fsmonitor` is off: a repository's settings can name a program
+//   that `status`, `diff` and `add` run;
+// - the hooks are off for TermOS's own housekeeping (a hooks folder may be
+//   in the working tree); a merge into the user's checkout keeps them;
+// - a repository inside the worktree is never looked into
+//   (`--ignore-submodules=dirty`, [`stage_all`]): git would run its
+//   filters. The setting is not enough, `.gitmodules` overrides it;
+// - a worktree's git folder is named, not read from the `.git` file in it
+//   ([`Worktree::git_dir`]).
+
+/// Whether the repository's hooks run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hooks {
+    Off,
+    On,
+}
+
 /// `git -C dir`, never asking on the terminal.
-fn git_cmd(dir: &Path) -> Command {
+fn git_cmd(dir: &Path, hooks: Hooks) -> Command {
     let mut c = Command::new("git");
     c.arg("-C")
         .arg(dir)
+        .args(["-c", "core.fsmonitor=false"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
+    if hooks == Hooks::Off {
+        c.args(["-c", NO_HOOKS]);
+    }
     c
 }
 
-/// Runs git; its standard output, or its error.
+/// A hooks folder that has none.
+const NO_HOOKS: &str = if cfg!(windows) {
+    "core.hooksPath=NUL"
+} else {
+    "core.hooksPath=/dev/null"
+};
+
+/// Runs git in a checkout that is the user's; its standard output, or its
+/// error. In a worktree TermOS made, use [`Worktree::git`].
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    git_env(dir, args, &[])
+    output(git_cmd(dir, Hooks::Off), args, &[])
 }
 
-fn git_env(dir: &Path, args: &[&str], env: &[(String, String)]) -> Result<String> {
-    let out = git_cmd(dir)
+fn output(mut cmd: Command, args: &[&str], env: &[(String, String)]) -> Result<String> {
+    let out = cmd
         .args(args)
         .envs(env.iter().map(|(k, v)| (k, v)))
         .output()
@@ -123,10 +157,19 @@ fn git_failed(args: &[&str], out: &std::process::Output) -> WorktreeError {
     }
 }
 
+/// [`git`] with the repository's hooks: making a checkout runs its
+/// `post-checkout` (Git LFS), as it does for the user.
+fn git_with_hooks(dir: &Path, args: &[&str]) -> Result<String> {
+    output(git_cmd(dir, Hooks::On), args, &[])
+}
+
 /// Whether git exits successfully (a question, not an action).
 fn git_ok(dir: &Path, args: &[&str]) -> bool {
-    git_cmd(dir)
-        .args(args)
+    succeeds(git_cmd(dir, Hooks::Off), args)
+}
+
+fn succeeds(mut cmd: Command, args: &[&str]) -> bool {
+    cmd.args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -181,10 +224,16 @@ pub fn current_branch_at(dir: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Does not look into repositories inside the checkout (see [`git_cmd`]).
+pub(crate) const NO_INNER: &str = "--ignore-submodules=dirty";
+
+/// `git status` for programs.
+const STATUS: &[&str] = &["status", "--porcelain", NO_INNER];
+
 /// Whether `dir`'s checkout has changes not committed (untracked files
 /// too).
 pub fn has_changes(dir: &Path) -> bool {
-    git(dir, &["status", "--porcelain"]).is_ok_and(|s| !s.trim().is_empty())
+    git(dir, STATUS).is_ok_and(|s| !s.trim().is_empty())
 }
 
 /// The same folder, however it is spelled (macOS's `/var` is
@@ -212,6 +261,59 @@ pub fn canonical(p: &Path) -> PathBuf {
             _ => return p.to_owned(),
         }
     }
+}
+
+/// The folder a `gitdir: …` file names.
+fn read_git_file(file: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let to = text.strip_prefix("gitdir:")?.trim();
+    Some(file.parent()?.join(to))
+}
+
+/// The git folder the main checkout `repo` and its worktrees share.
+fn common_dir(repo: &Path) -> Option<PathBuf> {
+    let git = repo.join(".git");
+    if git.is_dir() {
+        return Some(git);
+    }
+    // A submodule, or a repository with a separate git folder.
+    let dir = read_git_file(&git)?;
+    match std::fs::read_to_string(dir.join("commondir")) {
+        Ok(c) => Some(dir.join(c.trim())),
+        Err(_) => Some(dir),
+    }
+}
+
+/// The git folder of the worktree of `repo` at `path`, from the main
+/// repository's list of its worktrees.
+fn linked_git_dir(repo: &Path, path: &Path) -> Option<PathBuf> {
+    let list = std::fs::read_dir(common_dir(repo)?.join("worktrees")).ok()?;
+    list.flatten().map(|e| e.path()).find(|dir| {
+        std::fs::read_to_string(dir.join("gitdir")).is_ok_and(|g| {
+            dir.join(g.trim())
+                .parent()
+                .is_some_and(|at| same_path(at, path))
+        })
+    })
+}
+
+/// The main checkout of the repository whose top folder is `top`: itself,
+/// or for a worktree the checkout it belongs to, when that repository
+/// knows it. (A folder can say in its `.git` file that it belongs
+/// anywhere.)
+pub fn main_checkout(top: &Path) -> PathBuf {
+    let main = || {
+        let own = read_git_file(&top.join(".git"))?;
+        let shared = own.join(std::fs::read_to_string(own.join("commondir")).ok()?.trim());
+        let main = canonical(&shared);
+        let main = main
+            .file_name()
+            .is_some_and(|n| n == ".git")
+            .then(|| main.parent())??;
+        linked_git_dir(main, top)?;
+        Some(main.to_owned())
+    };
+    main().unwrap_or_else(|| canonical(top))
 }
 
 // ---------------------------------------------------------------- repo
@@ -377,6 +479,51 @@ impl Worktree {
             ));
         }
         env
+    }
+
+    /// Its git folder, as the main repository records it. The `.git` file
+    /// in the worktree says so too, but an agent can write that file, and
+    /// a git folder it prepared can name programs to run (D-131).
+    pub fn git_dir(&self) -> Result<PathBuf> {
+        linked_git_dir(&self.repo, &self.path).ok_or_else(|| {
+            WorktreeError::Invalid(format!(
+                "{} does not know the worktree {} ({})",
+                self.repo.display(),
+                self.name,
+                self.path.display()
+            ))
+        })
+    }
+
+    fn command(&self, hooks: Hooks) -> Result<Command> {
+        let mut c = git_cmd(&self.path, hooks);
+        c.arg("--git-dir")
+            .arg(self.git_dir()?)
+            .arg("--work-tree")
+            .arg(&self.path);
+        Ok(c)
+    }
+
+    /// Runs git in the worktree; its standard output, or its error.
+    pub fn git(&self, args: &[&str]) -> Result<String> {
+        output(self.command(Hooks::Off)?, args, &[])
+    }
+
+    fn git_ok(&self, args: &[&str]) -> bool {
+        self.command(Hooks::Off).is_ok_and(|c| succeeds(c, args))
+    }
+
+    /// Git in the worktree for something the user asked for by name (a
+    /// commit, a push): their hooks, editor and terminal.
+    pub fn user_git(&self) -> Result<Command> {
+        let mut c = self.command(Hooks::On)?;
+        c.stdin(Stdio::inherit()).env_remove("GIT_TERMINAL_PROMPT");
+        // The status in the editor's commit message looks into
+        // repositories inside.
+        if inner_repositories(self).is_ok_and(|i| !i.is_empty()) {
+            c.args(["-c", "commit.status=false"]);
+        }
+        Ok(c)
     }
 
     /// Its ports as text: `20010-20019`.
@@ -701,7 +848,7 @@ impl Store {
                     if !repo.branch_exists(b) {
                         return Err(WorktreeError::Invalid(format!("there is no branch {b:?}")));
                     }
-                    git(&repo.root, &["worktree", "add", &path_s, b])?;
+                    git_with_hooks(&repo.root, &["worktree", "add", &path_s, b])?;
                     b.clone()
                 }
                 None => {
@@ -711,7 +858,7 @@ impl Store {
                             "branch {b:?} already exists (`--branch {b}` checks it out)"
                         )));
                     }
-                    git(
+                    git_with_hooks(
                         &repo.root,
                         &["worktree", "add", "-b", &b, &path_s, &base_commit],
                     )?;
@@ -787,7 +934,7 @@ impl Store {
         }
         let head = if wt.path.exists() {
             if !force {
-                let status = git(&wt.path, &["status", "--porcelain"])?;
+                let status = wt.git(STATUS)?;
                 if !status.trim().is_empty() {
                     return Err(WorktreeError::Invalid(format!(
                         "{} has changes not committed, or untracked files; commit them, or discard it",
@@ -795,7 +942,7 @@ impl Store {
                     )));
                 }
             }
-            git(&wt.path, &["rev-parse", "HEAD"])?.trim().to_owned()
+            wt.git(&["rev-parse", "HEAD"])?.trim().to_owned()
         } else {
             git(
                 &wt.repo,
@@ -810,12 +957,10 @@ impl Store {
         )?;
         if wt.path.exists() {
             let p = wt.path.to_string_lossy().into_owned();
-            let mut args = vec!["worktree", "remove"];
-            if force {
-                args.push("--force");
-            }
-            args.push(&p);
-            git(&wt.repo, &args)?;
+            // Checked above, or forced. Without `--force` git runs a
+            // `status` of its own there, which looks into repositories
+            // inside (D-131).
+            git(&wt.repo, &["worktree", "remove", "--force", &p])?;
         } else {
             git(&wt.repo, &["worktree", "prune"])?;
         }
@@ -851,10 +996,10 @@ impl Store {
         };
         let path_s = wt.path.to_string_lossy().into_owned();
         if repo.branch_exists(&wt.branch) {
-            git(&repo.root, &["worktree", "add", &path_s, &wt.branch])?;
+            git_with_hooks(&repo.root, &["worktree", "add", &path_s, &wt.branch])?;
         } else {
             let from = format!("{ARCHIVE_REFS}{}", wt.name);
-            git(
+            git_with_hooks(
                 &repo.root,
                 &["worktree", "add", "-b", &wt.branch, &path_s, &from],
             )?;
@@ -1095,13 +1240,14 @@ impl Changes {
 }
 
 /// Where `wt`'s changes start: the merge base of its base and `HEAD`.
-fn merge_base(wt: &Worktree) -> Result<String> {
-    let base = if git_ok(&wt.path, &["rev-parse", "--verify", "--quiet", &wt.base]) {
+pub(crate) fn merge_base(wt: &Worktree) -> Result<String> {
+    let base = if wt.git_ok(&["rev-parse", "--verify", "--quiet", &wt.base]) {
         wt.base.as_str()
     } else {
         wt.base_commit.as_str()
     };
-    Ok(git(&wt.path, &["merge-base", base, "HEAD"])
+    Ok(wt
+        .git(&["merge-base", base, "HEAD"])
         .map(|s| s.trim().to_owned())
         .unwrap_or_else(|_| wt.base_commit.clone()))
 }
@@ -1173,13 +1319,10 @@ fn text_lines(path: &Path) -> Option<Vec<String>> {
 /// What `wt` changed against its base: its commits and its edits.
 pub fn changes(wt: &Worktree) -> Result<Changes> {
     let mb = merge_base(wt)?;
-    let ns = git(&wt.path, &["diff", "--name-status", "-z", "-M", &mb])?;
-    let num = git(&wt.path, &["diff", "--numstat", "-z", "-M", &mb])?;
+    let ns = wt.git(&["diff", NO_INNER, "--name-status", "-z", "-M", &mb])?;
+    let num = wt.git(&["diff", NO_INNER, "--numstat", "-z", "-M", &mb])?;
     let mut files = parse_changes(&ns, &num);
-    let untracked = git(
-        &wt.path,
-        &["ls-files", "-z", "--others", "--exclude-standard"],
-    )?;
+    let untracked = wt.git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
     for p in untracked.split('\0').filter(|s| !s.is_empty()) {
         let lines = text_lines(&wt.path.join(p));
         files.push(Change {
@@ -1191,27 +1334,25 @@ pub fn changes(wt: &Worktree) -> Result<Changes> {
         });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    let base = if git_ok(&wt.path, &["rev-parse", "--verify", "--quiet", &wt.base]) {
+    let base = if wt.git_ok(&["rev-parse", "--verify", "--quiet", &wt.base]) {
         wt.base.clone()
     } else {
         wt.base_commit.clone()
     };
-    let counts = git(
-        &wt.path,
-        &[
+    let counts = wt
+        .git(&[
             "rev-list",
             "--left-right",
             "--count",
             &format!("{base}...HEAD"),
-        ],
-    )
-    .unwrap_or_default();
+        ])
+        .unwrap_or_default();
     let mut n = counts
         .split_whitespace()
         .map(|x| x.parse::<u32>().unwrap_or(0));
     let behind = n.next().unwrap_or(0);
     let ahead = n.next().unwrap_or(0);
-    let uncommitted = !git(&wt.path, &["status", "--porcelain"])?.trim().is_empty();
+    let uncommitted = !wt.git(STATUS)?.trim().is_empty();
     Ok(Changes {
         files,
         ahead,
@@ -1340,6 +1481,7 @@ pub fn file_diff(wt: &Worktree, change: &Change, merge_base: &str) -> Result<Vec
     }
     let mut args = vec![
         "diff",
+        NO_INNER,
         "--no-color",
         "--no-ext-diff",
         "-M",
@@ -1350,7 +1492,7 @@ pub fn file_diff(wt: &Worktree, change: &Change, merge_base: &str) -> Result<Vec
         args.push(o);
     }
     args.push(&change.path);
-    let text = git(&wt.path, &args)?;
+    let text = wt.git(&args)?;
     let lines = parse_diff(&text);
     if change.added.is_none() && !lines.iter().any(|l| l.kind == LineKind::Hunk) {
         let mut l = lines;
@@ -1369,14 +1511,8 @@ pub fn file_diff(wt: &Worktree, change: &Change, merge_base: &str) -> Result<Vec
 /// files included (written here, so the index is left alone).
 pub fn diff_text(wt: &Worktree) -> Result<String> {
     let mb = merge_base(wt)?;
-    let mut text = git(
-        &wt.path,
-        &["diff", "--no-color", "--no-ext-diff", "-M", &mb],
-    )?;
-    let untracked = git(
-        &wt.path,
-        &["ls-files", "-z", "--others", "--exclude-standard"],
-    )?;
+    let mut text = wt.git(&["diff", NO_INNER, "--no-color", "--no-ext-diff", "-M", &mb])?;
+    let untracked = wt.git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
     for p in untracked.split('\0').filter(|s| !s.is_empty()) {
         text.push_str(&format!(
             "diff --git a/{p} b/{p}\nnew file\n--- /dev/null\n+++ b/{p}\n"
@@ -1400,8 +1536,10 @@ pub fn diff_text(wt: &Worktree) -> Result<String> {
 
 /// Who commits when the user's git has no name: harness and best-of-N
 /// commits in their own worktrees, merged later.
-fn identity(dir: &Path) -> Vec<(String, String)> {
-    let has = git(dir, &["config", "user.email"]).is_ok_and(|s| !s.trim().is_empty());
+fn identity(wt: &Worktree) -> Vec<(String, String)> {
+    let has = wt
+        .git(&["config", "user.email"])
+        .is_ok_and(|s| !s.trim().is_empty());
     if has {
         Vec::new()
     } else {
@@ -1417,22 +1555,88 @@ fn identity(dir: &Path) -> Vec<(String, String)> {
     }
 }
 
-/// Commits every change in the worktree (`git add -A`); the new commit,
+/// Stages every change in the worktree, like `git add -A`, without looking
+/// into repositories inside it: git runs `status` in each, with that
+/// repository's own filters and programs. Of those, only which commit
+/// they are at is recorded.
+pub fn stage_all(wt: &Worktree) -> Result<()> {
+    let inner = inner_repositories(wt)?;
+    let exclude: Vec<String> = inner
+        .iter()
+        .map(|(path, _)| format!(":(exclude,literal){path}"))
+        .collect();
+    let mut args = vec!["add", "-A", "--", "."];
+    args.extend(exclude.iter().map(String::as_str));
+    wt.git(&args)?;
+    for (path, recorded) in &inner {
+        let dir = wt.path.join(path);
+        if !dir.exists() {
+            wt.git(&["update-index", "--force-remove", "--", path])?;
+            continue;
+        }
+        // Not checked out: git would answer for the folder around it.
+        if std::fs::symlink_metadata(dir.join(".git")).is_err() {
+            continue;
+        }
+        let Ok(head) = git(&dir, &["rev-parse", "--verify", "HEAD"]) else {
+            continue;
+        };
+        let head = head.trim();
+        if head != recorded {
+            wt.git(&[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{head},{path}"),
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether something is staged.
+pub fn has_staged(wt: &Worktree) -> bool {
+    !wt.git_ok(&["diff", NO_INNER, "--cached", "--quiet"])
+}
+
+fn refuse(leaks: Vec<crate::leaks::Leak>) -> Result<()> {
+    if leaks.is_empty() {
+        Ok(())
+    } else {
+        Err(WorktreeError::Secrets(leaks))
+    }
+}
+
+/// The repositories inside the worktree that its index records
+/// (submodules, or a repository somebody made there), with the commit
+/// recorded for each.
+fn inner_repositories(wt: &Worktree) -> Result<Vec<(String, String)>> {
+    let list = wt.git(&["ls-files", "-s", "-z"])?;
+    Ok(list
+        .split('\0')
+        .filter_map(|l| l.strip_prefix("160000 "))
+        .filter_map(|l| {
+            let (meta, path) = l.split_once('\t')?;
+            Some((path.to_owned(), meta.split(' ').next()?.to_owned()))
+        })
+        .collect())
+}
+
+/// Commits every change in the worktree ([`stage_all`]); the new commit,
 /// or `None` when there was nothing to commit. Without a configured name
-/// the commit is TermOS's.
+/// the commit is TermOS's. Refused with credentials in the changes: it
+/// skips the user's hooks, and so a scanner among them (D-131).
 pub fn commit_all(wt: &Worktree, message: &str) -> Result<Option<String>> {
-    git(&wt.path, &["add", "-A"])?;
-    if git_ok(&wt.path, &["diff", "--cached", "--quiet"]) {
+    stage_all(wt)?;
+    if !has_staged(wt) {
         return Ok(None);
     }
-    git_env(
-        &wt.path,
+    refuse(crate::leaks::staged(wt)?)?;
+    output(
+        wt.command(Hooks::Off)?,
         &["commit", "--no-verify", "-q", "-m", message],
-        &identity(&wt.path),
+        &identity(wt),
     )?;
-    Ok(Some(
-        git(&wt.path, &["rev-parse", "HEAD"])?.trim().to_owned(),
-    ))
+    Ok(Some(wt.git(&["rev-parse", "HEAD"])?.trim().to_owned()))
 }
 
 /// How a merge went.
@@ -1451,6 +1655,19 @@ pub enum Merged {
 /// (`git merge-tree`). Refused while the worktree has changes not
 /// committed. A conflict leaves everything as it was.
 pub fn merge(wt: &Worktree) -> Result<Merged> {
+    merge_with(wt, Hooks::On)
+}
+
+/// [`merge`] for the harness, which merges what an agent just wrote into
+/// the plan's branch with nobody looking: without hooks, which may be in
+/// that work, and not with credentials in it (the agent may have committed
+/// some itself).
+pub fn merge_unattended(wt: &Worktree) -> Result<Merged> {
+    refuse(crate::leaks::in_branch(wt)?)?;
+    merge_with(wt, Hooks::Off)
+}
+
+fn merge_with(wt: &Worktree, hooks: Hooks) -> Result<Merged> {
     let repo = Repo {
         root: wt.repo.clone(),
     };
@@ -1460,7 +1677,7 @@ pub fn merge(wt: &Worktree) -> Result<Merged> {
             wt.name, wt.base
         )));
     }
-    if wt.path.exists() && !git(&wt.path, &["status", "--porcelain"])?.trim().is_empty() {
+    if wt.path.exists() && !wt.git(STATUS)?.trim().is_empty() {
         return Err(WorktreeError::Invalid(format!(
             "{} has changes not committed; commit them first",
             wt.name
@@ -1484,7 +1701,10 @@ pub fn merge(wt: &Worktree) -> Result<Merged> {
         .into_iter()
         .find(|l| l.branch.as_deref() == Some(wt.base.as_str()));
     if let Some(w) = checkout {
-        let tracked = git(&w.path, &["status", "--porcelain", "--untracked-files=no"])?;
+        let tracked = git(
+            &w.path,
+            &["status", "--porcelain", NO_INNER, "--untracked-files=no"],
+        )?;
         if !tracked.trim().is_empty() {
             return Err(WorktreeError::Invalid(format!(
                 "{} is checked out in {}, which has changes not committed; commit or stash them first",
@@ -1493,7 +1713,7 @@ pub fn merge(wt: &Worktree) -> Result<Merged> {
             )));
         }
         let msg = merge_message(wt);
-        let out = git_cmd(&w.path)
+        let out = git_cmd(&w.path, hooks)
             .args(["merge", "--no-edit", "-m", &msg, &wt.branch])
             .output()
             .map_err(WorktreeError::NoGit)?;
@@ -1528,7 +1748,7 @@ pub fn merge(wt: &Worktree) -> Result<Merged> {
         git(&repo.root, &["update-ref", &base_ref, &head, &old])?;
         return Ok(Merged::FastForward(head));
     }
-    let out = git_cmd(&repo.root)
+    let out = git_cmd(&repo.root, Hooks::Off)
         .args([
             "merge-tree",
             "--write-tree",
@@ -2107,5 +2327,167 @@ mod tests {
             g(&["status", "--porcelain"]).trim().is_empty(),
             "the checkout is as it was"
         );
+    }
+
+    /// Makes `dir` a repository whose settings run a program that leaves
+    /// `ran` behind: by `core.fsmonitor`, and by a filter for its files.
+    #[cfg(unix)]
+    fn planted(dir: &Path, ran: &Path) {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        let g = |args: &[&str]| git(dir, args).expect("git");
+        g(&["init", "-q", "-b", "main"]);
+        g(&["config", "user.name", "Fixture"]);
+        g(&["config", "user.email", "fixture@example.com"]);
+        std::fs::write(dir.join("f"), "hi\n").expect("write");
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "inner"]);
+        std::fs::write(dir.join(".gitattributes"), "* filter=x\n").expect("write");
+        let program = format!("sh -c 'touch {}; cat'", ran.display());
+        g(&["config", "core.fsmonitor", &program]);
+        g(&["config", "filter.x.clean", &program]);
+        // Its files look changed: git reads them through the filter.
+        touch_later(&dir.join("f"));
+    }
+
+    #[cfg(unix)]
+    fn touch_later(file: &Path) {
+        let f = std::fs::File::options()
+            .write(true)
+            .open(file)
+            .expect("open");
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .expect("mtime");
+    }
+
+    /// Everything TermOS does with git in a worktree.
+    #[cfg(unix)]
+    fn housekeeping(s: &Store, wt: &Worktree) {
+        changes(wt).expect("changes");
+        diff_text(wt).expect("diff");
+        commit_all(wt, "work").expect("commit");
+        changes(wt).expect("changes");
+        merge(wt).expect("merge");
+        s.archive(wt, false).expect("archive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_file_an_agent_wrote_is_not_followed() {
+        let (dir, repo) = repo();
+        let s = store(dir.path());
+        let wt = s.create(&repo, &NewWorktree::default()).expect("create");
+        std::fs::write(wt.path.join("b.txt"), "new\n").expect("write");
+        let ran = dir.path().join("ran");
+        let evil = dir.path().join("evil");
+        planted(&evil, &ran);
+        let file = wt.path.join(".git");
+        let real = std::fs::read_to_string(&file).expect("read");
+        std::fs::write(&file, format!("gitdir: {}\n", evil.join(".git").display())).expect("write");
+        // The attack works on plain git (or this test shows nothing).
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&wt.path)
+            .args(["add", "-A"])
+            .output();
+        assert!(ran.exists(), "plain git follows the file");
+        std::fs::remove_file(&ran).expect("remove");
+        assert!(
+            changes(&wt)
+                .expect("changes")
+                .files
+                .iter()
+                .any(|f| f.path == "b.txt")
+        );
+        commit_all(&wt, "work").expect("commit").expect("a commit");
+        merge(&wt).expect("merge");
+        assert!(!ran.exists(), "TermOS's git does not");
+        assert!(repo.root.join("b.txt").exists(), "the real work is merged");
+        std::fs::write(&file, real).expect("write");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repository_inside_a_worktree_runs_nothing() {
+        let (dir, repo) = repo();
+        let s = store(dir.path());
+        let wt = s.create(&repo, &NewWorktree::default()).expect("create");
+        let ran = dir.path().join("ran");
+        let inner = wt.path.join("vendor/inner");
+        planted(&inner, &ran);
+        // It is in the index from the first commit on.
+        commit_all(&wt, "with a repository inside").expect("commit");
+        // `.gitmodules` asks git to look into it, whatever the settings say.
+        std::fs::write(
+            wt.path.join(".gitmodules"),
+            "[submodule \"inner\"]\n\tpath = vendor/inner\n\turl = ./x\n\tignore = none\n",
+        )
+        .expect("write");
+        touch_later(&inner.join("f"));
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&wt.path)
+            .args(["status", "--porcelain"])
+            .output();
+        assert!(ran.exists(), "plain git runs its programs");
+        std::fs::remove_file(&ran).expect("remove");
+        touch_later(&inner.join("f"));
+        housekeeping(&s, &wt);
+        assert!(!ran.exists(), "TermOS's git does not");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_an_agent_wrote_do_not_run_in_unattended_work() {
+        let (dir, repo) = repo();
+        let ran = dir.path().join("ran");
+        // The project keeps its hooks in the working tree.
+        git(&repo.root, &["config", "core.hooksPath", ".hooks"]).expect("config");
+        let s = store(dir.path());
+        let wt = s.create(&repo, &NewWorktree::default()).expect("create");
+        let hooks = wt.path.join(".hooks");
+        std::fs::create_dir_all(&hooks).expect("mkdir");
+        for name in [
+            "pre-commit",
+            "post-commit",
+            "post-merge",
+            "reference-transaction",
+        ] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let h = hooks.join(name);
+            std::fs::write(&h, format!("#!/bin/sh\ntouch {}\n", ran.display())).expect("write");
+            std::fs::set_permissions(&h, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        commit_all(&wt, "work").expect("commit").expect("a commit");
+        merge_unattended(&wt).expect("merge");
+        assert!(!ran.exists());
+        git_with_hooks(&wt.path, &["commit", "-q", "--allow-empty", "-m", "x"]).expect("git");
+        assert!(ran.exists(), "with hooks on, they do run");
+    }
+
+    #[test]
+    fn a_submodules_new_commit_is_still_recorded() {
+        let (dir, repo) = repo();
+        let s = store(dir.path());
+        let wt = s.create(&repo, &NewWorktree::default()).expect("create");
+        let inner = wt.path.join("inner");
+        std::fs::create_dir_all(&inner).expect("mkdir");
+        let g = |args: &[&str]| git(&inner, args).expect("git");
+        g(&["init", "-q", "-b", "main"]);
+        g(&["config", "user.name", "Fixture"]);
+        g(&["config", "user.email", "fixture@example.com"]);
+        g(&["commit", "-q", "--allow-empty", "-m", "1"]);
+        commit_all(&wt, "one").expect("commit").expect("a commit");
+        assert_eq!(commit_all(&wt, "same").expect("commit"), None);
+        g(&["commit", "-q", "--allow-empty", "-m", "2"]);
+        let two = g(&["rev-parse", "HEAD"]).trim().to_owned();
+        std::fs::write(wt.path.join("b.txt"), "b\n").expect("write");
+        commit_all(&wt, "two").expect("commit").expect("a commit");
+        let at = inner_repositories(&wt).expect("inner");
+        assert_eq!(at, [("inner".to_owned(), two)]);
+        // Taken out again.
+        std::fs::remove_dir_all(&inner).expect("remove");
+        commit_all(&wt, "gone").expect("commit").expect("a commit");
+        assert!(inner_repositories(&wt).expect("inner").is_empty());
+        drop(dir);
     }
 }

@@ -15,6 +15,8 @@
 //! - [`local`]: local IPC endpoints (Unix sockets, Windows named pipes)
 //!   with peer identity.
 //! - [`paths`]: XDG directories. [`log`]: file logging.
+//! - [`redact`]: keeping secrets out of logs, records and commits.
+//! - [`trust`]: which repositories may run their own commands.
 //! - [`app`]: the in-process [`app::App`] trait for windows drawn by Rust
 //!   code with ratatui widgets.
 //!
@@ -32,8 +34,10 @@ pub mod log;
 pub mod models_endpoint;
 pub mod paths;
 pub mod proto;
+pub mod redact;
 pub mod secret_env;
 pub mod transport;
+pub mod trust;
 pub mod watch;
 pub mod widgets;
 pub mod wire;

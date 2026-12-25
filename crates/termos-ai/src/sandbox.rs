@@ -202,6 +202,50 @@ pub struct Spec {
     /// Pass the environment on unchanged (external agents need their own
     /// keys); otherwise secret-looking variables are dropped.
     pub keep_env: bool,
+    /// Let the command change the repository: `.git` is read-only
+    /// otherwise (D-131). Git runs programs its settings name, and TermOS
+    /// and the user run git there without the sandbox.
+    pub git_writable: bool,
+}
+
+/// What stays read-only inside the writable folders: each one's `.git`
+/// (a folder, or a worktree's file) and the git folder it names, unless
+/// it was asked for by name.
+fn protected(writable: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for w in writable {
+        let git = w.join(".git");
+        // A link could be replaced whatever is mounted on its target.
+        if !std::fs::symlink_metadata(&git).is_ok_and(|m| m.is_dir() || m.is_file()) {
+            continue;
+        }
+        for p in std::iter::once(git.clone()).chain(git_folders(&git)) {
+            let inside = writable.iter().any(|w| p.starts_with(w));
+            let asked = writable.iter().any(|w| w.starts_with(&p));
+            if inside && !asked && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The git folders a `.git` file leads to: the worktree's own and the one
+/// it shares with the main checkout. None for a `.git` folder.
+fn git_folders(git: &Path) -> Vec<PathBuf> {
+    let named = |file: &Path, prefix: &str| -> Option<PathBuf> {
+        let text = std::fs::read_to_string(file).ok()?;
+        let to = text.strip_prefix(prefix)?.trim();
+        std::fs::canonicalize(file.parent()?.join(to)).ok()
+    };
+    if !git.is_file() {
+        return Vec::new();
+    }
+    let Some(own) = named(git, "gitdir:") else {
+        return Vec::new();
+    };
+    let shared = named(&own.join("commondir"), "");
+    std::iter::once(own).chain(shared).collect()
 }
 
 /// The sandbox cannot be used as the profile requires.
@@ -233,6 +277,7 @@ pub fn wrap(
     }
     let mut writable = vec![spec.workspace.clone()];
     writable.extend(spec.writable.iter().cloned());
+    let protected = protected(&writable);
     if caps.appcontainer
         && let Some(helper) = helper
     {
@@ -245,6 +290,17 @@ pub fn wrap(
             v.push("--read".into());
             v.push(r.display().to_string());
         }
+        for p in &protected {
+            v.push(
+                if spec.git_writable {
+                    "--unprotect"
+                } else {
+                    "--protect"
+                }
+                .into(),
+            );
+            v.push(p.display().to_string());
+        }
         if spec.network {
             v.push("--net".into());
         }
@@ -254,6 +310,24 @@ pub fn wrap(
         v.push("--".into());
         v.extend(argv.iter().cloned());
         return Ok(v);
+    }
+    // A worktree's git folders, in the main checkout: writable for a git
+    // command that needs it, else only read (they may be under `/tmp`,
+    // which is private inside). The `.git` file names them, so only real
+    // git folders, and never what is hidden.
+    let outside: Vec<PathBuf> = git_folders(&spec.workspace.join(".git"))
+        .into_iter()
+        .filter(|p| p.join("HEAD").is_file())
+        .filter(|p| {
+            !spec
+                .hidden
+                .iter()
+                .any(|h| p.starts_with(h) || h.starts_with(p))
+        })
+        .filter(|p| !protected.contains(p))
+        .collect();
+    if spec.git_writable {
+        writable.extend(outside.iter().cloned());
     }
     let inner: Vec<String> = match (helper, cfg!(target_os = "linux")) {
         (Some(helper), true) => {
@@ -331,6 +405,12 @@ pub fn wrap(
             ]);
         }
     }
+    if !spec.git_writable {
+        for p in outside.iter().chain(&protected) {
+            let p = p.display().to_string();
+            v.extend(["--ro-bind".into(), p.clone(), p]);
+        }
+    }
     // Where the command starts must exist inside, even under the private
     // /tmp or a hidden folder: read-only unless it is writable anyway.
     if !writable.iter().any(|w| spec.cwd.starts_with(w)) && spec.cwd.exists() {
@@ -389,6 +469,12 @@ pub fn is_secret_env(name: &str) -> bool {
         || upper.starts_with("TERMOS_PLUGIN")
         || upper.starts_with("AWS_")
         || upper.starts_with("AZURE_")
+        // Git's settings by environment: the values can be credentials,
+        // and git stops at a count without its keys, so all or none.
+        || upper == "GIT_CONFIG_COUNT"
+        || upper == "GIT_CONFIG_PARAMETERS"
+        || upper.starts_with("GIT_CONFIG_KEY_")
+        || upper.starts_with("GIT_CONFIG_VALUE_")
         || PARTS.iter().any(|p| upper.contains(p))
 }
 
@@ -406,6 +492,7 @@ pub fn secret_env_names(vars: impl Iterator<Item = (String, String)>) -> Vec<Str
 pub fn helper_main(args: &[String]) -> i32 {
     let mut writable = Vec::new();
     let mut readable = Vec::new();
+    let mut protect: Vec<(PathBuf, bool)> = Vec::new();
     let mut net = false;
     let mut probe = false;
     let mut keep_env = false;
@@ -427,6 +514,14 @@ pub fn helper_main(args: &[String]) -> i32 {
                 i += 1;
                 if let Some(p) = args.get(i) {
                     readable.push(PathBuf::from(p));
+                }
+            }
+            // Windows only: elsewhere bubblewrap mounts them read-only.
+            "--protect" | "--unprotect" => {
+                let on = args[i] == "--protect";
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    protect.push((PathBuf::from(p), on));
                 }
             }
             "--tmp" => {
@@ -455,12 +550,12 @@ pub fn helper_main(args: &[String]) -> i32 {
     {
         // Windows has no /tmp to replace: the container has its own.
         let _ = tmp;
-        windows_main(probe, &writable, &readable, net, keep_env, rest)
+        windows_main(probe, &writable, &readable, &protect, net, keep_env, rest)
     }
     #[cfg(not(windows))]
     {
         // Everything not hidden is readable outside Windows.
-        let _ = readable;
+        let _ = (readable, protect);
         unix_main(probe, &writable, net, keep_env, tmp.as_deref(), rest)
     }
 }
@@ -504,11 +599,12 @@ fn windows_main(
     probe: bool,
     writable: &[PathBuf],
     readable: &[PathBuf],
+    protect: &[(PathBuf, bool)],
     net: bool,
     keep_env: bool,
     argv: &[String],
 ) -> i32 {
-    use appcontainer::Grant;
+    use appcontainer::{Access, Grant};
 
     let state = termos_core::paths::Paths::detect().state_dir;
     if probe {
@@ -521,9 +617,18 @@ fn windows_main(
     let mut wanted: Vec<Grant> = writable
         .iter()
         .map(|p| Grant {
-            write: true,
+            access: Access::Write,
             path: p.clone(),
         })
+        .chain(protect.iter().filter(|(_, on)| *on).map(|(p, _)| Grant {
+            access: Access::Protect,
+            path: p.clone(),
+        }))
+        .collect();
+    let unprotect: Vec<PathBuf> = protect
+        .iter()
+        .filter(|(_, on)| !*on)
+        .map(|(p, _)| p.clone())
         .collect();
     let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
     let path: Vec<PathBuf> = std::env::var_os("PATH")
@@ -538,7 +643,7 @@ fn windows_main(
     let own = (program.is_absolute() && program.is_file()).then(|| program.to_path_buf());
     for p in readable.iter().cloned().chain(toolchains).chain(own) {
         wanted.push(Grant {
-            write: false,
+            access: Access::Read,
             path: p,
         });
     }
@@ -556,7 +661,7 @@ fn windows_main(
         env.push(("TEMP".into(), t.clone().into_os_string()));
         env.push(("TMP".into(), t.clone().into_os_string()));
     }
-    match appcontainer::run(&state, argv, &wanted, net, &env) {
+    match appcontainer::run(&state, argv, &wanted, &unprotect, net, &env) {
         // Exit codes are 32-bit on Windows; the helper passes them on.
         Ok(code) => code as i32,
         Err(e) => {
@@ -698,6 +803,95 @@ mod tests {
             network: false,
             cwd: dir.join("ws"),
             keep_env: false,
+            git_writable: false,
+        }
+    }
+
+    #[test]
+    fn a_repositorys_git_folder_stays_read_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let d = std::fs::canonicalize(dir.path()).expect("canon");
+        for p in ["ws/.git", "main/.git/worktrees/wt", "wt", "cache", "link"] {
+            std::fs::create_dir_all(d.join(p)).expect("dir");
+        }
+        let own = d.join("main/.git/worktrees/wt");
+        std::fs::write(d.join("wt/.git"), format!("gitdir: {}\n", own.display())).expect("file");
+        std::fs::write(own.join("commondir"), "../..\n").expect("file");
+        for g in [&own, &d.join("main/.git")] {
+            std::fs::write(g.join("HEAD"), "ref: refs/heads/x\n").expect("file");
+        }
+        // A checkout: its folder. A worktree: its file; the folder it names
+        // is outside, read-only like everything else.
+        assert_eq!(protected(&[d.join("ws")]), [d.join("ws/.git")]);
+        assert_eq!(protected(&[d.join("wt")]), [d.join("wt/.git")]);
+        assert_eq!(
+            git_folders(&d.join("wt/.git")),
+            [own.clone(), d.join("main/.git")]
+        );
+        // Both writable: the shared folder too.
+        assert_eq!(
+            protected(&[d.join("wt"), d.join("main")]),
+            [d.join("wt/.git"), own, d.join("main/.git")]
+        );
+        // No repository, or asked for by name.
+        assert!(protected(&[d.join("cache")]).is_empty());
+        assert!(protected(&[d.join("ws"), d.join("ws/.git")]).is_empty());
+
+        if cfg!(target_os = "linux") {
+            let full = Capabilities {
+                bwrap: Some(PathBuf::from("/usr/bin/bwrap")),
+                landlock: Landlock::Full,
+                appcontainer: false,
+            };
+            let argv = vec!["true".to_owned()];
+            let line = |git_writable| {
+                let s = Spec {
+                    workspace: d.join("wt"),
+                    git_writable,
+                    ..spec(&d)
+                };
+                wrap(&s, &full, SandboxMode::Auto, None, &argv)
+                    .expect("wrap")
+                    .join(" ")
+            };
+            let (wt, main) = (d.join("wt"), d.join("main/.git"));
+            let ro = format!("--bind {0} {0}", wt.display());
+            let git = format!("--ro-bind {0}/.git {0}/.git", wt.display());
+            let text = line(false);
+            assert!(
+                text.find(&ro) < text.find(&git) && text.contains(&git),
+                "{text}"
+            );
+            assert!(!text.contains(&format!("-- --bind {0} {0}", main.display())));
+            assert!(
+                text.contains(&format!("--ro-bind {0} {0}", main.display())),
+                "{text}"
+            );
+            // A `.git` file that names a hidden folder shows nothing of it.
+            let ssh = d.join("home/.ssh");
+            std::fs::create_dir_all(&ssh).expect("dir");
+            std::fs::write(ssh.join("HEAD"), "x").expect("file");
+            std::fs::write(d.join("cache/.git"), format!("gitdir: {}\n", ssh.display()))
+                .expect("file");
+            let s = Spec {
+                workspace: d.join("cache"),
+                writable: vec![],
+                git_writable: true,
+                ..spec(&d)
+            };
+            let text = wrap(&s, &full, SandboxMode::Auto, None, &argv)
+                .expect("wrap")
+                .join(" ");
+            assert!(
+                !text.contains(&format!("bind {0} {0}", ssh.display())),
+                "{text}"
+            );
+            let text = line(true);
+            assert!(!text.contains(&git), "{text}");
+            assert!(
+                text.contains(&format!("--bind {0} {0}", main.display())),
+                "{text}"
+            );
         }
     }
 
@@ -778,6 +972,9 @@ mod tests {
             "TERMOS_PLUGIN_TOKEN",
             "DB_PASSWORD",
             "DBUS_SESSION_BUS_ADDRESS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
         ] {
             assert!(is_secret_env(name), "{name}");
         }
@@ -789,6 +986,7 @@ mod tests {
             "CARGO_HOME",
             "TERMOS_PANE",
             "USER",
+            "GIT_CONFIG_GLOBAL",
         ] {
             assert!(!is_secret_env(name), "{name}");
         }

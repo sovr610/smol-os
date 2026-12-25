@@ -6,6 +6,7 @@
 //! editor, credentials); pull requests through `gh` or `glab` when they
 //! are installed, else the forge's page for one.
 
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -13,6 +14,7 @@ use anyhow::{Context as _, bail};
 use clap::Subcommand;
 use termos_core::config::Config;
 use termos_core::paths::Paths;
+use termos_devkit::leaks;
 use termos_devkit::worktrees::{
     self, Forge, Merged, NewWorktree, ProjectSettings, Repo, State, Store, Worktree,
 };
@@ -41,6 +43,9 @@ pub(crate) enum WorktreeCmd {
         /// Skip the setup commands.
         #[arg(long)]
         no_setup: bool,
+        /// Trust the repository's own commands without asking.
+        #[arg(long)]
+        trust: bool,
         /// Then open it as a workspace in this TermOS session.
         #[arg(long)]
         open: bool,
@@ -61,7 +66,12 @@ pub(crate) enum WorktreeCmd {
     /// Its environment (`PORT`, `TERMOS_PORT_0` …), as NAME=value lines.
     Env { name: Option<String> },
     /// Copies the ignored files again and runs the setup commands.
-    Setup { name: Option<String> },
+    Setup {
+        name: Option<String>,
+        /// Trust the repository's own commands without asking.
+        #[arg(long)]
+        trust: bool,
+    },
     /// Commits every change (`git add -A`, then git's own commit, with its
     /// hooks and editor).
     Commit {
@@ -69,6 +79,9 @@ pub(crate) enum WorktreeCmd {
         /// The message; without it, git opens your editor.
         #[arg(long, short)]
         message: Option<String>,
+        /// Even with credentials in the changes.
+        #[arg(long)]
+        allow_secrets: bool,
     },
     /// Merges its branch into the one it started from, then archives it
     /// (`[worktrees] archive-merged`).
@@ -77,6 +90,9 @@ pub(crate) enum WorktreeCmd {
         /// Keep the worktree after merging.
         #[arg(long)]
         keep: bool,
+        /// Even with credentials in the changes.
+        #[arg(long)]
+        allow_secrets: bool,
     },
     /// Pushes its branch and opens a pull request (`gh`, `glab`), or shows
     /// the page to open one.
@@ -86,6 +102,9 @@ pub(crate) enum WorktreeCmd {
         title: Option<String>,
         #[arg(long)]
         draft: bool,
+        /// Even with credentials in the changes.
+        #[arg(long)]
+        allow_secrets: bool,
     },
     /// Removes its folder and keeps its branch.
     Archive {
@@ -125,6 +144,7 @@ pub(crate) fn worktree_command(
             branch,
             no_ports,
             no_setup,
+            trust,
             open,
         } => {
             let made = (|| -> anyhow::Result<()> {
@@ -154,7 +174,7 @@ pub(crate) fn worktree_command(
                     );
                 }
                 if !no_setup {
-                    set_up(&store, &wt)?;
+                    set_up(&store, paths, &wt, *trust)?;
                 }
                 if *open {
                     open_in_termos(&wt)?;
@@ -185,22 +205,37 @@ pub(crate) fn worktree_command(
             }
             Ok(ExitCode::SUCCESS)
         }
-        WorktreeCmd::Setup { name } => {
+        WorktreeCmd::Setup { name, trust } => {
             let wt = active(&store, &cwd, name.as_deref())?;
-            set_up(&store, &wt)?;
+            set_up(&store, paths, &wt, *trust)?;
             Ok(ExitCode::SUCCESS)
         }
-        WorktreeCmd::Commit { name, message } => {
+        WorktreeCmd::Commit {
+            name,
+            message,
+            allow_secrets,
+        } => {
             let wt = active(&store, &cwd, name.as_deref())?;
-            commit(&wt, message.as_deref())
+            commit(&wt, message.as_deref(), *allow_secrets)
         }
-        WorktreeCmd::Merge { name, keep } => {
+        WorktreeCmd::Merge {
+            name,
+            keep,
+            allow_secrets,
+        } => {
             let wt = active(&store, &cwd, name.as_deref())?;
+            no_secrets(leaks::in_branch(&wt)?, *allow_secrets, "Merge")?;
             merge(&store, &config, &wt, *keep)?;
             Ok(ExitCode::SUCCESS)
         }
-        WorktreeCmd::Pr { name, title, draft } => {
+        WorktreeCmd::Pr {
+            name,
+            title,
+            draft,
+            allow_secrets,
+        } => {
             let wt = active(&store, &cwd, name.as_deref())?;
+            no_secrets(leaks::in_branch(&wt)?, *allow_secrets, "Push")?;
             pull_request(&store, &wt, title.as_deref(), *draft)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -244,7 +279,7 @@ pub(crate) fn worktree_command(
                     String::new()
                 }
             );
-            set_up(&store, &w)?;
+            set_up(&store, paths, &w, false)?;
             Ok(ExitCode::SUCCESS)
         }
         WorktreeCmd::Forget { name } => {
@@ -295,12 +330,42 @@ fn active(store: &Store, cwd: &Path, name: Option<&str>) -> anyhow::Result<Workt
     Ok(wt)
 }
 
-/// Copies the ignored files and runs the setup, as the project says.
-fn set_up(store: &Store, wt: &Worktree) -> anyhow::Result<()> {
+/// Stops before credentials reach a commit, a branch or a remote (D-131):
+/// asked in a terminal, refused elsewhere, let through with
+/// `--allow-secrets`.
+fn no_secrets(found: Vec<leaks::Leak>, allow: bool, doing: &str) -> anyhow::Result<()> {
+    if found.is_empty() || allow {
+        return Ok(());
+    }
+    eprintln!("termos: there are credentials in the changes:");
+    for l in found.iter().take(20) {
+        eprintln!("  {}:{}  {}", l.file, l.line, l.what);
+    }
+    if found.len() > 20 {
+        eprintln!("  and {} more", found.len() - 20);
+    }
+    if std::io::stdin().is_terminal() && confirm(&format!("{doing} them anyway?"))? {
+        return Ok(());
+    }
+    bail!("stopped; take them out, or pass --allow-secrets if they are meant to be there");
+}
+
+/// Copies the ignored files and runs the setup, as the project says; the
+/// setup only when its commands are trusted (D-131).
+fn set_up(store: &Store, paths: &Paths, wt: &Worktree, trust: bool) -> anyhow::Result<()> {
     let settings = ProjectSettings::load(wt)?;
     let copied = worktrees::copy_ignored(wt, &settings.copy)?;
     if !copied.is_empty() {
         println!("termos: copied {}", copied.join(", "));
+    }
+    let runs = !settings.setup.is_empty() || !settings.servers.is_empty();
+    let trusted = !runs || crate::trust_cmd::settle_worktree(paths, wt, trust)?;
+    if !settings.setup.is_empty() && !trusted {
+        println!(
+            "termos: the setup was not run: this repository's commands are not trusted (`termos trust`, then `termos worktree setup {}`)",
+            wt.name
+        );
+        return Ok(());
     }
     if !settings.setup.is_empty() {
         println!("termos: setting up (`[worktree] setup` in termos.toml)");
@@ -445,29 +510,14 @@ fn status(wt: &Worktree) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn git_here(wt: &Worktree) -> Command {
-    let mut c = Command::new("git");
-    c.arg("-C").arg(&wt.path);
-    c
-}
-
-fn commit(wt: &Worktree, message: Option<&str>) -> anyhow::Result<ExitCode> {
-    let s = git_here(wt)
-        .args(["add", "-A"])
-        .status()
-        .context("cannot run git")?;
-    if !s.success() {
-        bail!("git add failed");
-    }
-    let staged = git_here(wt)
-        .args(["diff", "--cached", "--quiet"])
-        .status()
-        .context("cannot run git")?;
-    if staged.success() {
+fn commit(wt: &Worktree, message: Option<&str>, allow_secrets: bool) -> anyhow::Result<ExitCode> {
+    worktrees::stage_all(wt)?;
+    if !worktrees::has_staged(wt) {
         println!("termos: nothing to commit in {}", wt.name);
         return Ok(ExitCode::SUCCESS);
     }
-    let mut c = git_here(wt);
+    no_secrets(leaks::staged(wt)?, allow_secrets, "Commit")?;
+    let mut c = wt.user_git()?;
     c.arg("commit");
     match message {
         Some(m) => {
@@ -559,7 +609,8 @@ fn pull_request(
     }
     let (remote, url) = worktrees::remote_of(wt)?;
     println!("termos: pushing {} to {remote}", wt.branch);
-    let s = git_here(wt)
+    let s = wt
+        .user_git()?
         .args(["push", "-u", &remote, &wt.branch])
         .status()
         .context("cannot run git")?;
@@ -567,13 +618,8 @@ fn pull_request(
         bail!("the push failed");
     }
     let subject = || {
-        Command::new("git")
-            .arg("-C")
-            .arg(&wt.path)
-            .args(["log", "-1", "--format=%s"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        wt.git(&["log", "-1", "--format=%s"])
+            .map(|s| s.trim().to_owned())
             .unwrap_or_default()
     };
     let title = title
@@ -612,8 +658,10 @@ fn pull_request(
         if draft {
             c.arg("--draft");
         }
+        // From the main checkout: they run `git status` where they start,
+        // and an agent wrote the worktree (D-131). The branches are named.
         let out = c
-            .current_dir(&wt.path)
+            .current_dir(&wt.repo)
             .stdin(Stdio::inherit())
             .stderr(Stdio::inherit())
             .output()
@@ -652,7 +700,7 @@ fn pull_request(
 }
 
 fn confirm(question: &str) -> anyhow::Result<bool> {
-    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+    use std::io::{BufRead as _, Write as _};
     if !std::io::stdin().is_terminal() {
         bail!("{question} Pass --yes to answer from a script.");
     }

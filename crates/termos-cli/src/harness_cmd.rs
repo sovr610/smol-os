@@ -33,6 +33,9 @@ pub(crate) enum HarnessCmd {
         /// The project folder (default: the current one).
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
+        /// Trust the project's own hooks, servers and tasks without asking.
+        #[arg(long)]
+        trust: bool,
         #[arg(required = true, trailing_var_arg = true)]
         goal: Vec<String>,
     },
@@ -48,6 +51,9 @@ pub(crate) enum HarnessCmd {
         /// The project folder (default: the current one).
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
+        /// Trust the project's own hooks, servers and tasks without asking.
+        #[arg(long)]
+        trust: bool,
         #[arg(trailing_var_arg = true)]
         goal: Vec<String>,
     },
@@ -61,6 +67,9 @@ pub(crate) enum HarnessCmd {
         /// The project folder (default: the current one).
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
+        /// Trust the project's own hooks, servers and tasks without asking.
+        #[arg(long)]
+        trust: bool,
         #[arg(required = true, trailing_var_arg = true)]
         prompt: Vec<String>,
     },
@@ -269,8 +278,10 @@ pub(crate) fn harness_command(
         HarnessCmd::Best {
             with,
             project,
+            trust,
             prompt,
         } => {
+            settle(paths, project.as_ref(), *trust)?;
             let (h, rx) = start(paths, config_path, project.as_ref())?;
             let spec = termos_harness::runner::best::parse_spec(with, h.config())
                 .map_err(anyhow::Error::msg)?;
@@ -289,8 +300,10 @@ pub(crate) fn harness_command(
         HarnessCmd::Plan {
             json,
             project,
+            trust,
             goal,
         } => {
+            settle(paths, project.as_ref(), *trust)?;
             let (h, rx) = start(paths, config_path, project.as_ref())?;
             plan_goal(&h, &rx, &goal.join(" "))?;
             let v = h
@@ -309,8 +322,10 @@ pub(crate) fn harness_command(
             yes,
             plan,
             project,
+            trust,
             goal,
         } => {
+            settle(paths, project.as_ref(), *trust)?;
             let (h, rx) = start(paths, config_path, project.as_ref())?;
             match plan {
                 Some(file) => {
@@ -342,6 +357,16 @@ pub(crate) fn harness_command(
             run_to_end(&h, &rx)
         }
     }
+}
+
+/// The question about the project's own commands, before a CLI starts
+/// there (D-131).
+fn settle(paths: &Paths, project: Option<&PathBuf>, trust: bool) -> anyhow::Result<()> {
+    let dir = match project {
+        Some(p) => p.clone(),
+        None => std::env::current_dir()?,
+    };
+    crate::trust_cmd::settle(paths, &dir, trust).map(drop)
 }
 
 fn start(
@@ -546,7 +571,8 @@ fn status(
         let r = route::route(&ctx.config.harness, &all, kind, None, &live);
         println!("  {}", r.explain());
     }
-    let commands = termos_harness::runner::allowed_commands(&ctx.config, &ctx.project);
+    let trusted = termos_devkit::trust::check(ctx.data_dir.as_deref(), &ctx.project).allowed();
+    let commands = termos_harness::runner::allowed_commands(&ctx.config, &ctx.project, trusted);
     println!();
     if commands.is_empty() {
         println!("Commands tasks may run: none (add some with [harness] allow-commands)");
