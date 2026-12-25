@@ -153,6 +153,7 @@ impl Harness {
             cwd: None,
             launcher,
             server_socket: None,
+            power: false,
         };
         let mut desktop = Desktop::new(opts, config, tx, COLS, ROWS).expect("desktop starts");
         desktop.handle_client(
@@ -794,7 +795,8 @@ async fn agent_windows_switch_accounts() {
     // The menu: AI agents → Accounts, the one in use marked.
     h.keys("C-b Enter");
     h.wait_text("AI agents").await;
-    h.keys("Down Down Down Down Right");
+    // New terminal, New floating terminal, Drop-down terminal, Apps, AI agents.
+    h.keys("Down Down Down Down Down Right");
     h.wait_text("Update Claude Code and Codex").await;
     let screen = h.screen();
     assert!(screen.contains("Accounts"), "{screen}");
@@ -1401,6 +1403,7 @@ async fn snapshots_keep_layout_and_scrollback() {
         termos_exe: None,
         launcher: None,
         server_socket: None,
+        power: false,
         session_name: "again".into(),
         config_path: h.config_path(),
         paths: Paths {
@@ -1482,6 +1485,7 @@ async fn app_windows_come_back_with_the_session() {
         termos_exe: None,
         launcher: None,
         server_socket: None,
+        power: false,
         session_name: "again".into(),
         config_path: h.config_path(),
         paths: Paths {
@@ -1894,5 +1898,88 @@ async fn sessions_start_on_the_desktop() {
     assert!(
         ws.is_floating(ws.panes()[0]),
         "a new workspace is a desktop too"
+    );
+}
+
+#[tokio::test]
+async fn displays_of_their_own_show_their_own_workspaces() {
+    let mut h = Harness::new("");
+    let display = |cols, rows| ClientMsg::Hello {
+        version: termos_core::proto::PROTOCOL_VERSION,
+        caps: Caps {
+            own_workspace: true,
+            term: "termos-kms".into(),
+            ..Caps::default()
+        },
+        cols,
+        rows,
+    };
+    const D1: ClientId = ClientId(5);
+    const D2: ClientId = ClientId(6);
+    h.desktop.handle_client(D1, display(100, 30));
+    h.desktop.handle_client(D2, display(80, 24));
+    // The terminal shows the session's workspace; each display gets a new
+    // one of its own.
+    assert_eq!(h.desktop.session().workspaces.len(), 3);
+    assert_eq!(
+        h.desktop.shown_workspace(C),
+        0,
+        "the terminal follows the session"
+    );
+    assert_eq!(h.desktop.shown_workspace(D1), 1);
+    assert_eq!(h.desktop.shown_workspace(D2), 2);
+    // Each is drawn at its own size.
+    let mut g = Grid::new(1, 1);
+    h.desktop.render(D1, &mut g);
+    assert_eq!((g.cols(), g.rows()), (100, 30));
+    h.desktop.render(D2, &mut g);
+    assert_eq!((g.cols(), g.rows()), (80, 24));
+    h.screen();
+    assert_eq!(
+        (h.grid.cols(), h.grid.rows()),
+        (COLS, ROWS),
+        "the session keeps the terminal's size"
+    );
+    // The first display picks the second's workspace: they swap.
+    for spec in ["C-b", "2"] {
+        let k: KeyEvent = spec.parse().expect("key");
+        h.desktop.handle_client(D1, ClientMsg::Key(k));
+    }
+    assert_eq!(h.desktop.shown_workspace(D1), 2);
+    assert_eq!(h.desktop.shown_workspace(D2), 1);
+    assert_eq!(h.desktop.shown_workspace(C), 0, "the terminal is not moved");
+    // A display that goes leaves the other as it was.
+    h.desktop.detach_client(D2);
+    assert_eq!(h.desktop.shown_workspace(D1), 2);
+}
+
+/// The console's keys run commands (the volume keys, D-128), and a config
+/// reload tells every client to read the config again.
+#[tokio::test]
+async fn clients_run_commands_and_hear_of_reloads() {
+    let mut h = Harness::new("");
+    let before = h.desktop.session().workspaces.len();
+    h.desktop
+        .handle_client(C, ClientMsg::Command("workspace.new".into()));
+    assert_eq!(h.desktop.session().workspaces.len(), before + 1);
+    h.desktop
+        .handle_client(C, ClientMsg::Command("no.such-command".into()));
+    assert!(
+        h.desktop.toast().is_some(),
+        "an unknown command is reported"
+    );
+    // Off an image the volume is the host's: said, not done.
+    h.desktop
+        .handle_client(C, ClientMsg::Command("sound.mute".into()));
+    if !std::path::Path::new("/etc/termos/board").exists() {
+        assert_eq!(h.desktop.toast(), Some("the volume is the host system's"));
+    }
+    h.desktop.take_outbox();
+    h.desktop.reload_config();
+    let out = h.desktop.take_outbox();
+    assert!(
+        out.iter()
+            .any(|(to, m)| to.is_none() && matches!(m, ServerMsg::Reconfigure)),
+        "{out:?}"
     );
 }

@@ -1377,6 +1377,319 @@ rewrite history.
 
 ---
 
+## D-118: M13a: links, hints, search and finished commands
+- **Status:** Accepted · 2026-11-05
+- **Context:** D-117 planned M13a. The owner chose the plan's answers to its "Ask first" questions: links open on the client's machine; a finished long command is loud only when it failed; `u` for hints and `/` for search.
+- **Decision:**
+  - **Links in the grid and on the wire (`termos_render::link`, protocol 6):**
+    - `Cell` gains `link: u32`, an id in its grid's `LinkTable` (0: none). The diff compares it with the rest of the cell; a wide character's two halves carry it.
+    - **Stable ids:** ids are never reused for another address within a table. The server carries each client's table from frame to frame, and drops unused addresses only past 256 (at most 1024 at once). So an unchanged id still means the same address, and the diff can compare ids alone.
+    - `FrameUpdate::links` sends the whole table when it changed, as `images` does. The client's encoder writes linked runs inside OSC 8 (closing at a change of link and at the end of each frame), so the outer terminal shows and opens them.
+    - **What is kept:** `http`, `https`, `mailto` and `file` addresses, without control characters, at most 2 KiB. TermOS's own anchors (`termos-image:`, `termos-block:`) and every other scheme are left out.
+    - **Where:** `[ui] links` (default on). Off for clients whose terminal is `linux` or `dumb`, which might print the sequence, and for the KMS console, which underlines a program's link while the pointer is over it.
+  - **Finding links and paths (`termos_term::links`):**
+    - **What it finds:** web and email addresses, git hashes (7–40 lowercase hex digits with a letter), IPv4 and IPv6 addresses, and paths with `:line[:col]`, `(line[,col])` or Python's `", line N"`.
+    - **Patterns:** `regex` over the rows in view, with rows the terminal wrapped joined (`VtBackend::view_rows`, which also gives the programs' links and each character's column).
+    - **Paths:** a path counts only if it exists, relative to the pane's folder (OSC 7, else its foreground program's); a diff's `a/` and `b/` are tried without. At most 256 lookups per scan, remembered for 10 s.
+    - **When:** only on Ctrl-hover, Ctrl+click and hint mode, never per frame.
+    - Fuzzed as `link_detect`.
+  - **Clicking:** Ctrl+click opens the program's link or the match under the pointer; with Ctrl held, it is underlined (`ClientUi::link_hover`, drawn over the pane). Over a program that reads the mouse, Ctrl+Shift+click (Shift keeps the mouse for TermOS, D-085).
+  - **Opening (owner: on the client's machine):**
+    - **Web and mail addresses:** `ServerMsg::Open {url}` to the client that clicked, which runs `xdg-open`, `open` or `explorer.exe` with the address as one argument (no shell) after checking its scheme again.
+    - **Where that cannot work, the address is copied and a toast says why:** the KMS console (no browser) and a client over SSH (`Caps::remote`: the client runs on the remote host; the outer terminal still opens the OSC 8 link itself).
+    - **`file:` addresses** that name this machine (no host, `localhost`, or its name) open in TermOS; others are copied.
+    - **Paths:** with a line, `file.edit PATH:LINE[:COL]`; without, `file.open` (folders in Files, pictures and Markdown in their viewers, the rest in the editor).
+    - **Hashes and IP addresses** are copied.
+  - **The editor at a line:** `file.edit` splits `PATH:LINE[:COL]` unless the whole names a file. The arguments come from the editor's name: Vim and Neovim `+LINE` (`+call cursor(L,C)` with a column), Helix, Sublime Text and Zed `FILE:L:C`, VS Code and its kin `-g FILE:L:C`, nano `+L,C`, Emacs, micro and Kakoune `+L:C`, others the file alone. `termos edit` (TermOS's Neovim or Helix, by `[dev] editor`) gets the same.
+  - **Hint mode (`pane.hints [url|path|hash|ip|any]`, prefix `u`, `termos_shell::hints`):**
+    - Labels from `[hints] alphabet` (default `asdfghjkl`): one letter each while there are enough letters, else all of the same length so none starts another. The bottom match gets the first label.
+    - A label opens its match, Shift and the label copies it, Ctrl and the label pastes it into the pane; Esc leaves.
+    - Drawn over the pane like copy mode, per client.
+  - **Search across panes (`search.all [--all-sessions]`, prefix `/`, `termos_shell::search`):**
+    - A box like the palette over every terminal pane of the session, history and screen.
+    - **Matching:** plain text, or a regular expression after a leading `/`; case-folded unless the query has a capital.
+    - **How it runs:** the panes' lines are copied when the box opens (`VtBackend::logical_lines_at`: wrapped rows joined, with the row each starts on), and each query runs on a thread over that copy, stopping at 500 matches and waking the desktop.
+    - **Going there:** results are grouped by pane. Enter focuses the pane and enters copy mode at the match's row and column (worked out from the line's width), with the match selected. With `--all-sessions` the server gathers every session's panes and moves the client to the match's session.
+  - **When a long command finishes (owner: loud for failures only):**
+    - Blocks record when output started (`C`) and when the command finished (`D`); the emulator reports `VtEvent::Finished {block, exit, ran}`.
+    - **When:** a command that ran `[notifications] long-command` seconds or more (default 15; 0 turns it off) and finishes where no client is looking: off the active workspace, or every client's terminal has lost focus (focus reports), or no client is attached.
+    - **What:** the pane's attention becomes `Done` (✓ on its tab) or the new `Failed` (✗ in the error colour). It is quiet like `Done` and goes once its workspace is seen; an agent waiting for the user stays the louder mark. A toast and a center entry say what ran, where, its status and how long (``"`make test` in 1:api failed (2) after 3m12s"``), with the command line from the block.
+    - **Failures:** a system notification too, if `[notifications] system`. Successes stay quiet.
+  - **`pane.notify-when-done`** (pane menu, `tos notify --when-done`): the command running in the pane, or the next one, is announced whatever its length and wherever the user looks. `tos notify --when-done` typed alone waits for the next command. Without shell integration (no OSC 133 seen in the pane) it fires once the pane has been quiet for 5 s after output: a deadline in the desktop's timers, only while armed.
+- **Alternatives:**
+  - **The link table:** a link's address in every cell (16 bytes more per cell and the address on every changed cell), or ids renumbered each frame (every linked cell resent whenever a link appears above it).
+  - **Opening over SSH:** running the opener on the remote host anyway (no browser there, or the wrong machine's).
+  - **Finished commands:** loud for both (a toast for every build is noise); detection without shell integration by output timing alone (wrong for quiet long commands).
+
+---
+
+## D-119: M13b owner answers: TermOS's TOML layouts, prefix ` for the drop-down, recordings of output only
+- **Status:** Accepted · 2026-11-05
+- **Context:** M13b's "Ask first" questions (D-117, docs/plans/m13-os.md).
+- **Decision:** the plan's answers, chosen by the owner:
+  - **Layout files** are TermOS's own TOML, like the rest of its settings, not Zellij's KDL.
+  - **The drop-down terminal** opens with prefix `` ` ``; `[quick] key` can add a key without the prefix, none by default.
+  - **Recordings** hold output only, never input. Echoed input is output, and the docs say so.
+- **Alternatives:** KDL (compatible with Zellij, but a second format and parser); F12 without the prefix (taken from every program); input recorded behind a setting (passwords typed at prompts would land in files).
+
+---
+
+## D-120: Layouts and workspace tools
+- **Status:** Accepted · 2026-11-05
+- **Context:** M13b (D-117) with D-119's answers.
+- **Decision:**
+  - **Layout files (`termos_core::layouts`):**
+    - **Where:** `layouts/NAME.toml` in the config folder (its tables at the top), or `[layout.NAME]` in a project's `termos.toml` found from the folder up; the project's comes first. Names are letters, digits, `-`, `_` and `.`.
+    - **The format:** `workspace` (a tab name, or `[[workspace]]` tables for several), `cwd`, and `[[pane]]`s. Each pane after the first is split from the one before, or from `of` (1-based), with `split = right | down | float`, `size = "N%"` (its share of the room it splits with that pane), `command`, `exec`, `cwd`, `name` and `focus`.
+    - **Checks:** TOML errors carry the file, line and column; others name the pane (a split first pane, an `of` that names no pane before, a bad size, `exec` without a command, two focused panes). At most 16 workspaces and 32 panes each. Fuzzed as `layout_parse` (parsed layouts write out and read back the same).
+    - **Opening (`layout.open NAME [DIR]`, `termos layout open`):** one function (`Desktop::build_workspace`) builds every workspace, and worktree workspaces (D-114) use it too as the built-in `worktree` layout, so they cannot drift apart. Commands are typed into the pane's shell; `exec` runs one through the shell as the pane's program. The share comes from the new `termos_wm::layout::Layout::set_share`.
+    - **Saving (`layout.save NAME`, `termos layout save`):** the active workspace's tiling tree becomes panes split one from another, in the order they reopen (each split's children after its first are split from the one before, with the share of the room left), then its floats. Folders relative to the first pane's, names, the focus, and the programs on `[session] restore-programs` as commands; other programs are named in a comment only, as snapshots do (D-033), and app windows become shells.
+    - `termos layout list|edit` read and edit the files.
+  - **The drop-down terminal (`quick.toggle`, prefix `` ` ``):** one shell per session, a float as wide as the screen and `[quick] height` (default 40%) tall from the top.
+    - **Hiding** minimizes it (left out of the status line's minimized windows) and gives the focus back to the pane that had it.
+    - **Showing** it on another workspace moves it there.
+    - **Saved:** sessions save which pane it is (`SessionSnapshot::quick`).
+    - **Animation:** it opens with the floats' animation, not a slide (a new animation was not worth it).
+  - **Typing into several panes:** one set of panes per session. `workspace.sync` (prefix `S`) fills it with the workspace's terminal panes, or empties it; `pane.sync` adds or removes the focused pane.
+    - **What goes to them:** keys and pastes into a pane of the set go to the others too, each encoded for its own program's modes, through `write_to_pane` (which also answers a waiting pane). Mouse events and app windows never.
+    - **What shows:** a `SYNC` badge and an accent ring on the set's panes.
+  - **Saved commands (`termos_core::snippets`):** `[[snippets]]` in the config and in a project's `termos.toml` (`name`, `command`, `run`, `where = pane | new-pane | float`).
+    - **Parameters:** `{param}` and `{param:default}` are asked for one at a time in the status-line prompt (`PromptKind::SnippetParam`), the default typed in; `{{` and `}}` are braces.
+    - **Typing:** the line is pasted (bracketed where the program asked), then Enter with `run`.
+    - **The palette** lists `snippet: NAME`; `termos snippet list|run NAME [k=v…]` types into the calling pane through `pane.send-text`.
+  - **SSH hosts (`termos_core::ssh_config`):** `Host` names in `~/.ssh/config` and its `Include`s (globbed, at most 8 deep, each file once), leaving out patterns and `Match` blocks.
+    - **Where:** an SSH submenu in the TermOS menu and `ssh.open HOST` in the palette, recent hosts first (`<state>/ssh-recent`).
+    - **Running:** each runs the user's own `ssh HOST` in a new pane, the host checked first: no option, no spaces. Fuzzed as `ssh_config`.
+  - **Recording (`pane.record`, prefix `R`, `termos_core::cast`):** asciinema v2.
+    - **What is written:** a header, `[t, "o", text]` for output (a UTF-8 sequence cut between reads waits for its end) and `[t, "r", "COLSxROWS"]` for resizes.
+    - **Where:** in `[record] dir` or `<state>/recordings/`, the folder 0700 and the file 0600.
+    - **While it runs:** `● REC` on the pane; the toast names the file when it stops.
+    - **Playing:** `termos play FILE [--speed N] [--idle-limit S]` plays one to its terminal at the recorded times.
+  - **Keys:** prefix `` ` `` (`quick.toggle`), `S` (`workspace.sync`) and `R` (`pane.record`). The pane menu has "Type here with the others" and "Record this pane", and the TermOS menu has "Drop-down terminal" and SSH.
+- **Alternatives:**
+  - **Saving layouts as snapshots' JSON:** exact, but not a file people write.
+  - **A slide-in animation:** deferred.
+  - **Sync per workspace:** one set per session is simpler and covers `pane.sync` across workspaces.
+  - **Snippets' parameters in a form window:** the prompt is what renames already use.
+
+---
+
+## D-121: M13c owner answers: processes in the monitor, bulk rename in the editor, four archive formats
+- **Status:** Accepted · 2026-11-05
+- **Context:** M13c's "Ask first" questions (D-117, docs/plans/m13-os.md).
+- **Decision:** the plan's answers, chosen by the owner:
+  - **The process manager** is a view of the system monitor (`Tab`, `processes.open`), not a window of its own.
+  - **Bulk rename** happens in the user's editor, as `vidir` does.
+  - **Archives:** zip, tar, tar.gz and tar.zst only.
+- **Alternatives:** a separate process window (a second sampler); a rename window with patterns; 7z and rar (more dependencies, and rar's decoder licence).
+
+---
+
+## D-122: Processes and files
+- **Status:** Accepted · 2026-11-05
+- **Context:** M13c (D-117) with D-121's answers.
+- **Decision:**
+  - **Process data (`termos_hw::procs`):** `ProcessInfo` (pid, parent, name, user, CPU, memory, run time, state, threads, command line, ports) beside the unchanged `ProcessSample`, through a new `Source::processes(ports)` (empty by default, so fixtures need nothing).
+    - **Where it comes from:** the sampler's refresh also reads each process's command line once, and the table is read from that same refresh, so CPU figures stay right.
+    - **User and threads:** from `/proc/PID/status` and `/etc/passwd` on Linux; elsewhere left out (the docs say so).
+    - **Ports:** listening TCP sockets from `/proc/net/tcp` and `tcp6`, matched to processes through `/proc/PID/fd`; Linux only, and only while the view is shown.
+  - **Process actions:** `act(pid, End | Kill | Pause | Resume)` through sysinfo's signals (Windows: terminate for end and kill; pause and resume refused), `renice(pid, ±1)` through rustix on Unix.
+    - **Refused:** pid 0 and 1 and TermOS's own process.
+    - **Not allowed:** another user's process, or raising a priority without privileges, gives the system's error; there is no sudo from here.
+  - **The view (`termos_apps::procs`, the monitor):** `Tab` switches the monitor between its overview (unchanged) and the process view. The view has a filter (name, command line or pid), sorting (CPU, memory, time, pid, name), a tree by parent (keeping the parents of what matches) and a root process with its descendants.
+    - **Asking first:** each action asks a y/n question unless `[processes] confirm = false`.
+    - **Opening it:** `processes.open [PID]` opens the view; the pane menu's "Show its processes" passes the pane's PTY child.
+    - **Readings:** the monitor's thread reads the table only when asked, while the view is shown.
+  - **Files (`termos_apps::files`, with `archive`, `rename`, `du`, `gitstatus`, `findfiles`):** `FileManager` stays one pane. The new `Files` window holds one or two of them and a sidebar of places, and the desktop's `files.open` opens a `Files`.
+    - **Marks:** Space marks, `*` inverts; copy, cut, trash, zip and `F5`/`F6` act on the marks, else the selected entry.
+    - **Two panes:** `Tab` opens the second and switches; `F5` copies and `F6` moves the active pane's selection into the other's folder (through the other pane's worker). Extracting and zipping write into the other pane's folder when there is one, which then reloads. `[files] two-pane` starts with two.
+    - **Places:** Home, `[files] bookmarks`, the trash (XDG on Linux, `~/.Trash` on macOS) in a sidebar from 100 columns, and in the `'` list. `b` adds or removes the folder, written into the config with toml_edit.
+    - **Searches:** `?` (names) and `Ctrl+F` (text, the `grep` crates) run on the worker with the `ignore` walker. They honour `.gitignore`, look in hidden files only when shown, and stop at 1000. Results replace the listing; Enter opens a text match with `file.edit PATH:LINE` (D-118).
+    - **Archives:** zip (the `zip` crate), tar, tar.gz (`flate2`) and tar.zst (`ruzstd`, new, MIT). They are listed with the folders they only imply and browsed read-only, and opening a member extracts it to a temporary folder first (then opened at the app's next timer). `X` extracts the archive, or the marked members below the folder shown; `z` zips. Absolute names and `..` are refused (counted as left out), and links and devices are skipped.
+    - **Git:** `git status --porcelain=v2 -z --ignored=matching` on the worker after each listing of a folder in a repository, relative to `git rev-parse --show-prefix`. One mark per entry (`M A R D U ? !`), a folder taking the strongest mark inside it.
+    - **Bulk rename:** `F2` on two or more marks writes `N<tab>name` lines to a temporary file and runs `file.edit` on it; `Enter` in Files reads it back. The checks: every line once, no empty name or separator, no two the same, no existing name unless it is renamed too (case-only renames allowed). The changes are shown, and on `y` they are done in two phases through temporary names, all or none. `u` undoes the last one. A property test checks that no file is ever lost.
+    - **Disk usage (`D`):** its own thread, without following links, sizes each entry of the folder, biggest first with bars. A count shows through a half-second timer while it runs, and only then. Enter goes in, `h` up, `d` trashes.
+    - **Open with (`O`):** TermOS's viewer (pictures, markdown), the editor, or the system's program. The system's program is the new `file.open-system PATH`, run by the server: `xdg-open`, `open` or `explorer`, the path as one argument. The choice is remembered per extension in `<state>/open-with` and used by Enter.
+  - **Settings:** `[files] bookmarks`, `two-pane`; `[processes] confirm`.
+- **Alternatives:**
+  - **Two panes inside `FileManager`:** a larger rewrite, and its tests and snapshot would change.
+  - **Bulk renames in one pass:** swaps would overwrite.
+  - **A zstd binding to the C library:** C in the build.
+  - **Disk usage on the worker:** it would hold up listings.
+
+---
+
+## D-123: M13d owner answers: the system user's password, no hosted lock, AMD firmware everywhere, 10 and 20 minutes
+- **Status:** Accepted · 2026-11-05
+- **Context:** M13d's "Ask first" questions (D-117, docs/plans/m13-os.md).
+- **Decision:** the plan's answers, chosen by the owner:
+  - **The lock's password** is the system user's (`/etc/shadow`), not a TermOS passphrase of its own.
+  - **Hosted mode** has no TermOS lock: the host system's lock and power menu apply, and the commands say so.
+  - **AMD graphics firmware** goes in every x86_64 image, not a separate image.
+  - **Defaults:** lock after 10 minutes without input; on battery, suspend after 20.
+- **Alternatives:** a TermOS passphrase (a second secret to keep and recover); a lock in terminals (it would only hide the desktop, the terminal around it stays open); an x86_64 image without AMD firmware (smaller, two images to test).
+
+---
+
+## D-124: The image as a computer: lock, power, laptops, clock, drives, GPT
+- **Status:** Accepted · 2026-11-05
+- **Context:** M13d (D-117) with D-123's answers. Supersedes D-075's MBR layout and fixed partition ids for x86_64 and aarch64-virt.
+- **Decision:**
+  - **The lock screen is the console's (`kms/lock.rs`, `kms/locking.rs`).** It draws the clock, the date and a password field into pixels of its own, so nothing of the desktop shows; frames from the server keep coming and are drawn again on unlocking. While locked the console sends the server no keys or mouse events and does not switch virtual terminals.
+    - **When it locks:** the desktop's `session.lock` (prefix `L`, ◆ Menu → Power → Lock) sends the new `ServerMsg::Lock`; also the keyboard's lock key, `[lock] after-minutes` without input (one deadline, not a poll), the lid, and every suspend. `[lock] at-start` starts locked.
+    - **Restarts:** a file in the runtime folder (`$XDG_RUNTIME_DIR/termos-locked`) marks the screen locked, so a console that init starts again comes back locked.
+    - **The password check:** `sudo termos system check-password` reads the password on standard input and checks it against the user's `/etc/shadow` hash with RustCrypto's `sha-crypt` (sha512crypt and sha256crypt only). A wrong one waits a second in the verb; after three failures the lock waits 5 s, doubling up to five minutes. With no password set, Enter unlocks and the screen says so. The check runs on a thread; its answer comes back to the console's loop through a channel.
+    - **Virtual terminals:** `termos system vt-lock on|off` (`VT_LOCKSWITCH`, which needs root) keeps the console's terminal while locked. The image has no getty, so the other terminals have no shell anyway.
+    - **Not locked:** agents, servers, SSH sessions and other clients keep running and attached; the docs say so.
+    - **Recovery:** the boot menu's "without the lock" entries add `termos.nolock`: nothing locks, and `termos password` sets a new password.
+  - **Passwords:** `/etc/shadow` links to `/data/etc/shadow` (the root is read-only). A post-fakeroot script moves the built shadow to `/usr/share/termos/shadow`, and S11termos-data copies it to the data partition on first boot, adding entries for users a newer image brings.
+    - **Setting one:** `termos system set-password` hashes with sha-crypt and replaces the file (written beside it, then renamed): `chpasswd` would write next to the link on the read-only root, so the plan's `chpasswd` is not used.
+    - **First boot:** when no password is set, the console's lock screen asks for one (typed twice; Esc has none) before the desktop. A file in the state folder records that it asked. `termos password [--remove]` changes it later. The installer does not ask: the installed system's first boot does.
+    - **Boot tests:** the QEMU tests' boot script leaves `/run/termos/boottest`, which turns off the idle lock and the first-boot question.
+  - **Power (`desktop/power.rs`):** on an image, the TermOS menu's last entry is a Power submenu: Lock, Suspend, Restart, Shut down, Quit this session. Elsewhere the menu is unchanged and the commands say the host system has its own.
+    - **Suspend:** the new `ServerMsg::Suspend` makes the console lock and then run `sudo termos system suspend`, which writes `mem` (or `freeze`) to `/sys/power/state`; the console sets its mode again when it wakes. With no console attached the server suspends directly.
+    - **Restart and shut down** ask first; then the server saves every session's snapshot and runs `termos system restart` or `power-off`.
+  - **Laptops:**
+    - **Battery:** `termos_hw::power` reads `/sys/class/power_supply` (capacity, status, energy or charge, power or current, mains). It takes a directory for tests and skips devices' batteries (`scope` `Device`). macOS and Windows use `starship-battery` (new, ISC).
+    - **The status line** shows `▮ 84%` or `⚡ 62%` before the clock, coloured when at 20% or less on battery. Only the real server reads it (`DesktopOptions::power`), so tests on a laptop match CI. It is read once a minute, and only on a machine with a battery.
+    - **Low battery:** a toast at 20%, a system notification at 10%, and at `[power] critical` (5) a 30-second countdown to suspend (images only); plugging in starts again. The steps are a pure function, tested on readings.
+    - **Brightness:** the console's brightness keys and `display.brightness ±N` write `/sys/class/backlight/*/brightness` (firmware, then platform, then raw; never below one step). A udev rule lets the group `video` write it. `[power] brightness` sets it at start.
+    - **Lid and idle:** libinput's lid switch does `[power] lid` (`suspend`, `lock`, `nothing`). On battery the console suspends after `[power] suspend-after-minutes` without input; a machine without a battery never arms it, and on mains power it looks again after the same time.
+  - **Clock:**
+    - **Time zones:** the image carries tzdata. `/etc/localtime` links to `/data/etc/localtime` (UTC at first), which `termos system set-time-zone ZONE` replaces after checking the name and that the file is a compiled zone (`termos_core::timezones`).
+    - **Settings:** the Clock group has the time format (`[clock] time-format`, 24h or 12h, also used by the lock screen) and a time zone list to search, which runs `clock.zone ZONE`.
+    - **Time sync:** BusyBox `ntpd` from init (S48termos-ntpd), with the servers `termos system ntp-servers` reads from the user's `[clock] ntp-servers`, each checked.
+  - **USB drives:**
+    - **Listing them:** `termos_hw::drives` lists removable or USB block devices from sysfs, with labels and file systems from udev's database and mount points from `/proc/mounts`.
+    - **Hearing them come and go:** a thread listens on udev's netlink group (rustix sockets; any user may), and the server posts a toast for a drive with a file system. The plan's udisks2 D-Bus API is not used; on another Linux, Files runs `udisksctl`.
+    - **In Files:** drives are among the places; Enter mounts and goes there, `e` ejects (leaving the folder first). On the image `termos system mount DEV` mounts a listed drive at `/media/LABEL` (a tmpfs) with the user's ids, for vfat, exFAT, ext4 and NTFS (`ntfs3`), never set-user-id or devices; `unmount` syncs and unmounts only under `/media`. macOS's `/Volumes` and Windows's drive letters are places too.
+  - **Disks:** x86_64 and aarch64-virt images are GPT, named `boot`, `rootfs-a`, `rootfs-b`, `data` (x86_64 adds `bios`, a BIOS boot partition for GRUB's core image). post-image.sh points boot.img and the core image at sector 2048, as grub-bios-setup would.
+    - **Finding the partitions:** GRUB passes `root=PARTUUID=` of the slot on its own disk (`probe --part-uuid`). S11termos-data finds that disk's partitions by name, or on MBR disks (Pis, disks installed before) by number, and writes them to `/run/termos/disk`. S80rauc writes RAUC's configuration from a template with those devices.
+    - **Ids:** fixed in the image, for reproducible builds. `termos system install-disk` gives a GPT disk new disk and partition GUIDs (`sfdisk --disk-id`, `--part-uuid`) after moving the backup table to the disk's end. The data partition grows as the last partition, whatever its number.
+    - **Old disks:** existing installs keep their MBR disks and boot menus; updates change neither, and the new scripts find their partitions by number.
+  - **AMD graphics:** the x86_64 kernel builds amdgpu as a module (its firmware is on the root, which a built-in driver would start before), with linux-firmware's amdgpu files and kmod, plus ACPI's battery, mains, lid and video. Every board's kernel adds suspend, the backlight class, exFAT, NTFS3 and GPT partitions.
+  - **Protocol:** `ServerMsg::Lock` and `Suspend` join protocol 6 (M13a–M13d ship together); a terminal client ignores both.
+  - **Settings:** `[lock] after-minutes`, `at-start`; `[power] lid`, `suspend-after-minutes`, `critical`, `brightness`; `[clock] ntp-servers`, `time-format`.
+- **Alternatives:**
+  - **The lock in the server:** the server would draw it, but keys would already have reached it, and another client could see the desktop.
+  - **`chpasswd`:** it cannot write through the link on a read-only root.
+  - **Kernel uevents instead of udev's:** they arrive before udev has read the label.
+  - **udisks2 over D-Bus (`zbus`):** more code for what `udisksctl` already does, and not on the image.
+  - **Partitions by `PARTLABEL` alone:** two TermOS disks in one machine would both match.
+  - **grub-bios-setup at build time:** it wants a block device.
+
+---
+
+## D-125: M13g owner answers: every channel, a GitHub gallery the owner reviews, data and widgets first
+- **Status:** Accepted · 2026-11-05
+- **Context:** M13g's "Ask first" questions (D-117, docs/plans/m13-os.md).
+- **Decision:** the plan's answers, chosen by the owner:
+  - **Channels:** all of them: `.deb` and `.rpm` on each release; Homebrew (a tap), Scoop (a bucket), winget, the AUR (`termos-bin`) and a Nix flake. The owner owns the accounts; each publishing job stays off until its secret exists.
+  - **The gallery** is a GitHub repository, `sovr610/termos-gallery`, holding one signed index; the owner reviews every entry.
+  - **Kinds at first:** themes, layouts and WASM widgets. Native plugins and saved commands come later.
+- **Alternatives:** fewer channels (less upkeep); the index in this repository; all five kinds at once (native plugins are programs, and need a review of what each asks for).
+
+---
+
+## D-126: Packages, the gallery and settings that move
+- **Status:** Accepted · 2026-11-05
+- **Context:** M13g (D-117) with D-125's answers.
+- **Decision:**
+  - **Completions and the man page:** `termos completions SHELL` (clap_complete: bash, zsh, fish, powershell, elvish) and `termos man` (clap_mangen), hidden commands the packages run. Completions are written to memory first (clap_complete panics on a closed pipe).
+  - **`.deb` and `.rpm` (release.yml):** a job takes the release's glibc builds for x86_64 and aarch64, makes the completions and man page once with the x86_64 binary, and packages with `cargo deb --no-build` and `cargo generate-rpm` from metadata in termos-cli's Cargo.toml. Dependencies are written out (`libc6 (>= 2.31)`, `glibc >= 2.31`), since the arm64 binary cannot be inspected on an x86_64 runner. A rehearsal's version becomes `~rehearsal`. Each package is installed on Ubuntu 24.04, Debian 12 and Fedora 41 (x86_64 and arm64 runners), and runs, before the draft release takes it.
+  - **The other channels (packages.yml):** on a published release (or by hand with a tag), `render-packaging.sh` fills `packaging/` (Homebrew formula, Scoop manifest, winget manifests, PKGBUILD) from the release's `SHA256SUMS`, failing on any checksum it cannot find. Then each is installed on a clean runner: a local tap on macOS, Scoop on Windows, winget where the runner has it, `makepkg` in an Arch container. Each publishes only with its secret: a push to the tap or bucket, `wingetcreate submit`, a push to the AUR over SSH.
+    - **Homebrew, the AUR and Nix** make completions and the man page at install time from the binary.
+    - **Nix:** `flake.nix` builds from source with rust-overlay's toolchain from `rust-toolchain.toml` (nixpkgs' Rust may be older than the pin). Tests are off in the sandbox (they need PTYs and shells, and CI runs them). It is built on Linux and macOS by the workflow and on changes to it.
+  - **The gallery (`termos_apps::gallery`):**
+    - **The index:** JSON, format 1, naming its signing key's id (the first 16 hex digits of the public key's SHA-256). Each entry has name, kind, version, summary, `https` address, SHA-256, author, licence and an Ed25519 signature (`ed25519-dalek`, new, BSD-3-Clause). The signature covers a domain string and every other field, one per line; fields may not hold line breaks, so the message is unambiguous without canonical JSON.
+    - **Checks:** one bad signature refuses the whole index. Kinds this TermOS does not install are counted and skipped. Names are lowercase letters, digits and `-`; versions, lengths and the number of entries are bounded. A download must match its SHA-256 and be its kind (a `[theme]` file, a layout `termos_core::layouts` parses, a module starting `\0asm`) before it is written.
+    - **Keys:** built into the binary (`KEYS`), with none yet. The owner makes one offline with `termos gallery keygen` and adds its public half, so this build installs nothing and says so; a `TODO(M13g)` marks it. `termos gallery sign` signs an index for the maintainers. `[gallery] index` can point at a mirror or a local file, still checked against the built-in keys.
+    - **Fetching:** the system's `curl` (`--proto =https --tlsv1.2`, size limits), as TermOS's other downloads.
+    - **Installing:** themes to `themes/NAME.toml` beside the config, layouts to `layouts/`, widgets to `widgets/NAME.wasm` plus a `[widgets.NAME] path` table written with toml_edit (comments kept, the result checked as a config). A record in `<state>/gallery/installed.json` lets `update` and `remove` work; removing takes the files and tables away again.
+    - **Themes:** a new `[theme] name` loads `themes/NAME.toml` under the config's own colours (the base too while the config's is `auto`). A missing or broken file keeps the preset and logs why, so a config never fails over it.
+    - **The CLI:** `termos gallery list|search|show|install [--use]|use|update|remove`.
+    - **The window:** a Gallery window (◆ Menu → Apps, or Settings), which loads the index and installs on threads.
+  - **Settings export and import (`termos_apps::settings_io`, `termos settings`):**
+    - **The archive:** a `.tar.gz` under `termos-settings/` with the config, `layouts/*.toml`, `themes/*.toml`, the gallery's record, the AI accounts' names (from the accounts index's tables, nothing else) and a manifest.
+    - **What never goes:** keys, the secrets file, histories, snapshots and logs are never collected. Every text file is also scanned with `termos_ai`'s redaction patterns, and an export with a key-shaped line stops and names the line.
+    - **Import:** only known names are read (no `..`, regular files, size limits). The config is merged key by key with toml_edit, the archive winning and the user's comments and other keys staying, and the result is checked before writing. A file that differs is replaced only on a yes (`--yes` for all). The gallery's entries are installed again from the gallery, and accounts are listed to sign in to again.
+    - **In the desktop:** Settings gets Gallery, Export settings and Import settings, which open windows running the CLI (`--wait`).
+  - **Tests:** a fixture key signs an index that verifies; a changed field, a bad signature, an unknown key and no keys are refused; bad indexes are refused; wrong downloads write nothing; a theme, layout and widget land where TermOS reads them and come out again. A two-home round trip runs the real binary, checks the archive against the redaction patterns, and checks that a pasted key stops the export. A new fuzz target covers `gallery_index`.
+- **Alternatives:**
+  - **Signing the whole index:** needs canonical JSON, or a detached signature over the file's bytes, which cannot say which entry is wrong.
+  - **minisign or GPG:** another tool for maintainers and users, where ed25519-dalek is small.
+  - **A themes folder TermOS scans:** `[theme] name` names one, so nothing changes by itself.
+  - **Exporting the accounts index:** it holds budgets and labels only, but importing it would describe folders and sign-ins the new machine does not have.
+
+
+---
+
+## D-127: M13e owner answers: extend, PipeWire, Bluetooth audio now
+- **Status:** Accepted · 2026-11-05
+- **Context:** M13e's "Ask first" questions (D-117, docs/plans/m13-os.md).
+- **Decision:** the plan's answers, chosen by the owner:
+  - **Several displays extend** the desktop by default: each display after the first shows a workspace of its own. `[kms] displays = "mirror"` shows the first display's picture on all of them.
+  - **Sound is PipeWire** with WirePlumber, on ALSA: larger than ALSA alone, but Bluetooth audio needs it.
+  - **Bluetooth audio is in this milestone**, with keyboards and mice: headsets and speakers pair and play.
+- **Alternatives:** mirror by default (simpler, but a second screen then adds nothing); ALSA alone (a few MB smaller, no Bluetooth audio); Bluetooth input devices only for now.
+
+---
+
+## D-128: The image's hardware: several displays, sound, Bluetooth
+- **Status:** Accepted · 2026-11-05
+- **Context:** M13e (D-117) with D-127's answers.
+- **Decision:**
+  - **Planning the displays (`kms/outputs.rs`):**
+    - **Which:** every connected connector with modes, minus those `[[kms.display]]` turns off (`enabled = false`). If all are off, the first stays on.
+    - **Order:** the `primary` one first, then the configured ones in their order, then the rest in the card's order. They sit left to right in that order.
+    - **Mode:** `mode` is `preferred` (the default), `WxH` (its fastest refresh) or `WxH@HZ`; an unknown one falls back to the preferred mode, with a warning.
+    - **Text size:** `[kms] font-size` is for 96 dpi. Each display scales it by its density (its width in pixels over its width in mm, in quarter steps from 1× to 3×), times its own `scale`.
+  - **Extend (the default):**
+    - **Clients:** the first display is the console's existing connection, a client like a terminal, sharing the session's active workspace. Each further display opens a connection of its own to the same session and says `own_workspace` in its capabilities (`Caps`).
+    - **Workspaces:** the server gives such a client a workspace of its own: one no other display shows, or a new one. `Desktop::enter` and `leave` swap the session's active workspace and size for that client's while its input and frames are handled, so the rest of the desktop is unchanged.
+    - **Switching:** a display that switches to a workspace another display shows swaps with it. Closing a workspace moves the displays that showed it.
+    - **Size:** the session's size is taken from the shared clients only.
+  - **Mirror:** only the first display has a connection; the rows of its picture that changed are copied to the others from the top-left corner, unscaled. A smaller display shows part of it, so mirrored displays are best given the same `mode`.
+  - **Input:** the keyboard goes to the display under the pointer. The pointer moves across the displays' span, staying within each display's height, and its cursor plane moves to the display it is on.
+  - **Plugging in and out:**
+    - **Hotplug:** udev's `drm` `change` events with `HOTPLUG=1`, from the netlink socket the drive watcher already reads (`termos_hw::drives::listen_where`), make the console plan again. A display that went sends `ClientMsg::Bye` and the server lets that client go; a new one connects. A display whose mode changed is closed and opened again.
+    - **The first display:** if it goes or changes, the console ends and init starts it again, so the session's own client is never torn down underneath it. Switching between extend and mirror does the same.
+  - **Config reloads:** the server sends `ServerMsg::Reconfigure` to every client after `config.reload`. The console reads the config again and plans again. Settings' Displays page and `[[kms.display]]` edits reach the screens this way.
+  - **The lock screen** covers every display and is typed on wherever the pointer is.
+  - **Protocol 7** adds `ClientMsg::Command` (the console's keys can run desktop commands), `ClientMsg::Bye` and `ServerMsg::Reconfigure`.
+  - **The Displays page (`termos_apps::displays`):** lists sysfs's connectors (`/sys/class/drm/cardN-NAME/{status,modes}`) and `[[kms.display]]`, in the console's order. Keys turn a display on or off, step its mode and text scale, make it the primary, move it left or right, and switch mirror and extend. Each change rewrites `[kms] displays` and the `[[kms.display]]` array with toml_edit (comments kept, checked as a config first), then reloads.
+  - **Sound (`termos_hw::sound`):**
+    - **The tool:** WirePlumber's `wpctl`, rather than PipeWire's protocol: `get-volume`, `set-volume -l 1.0` (TermOS stops at 100%), `set-mute`, `status` (its Audio/Sinks section) and `set-default`. Its output is parsed by functions a fuzz target covers (`wpctl_parse`).
+    - **The bell:** `[kms] audible-bell` plays a 120 ms, 880 Hz WAV TermOS writes once to the runtime folder, through `pw-play`. A bell while one plays is dropped.
+    - **On the desktop:** `sound.volume ±N`, `sound.mute` and `sound.open` run `wpctl` on a thread, which wakes the desktop with the result. The status line shows `◁ 45%` or `◁ muted` before the battery, on an image only.
+    - **No polling:** the volume is read at start and after each change TermOS makes. Another program's change shows at the next one.
+    - **Media keys:** XF86AudioRaiseVolume, LowerVolume and Mute become `sound.volume +5`, `-5` and `sound.mute` in the console (the volume keys repeat).
+    - **The Sound page:** lists the outputs with volume bars. ←→ change the selected one, `m` mutes it, Enter makes it the default and saves `[sound] device`, which is applied at start (by name, or part of it). After a change to the default output it asks the desktop to read the volume again (`sound.refresh`).
+  - **Bluetooth (`termos_apps::bluetooth`, the Network window's second page):**
+    - **BlueZ** on the system bus through zbus (blocking API, one connection per page): ObjectManager for the adapter and its devices; `Powered` and `Trusted` through Properties; `StartDiscovery`, `StopDiscovery`, `Pair`, `Connect`, `Disconnect` and `RemoveDevice`.
+    - **Pairing** pairs, then trusts (so a headset reconnects by itself at power-on), then connects. The page reads the devices every 5 s while it is shown, every 2 s while scanning.
+    - **`[bluetooth] enabled`** (default on) is applied at the desktop's start and saved when the page turns the adapter on or off.
+    - **The agent:** an `org.bluez.Agent1` object TermOS serves while the page is open, registered as the default agent with capability `KeyboardDisplay`. Each of BlueZ's questions (confirm a passkey, authorize, a PIN or passkey to type, a code to type on a keyboard, cancel) goes to the page through a channel and wakes it. The D-Bus reply waits, asynchronously, on a tokio oneshot (no tokio runtime is needed for it) for the answer typed there. Unanswered is no. Services from untrusted devices are asked about, not allowed silently.
+  - **The image:**
+    - **Packages:** Buildroot's `alsa-lib`, `libsndfile` (for `pw-play`), `pipewire`, `lua` 5.4, `wireplumber`, `bluez5_utils` with the audio, HID and HoG plugins, and `sbc`.
+    - **Firmware:** Intel, Realtek and MediaTek Bluetooth firmware on PCs. On Pis, the Broadcom chip's Bluetooth firmware, and its Wi-Fi firmware, which was missing.
+    - **The kernel:** ALSA with HD Audio, USB audio and virtio sound. Bluetooth with LE, RFCOMM, HIDP and uhid. USB adapters (PCs) and the Broadcom UART (Pis) as modules, so their firmware is on the mounted root when they load. vc4's HDMI audio on Pis.
+    - **Services:** BlueZ's own `S40bluetoothd`, after D-Bus. BlueZ's default D-Bus policy already lets the desktop's user call it, and lets it call the agent. Its pairings live on the data partition (`/data/bluetooth`, bound onto `/var/lib/bluetooth`).
+    - **The session:** `user-session` starts a session bus and PipeWire as the desktop's user before the console. PipeWire starts WirePlumber (`context.exec`), since there is no systemd. The user is already in `audio`.
+  - **Tests:**
+    - **Units:** display planning, mode choice, text size and the pointer across displays; the desktop with two own-workspace clients (their sizes, swapping, a display leaving); the media keys; `wpctl` parsing and the bell's WAV; the Sound, Displays and Bluetooth pages with stand-in backends (snapshots, config written).
+    - **The agent:** run over a socket pair with zbus's peer-to-peer mode, the test playing BlueZ: a confirmed passkey, a typed PIN, and a refusal that BlueZ sees as `org.bluez.Error.Rejected`.
+    - **The QEMU boot test** adds an HD Audio card (`intel-hda`, `hda-duplex`, no host audio) and a second virtio-gpu head (`max_outputs=2`). It checks the console's `TERMOS-DISPLAYS` report, a volume set to 40% and muted that reads back so, and that BlueZ answers the desktop's user.
+    - **By hand:** without a display window QEMU turns on only the first head, so two lit displays, hotplug and real Bluetooth devices are tested by hand and listed in docs/bare-metal.md.
+- **Alternatives:**
+  - **One client drawing every display:** simpler on the console, but the desktop would have to lay out several screens in one grid, and every display would show the same workspace.
+  - **PipeWire's protocol through a crate (pipewire-rs):** C bindings and a larger build, for what `wpctl` says in a line.
+  - **Polling the volume for the status line:** a timer while idle, against the idle-cost rule.
+  - **bluer (the BlueZ crate):** a second D-Bus stack beside zbus, which iwd's page already uses.
+  - **A pairing agent always registered:** pairing a device that starts it while no page is open needs a place to ask, which only the page has.
+
+---
+
 ## D-129: The next milestones for coding with AI agents (M14a to M14g, proposed)
 - **Status:** Proposed (owner asked for the plan, 2026-12-25) · 2026-12-25
 - **Numbering:** D-118 to D-128 are used on the branch `claude/trusting-brahmagupta-s3s693` (M13a to M13e and M13g, built, not merged here).

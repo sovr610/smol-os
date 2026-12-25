@@ -12,25 +12,44 @@
 //!   processes.
 //! - [`clipboard`]: what was copied, to paste again.
 //! - [`settings`]: the common options of `config.toml`.
+//! - [`archive`], [`rename`], [`du`], [`gitstatus`], [`findfiles`] and
+//!   [`procs`]: the file manager's archives, bulk rename, disk usage, git
+//!   marks and searches, and the monitor's process view (M13c, D-122).
 //!
 //! Planned (see `ARCHITECTURE.md`, "Apps and plugins"): the package
 //! manager UI (M5).
 
+pub mod archive;
+pub mod bluetooth;
 pub mod clipboard;
+pub mod config_edit;
+pub mod displays;
+pub mod drives;
+pub mod du;
 pub mod files;
+pub mod findfiles;
+pub mod gallery;
+pub mod gallery_window;
+pub mod gitstatus;
 pub mod image_viewer;
 pub mod markdown;
 pub mod monitor;
 pub mod network;
+pub mod procs;
+pub mod rename;
 pub mod settings;
+pub mod settings_io;
+pub mod sound;
 
 pub use clipboard::ClipboardManager;
-pub use files::FileManager;
+pub use displays::DisplaysPage;
+pub use files::{FileManager, Files, FilesOptions};
 pub use image_viewer::ImageViewer;
 pub use markdown::MarkdownViewer;
 pub use monitor::SystemMonitor;
 pub use network::NetworkPage;
 pub use settings::Settings;
+pub use sound::SoundPage;
 
 /// Drawing apps in tests: the text of an app rendered at a size.
 #[cfg(test)]

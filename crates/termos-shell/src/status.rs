@@ -43,6 +43,10 @@ pub struct StatusInfo<'a> {
     /// `None` is all of it).
     pub message_reveal: Option<f32>,
     pub clock: Option<String>,
+    /// The battery (`▮ 84%`, `⚡ 62%`), and whether it is low (D-124).
+    pub battery: Option<(String, bool)>,
+    /// The volume (`◁ 45%`, `◁ muted`) on an image with sound (D-128).
+    pub volume: Option<String>,
     /// Plugin widgets (styled runs; default colours mean the status line's).
     pub widgets: &'a [Vec<(String, termos_render::cell::Style)>],
     /// An open prompt: (label, input). Replaces the whole line, like tmux.
@@ -51,6 +55,8 @@ pub struct StatusInfo<'a> {
     pub start_button: bool,
     /// The pointer's column when it is on the status line.
     pub pointer: Option<u16>,
+    /// Keys go to several panes at once (D-120).
+    pub sync: bool,
 }
 
 /// Clickable regions of the drawn status line.
@@ -183,6 +189,14 @@ pub fn draw(
     if info.prefix {
         right.push((" PREFIX ".into(), theme.status_prefix));
     }
+    if info.sync {
+        right.push((
+            " SYNC ".into(),
+            termos_render::cell::Style::new()
+                .fg(theme.colors.status_bg)
+                .bg(theme.colors.accent),
+        ));
+    }
     if let Some((msg, level)) = info.message {
         let style = match level {
             Level::Info => theme.status_message,
@@ -217,6 +231,17 @@ pub fn draw(
         }
         widget_spans.push((first, right.len()));
         right.push((" ".into(), theme.status));
+    }
+    if let Some(volume) = &info.volume {
+        right.push((format!(" {volume} "), theme.status));
+    }
+    if let Some((battery, low)) = &info.battery {
+        let style = if *low {
+            theme.status_prefix
+        } else {
+            theme.status
+        };
+        right.push((format!(" {battery} "), style));
     }
     if let Some(clock) = &info.clock {
         right.push((format!(" {clock} "), theme.status));
@@ -271,6 +296,7 @@ pub fn draw(
         match tab.attention {
             Some(crate::attention::Need::You) => flag.push('\u{25cf}'),
             Some(crate::attention::Need::Done) => flag.push('\u{2713}'),
+            Some(crate::attention::Need::Failed) => flag.push('\u{2717}'),
             None => {}
         }
         let text = format!(" {}:{}{} ", tab.index, truncate(&tab.name, 16), flag);
@@ -281,6 +307,9 @@ pub fn draw(
         };
         if tab.attention == Some(crate::attention::Need::You) && !tab.active {
             style = style.fg(theme.colors.warn);
+        }
+        if tab.attention == Some(crate::attention::Need::Failed) && !tab.active {
+            style = style.fg(theme.colors.error);
         }
         let start = x;
         x = grid.put_str(x, y, &text, style, left_limit);
@@ -476,6 +505,24 @@ mod tests {
         assert_eq!(regions.tab_at(20, 0), Some(1));
         assert_eq!(regions.minimized_at(30, 0), Some(PaneId(4)));
         assert_eq!(regions.tab_at(9, 1), None);
+    }
+
+    #[test]
+    fn the_volume_and_battery_sit_before_the_clock() {
+        let mut g = Grid::new(40, 1);
+        let info = StatusInfo {
+            session: "main",
+            clock: Some("12:34".into()),
+            battery: Some(("▮ 15%".into(), true)),
+            volume: Some("◁ 40%".into()),
+            ..StatusInfo::default()
+        };
+        draw(&mut g, 0, &Theme::default(), &info);
+        assert!(
+            g.row_text(0).trim_end().ends_with("◁ 40%  ▮ 15%  12:34"),
+            "{:?}",
+            g.row_text(0)
+        );
     }
 
     #[test]

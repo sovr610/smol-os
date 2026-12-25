@@ -17,19 +17,26 @@
 //! - [`paths`]: XDG directories. [`log`]: file logging.
 //! - [`outer_terminal`]: what the terminal around TermOS says of itself.
 //! - [`redact`]: keeping secrets out of logs, records and commits.
-//! - [`trust`]: which repositories may run their own commands.
+//! - [`trust`]: which repositories may run their own commands. [`git`]:
+//!   looking at one that may not.
 //! - [`app`]: the in-process [`app::App`] trait for windows drawn by Rust
 //!   code with ratatui widgets.
+//! - [`layouts`], [`snippets`], [`ssh_config`] and [`cast`]: layout files,
+//!   saved commands, the SSH hosts the menus offer and pane recordings
+//!   (D-120).
 //!
 //! The server event loop lives with the desktop state in `termos-shell`;
 //! see `ARCHITECTURE.md` §3 and §7.
 
 pub mod app;
+pub mod cast;
 pub mod clipboard;
 pub mod config;
+pub mod git;
 pub mod ids;
 pub mod input;
 pub mod journal;
+pub mod layouts;
 pub mod local;
 pub mod log;
 pub mod models_endpoint;
@@ -39,6 +46,9 @@ pub mod proto;
 pub mod redact;
 pub mod runs;
 pub mod secret_env;
+pub mod snippets;
+pub mod ssh_config;
+pub mod timezones;
 pub mod transport;
 pub mod trust;
 pub mod watch;

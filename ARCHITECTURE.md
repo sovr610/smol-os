@@ -89,7 +89,7 @@ agents and models. A frontend is only a *client* of the server (D-007).
 | Crate | Responsibility | First milestone |
 | --- | --- | --- |
 | `termos-render` | `Grid`/`Cell`/colour, frame diffing, themes, capability detection, the terminal encoder, the software rasterizer (feature `raster`) | M1 |
-| `termos-core` | tokio event loop and frame scheduler, in-process bus, `Transport`, protocol, config, paths; masking of secrets and the answers about trusted repositories (D-131) | M1 |
+| `termos-core` | tokio event loop and frame scheduler, in-process bus, `Transport`, protocol, config, paths; masking of secrets and the answers about trusted repositories (D-131); layout files, saved commands, SSH hosts and the recording format (D-120) | M1 |
 | `termos-term` | PTY spawning/resizing, `VtBackend` over alacritty_terminal, blitting VT cells into the grid | M1 |
 | `termos-wm` | Window tree, floating + tiling layouts, workspaces, z-order, hit testing, composition of window chrome | M1 |
 | `termos-shell` | `Desktop` state, the session server (socket, sessions, clients, control API), key tables, command palette, which-key, status bar, copy mode, notifications, tutorial, snapshots, plugin host | M1 |
@@ -111,7 +111,7 @@ crate never depends on one listed above it.
 | Crate | May depend on |
 | --- | --- |
 | `termos-cli` | everything below. It wires the window factories from apps, ai and devkit into the shell. |
-| `termos-shell` | wm, term, apps, plugin, core, render |
+| `termos-shell` | wm, term, apps, plugin, hw (battery, brightness, drives: D-124), core, render |
 | `termos-center` | ai, models, devkit, hw, core, render. The `termos` binary opens its windows through the launcher. |
 | `termos-harness` | ai, devkit, core, render. The binary gives it the CLIs (through the shims' logic) and opens its window through the launcher. |
 | `termos-ai` | term (PTY-backed `run_command`), core, render. It reaches `termos-models` only over HTTP. |
@@ -150,7 +150,7 @@ A `Cell` holds:
 - a display width (1, or 2 with a continuation cell);
 - `fg`, `bg` and underline colour;
 - attribute flags: bold, dim, italic, underline style, blink, reverse, hidden, strikethrough;
-- no hyperlink yet: links that programs print (OSC 8) stay in the emulator and are dropped when cells are copied into the grid. M13a plans a link id per cell and a link table in frames (D-117).
+- a link id (D-118): an index into the `LinkTable` of the grid the cell is in (0: none). Programs' links (OSC 8) with `http`, `https`, `mailto` or `file` addresses are kept; TermOS's own anchors are not. Each client's table goes on from frame to frame and never reuses an id for another address, so the diff compares ids like the style; frames carry the table when it changed, and the terminal encoder writes linked runs inside OSC 8 (`[ui] links`).
 
 Colours are `Default | Indexed(u8) | Rgb(u8,u8,u8)`. The terminal default is
 kept as its own value so transparent or themed terminal backgrounds still work.
@@ -230,6 +230,9 @@ text). For each client and image the desktop decides how to show it:
 - **Glyphs:** swash from the configured font (built in: DejaVu Sans Mono), a cache of cell-sized coverage masks, box drawing, blocks and braille drawn from geometry; the size is adjustable (Ctrl+= / Ctrl+-) and scaled for the screen's density.
 - **Devices:** libseat for the display and input devices (VT switches give them up and take them back), libinput and XKB for the keyboard and mouse; the hardware cursor for the pointer.
 - **Damage:** only changed cells are repainted, and only their rows are copied out.
+- **The lock screen (M13d, D-124):** the console draws it into pixels of its own (the clock, the date, a password field), sends the server nothing while it shows, and refuses VT switches (`termos system vt-lock` sets `VT_LOCKSWITCH` too). It locks on `ServerMsg::Lock`, the lock key, `[lock] after-minutes` without input, the lid (libinput's switch) and before suspending (`ServerMsg::Suspend`), and a file in the runtime folder keeps it locked across restarts. Passwords are checked by `sudo termos system check-password` (sha512crypt against `/etc/shadow`) on a thread, with longer waits after three failures. The console also owns the brightness keys and, on battery, idle suspend: deadlines, not polls; none without a battery.
+- **Several displays (M13e, D-127, D-128):** every connected display is driven, in the order and modes `[[kms.display]]` gives (`kms/outputs.rs`: primary first, preferred mode, text sized for each display's density). In `extend` mode (the default) the first display is the console's own client of the session and each further one opens a client of its own whose `Caps.own_workspace` gets it a workspace of its own (§6); in `mirror` mode the first display's changed rows are copied to the others. The pointer moves across them left to right and the keys follow it; the lock screen covers all of them. udev's DRM hotplug events (the drive watcher's netlink socket) and `ServerMsg::Reconfigure` after a config reload make it plan again; a display that goes says `ClientMsg::Bye`, and the console starts again if the first one goes or mirror and extend switch.
+- **Media keys (D-128):** the volume keys become `sound.volume ±5` and `sound.mute` (`ClientMsg::Command`); `[kms] audible-bell` also beeps through PipeWire's `pw-play`.
 
 ---
 
@@ -257,12 +260,21 @@ Window = { id, title, source: Pty | App | Plugin | Agent, state: normal | minimi
   - **Menus** (`termos_shell::menu`): the TermOS menu behind the status line's start button (and prefix `Enter`, the `menu` command), and context menus on a right-click in a pane, on a floating title bar or on a tab. A menu is a stack of levels; the pointer selects, an item with a submenu opens it beside, a press runs an item and a press elsewhere closes. Every item is a named command and shows its key. Menus are per client and take all input while open.
   - **Hover:** each client keeps what the pointer is over (a menu row, a window button, a status-line target); a motion event redraws only when that changes, so a still or slowly moving pointer costs nothing.
   - **Double clicks** (two presses on one cell within 400 ms): a floating title maximizes or restores (the size before is remembered), a tab opens its rename prompt. The palette and the key list take clicks and the wheel; the status line has `+` (new workspace) and a clickable message (the notification center).
+- **Clients and workspaces:** a session's clients share its active workspace and its size (the smallest client's, or the latest's), as tmux's do. A client whose capabilities say `own_workspace` (a further display of the console in extend mode, D-128) gets a workspace no other display shows, and its own size; the desktop swaps them in while it handles that client, and switching to a workspace another such display shows swaps the two.
 - **Snapping:** drag a window to a screen edge or corner to get halves or quarters; snap commands do the same from the keyboard. Minimized windows go to a task strip in the status bar.
 - **Commands:** every action is a named command, such as `pane.split-right`, `pane.resize-left 5` or `layout.select tiled`. Commands can be bound in config, run from the palette (Ctrl+Space or prefix `:`, fuzzy-matched) and called over JSON-RPC (`termos msg pane.split-right`). The which-key overlay lists the bindings available after the prefix.
 - **tmux-style keys (D-023):** prefix `C-b`, then tmux's default keys (`%`, `"`, arrows, `z`, `x`, `c`, `n`, `p`, `0`–`9`, `[`, `]`, …), plus TermOS keys for floats (`f`, `F`, `m`, `M`). Resize keys repeat without the prefix for `repeat-time-ms`. A TermOS *workspace* is a tmux *window* (a tab in the status line); a *pane* is a tmux *pane*.
 - **Tiling (D-024):** tmux-style panes separated by one-cell lines, sized by weights that respect each subtree's minimum extent. Presets are even-horizontal, even-vertical, main-vertical (master-stack), main-horizontal and tiled (grid). Splits that wouldn't fit are refused.
 - **Copy mode:** vi motions over the scrollback, selection, search, and yank to the paste buffer and the system clipboard (OSC 52). The mouse wheel and drag-select use it too. Where the shell marks its commands, `[`/`]` jump between prompts and `o` copies one command's output (D-116).
-- **Attention (D-115, D-116):** a pane whose agent needs the user (its CLI's hook, or a program's OSC 9/99/777 notification) rings in the warn colour (`compose`'s per-pane ring style over the focus colour, and a float's border) and shows a `● needs you` badge; its tab gets `●`, and a toast, a notification-center entry and, where the terminal shows them, a system notification (`ServerMsg::Notify`) follow. A finished turn only marks its tab (`✓`) and the center. Input to the pane clears it; `agent.waiting` (prefix `j`) goes to the one waiting longest.
+- **Links and paths (D-118):** Ctrl+click (Ctrl+Shift over a program that reads the mouse) opens a program's link or what `termos_term::links` finds under the pointer in the rows in view: web and email addresses, paths that exist (with `:line[:col]`), git hashes, IP addresses. Holding Ctrl underlines it. Web and mail addresses open on the client's machine (`ServerMsg::Open`), or are copied on the console and over SSH; paths open in TermOS (`file.edit PATH:LINE[:COL]` at the line). Hint mode (`pane.hints`, prefix `u`) labels every match in view to open, copy or paste. The search across panes (`search.all`, prefix `/`) searches every terminal pane's history and screen on a thread and lands in copy mode at the match.
+- **Workspace tools (D-120):**
+  - **Layout files** (`termos_core::layouts`; `layout.open`, `layout.save`, `termos layout`) describe workspaces as panes split one from another. One function, `Desktop::build_workspace`, builds them, and worktree workspaces too.
+  - **The drop-down terminal** (`quick.toggle`, prefix `` ` ``) is one full-width float per session; hiding it minimizes it, and it moves to the workspace it is shown on.
+  - **Typing into several panes:** keys and pastes into a pane of the session's sync set (`workspace.sync`, prefix `S`; `pane.sync`) go to every pane in it, encoded per program.
+  - **Saved commands** (`[[snippets]]`) fill their parameters through status-line prompts and are pasted.
+  - **SSH hosts** from `~/.ssh/config` open `ssh HOST` panes.
+  - **Recordings** (`pane.record`, prefix `R`) write the pane's output as asciinema v2 (`termos_core::cast`); `termos play` plays one back.
+- **Attention (D-115, D-116):** a pane whose agent needs the user (its CLI's hook, or a program's OSC 9/99/777 notification) rings in the warn colour (`compose`'s per-pane ring style over the focus colour, and a float's border) and shows a `● needs you` badge; its tab gets `●`, and a toast, a notification-center entry and, where the terminal shows them, a system notification (`ServerMsg::Notify`) follow. A finished turn only marks its tab (`✓`) and the center. Input to the pane clears it; `agent.waiting` (prefix `j`) goes to the one waiting longest. A command that ran `[notifications] long-command` seconds and finishes where no client is looking marks its tab `✓`, or `✗` when it failed (`Need::Failed`), with a toast and a center entry; a failure also as a system notification (D-118). `pane.notify-when-done` asks for the next one whatever its length.
 - **PTY resize:** resizing a terminal window issues `TIOCSWINSZ`, which sends SIGWINCH to the child.
 - **Multiple clients:** when clients of different sizes attach, the session size follows `latest` (default), `smallest` or `largest`, as tmux's `window-size` does.
 
@@ -279,10 +291,10 @@ Window = { id, title, source: Pty | App | Plugin | Agent, state: normal | minimi
   - `hello {version, kind: frontend | control | plugin, client, session?, create?, token?, cwd?}`.
   - The reply is `{version, server, pid, session}`, or an error: `-32001` version mismatch, `-32004` no such session, `-32003` forbidden.
 - **Frontend stream:** after the reply, frames are a little-endian u32 length plus a postcard body (at most 16 MiB). These are the serde types in `termos-core::proto`:
-  - Server → client: `Frame(FrameUpdate { cols, rows, clear, spans, cursor, images })`, `ImageData { id, chunk, last }`, `ImageFree { id }`, `Clipboard`, `Bell`, `Notify { title, body }` (a system notification, which the client writes as its terminal's OSC 9, 99 or 777, D-116), `Title`, `Detached { session }`, `Exit { reason }`. `images` is the client's whole placement list, sent only when it changed.
+  - Server → client: `Frame(FrameUpdate { cols, rows, clear, spans, cursor, images, links })`, `ImageData { id, chunk, last }`, `ImageFree { id }`, `Clipboard`, `Bell`, `Notify { title, body }` (a system notification, which the client writes as its terminal's OSC 9, 99 or 777, D-116), `Open { url }` (a web or mail address the client opens with `xdg-open`, `open` or `explorer`, D-118), `Lock` and `Suspend` (the image's console locks, and suspends after locking; a terminal client ignores both, D-124), `Title`, `Detached { session }`, `Exit { reason }`. `images` is the client's whole placement list and `links` its whole link table, each sent only when it changed.
   - Client → server: `Hello { version, caps, cols, rows }` (first), `Key`, `Mouse`, `Paste`, `Resize`, `Focus`.
   - **Backpressure:** a client gets its next frame only after the previous one was written to it (D-032).
-  - **Versions (D-043):** frontends speak protocol 5; control clients and plugins speak JSON-RPC version 1. Each is checked in the `hello` for its kind of connection.
+  - **Versions (D-043):** frontends speak protocol 6; control clients and plugins speak JSON-RPC version 1. Each is checked in the `hello` for its kind of connection.
 - **Control stream:** newline-delimited JSON-RPC 2.0 (lines up to 4 MiB). It's used by `termos msg …`, `termos ls` and the other subcommands, and by scripts. The v1 methods:
   - server: `server.info`, `server.kill`, `config.reload`;
   - sessions: `session.list/new/kill/rename/restore/saved`;
@@ -312,15 +324,20 @@ Window = { id, title, source: Pty | App | Plugin | Agent, state: normal | minimi
 - **Wallpaper (D-089):** `[ui] wallpaper = "pattern" | "none" | <picture path>`; a picture is decoded on its own thread, which wakes the desktop through the PTY event queue.
 - **Start (D-091):** `[ui] start = "desktop"` (the default) floats each new session's and workspace's first terminal over the wallpaper; `"terminal"` tiles it full screen. Restored sessions keep their saved layout.
 - **Graphics:** `[graphics] protocol = "auto" | "kitty" | "sixel" | "iterm2" | "blocks"`.
+- **Links and hints (D-118):** `[ui] links` (programs' links passed to the outer terminal), `[hints] alphabet`, `[notifications] long-command` (seconds; 0: off).
+- **Workspace tools (D-120):** `[quick] height` and `key`, `[record] dir`, `[[snippets]]`; layout files in `<config>/layouts/` and a project's `termos.toml` (`[layout.NAME]`, `[[snippets]]`).
+- **Files and processes (D-122):** `[files] bookmarks` and `two-pane`, `[processes] confirm`; open-with choices in `<state>/open-with`.
 - **Clipboard:** `[clipboard] history` (entries kept in memory, default 50; 0 keeps none).
 - **Widgets:** `[widgets.<name>]` for WASM status-line widgets (§9, D-051).
 - **Agents (§11):** `[agents]` (providers, profiles, MCP servers, external agents) and `[secrets] store`; keys are named (`keyring:<name>`), never written.
 - **Settings app:** writes config.toml itself (toml_edit, comments kept), only after the result parses as a config.
 - **Network app (D-081):** links from `termos_hw::net` (sysfs and `sysinfo`); on images, Wi-Fi through iwd's D-Bus interface (zbus), networks saved as iwd's files through `termos system wifi-add`, the passphrase on its standard input.
+  - **Bluetooth (D-128),** its second page: BlueZ over zbus (power, scan, pair, trust, connect, forget). While the page is open TermOS serves BlueZ's pairing agent (`org.bluez.Agent1`), whose questions are asked and answered on the page.
+- **Sound and Displays (D-128):** the Sound page lists PipeWire's outputs through `wpctl` (`termos_hw::sound`) and makes one the default (`[sound] device`); the Displays page edits `[[kms.display]]` and `[kms] displays` from sysfs's connectors (`termos_apps::config_edit` keeps the file's comments). The desktop shows the volume in the status line on images, read at start and after each change, never on a timer.
 - **Selected rows** draw their text in the theme's `fg` (`ThemeColors::selected`): every preset's text colours are tested against their backgrounds, AAA for high contrast and AA otherwise.
 - **Session persistence (D-011, D-033):**
   - **Where:** snapshots go to `$XDG_STATE_HOME/termos/sessions/<server>/<session>.json`, with a versioned schema, mode 0600, written atomically.
-  - **What:** the layout of every workspace and, per pane, the directory, the foreground program, and optionally (`save-scrollback`) the text. Command lines are kept only for allowlisted programs.
+  - **What:** the layout of every workspace and, per pane, the directory, the foreground program, and optionally (`save-scrollback`) the text. Command lines are kept only for allowlisted programs. Which pane is the drop-down terminal (D-120).
   - **When:** debounced after structural changes and at shutdown. They are deleted when a session ends on purpose.
   - **Restore:** a fresh server restores them by policy, `always | ask | never` (default ask). Shells restart in their directories and allowlisted programs (`restore-programs`) are re-run. Agent CLIs come back in their account and folder continuing their conversation (`SavedAgent`, `restore-agents`, D-116): an agent window as `termos agent external --resume [--conversation ID]`, an agent run in a shell typed into the restored shell with `tos`.
 - **Shell integration (D-115, D-116):** bash, zsh, fish and PowerShell start with a built-in script (`termos_shell::integration`, written to `<data>/shell-integration/`) that loads the user's own configuration and then sets OSC 133 marks: `--rcfile` for bash, `ZDOTDIR` for zsh, `XDG_DATA_DIRS` (vendor configuration) for fish, `-NoExit -Command` for PowerShell. `[shell] integration = false` turns it off.
@@ -341,8 +358,8 @@ Window = { id, title, source: Pty | App | Plugin | Agent, state: normal | minimi
   - **Saved with the session (D-104):** `reopen` gives the palette command that opens the window again as it is (`files.open DIR`, `image.open PATH`, `monitor.open`...). Snapshots store it, and restore builds the app from it into the saved layout. Apps without one (agents, the harness, the tutorial) are left out.
 - **The apps (D-049, D-052):**
   - image viewer (`image.open PATH`) and markdown viewer (`markdown.open PATH`, local pictures inline);
-  - file manager (`files.open [DIR]`; `file.open PATH` opens by kind, `file.edit PATH` runs `$VISUAL`/`$EDITOR` in a new pane; deletes to the trash, D-050);
-  - system monitor (`monitor.open`, from `termos-hw`, sampling once a second only while visible);
+  - file manager (`files.open [DIR]`; `file.open PATH` opens by kind, `file.edit PATH` runs `$VISUAL`/`$EDITOR` in a new pane; deletes to the trash, D-050). Since M13c (D-122) a `Files` window of one or two panes with places and bookmarks; marks; archives browsed like folders, extracted and zipped (zip, tar, tar.gz, tar.zst); searches by name and text; a git column; bulk rename in the editor with undo; disk usage; open with (`file.open-system`);
+  - system monitor (`monitor.open`, from `termos-hw`, sampling once a second only while visible); its process view (`processes.open [PID]`, D-122) lists every process (`termos_hw::procs`: user, time, state, command line, Linux ports), filtered, sorted or as a tree, and ends, kills, pauses and renices them, asking first;
   - clipboard manager (`clipboard.open`, prefix `=`): the server-wide history of copies, in memory only (D-050);
   - settings (`settings.open`): edits config.toml in place, keeping comments, and reloads;
   - About TermOS (`about.open`): version, system, file locations, licence (D-089).
@@ -358,6 +375,8 @@ Window = { id, title, source: Pty | App | Plugin | Agent, state: normal | minimi
   - **Failure:** a plugin that exits or disconnects loses its UI and the user is notified. There's no automatic restart in v1.
   - **Sandbox (D-064):** on Linux, launched plugins run in the agent sandbox (§11) through `termos sandbox run`: only their own data folder (`TERMOS_PLUGIN_DATA`) writable, credentials hidden, the session socket kept reachable, the network only with the manifest's `network` permission. `[plugins] sandbox = false` turns it off.
   - **Languages:** `termos-plugin` is the Rust SDK; other languages speak JSON-RPC directly (the tests include a plain Python plugin).
+- **The gallery (D-125, D-126):** a signed JSON index (`termos_apps::gallery`) of themes, layouts and WASM widgets. Every entry is signed with an Ed25519 key built into TermOS and every download matches its SHA-256 and kind before it is written where TermOS reads it (`themes/`, used by `[theme] name`; `layouts/`; `widgets/` plus a `[widgets.NAME]` table). `termos gallery` and the Gallery window (index and installs on threads). Native plugins and saved commands are not in it yet. docs/gallery.md.
+- **Settings that move (D-126):** `termos settings export|import` (`termos_apps::settings_io`) archive the config, layouts, themes, the gallery's record and the AI accounts' names, never keys, histories, logs or snapshots, and scan what they collect with the redaction patterns. Import merges the config key by key with toml_edit and asks before replacing a file.
 - **WASM widgets (D-051):** status-line widgets as components of the `termos:widget` WIT world (`crates/termos-plugin/wit/widget.wit`): `init(settings)`, `render(width) -> spans`, `tick`, `on-event(click)`; each call returns when the widget next wants to run, so a widget at rest is never called.
   - **Config:** `[widgets.<name>] path, settings, dirs, max-width`.
   - **Engine:** wasmtime (O-8, D-042), in every build (`wasm-widgets`, default on; D-050). One thread runs all widgets on a current-thread runtime, and only while some widget is configured.
@@ -471,7 +490,7 @@ termos-ai holds all of it; the CLI hands the server a launcher for its windows (
 
 ---
 
-## 13. Bare-metal image (M8–M9; D-072, D-074–D-080)
+## 13. Bare-metal image (M8–M9, M13d–M13e; D-072, D-074–D-080, D-124, D-128)
 
 - **Build (D-074):** Buildroot 2026.02.1 (pinned, checksum-checked) with the `BR2_EXTERNAL` tree in `crates/termos-image/br2-external/`. Each target is one of Buildroot's board defconfigs plus TermOS fragments (the Bootlin glibc toolchain, D-014; packages; overlay; layout); every fragment setting is checked after `olddefconfig`. `termos` (with `kms`) is built by cargo with the pinned Rust, linked by Buildroot's GCC against the image's sysroot, and installed by a small package. `cargo xtask image list|build|boot`.
 - **Targets:**
@@ -482,18 +501,21 @@ termos-ai holds all of it; the CLI hands the server a launcher for its windows (
 - **Boot flow (D-075):**
   1. firmware → GRUB2 (a Pi: its firmware) → the kernel on the boot partition (KMS drivers: virtio-gpu, simpledrm, bochs, vc4/v3d; i915 and amdgpu as the board configs have them);
   2. BusyBox init (D-072);
-  3. mounts: the read-only squashfs root in slot A, the data partition on `/data` (`/home`, iwd's networks, D-Bus's machine ID and dhcpcd's leases bound from it);
-  4. eudev, D-Bus, iwd, dhcpcd, seatd;
-  5. `termos --kms` on tty1 as the user `termos`, respawned if it stops;
+  3. mounts: the read-only squashfs root in the chosen slot, the data partition on `/data` (`/home`, iwd's networks, D-Bus's machine ID and dhcpcd's leases bound from it; `/etc/shadow` and `/etc/localtime` link into `/data/etc`, D-124), a tmpfs on `/media` for USB drives;
+  4. eudev, D-Bus, BusyBox ntpd (`[clock] ntp-servers`), iwd, dhcpcd, BlueZ's bluetoothd (pairings on the data partition, D-128), seatd;
+  5. on tty1 as the user `termos`, respawned if it stops: a session bus and PipeWire, which starts WirePlumber (D-128), then `termos --kms`;
   6. first-run setup (the tutorial);
   7. once the console's first frame is up, the booted slot is marked good (D-078).
-- **Partitions (MBR):** boot, rootfs A, rootfs B, data (label `termos-data`). The data partition holds home, Wi-Fi networks, the dev rootfs (under the home), and later models and containers. Updates (M9) are atomic A/B with RAUC (D-078): signed bundles, the kernel inside each slot, and boot-loader fallback (GRUB's environment; the Pi's tryboot).
+- **Partitions (D-124):** GPT on x86_64 (with a BIOS boot partition for GRUB's core image) and aarch64-virt, MBR on Pis (and on disks installed before M13d): boot, rootfs A, rootfs B, data (label `termos-data`). GRUB passes the `PARTUUID` of the slot on its own disk (`probe --part-uuid`); boot scripts find that disk's other partitions by GPT name or MBR number, and RAUC's configuration is written from them at boot. `termos install` gives an installed GPT disk new ids. The data partition holds home, Wi-Fi networks, the dev rootfs (under the home), and later models and containers. Updates (M9) are atomic A/B with RAUC (D-078): signed bundles, the kernel inside each slot, and boot-loader fallback (GRUB's environment; the Pi's tryboot).
 - **Updates (D-078):** `termos update` checks GitHub Releases only when asked, downloads a RAUC bundle (verity, signed, `compatible=termos-<target>`) and has `termos system` (root, through one sudo rule) install it into the other slot. GRUB runs RAUC's slot-selection script over a `grubenv` on the boot partition and loads the kernel from the chosen slot's squashfs; a Pi uses RAUC's custom backend over the firmware's tryboot, with each slot's boot files under `slot-a/` and `slot-b/`. A slot that is not marked good within five minutes, or panics, is tried once and then left for the other.
 - **Install (D-080):** the x86_64 live ISO (xorriso after the disk image; GRUB for BIOS, USB and UEFI) runs the root file system as an initramfs (`termos.live`: no disk touched) and carries the disk image, which `termos install` writes to a whole disk. Any image grows its data partition to the end of its disk on first boot.
-- **QEMU boot tests (D-076):** x86_64 (OVMF and SeaBIOS) and aarch64 virt (AAVMF) with virtio-gpu as the only display.
+- **The machine (D-124):** a lock screen in the console (§5.9); a Power menu (lock, suspend, restart, shut down); the battery in the status line (`termos_hw::power`) with low-battery steps; brightness through the backlight's sysfs file (group `video`, a udev rule); tzdata with `termos system set-time-zone`; USB drives from udev's netlink events and sysfs (`termos_hw::drives`), mounted by `termos system mount` on `/media/LABEL`; amdgpu as a module with its firmware on x86_64.
+- **Displays, sound and Bluetooth (D-128):** every connected display (§5.9); PipeWire with WirePlumber on ALSA (HD Audio, USB, virtio and HDMI audio); BlueZ with its audio, HID and HoG plugins, so keyboards, mice and headsets pair; Intel, Realtek and MediaTek Bluetooth firmware on PCs and the Broadcom chip's on Pis, their drivers as modules.
+- **QEMU boot tests (D-076):** x86_64 (OVMF and SeaBIOS) and aarch64 virt (AAVMF) with virtio-gpu (two heads, of which QEMU lights only the first without a window) and an HD Audio card with no host audio (D-128).
   - TermOS prints `TERMOS-READY` on the serial console after its first frame.
   - The harness takes a QMP `screendump` and checks the desktop's structure: not blank, and the status bar row present.
   - Idle RAM is reported by the image after it settles, asked for through `fw_cfg`, and must stay under 150 MB (D-019).
+  - The console reports its displays; the desktop's user sets the volume and mutes through PipeWire and must read them back; BlueZ must answer that user (D-128).
   - The disk is a qcow2 overlay 1 GiB bigger than the image, so the data partition's growth is checked too. `--update` installs a newer bundle over HTTP and starts it, then a broken one and sees the fallback; `--install` installs from the ISO onto an empty disk, which then starts alone with each firmware.
 
 ---
@@ -518,7 +540,9 @@ termos-ai holds all of it; the CLI hands the server a launcher for its windows (
 - **Agent CLIs (D-094, D-095):** Claude Code and Codex CLI are downloaded over HTTPS only and checked against the SHA-256 their vendors publish (Claude Code's release manifest, GitHub's asset digest) before anything is kept; a mismatch installs nothing, and a release without a digest is refused. TermOS's MCP server acts only as the agent's pane, never types into that pane, is limited by `[agents.termos-mcp]`, masks keys in pane text it returns, and audits every call. Reading their usage logs keeps numbers only. TermOS's skills (D-098) are text built into the binary, written only into folders the CLIs read and only over TermOS's own unchanged copies; `tos read` masks keys as `read_pane` does. `termos agent ask` cannot write, run commands, fetch or reach MCP servers, refuses anything that would need approval, and is audited like a window. The harness's headless CLIs edit only within the project and run only the project's build, test and lint tasks and `[harness] allow-commands` (Claude Code's permission rules; Codex's own workspace-write sandbox, without network), refusals reported; TermOS's agent under it never asks and refuses what it would ask; every hand-off is audited.
 - **Dev rootfs (D-110):** its image is downloaded over HTTPS and checked by size and SHA-256 against values compiled in before anything is unpacked; inside, root is the user's own user namespace (the user and the user's subordinate IDs), never the host's root, with the home and the project folder as the only host folders writable. `termos pkg` passes a package name as one argument, never an option or shell text, and runs the host's package manager through `sudo` only in a window where the user types the password.
 - **Developer tools (D-053, D-056):** besides the agent CLIs above and the dev rootfs, the only download TermOS makes itself is mise, over HTTPS only (`curl --proto =https --tlsv1.2`), checked against SHA-256 sums compiled in before it is used. Everything else is mise's to download and verify. The `mise.toml` files TermOS writes list only tools and are marked trusted; TermOS never trusts a project's own mise config for you. Neovim plugins are pinned to commits.
-- **Bare metal:** a read-only root with signed A/B updates (bundles must chain to the image's keyring, checked for the code-signing purpose). The desktop's user reaches root only through `termos system`, which one sudo rule allows and which does a fixed set of things with checked arguments: install a bundle or the disk image, restart, power off, the Pi's boot-loader backend, save or forget a Wi-Fi network (D-078, D-081). The live system touches no disk until `termos install` is told which.
+- **The gallery (D-126):** nothing is installed unless every entry of the index verifies with a built-in Ed25519 key and the download matches its signed SHA-256 and its kind; only data (themes, layouts) and sandboxed WASM widgets at first, never granted folders. Settings exports never collect keys, the secrets file, histories, logs or snapshots, and refuse to write a line shaped like a key.
+- **Bare metal:** a read-only root with signed A/B updates (bundles must chain to the image's keyring, checked for the code-signing purpose). The desktop's user reaches root only through `termos system`, which one sudo rule allows and which does a fixed set of things with checked arguments: install a bundle or the disk image, restart, power off, the Pi's boot-loader backend, save or forget a Wi-Fi network (D-078, D-081); set and check the user's password, lock VT switching, suspend, set the time zone, mount and unmount USB drives under `/media` (never set-user-id or devices), and list the NTP servers (D-124). These refuse to run outside a TermOS image. The live system touches no disk until `termos install` is told which.
+- **The lock screen (D-123, D-124):** the system user's password, sha512crypt in `/etc/shadow` (on the data partition), checked only by root's verb, which waits after a wrong one; the console waits longer after three. It guards the keyboard and screen, not running programs or attached clients; the boot menu's "without the lock" entry is the way back in (as with any disk that is not encrypted).
 
 ---
 
@@ -550,6 +574,7 @@ termos-ai holds all of it; the CLI hands the server a launcher for its windows (
   - config parsing (M2);
   - protocol decoding (`proto_decode`: frames and JSON-RPC);
   - capability replies (`caps_reply`), Sixel decoding (`sixel_decode`), the image interceptor (`apc_dcs_intercept`) and notifications and shell marks (`osc_signals`);
+  - link and path detection (`link_detect`), layout files (`layout_parse`) and SSH configs (`ssh_config`);
   - markdown layout (`markdown_layout`);
   - provider event streams (`sse_parse`);
   - GGUF headers (`gguf_parse`), with the fit estimate over whatever they claim;
@@ -578,6 +603,7 @@ termos-ai holds all of it; the CLI hands the server a launcher for its windows (
 - **Test builds** on every push (D-041): Linux x86_64/aarch64 (glibc 2.31) and macOS arm64 `.tar.gz`, Windows x86_64 `.zip` (static C runtime), each with a `BUILDINFO.txt`, kept 14 days. The Linux builds are downloaded and smoke-run on matching runners.
   - static musl builds for x86_64 and aarch64 Linux next to the glibc ones, smoke-run and held to the same performance budgets (`perf-musl`, D-079).
 - **Releases** (`release.yml`, D-077): a `v<version>` tag matching the workspace version builds the hosted binaries (Linux glibc and musl, macOS arm64 and x86_64, Windows), every image with its update bundle and license report, signed with the owner's keys from CI secrets, then a draft GitHub release with `SHA256SUMS` and build provenance attestations. Run by hand, or changed on a branch, it rehearses: the same files as a workflow artifact, images optional, development keys when the owner's are missing. docs/releasing.md.
+- **Packages (D-125, D-126):** the release also carries `.deb` and `.rpm` files (cargo-deb and cargo-generate-rpm over the release's glibc builds, with the completions and man page from `termos completions` and `termos man`), each installed on clean Ubuntu, Debian and Fedora containers on x86_64 and arm64 first. A published release starts `packages.yml`: the Homebrew formula, Scoop manifest, winget manifests and AUR PKGBUILD are filled from `packaging/` and `SHA256SUMS`, installed on clean runners, and published only where the owner's secret for that channel exists. `flake.nix` builds TermOS from source with the pinned toolchain. docs/installing.md.
 
 ---
 

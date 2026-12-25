@@ -15,13 +15,18 @@ mod agents;
 mod client;
 mod coding_agents;
 mod devroot_cmd;
+mod gallery_cmd;
 mod harness_cmd;
 mod images;
 mod install;
 #[cfg(all(target_os = "linux", feature = "kms"))]
 mod kms;
 mod launcher;
+mod layout_cmd;
+mod machine;
 mod models;
+mod opener;
+mod password;
 mod pkg_cmd;
 mod probe;
 #[cfg(any(windows, test))]
@@ -205,6 +210,27 @@ enum Cmd {
         #[command(subcommand)]
         action: accounts_cmd::AccountCmd,
     },
+    /// Layout files: a project's workspaces, splits, folders and
+    /// commands in one file (D-120).
+    Layout {
+        #[command(subcommand)]
+        action: layout_cmd::LayoutCmd,
+    },
+    /// Saved commands (`[[snippets]]`): list them, or type one.
+    Snippet {
+        #[command(subcommand)]
+        action: layout_cmd::SnippetCmd,
+    },
+    /// Play a pane recording (`.cast`, prefix R) back in this terminal.
+    Play {
+        file: PathBuf,
+        /// Faster (2) or slower (0.5) than recorded.
+        #[arg(long, default_value_t = 1.0)]
+        speed: f64,
+        /// Pauses longer than this many seconds are cut to it.
+        #[arg(long, value_name = "SECS")]
+        idle_limit: Option<f64>,
+    },
     /// A git worktree per task: its own branch, folder, ports and
     /// workspace; reviewed, then merged, opened as a pull request or
     /// discarded.
@@ -264,6 +290,31 @@ enum Cmd {
     Update {
         #[command(subcommand)]
         action: update::UpdateCmd,
+    },
+    /// Themes, layouts and widgets from the signed gallery (D-126).
+    Gallery {
+        #[command(subcommand)]
+        action: gallery_cmd::GalleryCmd,
+    },
+    /// Move TermOS's settings to another machine: export them to an
+    /// archive, import one (D-126).
+    Settings {
+        #[command(subcommand)]
+        action: gallery_cmd::SettingsCmd,
+    },
+    /// Shell completions, printed for the packages (bash, zsh, fish,
+    /// powershell, elvish).
+    #[command(hide = true)]
+    Completions { shell: clap_complete::Shell },
+    /// The man page (roff), printed for the packages.
+    #[command(hide = true)]
+    Man,
+    /// On a TermOS image: the lock screen's password (the user's system
+    /// password, D-124).
+    Password {
+        /// Have no password: anyone at the keyboard can unlock.
+        #[arg(long)]
+        remove: bool,
     },
     /// The root side of updates and installs, run through sudo (D-078).
     #[command(hide = true)]
@@ -471,12 +522,36 @@ fn run_cli(args: impl IntoIterator<Item = String>) -> anyhow::Result<ExitCode> {
         ),
         Some(Cmd::Trust(args)) => trust_cmd::trust_command(args, &paths),
         Some(Cmd::Audit { action }) => agents::audit_command(action, &paths),
+        Some(Cmd::Play {
+            file,
+            speed,
+            idle_limit,
+        }) => layout_cmd::play_command(file, *speed, *idle_limit),
         Some(Cmd::Sandbox { action }) => agents::sandbox_command(action, &paths),
         Some(Cmd::Model { action }) => models::model_command(action, &paths, &config_path),
         Some(Cmd::Models { action }) => models::models_command(action, &paths, &config_path),
         Some(Cmd::Install(args)) => install::install_command(args),
         Some(Cmd::Update { action }) => update::update_command(action, &paths),
-        Some(Cmd::System { action }) => update::system_command(action),
+        Some(Cmd::System { action }) => update::system_command(action, &config_path),
+        Some(Cmd::Password { remove }) => password::password_command(*remove),
+        Some(Cmd::Gallery { action }) => gallery_cmd::gallery_command(action, &paths, &config_path),
+        Some(Cmd::Settings { action }) => {
+            gallery_cmd::settings_command(action, &paths, &config_path)
+        }
+        Some(Cmd::Completions { shell }) => {
+            use clap::CommandFactory as _;
+            use std::io::Write as _;
+            // Into memory first: clap_complete panics on a closed pipe.
+            let mut out = Vec::new();
+            clap_complete::generate(*shell, &mut Cli::command(), "termos", &mut out);
+            std::io::stdout().write_all(&out)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Cmd::Man) => {
+            use clap::CommandFactory as _;
+            clap_mangen::Man::new(Cli::command()).render(&mut std::io::stdout())?;
+            Ok(ExitCode::SUCCESS)
+        }
         Some(Cmd::Debug {
             what: DebugCmd::Caps { raw },
         }) => debug_caps(*raw),
@@ -597,6 +672,8 @@ fn run(cli: &Cli, paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Resu
             }
         }
         Some(Cmd::Server) => run_server(paths, config_path, t),
+        Some(Cmd::Layout { action }) => layout_cmd::layout_command(action, paths, config_path, t),
+        Some(Cmd::Snippet { action }) => layout_cmd::snippet_command(action, config_path, t),
         Some(
             Cmd::Config { .. }
             | Cmd::Debug { .. }
@@ -621,7 +698,13 @@ fn run(cli: &Cli, paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Resu
             | Cmd::Models { .. }
             | Cmd::Install(_)
             | Cmd::Update { .. }
-            | Cmd::System { .. },
+            | Cmd::System { .. }
+            | Cmd::Password { .. }
+            | Cmd::Gallery { .. }
+            | Cmd::Settings { .. }
+            | Cmd::Completions { .. }
+            | Cmd::Man
+            | Cmd::Play { .. },
         ) => Ok(ExitCode::SUCCESS),
     }
 }
@@ -1459,11 +1542,17 @@ fn attach_kms(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
     hello.create = true;
     hello.cwd = std::env::var_os("HOME").map(|h| PathBuf::from(h).display().to_string());
     let runtime = runtime()?;
-    let (_, end) = runtime
+    let (reply, end) = runtime
         .block_on(connect_frontend(&t.socket, &hello))
         .map_err(|e| explain(t, e))?;
+    // Further displays connect to the same session (D-128).
+    let connect = kms::Connect {
+        socket: t.socket.clone(),
+        session: reply.session.unwrap_or_else(|| "main".into()),
+        config_path: config_path.to_owned(),
+    };
     let ended = runtime
-        .block_on(kms::run(end, &config.kms))
+        .block_on(kms::run(end, connect, &config, &paths.state_dir))
         .inspect_err(|e| tracing::error!("the console stopped: {e:#}"))?;
     match ended {
         client::Ended::Detached(session) => println!("[detached (from session {session})]"),

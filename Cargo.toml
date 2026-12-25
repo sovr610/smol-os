@@ -45,10 +45,15 @@ base64 = "0.23.1"
 flate2 = "1.1.10"
 # The dev rootfs: unpacking the image's layer (D-110).
 tar = { version = "0.4.46", default-features = false }
+# tar.zst archives in Files (D-122): a zstd decoder in Rust.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # Gemini CLI's release bundle (D-112).
 zip = { version = "9.3.0", default-features = false, features = ["deflate-flate2"] }
 bitflags = "2.13.2"
 clap = { version = "4.6.7", features = ["derive"] }
+# Shell completions and the man page for the packages (D-126).
+clap_complete = "4.6.11"
+clap_mangen = "0.3.3"
 compact_str = "0.10.0"
 crossterm = "0.29.0"
 jiff = "0.2.38"
@@ -73,7 +78,9 @@ ratatui-core = { version = "0.1.2", features = ["std"] }
 sysinfo = { version = "0.40.1", default-features = false, features = ["system", "component", "disk", "network", "gpu"] }
 # NVIDIA temperature and power, through NVML loaded at run time.
 nvml-wrapper = "0.13.0"
-rustix = { version = "1.1.6", features = ["event", "process", "stdio"] }
+# Batteries on macOS and Windows (D-124).
+starship-battery = { version = "0.12.0", default-features = false }
+rustix = { version = "1.1.6", features = ["event", "net", "process", "stdio", "termios"] }
 libc = "0.2.191"
 getrandom = "0.4.3"
 # Image decoding (png, jpeg, gif, webp, bmp) without rayon threads.
@@ -84,6 +91,10 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # Checking downloads (the pinned mise, D-053).
 sha2 = "0.10.9"
+# The lock screen's password check against /etc/shadow (sha512crypt, D-124).
+sha-crypt = { version = "0.6.0", features = ["getrandom"] }
+# The gallery's signed index (D-126).
+ed25519-dalek = "3.0.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time", "signal", "net", "io-util", "process"] }
 toml = "1.1.8"

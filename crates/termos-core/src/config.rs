@@ -23,7 +23,7 @@ pub mod worktrees;
 
 pub use agents::{AgentsConfig, SecretsConfig};
 pub use harness::HarnessConfig;
-pub use kms::KmsConfig;
+pub use kms::{DisplayConfig, DisplaysMode, KmsConfig};
 pub use models::ModelsConfig;
 pub use worktrees::WorktreesConfig;
 
@@ -70,8 +70,33 @@ pub struct Config {
     pub kms: KmsConfig,
     /// The command center's history (M10c, D-092).
     pub center: CenterConfig,
-    /// Notifications outside TermOS (M12b, D-115).
+    /// Notifications outside TermOS (M12b, D-115) and when long commands
+    /// finish (M13a, D-118).
     pub notifications: NotificationsConfig,
+    /// Hint mode's labels (M13a, D-118).
+    pub hints: HintsConfig,
+    /// The drop-down terminal (M13b, D-120).
+    pub quick: QuickConfig,
+    /// Pane recordings (M13b, D-120).
+    pub record: RecordConfig,
+    /// Saved commands (M13b, D-120).
+    pub snippets: Vec<crate::snippets::Snippet>,
+    /// The file manager (M13c, D-122).
+    pub files: FilesConfig,
+    /// The process manager (M13c, D-122).
+    pub processes: ProcessesConfig,
+    /// The lock screen on TermOS images (M13d, D-124).
+    pub lock: LockConfig,
+    /// Battery, brightness, the lid and idle suspend (M13d, D-124).
+    pub power: PowerConfig,
+    /// Time sync and the status clock's format (M13d, D-124).
+    pub clock: ClockConfig,
+    /// Sound on TermOS images (M13e, D-128).
+    pub sound: SoundConfig,
+    /// Bluetooth on TermOS images (M13e, D-128).
+    pub bluetooth: BluetoothConfig,
+    /// The gallery of themes, layouts and widgets (M13g, D-126).
+    pub gallery: GalleryConfig,
     /// The coding harness (M11c, D-099).
     pub harness: HarnessConfig,
     /// A git worktree per task (M12a, D-113).
@@ -105,6 +130,18 @@ impl Default for Config {
             kms: KmsConfig::default(),
             center: CenterConfig::default(),
             notifications: NotificationsConfig::default(),
+            hints: HintsConfig::default(),
+            quick: QuickConfig::default(),
+            record: RecordConfig::default(),
+            snippets: Vec::new(),
+            files: FilesConfig::default(),
+            processes: ProcessesConfig::default(),
+            lock: LockConfig::default(),
+            power: PowerConfig::default(),
+            clock: ClockConfig::default(),
+            sound: SoundConfig::default(),
+            bluetooth: BluetoothConfig::default(),
+            gallery: GalleryConfig::default(),
             harness: HarnessConfig::default(),
             worktrees: WorktreesConfig::default(),
         }
@@ -371,12 +408,282 @@ pub struct NotificationsConfig {
     /// Send "needs you" to the terminal TermOS runs in (OSC 9, 99 or
     /// 777), which may show it as a system notification.
     pub system: bool,
+    /// A command that ran at least this many seconds and finishes where
+    /// no one is looking says so (D-118); 0 turns it off.
+    pub long_command: u64,
 }
 
 impl Default for NotificationsConfig {
     fn default() -> Self {
-        Self { system: true }
+        Self {
+            system: true,
+            long_command: 15,
+        }
     }
+}
+
+/// The file manager (`[files]`, D-122).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct FilesConfig {
+    /// Folders in the sidebar and the `'` list (`b` adds the one shown).
+    pub bookmarks: Vec<PathBuf>,
+    /// Open with two panes side by side.
+    pub two_pane: bool,
+}
+
+/// The process manager (`[processes]`, D-122).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ProcessesConfig {
+    /// Ask before ending, killing, pausing or renicing a process.
+    pub confirm: bool,
+}
+
+impl Default for ProcessesConfig {
+    fn default() -> Self {
+        Self { confirm: true }
+    }
+}
+
+/// The lock screen (`[lock]`, D-124). Only TermOS images lock: in a
+/// terminal, the host system's lock does (D-123).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LockConfig {
+    /// Lock after this many minutes without input (0: never).
+    pub after_minutes: u32,
+    /// Start locked, so the console asks for the password like a login.
+    pub at_start: bool,
+}
+
+impl Default for LockConfig {
+    fn default() -> Self {
+        Self {
+            after_minutes: 10,
+            at_start: false,
+        }
+    }
+}
+
+/// What closing a laptop's lid does (`[power] lid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LidAction {
+    /// Lock, then suspend.
+    #[default]
+    Suspend,
+    Lock,
+    Nothing,
+}
+
+/// Battery, brightness, the lid and idle (`[power]`, D-124).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PowerConfig {
+    pub lid: LidAction,
+    /// On battery, suspend after this many minutes without input (0:
+    /// never).
+    pub suspend_after_minutes: u32,
+    /// At this charge (percent) the image suspends, after a 30-second
+    /// countdown (0: never). A toast comes at 20% and a notification at
+    /// 10% before it.
+    pub critical: u8,
+    /// The screen's brightness at start, in percent (none: as it was).
+    pub brightness: Option<u8>,
+}
+
+impl Default for PowerConfig {
+    fn default() -> Self {
+        Self {
+            lid: LidAction::Suspend,
+            suspend_after_minutes: 20,
+            critical: 5,
+            brightness: None,
+        }
+    }
+}
+
+/// How the status clock shows the time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub enum TimeFormat {
+    /// `14:05`.
+    #[default]
+    #[serde(rename = "24h")]
+    H24,
+    /// `2:05 PM`.
+    #[serde(rename = "12h")]
+    H12,
+}
+
+impl TimeFormat {
+    /// The `strftime` pattern for the status clock.
+    pub fn pattern(self) -> &'static str {
+        match self {
+            TimeFormat::H24 => "%H:%M",
+            TimeFormat::H12 => "%-I:%M %p",
+        }
+    }
+}
+
+/// Time sync and the clock (`[clock]`, D-124).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ClockConfig {
+    /// NTP servers the image's time sync asks (BusyBox `ntpd`).
+    pub ntp_servers: Vec<String>,
+    pub time_format: TimeFormat,
+}
+
+impl Default for ClockConfig {
+    fn default() -> Self {
+        Self {
+            ntp_servers: vec!["pool.ntp.org".into()],
+            time_format: TimeFormat::H24,
+        }
+    }
+}
+
+/// Sound on a TermOS image (`[sound]`, D-128): PipeWire with WirePlumber.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SoundConfig {
+    /// The output to make the default at start, by name or part of it
+    /// (`"HDMI"`, a headset's name); empty: the one WirePlumber chose
+    /// last.
+    pub device: String,
+}
+
+/// Bluetooth on a TermOS image (`[bluetooth]`, D-128): BlueZ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct BluetoothConfig {
+    /// Turn the adapter on at start (the Bluetooth page turns it on and
+    /// off while running).
+    pub enabled: bool,
+}
+
+impl Default for BluetoothConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// The gallery (`[gallery]`, D-126).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct GalleryConfig {
+    /// Where the signed index is (an `https` address, or a local file for
+    /// a gallery's maintainers). Its entries are checked against the keys
+    /// built into TermOS wherever it comes from.
+    pub index: String,
+}
+
+impl Default for GalleryConfig {
+    fn default() -> Self {
+        Self {
+            index: GALLERY_INDEX.to_owned(),
+        }
+    }
+}
+
+/// The gallery's index on GitHub.
+pub const GALLERY_INDEX: &str =
+    "https://raw.githubusercontent.com/sovr610/termos-gallery/main/index.json";
+
+/// Whether `name` can be an NTP server's name or address: letters,
+/// digits, dots, hyphens and colons (IPv6), as `ntpd -p` takes them.
+pub fn valid_ntp_server(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+}
+
+/// The drop-down terminal (`[quick]`, D-120).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct QuickConfig {
+    /// Its height, a share of the screen: `"40%"`.
+    #[serde(deserialize_with = "de_share")]
+    pub height: u8,
+    /// A key that opens and hides it without the prefix (none by default).
+    #[serde(deserialize_with = "de_opt_key")]
+    pub key: Option<KeyEvent>,
+}
+
+impl Default for QuickConfig {
+    fn default() -> Self {
+        Self {
+            height: 40,
+            key: None,
+        }
+    }
+}
+
+/// Pane recordings (`[record]`, D-120).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RecordConfig {
+    /// Where recordings go (default `~/.local/state/termos/recordings`).
+    pub dir: Option<PathBuf>,
+}
+
+fn de_share<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let s = String::deserialize(d)?;
+    crate::layouts::parse_size(&s)
+        .map(|f| (f * 100.0).round().clamp(10.0, 100.0) as u8)
+        .ok_or_else(|| serde::de::Error::custom(format!("{s:?} is not a share like \"40%\"")))
+}
+
+fn de_opt_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<KeyEvent>, D::Error> {
+    let s = String::deserialize(d)?;
+    if s.trim().is_empty() || s.trim() == "none" {
+        return Ok(None);
+    }
+    s.parse().map(Some).map_err(serde::de::Error::custom)
+}
+
+/// Hint mode (`[hints]`, D-118).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct HintsConfig {
+    /// The letters labels are made of, the easiest first: at least two,
+    /// lowercase, none twice.
+    #[serde(deserialize_with = "de_alphabet")]
+    pub alphabet: String,
+}
+
+impl Default for HintsConfig {
+    fn default() -> Self {
+        Self {
+            alphabet: String::from("asdfghjkl"),
+        }
+    }
+}
+
+fn de_alphabet<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    let mut seen = Vec::new();
+    for c in s.chars() {
+        if !c.is_ascii_lowercase() && !c.is_ascii_digit() {
+            return Err(serde::de::Error::custom(format!(
+                "hint letters must be lowercase letters or digits, not {c:?}"
+            )));
+        }
+        if seen.contains(&c) {
+            return Err(serde::de::Error::custom(format!(
+                "{c:?} is in the hint letters twice"
+            )));
+        }
+        seen.push(c);
+    }
+    if seen.len() < 2 {
+        return Err(serde::de::Error::custom("hints need at least two letters"));
+    }
+    Ok(s)
 }
 
 /// Motion and looks (D-042, D-087, D-088).
@@ -401,6 +708,9 @@ pub struct UiConfig {
     pub splash: bool,
     /// New sessions and workspaces start on the desktop or as a terminal.
     pub start: StartLook,
+    /// Links programs print (OSC 8) are passed to the terminal TermOS
+    /// runs in, which shows and opens them (D-118).
+    pub links: bool,
 }
 
 impl Default for UiConfig {
@@ -413,6 +723,7 @@ impl Default for UiConfig {
             wallpaper: Wallpaper::default(),
             splash: true,
             start: StartLook::default(),
+            links: true,
         }
     }
 }
@@ -610,7 +921,7 @@ pub enum ConfigError {
 impl Config {
     /// Parses config text; `path` is only used in error messages.
     pub fn parse(src: &str, path: &Path) -> Result<Self, ConfigError> {
-        toml::from_str(src).map_err(|e| {
+        let mut cfg: Self = toml::from_str(src).map_err(|e| {
             let (line, col) = e.span().map_or((1, 1), |span| line_col(src, span.start));
             ConfigError::Parse {
                 path: path.to_owned(),
@@ -618,7 +929,43 @@ impl Config {
                 col,
                 message: e.message().trim().to_owned(),
             }
-        })
+        })?;
+        cfg.load_theme_file(path);
+        Ok(cfg)
+    }
+
+    /// `[theme] name`: the colours of `themes/NAME.toml` beside the
+    /// config file, under the ones the config sets (D-126). A missing or
+    /// broken theme file leaves the preset, with a warning in the log.
+    fn load_theme_file(&mut self, path: &Path) {
+        let Some(name) = self.theme.name.clone() else {
+            return;
+        };
+        let plain = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        if !plain {
+            tracing::warn!("[theme] name = {name:?} is not a theme's name");
+            return;
+        }
+        let file = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("themes")
+            .join(format!("{name}.toml"));
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ThemeFile {
+            theme: ThemeConfig,
+        }
+        match std::fs::read_to_string(&file)
+            .map_err(|e| e.to_string())
+            .and_then(|t| toml::from_str::<ThemeFile>(&t).map_err(|e| e.message().to_owned()))
+        {
+            Ok(f) => self.theme.fill_from(&f.theme),
+            Err(e) => tracing::warn!("theme {name} ({}): {e}", file.display()),
+        }
     }
 
     /// Loads `path`; a missing file means the defaults.
@@ -682,7 +1029,7 @@ pub fn windows_default_shell(
 }
 
 /// 1-based line and column of byte offset `pos` in `src`.
-fn line_col(src: &str, pos: usize) -> (usize, usize) {
+pub(crate) fn line_col(src: &str, pos: usize) -> (usize, usize) {
     let before = &src[..pos.min(src.len())];
     let line = before.matches('\n').count() + 1;
     let col = before.rfind('\n').map_or(before.chars().count(), |nl| {
@@ -742,6 +1089,58 @@ restore-agents = true    # Claude Code, Codex and Gemini CLI continue their conv
 
 [notifications]
 system = true            # "needs you" as a system notification where the terminal shows them
+long-command = 15        # seconds: a longer command that finishes out of sight says so (0: off)
+
+[hints]
+alphabet = "asdfghjkl"   # hint mode's labels (prefix u), the easiest letters first
+
+[quick]
+height = "40%"           # the drop-down terminal (prefix `), from the top
+# key = "F12"            # a key that opens it without the prefix
+
+[record]
+# dir = "~/recordings"   # pane recordings (prefix R); default ~/.local/state/termos/recordings
+
+[files]
+bookmarks = []           # folders in Files' sidebar (b adds the one shown, ' lists them)
+two-pane = false         # open Files with two panes (Tab switches, F5 copies, F6 moves)
+
+[processes]
+confirm = true           # ask before ending, killing, pausing or renicing a process
+
+# TermOS images only (docs/bare-metal.md); in a terminal, the host system
+# locks, sleeps and keeps time.
+[lock]
+after-minutes = 10       # lock after this long without input (0: never)
+at-start = false         # start locked, like a login
+
+[power]
+lid = "suspend"          # suspend | lock | nothing, when a laptop's lid closes
+suspend-after-minutes = 20   # on battery, suspend after this long without input (0: never)
+critical = 5             # percent: suspend after a 30-second countdown (0: never)
+# brightness = 70        # percent, at start
+
+[clock]
+ntp-servers = ["pool.ntp.org"]   # the image's time sync
+time-format = "24h"      # 24h | 12h, for the status clock
+
+[sound]
+device = ""              # the output to use at start, by name or part of it ("" : the last one)
+
+[bluetooth]
+enabled = true           # turn Bluetooth on at start
+
+[gallery]
+# Themes, layouts and widgets, signed (termos gallery list; docs/gallery.md).
+index = "https://raw.githubusercontent.com/sovr610/termos-gallery/main/index.json"
+
+# Saved commands, in the palette as "snippet: NAME". {param} and
+# {param:default} are asked for. Do not put secrets in them.
+# [[snippets]]
+# name = "Tail a service's log"
+# command = "journalctl -fu {service:termos}"
+# run = true             # press Enter after typing it
+# where = "pane"         # pane | new-pane | float
 
 [plugins]
 enabled = []             # plugin directory names under ~/.config/termos/plugins
@@ -876,6 +1275,14 @@ repeat-rate = 25         # repeats per second
 # font = "/usr/share/fonts/myfont.ttf"   # default: built-in DejaVu Sans Mono
 # bold-font = "/usr/share/fonts/myfont-bold.ttf"
 # fallback-fonts = ["/usr/share/fonts/noto/NotoSansCJK-Regular.ttc"]
+audible-bell = false     # the bell also beeps (through PipeWire)
+displays = "extend"      # several displays: extend (a workspace each) | mirror
+# [[kms.display]]        # one per display to set up, by connector name
+# name = "HDMI-A-1"
+# mode = "1920x1080@60"  # or "preferred"
+# scale = 1.25           # text size, relative to the display's density
+# enabled = true
+# primary = true         # the first workspace, keys and pointer start here
 
 # WASM status-line widgets (see docs/widgets.md). Each runs sandboxed: no
 # network, no files except the folders in `dirs` (read-only).
@@ -889,6 +1296,7 @@ repeat-rate = 25         # repeats per second
 # auto | dark | light | high-contrast. "auto" is dark or light to match each
 # terminal's background. Switch while running: palette → "theme".
 base = "auto"
+# name = "nord"          # a theme file, themes/NAME.toml beside this one (the gallery's)
 # Override any colour of the preset: "default", "#rrggbb", "colourN"
 # (0-255) or names like "brightblue".
 # accent = "#6cb6ff"
@@ -910,6 +1318,7 @@ gradients = true         # colour gradients in title bars (truecolor terminals)
 wallpaper = "pattern"    # pattern | none | a picture's path
 splash = true            # the logo for a moment when you attach
 start = "desktop"        # desktop (a floating terminal on the wallpaper) | terminal (full screen)
+links = true             # links programs print (OSC 8) shown and opened by your terminal
 
 [graphics]
 protocol = "auto"        # auto | kitty | sixel | iterm2 | blocks
@@ -1024,6 +1433,28 @@ position = "top"
         let e = Config::parse("[shell]\nintegrate = false\n", Path::new("c.toml"))
             .expect_err("unknown key");
         assert!(e.to_string().contains("`shell` is a program"), "{e}");
+        let c = Config::parse(
+            "[notifications]\nlong-command = 0\n[hints]\nalphabet = \"jk\"\n[ui]\nlinks = false\n",
+            Path::new("c.toml"),
+        )
+        .expect("valid");
+        assert_eq!(c.notifications.long_command, 0);
+        assert_eq!(c.hints.alphabet, "jk");
+        assert!(!c.ui.links);
+        for bad in ["\"a\"", "\"aa\"", "\"aB\"", "\"a;\""] {
+            let src = format!("[hints]\nalphabet = {bad}\n");
+            assert!(Config::parse(&src, Path::new("c.toml")).is_err(), "{bad}");
+        }
+        let c = Config::parse(
+            "[quick]\nheight = \"25%\"\nkey = \"F12\"\n[record]\ndir = \"/r\"\n[[snippets]]\nname = \"a\"\ncommand = \"ls {dir:.}\"\n",
+            Path::new("c.toml"),
+        )
+        .expect("valid");
+        assert_eq!(c.quick.height, 25);
+        assert!(c.quick.key.is_some());
+        assert_eq!(c.record.dir, Some(PathBuf::from("/r")));
+        assert_eq!(c.snippets.len(), 1);
+        assert!(Config::parse("[quick]\nheight = \"lots\"\n", Path::new("c.toml")).is_err());
         let c = Config::parse("[notifications]\nsystem = false\n", Path::new("c.toml"))
             .expect("parses");
         assert!(!c.notifications.system);
@@ -1052,5 +1483,35 @@ position = "top"
     fn line_col_math() {
         assert_eq!(line_col("abc\ndef", 0), (1, 1));
         assert_eq!(line_col("abc\ndef", 5), (2, 2));
+    }
+
+    #[test]
+    fn lock_power_and_clock() {
+        let c = parse(
+            "[lock]\nafter-minutes = 0\nat-start = true\n\
+             [power]\nlid = \"lock\"\ncritical = 0\nbrightness = 40\n\
+             [clock]\nntp-servers = [\"time.example.org\"]\ntime-format = \"12h\"\n",
+        )
+        .expect("valid");
+        assert_eq!(c.lock.after_minutes, 0);
+        assert!(c.lock.at_start);
+        assert_eq!(c.power.lid, LidAction::Lock);
+        assert_eq!(c.power.suspend_after_minutes, 20);
+        assert_eq!(c.power.critical, 0);
+        assert_eq!(c.power.brightness, Some(40));
+        assert_eq!(c.clock.ntp_servers, ["time.example.org"]);
+        assert_eq!(c.clock.time_format.pattern(), "%-I:%M %p");
+        assert!(parse("[power]\nlid = \"hibernate\"\n").is_err());
+        assert!(parse("[clock]\ntime-format = \"25h\"\n").is_err());
+        let c = parse("[sound]\ndevice = \"HDMI\"\n[bluetooth]\nenabled = false\n").expect("valid");
+        assert_eq!(c.sound.device, "HDMI");
+        assert!(!c.bluetooth.enabled);
+        assert!(Config::default().bluetooth.enabled);
+        assert!(parse("[sound]\nvolume = 50\n").is_err());
+        assert!(valid_ntp_server("pool.ntp.org"));
+        assert!(valid_ntp_server("2001:db8::1"));
+        assert!(!valid_ntp_server("-q"));
+        assert!(!valid_ntp_server("a b"));
+        assert!(!valid_ntp_server(""));
     }
 }

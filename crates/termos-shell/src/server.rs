@@ -140,6 +140,8 @@ enum Event {
     /// A WASM widget drew something new or stopped.
     #[cfg(feature = "wasm-widgets")]
     Widgets,
+    /// udev: a block device came or went (USB drives, D-124).
+    Drive(termos_hw::drives::Uevent),
 }
 
 /// An admitted plugin connection: its name, connection id, and the lines
@@ -174,6 +176,8 @@ struct Conn {
     sent_size: (u16, u16),
     last_cursor: Option<CursorState>,
     images: ClientImages,
+    /// The version of the link table the client last got (D-118).
+    links_sent: Option<u64>,
 }
 
 /// The pixel images a client has and shows.
@@ -716,6 +720,9 @@ impl Server {
             termos_exe: None,
             launcher: self.opts.launcher.clone(),
             server_socket: Some(self.opts.socket_path.clone()),
+            // The real server reads the machine's battery; test servers do
+            // not, so a laptop's tests see what CI sees.
+            power: self.opts.handle_signals,
             // Lets `termos msg`, `ls` and `detach` inside a pane find us
             // (D-029; supersedes D-027's pid-only value).
             pane_env: std::iter::once((
@@ -1075,6 +1082,14 @@ impl Server {
         } else {
             None
         };
+        // USB drives coming and going (D-124): the real server only, as
+        // with signals; elsewhere than Linux there is nothing to hear.
+        if self.opts.handle_signals && cfg!(target_os = "linux") {
+            let tx = self.events_tx.clone();
+            if let Err(e) = termos_hw::drives::listen(move |ev| tx.send(Event::Drive(ev)).is_ok()) {
+                tracing::info!("no USB drive events: {e}");
+            }
+        }
         let reason = loop {
             self.pump();
             if let Some(r) = self.shutdown.take() {
@@ -1585,6 +1600,11 @@ impl Server {
                     _ => {}
                 }
                 let key = conn.session;
+                if matches!(msg, ClientMsg::Bye) {
+                    // A display that went (D-128): as if it disconnected.
+                    self.remove_client(client);
+                    return;
+                }
                 let hello = matches!(msg, ClientMsg::Hello { .. });
                 let question = (hello && self.ask == Ask::Pending && !self.saved.is_empty())
                     .then(|| self.restore_question());
@@ -1625,6 +1645,11 @@ impl Server {
             }
             #[cfg(feature = "wasm-widgets")]
             Event::Widgets => self.push_widgets(),
+            Event::Drive(ev) => {
+                for e in self.sessions.values_mut() {
+                    e.desktop.drive_event(&ev);
+                }
+            }
             Event::PluginGone { plugin, conn } => {
                 let closed = self.plugins.disconnected(&plugin, conn);
                 self.close_windows(&closed);
@@ -1663,6 +1688,7 @@ impl Server {
                 prev: None,
                 sent_size: (0, 0),
                 last_cursor: None,
+                links_sent: None,
                 images: ClientImages::default(),
             },
         );
@@ -1823,6 +1849,44 @@ impl Server {
                         .post(Level::Info, "there are no saved sessions to restore");
                 }
             }
+            SessionRequest::SearchAll { client } => {
+                // Every session's panes, the asking one first (D-118).
+                let mut texts = self
+                    .sessions
+                    .get(&origin)
+                    .map(|e| e.desktop.search_texts())
+                    .unwrap_or_default();
+                for (k, e) in &self.sessions {
+                    if *k != origin {
+                        texts.extend(e.desktop.search_texts());
+                    }
+                }
+                if let Some(e) = self.sessions.get_mut(&origin) {
+                    e.desktop.open_search_for(client, texts);
+                }
+            }
+            SessionRequest::PowerOff(what) => {
+                // Every session is saved first: the machine's restart ends
+                // the server like any other program.
+                let keys: Vec<SessionKey> = self.sessions.keys().copied().collect();
+                for k in keys {
+                    if self.ask != Ask::Asked(k) {
+                        self.save_snapshot(k);
+                    }
+                }
+                crate::desktop::power::run_system(&[what.verb()]);
+            }
+            SessionRequest::Reveal { client, hit } => match self.find_session(&hit.session) {
+                Some(k) => {
+                    self.move_client(client, k);
+                    if let Some(e) = self.sessions.get_mut(&k) {
+                        e.desktop.reveal_for(client, &hit);
+                    }
+                }
+                None => {
+                    self.post_to_client(client, &format!("the session {} has ended", hit.session))
+                }
+            },
             SessionRequest::WidgetClick { name, column } => {
                 #[cfg(feature = "wasm-widgets")]
                 if let Some((host, _)) = &self.widgets {
@@ -1928,6 +1992,13 @@ impl Server {
         let Some(entry) = self.sessions.get_mut(&conn.session) else {
             return;
         };
+        // The link table goes on from the last frame, so the ids of links
+        // still on screen stay the same (D-118).
+        if let Some(prev) = &conn.prev
+            && prev.links().version() != conn.cur.links().version()
+        {
+            conn.cur.links_mut().clone_from(prev.links());
+        }
         let cursor = entry.desktop.render(client, &mut conn.cur);
         let (grid_cols, grid_rows) = (conn.cur.cols(), conn.cur.rows());
         let visible = (grid_cols.min(conn.cols), grid_rows.min(conn.rows));
@@ -1946,7 +2017,17 @@ impl Server {
         };
         let spans = crop(spans, visible.0, visible.1);
         let cursor = cursor.filter(|c| c.x < visible.0 && c.y < visible.1);
-        if clear || !spans.is_empty() || cursor != conn.last_cursor || images.is_some() {
+        let version = conn.cur.links().version();
+        let links = (clear || conn.links_sent != Some(version)).then(|| {
+            conn.links_sent = Some(version);
+            conn.cur.links().entries()
+        });
+        if clear
+            || !spans.is_empty()
+            || cursor != conn.last_cursor
+            || images.is_some()
+            || links.is_some()
+        {
             let frame = FrameUpdate {
                 cols: visible.0,
                 rows: visible.1,
@@ -1954,6 +2035,7 @@ impl Server {
                 spans,
                 cursor,
                 images,
+                links,
             };
             if conn.tx.send(ServerMsg::Frame(frame)).is_ok() {
                 conn.busy = true;

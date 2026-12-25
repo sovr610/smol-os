@@ -16,7 +16,7 @@ use termos_wm::hit::{Button, CLOSE_OFFSET, Hit, MINIMIZE_OFFSET};
 use termos_wm::layout::Preset;
 use termos_wm::workspace::{Placement, Snap, SplitHow};
 
-use super::{Desktop, Hover, PaneKind};
+use super::{Desktop, Hover, PaneKind, power};
 use crate::commands::Command;
 use crate::menu::{self, Entry, Menu, MenuAction};
 use crate::notify::Level;
@@ -55,6 +55,7 @@ impl Desktop {
             let what = match a.need {
                 crate::attention::Need::You => "needs you",
                 crate::attention::Need::Done => "finished",
+                crate::attention::Need::Failed => "failed",
             };
             agents.push(Entry::item(
                 format!("Go to {} ({what})", a.who),
@@ -157,23 +158,33 @@ impl Desktop {
             Entry::item("Rename this session", Command::SessionRename),
             Entry::item("Restore saved sessions", Command::SessionRestore),
         ]);
+        let mut apps = vec![
+            Entry::item("Files", Command::FilesOpen(String::new())),
+            Entry::item("System monitor", Command::MonitorOpen),
+            Entry::item("Processes", Command::ProcessesOpen(String::new())),
+            Entry::item("Clipboard history", Command::ClipboardOpen),
+            Entry::item("Packages", Command::PackagesOpen),
+            Entry::item("Network", Command::NetworkOpen),
+        ];
+        // The machine's hardware is the host system's in a terminal.
+        if power::on_image() {
+            apps.extend([
+                Entry::item("Bluetooth", Command::BluetoothOpen),
+                Entry::item("Sound", Command::SoundOpen),
+                Entry::item("Displays", Command::DisplaysOpen),
+            ]);
+        }
+        apps.extend([
+            Entry::item("Updates", Command::UpdateOpen),
+            Entry::item("Settings", Command::SettingsOpen),
+            Entry::item("Gallery", Command::GalleryOpen),
+        ]);
         let mut v = vec![
             Entry::item("New terminal", Command::Split(SplitHow::Auto)),
             Entry::item("New floating terminal", Command::NewFloat),
+            Entry::item("Drop-down terminal", Command::QuickToggle),
             Entry::Separator,
-            Entry::submenu(
-                "Apps",
-                vec![
-                    Entry::item("Files", Command::FilesOpen(String::new())),
-                    Entry::item("System monitor", Command::MonitorOpen),
-                    Entry::item("Clipboard history", Command::ClipboardOpen),
-                    Entry::item("Packages", Command::PackagesOpen),
-                    Entry::item("Network", Command::NetworkOpen),
-                    Entry::item("Updates", Command::UpdateOpen),
-                    Entry::item("Settings", Command::SettingsOpen),
-                ],
-            )
-            .icon(Icon::Apps),
+            Entry::submenu("Apps", apps).icon(Icon::Apps),
             Entry::submenu("AI agents", agents).icon(Icon::Agent),
             Entry::item("Command center", Command::CenterOpen),
             Entry::submenu(
@@ -192,6 +203,7 @@ impl Desktop {
             Entry::submenu("Theme", themes).icon(Icon::Theme),
             Entry::submenu("Workspaces", workspaces).icon(Icon::Workspace),
             Entry::submenu("Sessions", sessions).icon(Icon::Session),
+            Entry::submenu("SSH", self.ssh_entries()).icon(Icon::Session),
             Entry::Separator,
             Entry::submenu(
                 "Help",
@@ -199,6 +211,7 @@ impl Desktop {
                     Entry::item("Tutorial", Command::Tutorial),
                     Entry::item("All keys", Command::Keys),
                     Entry::item("Command palette", Command::Palette),
+                    Entry::item("Search all panes", Command::SearchAll(false)),
                     Entry::item("Notifications", Command::Notifications),
                     Entry::Separator,
                     Entry::item("About TermOS", Command::AboutOpen),
@@ -206,8 +219,14 @@ impl Desktop {
             )
             .icon(Icon::Help),
             Entry::item("Detach", Command::Detach),
-            Entry::item("Quit this session", Command::Quit),
         ];
+        // On a TermOS image the last entry is the machine's power menu; in
+        // a terminal, the host system has its own (D-123).
+        if power::on_image() {
+            v.push(Entry::submenu("Power", self.power_entries()).icon(Icon::Quit));
+        } else {
+            v.push(Entry::item("Quit this session", Command::Quit));
+        }
         menu::with_hints(&mut v, &|c| self.keys.key_for(c));
         v
     }
@@ -228,6 +247,39 @@ impl Desktop {
                 paste.disabled()
             });
             v.push(Entry::item("Select and copy text", Command::CopyMode));
+            v.push(Entry::item(
+                "Open a link or path",
+                Command::Hints(String::new()),
+            ));
+            v.push(Entry::item(
+                "Tell me when it finishes",
+                Command::NotifyWhenDone,
+            ));
+            v.push(Entry::item(
+                if self.sync.contains(&pane) {
+                    "Stop typing here with the others"
+                } else {
+                    "Type here with the others"
+                },
+                Command::PaneSync,
+            ));
+            if let Some(pid) = self.panes.get(&pane).and_then(|p| match &p.kind {
+                PaneKind::Term { pty, .. } => pty.pid(),
+                PaneKind::App(_) => None,
+            }) {
+                v.push(Entry::item(
+                    "Show its processes",
+                    Command::ProcessesOpen(pid.to_string()),
+                ));
+            }
+            v.push(Entry::item(
+                if self.is_recording(pane) {
+                    "Stop recording"
+                } else {
+                    "Record this pane"
+                },
+                Command::PaneRecord,
+            ));
             v.push(Entry::Separator);
             // The last command, when its shell marks them (D-134); one that
             // failed is the more likely question.
@@ -283,6 +335,20 @@ impl Desktop {
         v.push(Entry::item("Close", Command::KillPane));
         menu::with_hints(&mut v, &|c| self.keys.key_for(c));
         v
+    }
+
+    /// The SSH submenu: the hosts of `~/.ssh/config`, the ones opened
+    /// lately first (D-120).
+    fn ssh_entries(&self) -> Vec<Entry> {
+        let hosts = self.ssh_hosts();
+        if hosts.is_empty() {
+            return vec![Entry::item("No hosts in ~/.ssh/config", Command::Menu).disabled()];
+        }
+        hosts
+            .into_iter()
+            .take(20)
+            .map(|h| Entry::item(h.clone(), Command::SshOpen(h)))
+            .collect()
     }
 
     /// The context menu of a floating window's title bar.

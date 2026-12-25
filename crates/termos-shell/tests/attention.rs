@@ -93,6 +93,7 @@ impl Harness {
             cwd: None,
             launcher,
             server_socket: None,
+            power: false,
         };
         let mut desktop =
             Desktop::new(opts.clone(), config, tx, COLS, ROWS).expect("desktop starts");

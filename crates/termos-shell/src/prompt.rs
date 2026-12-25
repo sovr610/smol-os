@@ -7,12 +7,31 @@ use termos_core::input::{KeyCode, KeyEvent};
 
 use crate::keys::{is_cancel, printable};
 
+/// Restart or shut down a TermOS image (D-124).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerOff {
+    Restart,
+    PowerOff,
+}
+
+impl PowerOff {
+    /// The `termos system` verb.
+    pub fn verb(self) -> &'static str {
+        match self {
+            PowerOff::Restart => "restart",
+            PowerOff::PowerOff => "power-off",
+        }
+    }
+}
+
 /// Actions that need a "y" first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confirmed {
     KillPane(PaneId),
     KillWorkspace(usize),
     Quit,
+    /// Restart or shut down the image.
+    Power(PowerOff),
     /// Restore the sessions saved by an earlier server.
     Restore,
 }
@@ -24,6 +43,12 @@ pub enum PromptKind {
     RenamePane(PaneId),
     RenameSession,
     Confirm(Confirmed),
+    /// A saved command's next parameter, with the values given so far
+    /// (D-120).
+    SnippetParam {
+        snippet: termos_core::snippets::Snippet,
+        values: Vec<(String, String)>,
+    },
 }
 
 /// What the prompt wants after a key.
@@ -72,6 +97,19 @@ impl Prompt {
             kind: PromptKind::Confirm(what),
             label: format!("{}? (y/n) ", question.into()),
             input: String::new(),
+        }
+    }
+
+    /// Asks for `param` of `snippet`, its default typed in already.
+    pub fn snippet_param(
+        snippet: termos_core::snippets::Snippet,
+        values: Vec<(String, String)>,
+        param: &termos_core::snippets::Param,
+    ) -> Self {
+        Self {
+            label: format!("({}) {}: ", snippet.name, param.name),
+            input: param.default.clone().unwrap_or_default(),
+            kind: PromptKind::SnippetParam { snippet, values },
         }
     }
 

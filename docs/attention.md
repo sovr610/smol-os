@@ -43,6 +43,9 @@ work opens the next turn. Commands left running, such as a dev server, may
 never end, so the turn counts as finished and the entry says "1 command
 still runs".
 
+A **long command** that finishes out of sight gets a ✓ or a ✗ on its
+tab too, and a toast; see [links.md](links.md#when-a-long-command-finishes).
+
 **Prefix `j`** (`agent.waiting`, or the first item of ◆ Menu → AI agents
 while one waits) goes to the agent waiting longest: first those that
 need you, then finished turns. It switches workspace and brings back a

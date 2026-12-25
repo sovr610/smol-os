@@ -81,11 +81,19 @@ pub enum Command {
     FileOpen(String),
     /// Edit a file with `$VISUAL` or `$EDITOR` in a new pane.
     FileEdit(String),
+    /// Open a file with the system's own program for it (D-122).
+    FileOpenSystem(String),
     MonitorOpen,
     NetworkOpen,
     /// A window running `termos update install` (D-077).
     UpdateOpen,
     SettingsOpen,
+    /// The gallery of themes, layouts and widgets (D-126).
+    GalleryOpen,
+    /// A window exporting the settings to an archive in the home folder.
+    SettingsExport,
+    /// A window importing a settings archive (it asks which).
+    SettingsImport,
     /// Run a project task (build, run, test, or one from termos.toml) in
     /// a panel.
     Task(String),
@@ -135,6 +143,34 @@ pub enum Command {
     /// The focused pane's last command and its output, into an agent's
     /// prompt: the one working there, or a new one (`claude`, `termos`).
     AskAgent(Option<String>),
+    /// Hint mode over the focused pane: labels on links, paths, hashes or
+    /// addresses (`url`, `path`, `hash`, `ip`, `any`; D-118).
+    Hints(String),
+    /// Search every terminal pane's text; `true`: in every session.
+    SearchAll(bool),
+    /// Say when the focused pane's next command finishes, however long it
+    /// takes (D-118).
+    NotifyWhenDone,
+    /// Open a layout: `NAME [DIR]` (D-120).
+    LayoutOpen(String),
+    /// Save the active workspace as a layout.
+    LayoutSave(String),
+    /// Show or hide the drop-down terminal.
+    QuickToggle,
+    /// Type into every terminal pane of the workspace at once, or stop.
+    WorkspaceSync,
+    /// Add the focused pane to the panes typed into at once, or take it
+    /// out.
+    PaneSync,
+    /// Type a saved command (by name).
+    SnippetRun(String),
+    /// A pane running `ssh HOST`.
+    SshOpen(String),
+    /// Start or stop recording the focused pane.
+    PaneRecord,
+    /// The monitor's process view; with a pid, only that process and its
+    /// descendants (D-122).
+    ProcessesOpen(String),
     /// The package manager app (D-110).
     PackagesOpen,
     /// `termos pkg ARGS` in a window: "install devroot gcc" (D-110).
@@ -156,6 +192,31 @@ pub enum Command {
     WorktreeReview(String),
     /// `termos worktree ARGS` in a window: "merge fix-login".
     WorktreeRun(String),
+    /// Lock the screen (a TermOS image's console, D-124).
+    SessionLock,
+    /// Lock, then suspend the machine (an image).
+    SystemSuspend,
+    /// Save the sessions and restart the machine (an image; asks first).
+    SystemRestart,
+    /// Save the sessions and turn the machine off (an image; asks first).
+    SystemPowerOff,
+    /// The screen's backlight up or down, in percent (an image).
+    DisplayBrightness(i8),
+    /// The displays' modes, scale, order and mirroring (an image, D-128).
+    DisplaysOpen,
+    /// The default output's volume up or down, in percent (an image).
+    SoundVolume(i8),
+    /// Mute or unmute the default output (an image).
+    SoundMute,
+    /// Read the volume again for the status line (the Sound page asks
+    /// after changing it).
+    SoundRefresh,
+    /// The outputs and their volumes (an image).
+    SoundOpen,
+    /// The Network window on its Bluetooth page (an image).
+    BluetoothOpen,
+    /// The image's time zone (`Europe/Paris`).
+    ClockZone(String),
 }
 
 /// Static description of a command name.
@@ -320,6 +381,18 @@ pub const COMMANDS: &[CommandInfo] = &[
     ),
     info("network.open", "Network: connections and Wi-Fi"),
     info("update.open", "Updates: install a newer TermOS"),
+    info(
+        "gallery.open",
+        "Gallery: themes, layouts and widgets to install",
+    ),
+    info(
+        "settings.export",
+        "Export the settings to an archive (for another machine)",
+    ),
+    info(
+        "settings.import",
+        "Import settings from an exported archive",
+    ),
     info("settings.open", "Settings"),
     info("clipboard.open", "Clipboard history"),
     info("clipboard.clear", "Forget the clipboard history"),
@@ -434,6 +507,86 @@ pub const COMMANDS: &[CommandInfo] = &[
         "pane.ask-agent",
         "Ask an agent about the last command (its output pasted, not sent)",
     ),
+    info("pane.hints", "Hints: label links and paths to open or copy"),
+    CommandInfo {
+        name: "pane.hints",
+        description: "Hints: label links and paths to open or copy",
+        arg: Some("path"),
+    },
+    info("search.all", "Search the text of every pane"),
+    CommandInfo {
+        name: "search.all",
+        description: "Search the text of every pane",
+        arg: Some("--all-sessions"),
+    },
+    info(
+        "pane.notify-when-done",
+        "Tell me when this pane's command finishes",
+    ),
+    CommandInfo {
+        name: "layout.open",
+        description: "Open a layout: its workspaces, panes and commands",
+        arg: Some("dev"),
+    },
+    CommandInfo {
+        name: "layout.save",
+        description: "Save this workspace as a layout",
+        arg: Some("dev"),
+    },
+    info("quick.toggle", "Drop-down terminal: show or hide"),
+    info(
+        "workspace.sync",
+        "Type into every pane of this workspace at once",
+    ),
+    info("pane.sync", "Type into this pane with the others, or stop"),
+    CommandInfo {
+        name: "snippet.run",
+        description: "Type a saved command",
+        arg: Some("deploy"),
+    },
+    CommandInfo {
+        name: "ssh.open",
+        description: "SSH to a host in a new pane",
+        arg: Some("example.org"),
+    },
+    info("pane.record", "Record this pane, or stop recording"),
+    info("processes.open", "Processes: see, end, pause and renice"),
+    info("session.lock", "Lock the screen (TermOS images)"),
+    info(
+        "system.suspend",
+        "Lock and suspend the computer (TermOS images)",
+    ),
+    info("system.restart", "Restart the computer (TermOS images)"),
+    info("system.power-off", "Shut the computer down (TermOS images)"),
+    CommandInfo {
+        name: "clock.zone",
+        description: "Set the time zone (TermOS images)",
+        arg: Some("Europe/Paris"),
+    },
+    CommandInfo {
+        name: "display.brightness",
+        description: "Change the screen's brightness, in percent (TermOS images)",
+        arg: Some("+10"),
+    },
+    info(
+        "displays.open",
+        "Displays: modes, scale, order, mirror or extend (TermOS images)",
+    ),
+    CommandInfo {
+        name: "sound.volume",
+        description: "Change the volume, in percent (TermOS images)",
+        arg: Some("+5"),
+    },
+    info("sound.mute", "Mute or unmute the sound (TermOS images)"),
+    info("sound.refresh", "Show the volume again in the status line"),
+    info(
+        "sound.open",
+        "Sound: outputs and their volumes (TermOS images)",
+    ),
+    info(
+        "bluetooth.open",
+        "Bluetooth: pair and connect devices (TermOS images)",
+    ),
     CommandInfo {
         name: "file.open",
         description: "Open a file",
@@ -444,14 +597,21 @@ pub const COMMANDS: &[CommandInfo] = &[
         description: "Edit a file",
         arg: Some("notes.txt"),
     },
+    CommandInfo {
+        name: "file.open-system",
+        description: "Open a file with the system's program for it",
+        arg: Some("report.pdf"),
+    },
 ];
 
 /// Commands whose argument is the rest of the line: a path, spaces and
 /// all. The flag says whether the path may be left out.
-const PATH_COMMANDS: [(&str, bool); 5] = [
+const PATH_COMMANDS: [(&str, bool); 6] = [
     ("image.open", false),
     ("markdown.open", false),
     ("files.open", true),
+    // Before `file.open`, which it starts with.
+    ("file.open-system", false),
     ("file.open", false),
     ("file.edit", false),
 ];
@@ -463,6 +623,7 @@ fn path_command(name: &str, path: String) -> Option<Command> {
         "files.open" => Command::FilesOpen(path),
         "file.open" => Command::FileOpen(path),
         "file.edit" => Command::FileEdit(path),
+        "file.open-system" => Command::FileOpenSystem(path),
         _ => return None,
     })
 }
@@ -568,6 +729,23 @@ impl FromStr for Command {
                 ));
             }
             return Ok(Command::HarnessBest(rest.to_owned()));
+        }
+        // A layout's name and folder, and a snippet's name, are the rest
+        // of the line (D-120).
+        for name in ["layout.open", "snippet.run"] {
+            if let Some(rest) = s.trim_start().strip_prefix(name)
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                let rest = rest.trim().to_owned();
+                if rest.is_empty() {
+                    return Err(CommandError(format!("`{name}` needs a name")));
+                }
+                return Ok(if name == "layout.open" {
+                    Command::LayoutOpen(rest)
+                } else {
+                    Command::SnippetRun(rest)
+                });
+            }
         }
         // A goal is the rest of the line too (D-100).
         if let Some(rest) = s.trim_start().strip_prefix("harness.open")
@@ -729,8 +907,79 @@ impl FromStr for Command {
             "pane.prompt-next" => no_arg(Command::PromptNext),
             "pane.copy-output" => no_arg(Command::CopyOutput),
             "pane.ask-agent" => Ok(Command::AskAgent(arg.map(str::to_owned))),
+            "pane.hints" => match arg {
+                None => Ok(Command::Hints(String::new())),
+                Some(a) if termos_term::links::FILTERS.contains(&a) => {
+                    Ok(Command::Hints(if a == "any" { String::new() } else { a.to_owned() }))
+                }
+                Some(a) => Err(CommandError(format!(
+                    "`pane.hints`: `{a}` is not url, path, hash, ip or any"
+                ))),
+            },
+            "search.all" => match arg {
+                None => Ok(Command::SearchAll(false)),
+                Some("--all-sessions") => Ok(Command::SearchAll(true)),
+                Some(a) => Err(CommandError(format!(
+                    "`search.all`: `{a}` is not --all-sessions"
+                ))),
+            },
+            "pane.notify-when-done" => no_arg(Command::NotifyWhenDone),
+            "layout.save" => match arg {
+                Some(a) if termos_core::layouts::valid_name(a) => Ok(Command::LayoutSave(a.to_owned())),
+                Some(a) => Err(CommandError(format!(
+                    "`layout.save`: `{a}` is not a name (letters, digits, - _ .)"
+                ))),
+                None => Err(CommandError("`layout.save` needs a name".into())),
+            },
+            "quick.toggle" => no_arg(Command::QuickToggle),
+            "workspace.sync" => no_arg(Command::WorkspaceSync),
+            "pane.sync" => no_arg(Command::PaneSync),
+            "ssh.open" => match arg {
+                Some(a) if termos_core::ssh_config::valid_host(a) => Ok(Command::SshOpen(a.to_owned())),
+                Some(a) => Err(CommandError(format!("`ssh.open`: `{a}` is not a host"))),
+                None => Err(CommandError("`ssh.open` needs a host".into())),
+            },
+            "pane.record" => no_arg(Command::PaneRecord),
+            "session.lock" => no_arg(Command::SessionLock),
+            "clock.zone" => match arg {
+                Some(z) if termos_core::timezones::valid_zone(z) => Ok(Command::ClockZone(z.to_owned())),
+                Some(z) => Err(CommandError(format!("`clock.zone`: `{z}` is not a time zone"))),
+                None => Err(CommandError("`clock.zone` needs a zone, like Europe/Paris".into())),
+            },
+            "system.suspend" => no_arg(Command::SystemSuspend),
+            "system.restart" => no_arg(Command::SystemRestart),
+            "system.power-off" => no_arg(Command::SystemPowerOff),
+            "display.brightness" => match arg.map(|a| a.trim_start_matches('+').parse::<i8>()) {
+                Some(Ok(d)) if (-100..=100).contains(&d) && d != 0 => {
+                    Ok(Command::DisplayBrightness(d))
+                }
+                _ => Err(CommandError(
+                    "`display.brightness` takes a change in percent: +10 or -10".into(),
+                )),
+            },
+            "displays.open" => no_arg(Command::DisplaysOpen),
+            "sound.volume" => match arg.map(|a| a.trim_start_matches('+').parse::<i8>()) {
+                Some(Ok(d)) if (-100..=100).contains(&d) && d != 0 => Ok(Command::SoundVolume(d)),
+                _ => Err(CommandError(
+                    "`sound.volume` takes a change in percent: +5 or -5".into(),
+                )),
+            },
+            "sound.mute" => no_arg(Command::SoundMute),
+            "sound.refresh" => no_arg(Command::SoundRefresh),
+            "sound.open" => no_arg(Command::SoundOpen),
+            "bluetooth.open" => no_arg(Command::BluetoothOpen),
+            "processes.open" => match arg {
+                None => Ok(Command::ProcessesOpen(String::new())),
+                Some(a) if a.parse::<u32>().is_ok() => Ok(Command::ProcessesOpen(a.to_owned())),
+                Some(a) => Err(CommandError(format!(
+                    "`processes.open`: `{a}` is not a process id"
+                ))),
+            },
             "network.open" => no_arg(Command::NetworkOpen),
             "update.open" => no_arg(Command::UpdateOpen),
+            "gallery.open" => no_arg(Command::GalleryOpen),
+            "settings.export" => no_arg(Command::SettingsExport),
+            "settings.import" => no_arg(Command::SettingsImport),
             "settings.open" => no_arg(Command::SettingsOpen),
             "clipboard.open" => no_arg(Command::ClipboardOpen),
             "clipboard.clear" => no_arg(Command::ClipboardClear),
@@ -820,6 +1069,7 @@ impl fmt::Display for Command {
             Command::FilesOpen(p) => write!(f, "files.open {p}"),
             Command::FileOpen(p) => write!(f, "file.open {p}"),
             Command::FileEdit(p) => write!(f, "file.edit {p}"),
+            Command::FileOpenSystem(p) => write!(f, "file.open-system {p}"),
             Command::MonitorOpen => f.write_str("monitor.open"),
             Command::Task(t) if matches!(t.as_str(), "build" | "run" | "test") => {
                 write!(f, "task.{t}")
@@ -828,6 +1078,9 @@ impl fmt::Display for Command {
             Command::GitOpen => f.write_str("git.open"),
             Command::NetworkOpen => f.write_str("network.open"),
             Command::UpdateOpen => f.write_str("update.open"),
+            Command::GalleryOpen => f.write_str("gallery.open"),
+            Command::SettingsExport => f.write_str("settings.export"),
+            Command::SettingsImport => f.write_str("settings.import"),
             Command::SettingsOpen => f.write_str("settings.open"),
             Command::ClipboardOpen => f.write_str("clipboard.open"),
             Command::ClipboardClear => f.write_str("clipboard.clear"),
@@ -854,6 +1107,33 @@ impl fmt::Display for Command {
             Command::CopyOutput => f.write_str("pane.copy-output"),
             Command::AskAgent(None) => f.write_str("pane.ask-agent"),
             Command::AskAgent(Some(cli)) => write!(f, "pane.ask-agent {cli}"),
+            Command::Hints(k) if k.is_empty() => f.write_str("pane.hints"),
+            Command::Hints(k) => write!(f, "pane.hints {k}"),
+            Command::SearchAll(false) => f.write_str("search.all"),
+            Command::SearchAll(true) => f.write_str("search.all --all-sessions"),
+            Command::NotifyWhenDone => f.write_str("pane.notify-when-done"),
+            Command::LayoutOpen(a) => write!(f, "layout.open {a}"),
+            Command::LayoutSave(a) => write!(f, "layout.save {a}"),
+            Command::QuickToggle => f.write_str("quick.toggle"),
+            Command::WorkspaceSync => f.write_str("workspace.sync"),
+            Command::PaneSync => f.write_str("pane.sync"),
+            Command::SnippetRun(a) => write!(f, "snippet.run {a}"),
+            Command::SshOpen(a) => write!(f, "ssh.open {a}"),
+            Command::PaneRecord => f.write_str("pane.record"),
+            Command::SessionLock => f.write_str("session.lock"),
+            Command::ClockZone(z) => write!(f, "clock.zone {z}"),
+            Command::SystemSuspend => f.write_str("system.suspend"),
+            Command::SystemRestart => f.write_str("system.restart"),
+            Command::SystemPowerOff => f.write_str("system.power-off"),
+            Command::DisplayBrightness(d) => write!(f, "display.brightness {d:+}"),
+            Command::DisplaysOpen => f.write_str("displays.open"),
+            Command::SoundVolume(d) => write!(f, "sound.volume {d:+}"),
+            Command::SoundMute => f.write_str("sound.mute"),
+            Command::SoundRefresh => f.write_str("sound.refresh"),
+            Command::SoundOpen => f.write_str("sound.open"),
+            Command::BluetoothOpen => f.write_str("bluetooth.open"),
+            Command::ProcessesOpen(a) if a.is_empty() => f.write_str("processes.open"),
+            Command::ProcessesOpen(a) => write!(f, "processes.open {a}"),
             Command::PackagesOpen => f.write_str("packages.open"),
             Command::PkgRun(a) => write!(f, "pkg.run {a}"),
             Command::DevrootCreate => f.write_str("devroot.create"),
@@ -885,6 +1165,11 @@ impl Command {
             Command::ThemeSelect(b) => format!("{base}: {b}"),
             Command::WorkspaceSelect(n) => format!("{base} {n}"),
             Command::SessionSwitch(name) => format!("{base} {name}"),
+            Command::Hints(k) if !k.is_empty() => format!("{base}: {k}"),
+            Command::SearchAll(true) => format!("{base}, in every session"),
+            Command::LayoutOpen(n) => format!("{base}: {n}"),
+            Command::SnippetRun(n) => format!("snippet: {n}"),
+            Command::SshOpen(h) => format!("ssh {h}"),
             _ => base.to_owned(),
         }
     }
@@ -971,6 +1256,47 @@ mod tests {
             Ok(Command::PackagesOpen)
         );
         assert!("devroot.enter now".parse::<Command>().is_err());
+    }
+
+    #[test]
+    fn power_commands() {
+        assert_eq!(
+            "display.brightness -10".parse::<Command>(),
+            Ok(Command::DisplayBrightness(-10))
+        );
+        assert_eq!(
+            "display.brightness 25".parse::<Command>(),
+            Ok(Command::DisplayBrightness(25))
+        );
+        assert_eq!(
+            Command::DisplayBrightness(10).to_string(),
+            "display.brightness +10"
+        );
+        for bad in [
+            "display.brightness",
+            "display.brightness 0",
+            "display.brightness up",
+            "display.brightness 200",
+        ] {
+            assert!(bad.parse::<Command>().is_err(), "{bad}");
+        }
+        assert_eq!("session.lock".parse::<Command>(), Ok(Command::SessionLock));
+        assert_eq!(
+            "sound.volume +5".parse::<Command>(),
+            Ok(Command::SoundVolume(5))
+        );
+        assert_eq!(Command::SoundVolume(-5).to_string(), "sound.volume -5");
+        assert!("sound.volume loud".parse::<Command>().is_err());
+        assert!("sound.volume 0".parse::<Command>().is_err());
+        assert_eq!("sound.mute".parse::<Command>(), Ok(Command::SoundMute));
+        assert!("sound.mute now".parse::<Command>().is_err());
+        assert_eq!(
+            "clock.zone America/New_York".parse::<Command>(),
+            Ok(Command::ClockZone("America/New_York".into()))
+        );
+        assert!("clock.zone ../../etc/shadow".parse::<Command>().is_err());
+        assert!("clock.zone".parse::<Command>().is_err());
+        assert!("system.suspend now".parse::<Command>().is_err());
     }
 
     #[test]
