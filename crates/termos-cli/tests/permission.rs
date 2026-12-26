@@ -179,7 +179,7 @@ fn who_sees_a_part_of_the_question_does_not_answer_it() {
     let command = "cd build &&\nmake clean &&\nmake all &&\nmake check &&\nrm -rf / # the end";
     let mut held = hook(&env, "claude", pane, &request("Bash", command), &[ATTENDED]);
     until("question", || asks(&env));
-    let small = common::Termos::spawn_sized(Arc::clone(&env), &["attach"], (60, 14));
+    let small = common::Termos::spawn_sized(Arc::clone(&env), &["attach"], (60, 10));
     small.wait_for("the session", T, |s| s.contains("[main]"));
     // The larger one is used again.
     center(&t, "Overview");
@@ -188,11 +188,18 @@ fn who_sees_a_part_of_the_question_does_not_answer_it() {
         s.contains("# the end") && s.contains("[Allow]")
     });
     small.wait_for("a part of it", T, |s| {
-        s.contains("cd build") && !s.contains("# the end")
+        s.contains("make check") && !s.contains("# the end")
     });
     std::thread::sleep(Calm::TIME * 2);
     small.send(b"a");
     small.wait_for("the word", T, |s| s.contains("press again"));
+    // Now the session has the small size, and the window no room for the
+    // command: another press says yes to nothing either.
+    std::thread::sleep(Calm::TIME * 2);
+    small.send(b"a");
+    small.wait_for("no", T, |s| {
+        s.contains("no question that can be answered so")
+    });
     assert!(held.try_wait().expect("wait").is_none(), "it still waits");
     assert!(asks(&env));
 }

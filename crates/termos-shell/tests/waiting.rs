@@ -949,11 +949,12 @@ async fn a_flood_leaves_the_others_their_turn() {
     let dir = tempfile::tempdir().expect("tempdir");
     let srv = start(dir.path(), "", Vec::new());
     let _screen = Screen::attach(&srv, 100, 30).await;
-    // Its end is only for when this fails.
-    let flood = "yes and again and again & sleep 20; kill $!";
+    // One word: the `yes` of macOS prints no more than that. The end is only
+    // for when this fails.
+    let flood = "yes flooding & sleep 20; kill $!";
     let keep = json!({ "keep": true, "focus": false });
     let pane = srv.open(keep, &["/bin/sh", "-c", flood]).await;
-    srv.until_shows(pane, "and again").await;
+    srv.until_shows(pane, "flooding").await;
     let never = json!({ "pane": pane, "for": "text", "pattern": "never", "timeout": 0.5 });
     let end = srv.wait(never).await.expect("task");
     assert_eq!(state(&end), "timeout");
