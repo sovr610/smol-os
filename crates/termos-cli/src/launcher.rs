@@ -15,14 +15,37 @@ use termos_core::app::{AccountInfo, App, LaunchContext, LaunchKind, Launcher};
 use termos_core::config::worktrees::WorktreeAgent;
 use termos_core::journal::Journal;
 use termos_devkit::accounts::Accounts;
+use termos_devkit::changes::Since;
+use termos_devkit::checkout::Own;
 use termos_devkit::cli_agents::Tool;
+use termos_devkit::review_app::ReviewApp;
 use termos_devkit::worktrees::{ProjectSettings, Repo, Store, Worktree};
+
+/// The checkout `dir` is in. The desktop waits for this, so not long: a
+/// network folder that is gone, or a pipe where git expects a file, would
+/// hold up every window.
+fn find_soon(dir: &std::path::Path) -> Result<Own, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let at = dir.to_owned();
+    std::thread::spawn(move || {
+        let _ = tx.send(Own::find(&at));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(found) => found.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("{}: git does not answer there", dir.display())),
+    }
+}
 
 /// The worktree `name` (in the repository `ctx.cwd` is in, else the only
 /// one so named), or with no name the one `ctx.cwd` is in; active.
 fn find_worktree(name: &str, ctx: &LaunchContext<'_>) -> Result<Worktree, String> {
     let store = Store::new(&ctx.paths.data_dir, &ctx.config.worktrees);
-    let wt = if name.is_empty() {
+    let folder = std::path::Path::new(name);
+    let wt = if folder.is_absolute() {
+        store
+            .containing(folder)
+            .ok_or_else(|| format!("{name} is not in a worktree TermOS made"))?
+    } else if name.is_empty() {
         ctx.cwd
             .and_then(|d| store.containing(d))
             .ok_or("this pane is not in a worktree; name one (`termos worktree list`)")?
@@ -108,6 +131,10 @@ impl Launcher for Windows {
                     agents,
                 )))
             }
+            LaunchKind::AgentDays => Ok(Box::new(termos_center::days_app::DaysApp::open(
+                ctx.paths.clone(),
+                ctx.config.clone(),
+            ))),
             LaunchKind::Usage => {
                 let paths = ctx.paths.clone();
                 let journal = Arc::clone(&self.journal);
@@ -147,7 +174,29 @@ impl Launcher for Windows {
             }
             LaunchKind::WorktreeReview => {
                 let wt = find_worktree(arg, ctx)?;
-                Ok(Box::new(termos_devkit::review_app::ReviewApp::open(wt)))
+                Ok(Box::new(ReviewApp::open(wt, None, &ctx.paths.state_dir)))
+            }
+            LaunchKind::Review | LaunchKind::ReviewSince => {
+                let (base, dir) = match kind {
+                    LaunchKind::Review => (None, arg),
+                    _ => match arg.split_once(char::is_whitespace) {
+                        Some((b, d)) => (Some(b), d.trim()),
+                        None => (Some(arg), ""),
+                    },
+                };
+                let dir = if dir.is_empty() {
+                    ctx.cwd.ok_or("which folder? `review.open FOLDER`")?
+                } else {
+                    std::path::Path::new(dir)
+                };
+                let since = base.map(|b| Since::Branch(b.to_owned()));
+                let state = &ctx.paths.state_dir;
+                let store = Store::new(&ctx.paths.data_dir, &ctx.config.worktrees);
+                if let Some(wt) = store.containing(dir).filter(Worktree::active) {
+                    return Ok(Box::new(ReviewApp::open(wt, since, state)));
+                }
+                let own = find_soon(dir)?;
+                Ok(Box::new(ReviewApp::open_own(own, since, state)))
             }
             _ => self.agents.open(kind, arg, ctx),
         }
@@ -218,11 +267,13 @@ impl Launcher for Windows {
             .into_iter()
             .flat_map(|tool| {
                 let active = all.active(tool).name;
+                let installed = crate::coding_agents::program_of(ctx.paths, tool).is_some();
                 all.list(tool).into_iter().map(move |a| AccountInfo {
                     cli: tool.name().to_owned(),
                     cli_title: tool.title().to_owned(),
                     title: a.title(),
                     active: a.name == active,
+                    installed,
                     name: a.name,
                 })
             })

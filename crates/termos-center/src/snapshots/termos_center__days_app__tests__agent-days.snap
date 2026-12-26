@@ -1,0 +1,18 @@
+---
+source: crates/termos-center/src/days_app.rs
+expression: "render(&mut a, 100, 14)"
+---
+ [Review its folder] [Files] [Show automatic] [Earlier] [Refresh]
+
+ today  1
+  12:00–13:00  Claude Code           Fix the login                                           /w/api
+ yesterday  2
+  12:00–13:00  Codex (work)          (no title)                       …/projects/a/very/deep/folder
+  10:00–11:00  Harness               Add retries
+
+
+
+
+ Fix the login  /w/api
+ 1 automatic not shown (a) · one log could not be read
+ ↑↓ move · Enter review its folder · f files · a automatic · m earlier · r refresh · q close

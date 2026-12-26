@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Credentials in the changes of a worktree (D-131).
+//! Credentials in the changes of a checkout (D-131).
 //!
 //! Agents work beside real keys, and the commits TermOS makes for them
 //! skip the user's hooks, so a scanner there never sees them. Before such a
 //! commit, a merge or a push, the lines it adds are searched, also those a
 //! later commit takes out again (the history goes along), for:
-//! - the values in the project's `.env` files, read from the main checkout;
+//! - the values in the project's `.env` files, here and in the main
+//!   checkout;
 //! - private keys and providers' keys ([`termos_core::redact::credential`]).
 //!
 //! A finding names the file and line, never the value.
@@ -15,6 +16,7 @@ use std::path::Path;
 use secrecy::{ExposeSecret as _, SecretString};
 use termos_core::redact;
 
+use crate::checkout::Checkout;
 use crate::worktrees::{NO_INNER, Worktree, WorktreeError, git, merge_base};
 
 /// A credential in an added line.
@@ -61,8 +63,24 @@ pub fn list(leaks: &[Leak]) -> String {
     out.join(", ")
 }
 
+/// Whether a file is likely to hold secrets, by its name: `.env`, a private
+/// key. (An example of one, such as `.env.example`, is not.)
+pub fn secret_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if let Some(rest) = name.strip_prefix(".env") {
+        let example = ["example", "sample", "template", "dist", "defaults"];
+        return (rest.is_empty() || rest.starts_with('.'))
+            && !rest.split('.').any(|p| example.contains(&p));
+    }
+    ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].contains(&name.as_str())
+        || [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"]
+            .iter()
+            .any(|e| name.ends_with(e))
+        || [".netrc", ".npmrc", ".pypirc", "credentials.json"].contains(&name.as_str())
+}
+
 /// In what is staged.
-pub fn staged(wt: &Worktree) -> Result<Vec<Leak>, WorktreeError> {
+pub fn staged<C: Checkout + ?Sized>(wt: &C) -> Result<Vec<Leak>, WorktreeError> {
     search(wt, &["diff", "--cached"])
 }
 
@@ -82,7 +100,7 @@ pub fn in_branch(wt: &Worktree) -> Result<Vec<Leak>, WorktreeError> {
 }
 
 /// `what`: `diff` or `log -p`, and what of.
-fn search(wt: &Worktree, what: &[&str]) -> Result<Vec<Leak>, WorktreeError> {
+fn search<C: Checkout + ?Sized>(wt: &C, what: &[&str]) -> Result<Vec<Leak>, WorktreeError> {
     let mut args = vec!["-c", "core.quotePath=false", what[0]];
     args.extend([
         NO_INNER,
@@ -96,7 +114,19 @@ fn search(wt: &Worktree, what: &[&str]) -> Result<Vec<Leak>, WorktreeError> {
     ]);
     args.extend(&what[1..]);
     let diff = wt.git(&args)?;
-    Ok(find(&diff, &env_values(&wt.repo)))
+    let mut known = env_values(wt.main());
+    // A worktree has its own.
+    if wt.path() != wt.main() {
+        for v in env_values(wt.path()) {
+            if !known
+                .iter()
+                .any(|k| k.1.expose_secret() == v.1.expose_secret())
+            {
+                known.push(v);
+            }
+        }
+    }
+    Ok(find(&diff, &known))
 }
 
 /// The names, files and lines found in `diff` with the text of a `.env`
@@ -169,7 +199,7 @@ fn added_range(s: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// The secrets in the ignored `.env` files of the main checkout.
+/// The secrets in the ignored `.env` files of a checkout.
 pub(crate) fn env_values(repo: &Path) -> Vec<(String, SecretString)> {
     let listed = git(
         repo,
@@ -290,6 +320,29 @@ fn secret_address(name: &str, rest: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_of_secrets_are_known_by_name() {
+        for yes in [
+            ".env",
+            "web/.env.local",
+            "deploy/id_ed25519",
+            "tls/server.key",
+            "Cert.PEM",
+        ] {
+            assert!(secret_name(yes), "{yes}");
+        }
+        for no in [
+            ".env.example",
+            ".envrc",
+            "src/environment.rs",
+            "id_ed25519.pub",
+            "keyboard.rs",
+            ".env.local.sample",
+        ] {
+            assert!(!secret_name(no), "{no}");
+        }
+    }
 
     #[test]
     fn env_files_give_their_secrets_only() {

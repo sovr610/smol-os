@@ -68,6 +68,24 @@ pub(crate) enum AgentCmd {
     },
     /// Saved conversations, newest first.
     History,
+    /// What the agents did each day: the conversations with Claude Code,
+    /// Codex, Gemini CLI and TermOS's agent, and the harness's plans, by
+    /// title and folder. Read from their own logs; nothing is stored.
+    Days {
+        /// The last day: `today`, `yesterday` or a date (2026-12-24).
+        #[arg(default_value = "today")]
+        day: String,
+        /// How many days, back from there (default: that day and the one
+        /// before; only that day when one is named).
+        #[arg(long, short)]
+        days: Option<u16>,
+        /// Also those nobody talked to (`claude -p`, `codex exec`, harness
+        /// tasks).
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// The external agent presets (Claude Code, Codex CLI, …).
     Presets,
     /// Install Claude Code or Codex CLI: the vendor's own program, checked
@@ -390,6 +408,119 @@ fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// `termos agent days`: what the agents did on `day` and the days before
+/// it, as text or JSON.
+fn days_command(
+    day: &str,
+    count: Option<u16>,
+    all: bool,
+    json: bool,
+    paths: &Paths,
+    config: &Config,
+) -> anyhow::Result<String> {
+    use jiff::ToSpan as _;
+    use std::fmt::Write as _;
+    use termos_core::trust::visible;
+    let today = jiff::Zoned::now().date();
+    let last = match day {
+        "today" => today,
+        "yesterday" => today.yesterday()?,
+        d => d
+            .parse()
+            .with_context(|| format!("`{d}` is not a day: today, yesterday or 2026-12-24"))?,
+    };
+    let count = count.unwrap_or(if day == "today" { 2 } else { 1 }).max(1);
+    let first = last.saturating_sub((i32::from(count) - 1).days());
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let tz = jiff::tz::TimeZone::system();
+    let found = termos_center::days::read(
+        &termos_center::days::Place {
+            paths,
+            config,
+            get: &|k| std::env::var(k).ok(),
+            home: home.as_deref(),
+            tz: tz.clone(),
+        },
+        first,
+        last,
+    );
+    let time = |t: i64, how: &str| {
+        jiff::Timestamp::from_second(t).map_or_else(
+            |_| String::new(),
+            |t| t.to_zoned(tz.clone()).strftime(how).to_string(),
+        )
+    };
+    let clock = |t: i64| time(t, "%H:%M");
+    let mut hidden = 0;
+    let mut rows = Vec::new();
+    for d in &found.days {
+        for i in &d.items {
+            if i.automatic && !all {
+                hidden += 1;
+                continue;
+            }
+            rows.push((d.date, i));
+        }
+    }
+    if json {
+        let stamp = |t: i64| time(t, "%Y-%m-%dT%H:%M:%S%:z");
+        let list: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(date, i)| {
+                serde_json::json!({
+                    "date": date.to_string(), "from": stamp(i.from), "to": stamp(i.to),
+                    "agent": i.who, "account": i.account, "title": i.title,
+                    "folder": i.folder, "automatic": i.automatic,
+                })
+            })
+            .collect();
+        // With what is not in it.
+        let found = serde_json::json!({
+            "first": first.to_string(), "last": last.to_string(), "entries": list,
+            "automatic_left_out": hidden, "unreadable_logs": found.skipped,
+            "cli_logs_read": !found.without_clis,
+        });
+        return Ok(serde_json::to_string_pretty(&found)? + "\n");
+    }
+    let mut out = String::new();
+    if rows.is_empty() {
+        out.push_str("nothing in these days\n");
+    }
+    let mut shown = None;
+    for (date, i) in rows {
+        if shown != Some(date) {
+            writeln!(out, "{}", termos_center::days_app::day_name(date, today))?;
+            shown = Some(date);
+        }
+        let who = match &i.account {
+            Some(a) => format!("{} ({a})", i.who),
+            None => i.who.clone(),
+        };
+        let title = if i.title.is_empty() {
+            "(no title)"
+        } else {
+            &i.title
+        };
+        let (from, to) = (clock(i.from), clock(i.to));
+        writeln!(out, "  {from}–{to}  {who}: {title}")?;
+        if let Some(f) = &i.folder {
+            writeln!(out, "               {}", visible(&f.display().to_string()))?;
+        }
+    }
+    if hidden > 0 {
+        writeln!(out, "({hidden} automatic not shown; --all shows them)")?;
+    }
+    if found.without_clis {
+        out.push_str("(the CLIs' logs are not read: [center] cli-usage = false)\n");
+    }
+    if found.skipped > 0 {
+        writeln!(out, "({} of the logs could not be read)", found.skipped)?;
+    }
+    Ok(out)
+}
+
 pub(crate) fn load_config(path: &Path) -> anyhow::Result<Config> {
     Config::load(path).map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -673,6 +804,20 @@ pub(crate) fn agent_command(
                     s.model,
                     s.title()
                 );
+            }
+        }
+        AgentCmd::Days {
+            day,
+            days,
+            all,
+            json,
+        } => {
+            use std::io::Write as _;
+            let list = days_command(day, *days, *all, *json, paths, &config)?;
+            match std::io::stdout().write_all(list.as_bytes()) {
+                // `| head` has seen enough.
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.into()),
+                _ => {}
             }
         }
         AgentCmd::Presets => {

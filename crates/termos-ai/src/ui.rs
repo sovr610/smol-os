@@ -184,7 +184,12 @@ impl Launcher for AgentLauncher {
             LaunchKind::Usage => Err("the usage app is not part of this build".into()),
             LaunchKind::Harness => Err("the harness is not part of this build".into()),
             LaunchKind::Packages => Err("the package manager is not part of this build".into()),
-            LaunchKind::WorktreeReview => Err("worktrees are not part of this build".into()),
+            LaunchKind::AgentDays => {
+                Err("the list of what the agents did is not part of this build".into())
+            }
+            LaunchKind::WorktreeReview | LaunchKind::Review | LaunchKind::ReviewSince => {
+                Err("reviews are not part of this build".into())
+            }
             LaunchKind::HarnessBest => Err("the harness is not part of this build".into()),
         }
     }
@@ -404,6 +409,8 @@ pub struct AgentWindow {
     pending_launch: Option<Launch>,
     saved: Vec<Saved>,
     input: LineEdit,
+    /// A message for the prompt, once there is one ([`App::first_message`]).
+    first: Option<String>,
     /// Lines scrolled up from the bottom of the transcript.
     scroll: u16,
     sel: usize,
@@ -444,6 +451,7 @@ impl AgentWindow {
             pending_launch: pending,
             saved: Vec::new(),
             input: LineEdit::default(),
+            first: None,
             scroll: 0,
             sel: 0,
             confirm_scroll: 0,
@@ -541,7 +549,12 @@ impl App for AgentWindow {
 
     fn works_in(&self) -> Option<PathBuf> {
         let v = self.handle.as_ref()?.view.lock().ok()?;
-        Some(v.workspace.clone())
+        // One that could not start works nowhere.
+        (!matches!(v.phase, Phase::Failed(_))).then(|| v.workspace.clone())
+    }
+
+    fn said(&self) -> Option<std::sync::Arc<str>> {
+        self.handle.as_ref()?.view.lock().ok()?.last_words()
     }
 
     fn title(&self) -> String {
@@ -564,6 +577,19 @@ impl App for AgentWindow {
     fn handle_paste(&mut self, text: &str) -> AppEffect {
         self.input.insert(text);
         AppEffect::Redraw
+    }
+
+    fn first_message(&mut self, text: &str) {
+        // Until it is ready the same line takes a passphrase or a model.
+        self.first = Some(text.to_owned());
+        self.catch_up();
+    }
+
+    fn catch_up(&mut self) {
+        if self.first.is_some() && matches!(self.phase(), Some(Phase::Ready)) {
+            let text = self.first.take().unwrap_or_default();
+            self.input.insert(&text);
+        }
     }
 
     fn handle_mouse(&mut self, event: MouseEvent) -> AppEffect {

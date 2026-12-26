@@ -43,6 +43,7 @@ tos notify --level warn "the build is slow today"
 | `tos open PATH` | Opens a file by kind: pictures and markdown in their viewers, folders in Files, the rest in your editor |
 | `tos open https://…` | Opens a web address in your browser (where there is one) |
 | `tos files [DIR]` | Browses a folder (this one by default) |
+| `tos review [DIR] [--since BRANCH]` | What changed in a git folder since its last commit, or since a branch ([review.md](review.md)) |
 | `tos monitor` | The system monitor |
 | `tos center` | The command center: AI agents and the system, live and over time ([center.md](center.md)) |
 | `tos settings` | Settings |

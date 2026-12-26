@@ -13,6 +13,8 @@
 //! - [`tasks`]: build, run and test for a project;
 //! - [`accounts`], [`cli_agents`], [`conversations`]: Claude Code and
 //!   Codex CLI, their accounts and conversations (D-095, D-097);
+//! - [`talks`]: what those conversations were about, by title and folder,
+//!   read from the CLIs' logs when asked;
 //! - [`skills`]: TermOS's skills for the coding CLIs (D-098);
 //! - [`devroot`]: the dev rootfs, Debian 13 entered without root (D-110);
 //! - [`packages`], [`packages_app`]: packages from mise, the dev rootfs,
@@ -20,11 +22,16 @@
 //! - [`leaks`]: credentials in what an agent would commit (D-131);
 //! - [`trust`]: what a repository would run by itself, and the question
 //!   before it does (D-131);
-//! - [`worktrees`], [`review_app`]: a git worktree per task, with its
-//!   ports and setup, and its review window (D-114).
+//! - [`worktrees`]: a git worktree per task, with its ports and setup
+//!   (D-114);
+//! - [`checkout`], [`changes`], [`order`], [`marks`], [`review_app`]: what
+//!   changed in a worktree or any git folder, the order files are read in,
+//!   which are read, and the window that shows them (D-114, D-139).
 
 pub mod accounts;
+pub mod changes;
 pub mod check;
+pub mod checkout;
 pub mod claude_lsp;
 pub mod cli_agents;
 pub mod conversations;
@@ -35,12 +42,15 @@ pub mod job;
 pub mod lang;
 pub mod langs;
 pub mod leaks;
+pub mod marks;
 pub mod mise;
+pub mod order;
 pub mod packages;
 pub mod packages_app;
 pub mod review_app;
 pub mod run;
 pub mod skills;
+pub mod talks;
 pub mod tasks;
 pub mod templates;
 pub mod trust;

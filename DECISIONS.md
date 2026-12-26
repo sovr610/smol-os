@@ -1926,6 +1926,55 @@ rewrite history.
   - **libinput without Lua:** WirePlumber and anything else that loads Lua would keep the flaw.
   - **Loading `libm` first in TermOS:** the order is the dynamic linker's, not the program's.
 
+## D-139: Reviews of any git folder, and what the agents did each day
+- **Status:** Accepted (the owner chose the plan's recommendations, 2026-12-25) · 2026-12-26 · amends D-094, D-114, D-131, D-135
+- **Context:** M14c. The review window worked on TermOS's own worktrees only, and most people run one agent in the project they have open. The CLIs' log formats and git's behaviour were looked up in their sources and tried out before the design; several first ideas were wrong.
+- **The owner's answers:**
+  1. **TermOS may commit in the user's own checkout** from the review window: it asks each time, and the user's hooks run.
+  2. **What the agents did each day** is listed by title and folder, read when asked, and nothing new is stored.
+- **Decision, looking at a folder:**
+  - **One interface, `Checkout`:** a worktree TermOS made, or any git folder. The user's own is looked at with `termos_core::git::look`, so nothing its settings name runs. A worktree is still named by the git folder on record, and the user's filters run there.
+  - **`git::look` closes more ways in:** hooks named in the settings (git 2.54), programs a repository names for Git LFS, a signature check in `git log`, a folder that only looks like a repository, `git replace`, inherited `GIT_*` variables, and a time limit of two minutes for each command.
+  - **A copy of git's index:** `git diff` takes the index lock even when told not to, and an agent's `git add` then fails. Each window works on a private copy. That also makes repeated looks cheap, and lets TermOS show files that git was told to ignore.
+  - **Two git commands for a look** instead of eight, the second only when something moved. The wait after a look is nine times as long as the look took: 3 seconds at least, 60 at most.
+  - **When git cannot read one file,** the others are listed without their lines. A look that fails keeps the last list.
+- **Decision, the window:**
+  - **It compares with the last commit;** `b` switches to the branch the work came from: the one its pull request goes to, the one it follows, the default one. Nothing is fetched.
+  - **Order:** code by size of change, tests, documents; lock and generated files folded. `linguist-generated` counts only while `.gitattributes` is not itself changed: an agent could hide a file with it.
+  - **Read marks** are hashes of what was shown (git's id of the old file, the new content), in `<state>/reviews`. Nothing of the content is kept.
+  - **Files the agent does not name** come from its hook's last message, which TermOS now passes on whole and keeps in memory only. Its log is not read for it.
+  - **Comments** go to whichever agent works in the checkout, found as `pane.ask-agent` finds it (D-134). With several, or none in the user's own checkout, the user picks. The window closes only when they are on their way, and what was not sent goes to the clipboard. An agent whose terminal does not take pastes now gets nothing typed: each line would be a message.
+  - **The Enter after them is TermOS's only where the agent's hooks speak.** An agent typed into a shell may have none, and may be asking something: an Enter would approve it. There, and where the user has begun an answer, the comments are only pasted.
+  - **A worktree is known by its folder,** not its name, in all a review does (`worktree.at VERB FOLDER`): two repositories can each have a `task-1`. A command without a folder takes that of the window in front, and otherwise says so. It never falls back to the one TermOS was started in.
+  - **An agent's folder is its process's,** before what its shell last said at a prompt: after `cd ../other && claude` those differ.
+- **Decision, committing in the own checkout:**
+  - **`termos commit`** shows the files and asks. What was staged is a choice of its own.
+  - **The commit is what was shown.** The list comes from a look, which runs and writes nothing. After the answer everything is staged in a copy of the index. When that goes beyond the list, a file changed, or the commit, the branch, a merge begun or the staged files are others than before, it shows the new list and asks again.
+  - **The copy then becomes the checkout's index,** under git's own lock (`index.lock`), and git commits as it always does. When no commit comes of it, the old index goes back, unless somebody staged something since. Ctrl-C and a closed window end git, not TermOS before that is done.
+  - **Repositories inside** that are no submodules stay out and are named. (In a worktree TermOS made, such a folder still stops the commit: there an agent made it.)
+  - **Refused** with a conflict or during a merge, rebase, cherry-pick or revert.
+  - **Agents** may not run `review.commit` or `review.send` through TermOS's MCP server (`deny-commands`): the commit and the comments are the user's.
+- **Decision, the daily list:**
+  - **`agent.days`, `termos agent days`:** the CLIs' logs in every account, TermOS's saved conversations and the harness's plans. This amends D-094, whose "never the conversation text" stays for usage: a title may be the first line the user typed. It is masked, cut to 100 characters, and never stored or logged.
+  - **Sessions nobody typed into** are marked and hidden. TermOS's own saved conversations now say so (`headless`).
+  - **TermOS's agent's days** come from the history journal, which has a record of each reply and tool call: closing a window is not work. A conversation without a word is not saved any more.
+  - **`[center] cli-usage = false`** turns the CLIs' part off here too.
+- **Also fixed:**
+  - Continuing a Claude Code conversation in `/w/app` could pick the one of `/w/app-old`. The folder in the log now decides.
+  - A link to a device or a pipe among the new files made a review hang or fill the memory.
+  - The editor opened from a floating window was hidden behind it.
+  - A worktree review's buttons could act on another repository's worktree of the same name (since M12a).
+  - The masking of stored text (D-017) did not know passwords in addresses, `Authorization: Basic`, `curl -u`, JSON web tokens, and names ending in `_pass` or `passphrase`.
+  - Text meant for a new TermOS agent went into its question for a model or a passphrase.
+- **Alternatives:**
+  - **`git commit -a` after `git add -N`:** git undoes it by itself, but holds the index lock while the editor is open.
+  - **Committing from an index of its own,** with the checkout's following afterwards. It was built and dropped in review: whatever came between (an agent's commit, a slow hook, a held lock, a closed window) left the checkout's index behind, and the next commit there undid the work. With the checkout's own index, the worst that is left is staged files.
+  - **Reading the CLIs' logs for the last message:** their formats change, and after an interrupted turn the last text is not the last word.
+  - **Splitting a change, or diffs that know the syntax:** left out, as planned.
+- **Known limits:**
+  - Merge drivers and hooks named in the settings (git 2.54) also run for TermOS's own commits and merges in worktrees; `core.hooksPath` does not switch such hooks off. They are the user's repository's.
+  - On Windows a killed console does not let TermOS put the index back: the files stay staged.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

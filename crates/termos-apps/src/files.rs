@@ -2772,6 +2772,10 @@ impl App for Files {
         self.active().reopen()
     }
 
+    fn folder(&self) -> Option<PathBuf> {
+        Some(self.active().dir.clone()).filter(|d| !d.as_os_str().is_empty())
+    }
+
     fn icon(&self) -> Icon {
         Icon::Files
     }

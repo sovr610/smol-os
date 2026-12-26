@@ -67,7 +67,7 @@ pub enum EventKind {
 }
 
 /// One report from `termos agent event`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct AgentEvent {
     pub pane: u64,
     /// `claude`, `codex` or `gemini`.
@@ -83,6 +83,24 @@ pub struct AgentEvent {
     pub account: Option<String>,
     #[serde(default)]
     pub cwd: Option<PathBuf>,
+    /// All it said at the end of its turn, for the review of its work
+    /// (D-139). Kept in memory while that is its last word, never shown.
+    #[serde(default)]
+    pub said: Option<String>,
+}
+
+impl std::fmt::Debug for AgentEvent {
+    // What an agent says can quote anything: not in logs (D-017).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentEvent")
+            .field("pane", &self.pane)
+            .field("cli", &self.cli)
+            .field("kind", &self.kind)
+            .field("conversation", &self.conversation)
+            .field("account", &self.account)
+            .field("cwd", &self.cwd)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An agent CLI a pane's hooks reported, for restoring it (D-115).
@@ -127,6 +145,20 @@ pub fn short(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_an_agent_says_is_in_no_log() {
+        let ev: AgentEvent = serde_json::from_value(serde_json::json!({
+            "pane": 1, "cli": "claude", "kind": "done",
+            "message": "a secret line", "said": "a secret text",
+        }))
+        .expect("an event");
+        let text = format!("{ev:?}");
+        assert!(
+            text.contains("claude") && !text.contains("secret"),
+            "{text}"
+        );
+    }
     use std::time::Duration;
 
     #[test]

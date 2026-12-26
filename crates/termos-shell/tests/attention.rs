@@ -173,6 +173,7 @@ impl Harness {
                 conversation: Some("conv-1".into()),
                 account: Some("work".into()),
                 cwd: None,
+                said: None,
             })
             .expect("a pane");
     }
@@ -922,4 +923,441 @@ async fn a_failed_command_goes_to_the_agent_that_works_there() {
     run(&mut h, "pane.ask-agent");
     h.wait_for("the paste", |_, _| got().ends_with("\x1b[201~"))
         .await;
+}
+
+/// A review window of `dir` that sends what it is told to, and an agent's
+/// own window there.
+#[cfg(unix)]
+struct Reviews {
+    dir: PathBuf,
+    said: Said,
+    /// What was typed into the agent's window; `true`: sent.
+    typed: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(unix)]
+type Said = std::sync::Arc<std::sync::Mutex<Vec<termos_core::app::AgentSaid>>>;
+
+#[cfg(unix)]
+struct ReviewWindow(PathBuf, Said);
+
+#[cfg(unix)]
+impl termos_core::app::App for ReviewWindow {
+    fn title(&self) -> String {
+        "Review: proj".into()
+    }
+    fn reviews(&self) -> Option<PathBuf> {
+        Some(self.0.clone())
+    }
+    fn reopen(&self) -> Option<String> {
+        Some(format!("review.open {}", self.0.display()))
+    }
+    fn agents_said(&mut self, said: Vec<termos_core::app::AgentSaid>) {
+        *self.1.lock().expect("lock") = said;
+    }
+    fn handle_key(&mut self, k: KeyEvent) -> termos_core::app::AppEffect {
+        use termos_core::app::AppEffect;
+        match k.code {
+            termos_core::input::KeyCode::Char('s') => AppEffect::TellAgent {
+                worktree: None,
+                dir: self.0.clone(),
+                text: "please fix\nthis".into(),
+            },
+            termos_core::input::KeyCode::Char('e') => {
+                AppEffect::Command(format!("file.edit {}", self.0.join("a.rs").display()))
+            }
+            _ => AppEffect::None,
+        }
+    }
+    fn render(
+        &mut self,
+        _: ratatui_core::layout::Rect,
+        _: &mut ratatui_core::buffer::Buffer,
+        _: &termos_render::theme::Theme,
+    ) {
+    }
+}
+
+#[cfg(unix)]
+struct OwnAgent {
+    dir: PathBuf,
+    typed: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(unix)]
+impl termos_core::app::App for OwnAgent {
+    fn title(&self) -> String {
+        "Agent".into()
+    }
+    fn works_in(&self) -> Option<PathBuf> {
+        Some(self.dir.clone())
+    }
+    fn busy(&self) -> bool {
+        self.busy.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn handle_paste(&mut self, text: &str) -> termos_core::app::AppEffect {
+        self.typed.lock().expect("lock").push((text.into(), false));
+        termos_core::app::AppEffect::Redraw
+    }
+    fn handle_key(&mut self, k: KeyEvent) -> termos_core::app::AppEffect {
+        if k.code == termos_core::input::KeyCode::Enter
+            && let Some(t) = self.typed.lock().expect("lock").last_mut()
+        {
+            t.1 = true;
+        }
+        termos_core::app::AppEffect::Redraw
+    }
+    fn render(
+        &mut self,
+        _: ratatui_core::layout::Rect,
+        _: &mut ratatui_core::buffer::Buffer,
+        _: &termos_render::theme::Theme,
+    ) {
+    }
+}
+
+#[cfg(unix)]
+impl termos_core::app::Launcher for Reviews {
+    fn open(
+        &self,
+        kind: termos_core::app::LaunchKind,
+        _: &str,
+        _: &termos_core::app::LaunchContext<'_>,
+    ) -> Result<Box<dyn termos_core::app::App>, String> {
+        Ok(match kind {
+            termos_core::app::LaunchKind::Agent => Box::new(OwnAgent {
+                dir: self.dir.clone(),
+                typed: std::sync::Arc::clone(&self.typed),
+                busy: std::sync::Arc::clone(&self.busy),
+            }),
+            _ => Box::new(ReviewWindow(self.dir.clone(), Said::clone(&self.said))),
+        })
+    }
+}
+
+/// A review's comments (D-139) go to the agent that works in the folder,
+/// also one typed into a shell or TermOS's own, and stay in the window
+/// until then.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reviews_comments_go_to_the_agent_that_did_the_work() {
+    let place = tempfile::tempdir().expect("tempdir");
+    let dir = place.path().join("proj");
+    std::fs::create_dir_all(dir.join(".git")).expect("mkdir");
+    let proj = dir.display().to_string();
+    let (said, typed) = (Said::default(), std::sync::Arc::default());
+    let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut h = Harness::with_launcher(
+        None,
+        "[dev]\neditor = \"env\"\n",
+        |_| {},
+        Some(std::sync::Arc::new(Reviews {
+            dir: dir.clone(),
+            said: Said::clone(&said),
+            typed: std::sync::Arc::clone(&typed),
+            busy: std::sync::Arc::clone(&busy),
+        })),
+    );
+    let run = |h: &mut Harness, command: &str| {
+        h.desktop.run(command.parse().expect("a command"));
+    };
+    let review = |h: &mut Harness| {
+        run(h, "review.open");
+        h.desktop.focused().expect("the window")
+    };
+    let open = |h: &Harness| h.desktop.session().active().panes().len();
+    let received = |file: &str| {
+        let file = dir.join(file);
+        move || std::fs::read_to_string(&file).unwrap_or_default()
+    };
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
+    let shell = h.pane();
+
+    // Nobody works there: a choice, and the window keeps the comments.
+    let window = review(&mut h);
+    h.type_text("s");
+    let screen = h.screen();
+    assert!(
+        screen.contains("No agent works here") && screen.contains("Copy the comments"),
+        "{screen}"
+    );
+    h.key("Escape");
+    assert!(h.desktop.session().find(window).is_some());
+    // Asked for again, the same window shows.
+    h.desktop.focus_pane(Some(shell)).expect("focus");
+    assert_eq!(review(&mut h), window);
+    // The clipboard, with the window still there.
+    h.type_text("s");
+    run(&mut h, &format!("review.send {} copy", window.0));
+    h.screen();
+    assert!(
+        h.outbox
+            .iter()
+            .any(|m| matches!(m, ServerMsg::Clipboard(t) if t == "please fix\nthis"))
+    );
+    h.key("Escape");
+
+    // An agent typed into the shell.
+    async fn stand_in(h: &mut Harness, dir: &str, file: &str) {
+        let pane = h.desktop.focused().expect("a pane");
+        h.type_text(&format!(
+            "cd {dir} && stty raw -echo && printf '\\033[?2004hrea''dy' && exec cat > {file}\n"
+        ));
+        h.wait_for("the stand-in", |s, _| {
+            s.contains("ready") && s.contains(":cat*")
+        })
+        .await;
+        h.event(pane, EventKind::Started, "");
+    }
+    h.desktop.focus_pane(Some(shell)).expect("focus");
+    run(&mut h, &format!("review.send {} {}", window.0, shell.0));
+    h.desktop.focus_pane(Some(window)).expect("focus");
+    h.key("q");
+    run(&mut h, "pane.kill");
+    stand_in(&mut h, &proj, "first").await;
+    // It asks something: the comments wait, in their window.
+    let window = review(&mut h);
+    h.event(shell, EventKind::NeedsYou, "wants to use Bash");
+    h.type_text("s");
+    let screen = h.screen();
+    assert!(screen.contains("answer claude first"), "{screen}");
+    // Its question can be seen: the keys go there now.
+    assert_eq!(h.desktop.focused(), Some(shell));
+    assert!(screen.contains("ready"), "{screen}");
+    assert!(h.desktop.session().find(window).is_some());
+    // An answer begun is not finished with an Enter meant for the comments:
+    // the user looks and presses it.
+    h.type_text("the te");
+    let got = received("first");
+    h.wait_for("the keys", |_, _| got() == "the te").await;
+    assert_eq!(review(&mut h), window, "the same window, with its comments");
+    h.type_text("s");
+    let mut all = "the te\x1b[200~please fix\rthis\x1b[201~".to_owned();
+    h.wait_for("the comments", |_, _| got() == all).await;
+    let screen = h.screen();
+    assert!(
+        screen.contains("look at claude, then press Enter"),
+        "{screen}"
+    );
+    assert_eq!(h.desktop.focused(), Some(shell));
+    // The next turn: sent.
+    h.event(shell, EventKind::Working, "");
+    let window = review(&mut h);
+    h.type_text("s");
+    all.push_str("\x1b[200~please fix\rthis\x1b[201~\r");
+    h.wait_for("the comments", |_, _| got() == all).await;
+    assert_eq!(h.desktop.focused(), Some(shell));
+    assert!(
+        h.desktop.session().find(window).is_none(),
+        "the review is done"
+    );
+
+    // What it says at the end of its turn, for as long as that is its last
+    // word.
+    let finished = |h: &mut Harness, pane: PaneId, text: &str| {
+        h.desktop
+            .agent_event(AgentEvent {
+                pane: pane.0,
+                cli: "claude".into(),
+                kind: EventKind::Done,
+                message: "short".into(),
+                conversation: None,
+                account: None,
+                cwd: None,
+                said: Some(text.into()),
+            })
+            .expect("a pane");
+    };
+    let heard = || {
+        let all = said.lock().expect("lock").clone();
+        all.into_iter()
+            .map(|s| (s.who, s.text.to_string()))
+            .collect::<Vec<_>>()
+    };
+    finished(&mut h, shell, "I changed a.rs.\nAnd more.");
+    review(&mut h);
+    let words = |t: &str| vec![("claude".to_owned(), t.to_owned())];
+    assert_eq!(heard(), words("I changed a.rs.\nAnd more."));
+    h.event(shell, EventKind::Working, "");
+    assert_eq!(heard(), []);
+    finished(&mut h, shell, "Now b.rs.");
+    assert_eq!(heard(), words("Now b.rs."));
+
+    // A second agent there: the one that finished last comes first.
+    run(&mut h, "workspace.new");
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
+    let second = h.desktop.focused().expect("a pane");
+    stand_in(&mut h, &proj, "second").await;
+    let window = review(&mut h);
+    finished(&mut h, second, "All of it.");
+    // Both had a part in it, the last one first.
+    assert_eq!(heard(), [words("All of it."), words("Now b.rs.")].concat());
+    h.event(shell, EventKind::Working, "");
+    assert_eq!(heard(), [], "one of them is at it");
+    finished(&mut h, shell, "Now b.rs.");
+    finished(&mut h, second, "All of it.");
+    h.type_text("s");
+    let screen = h.screen();
+    assert!(
+        screen.contains("Which agent gets the comments?"),
+        "{screen}"
+    );
+    assert!(screen.contains("(finished last)"), "{screen}");
+    h.key("Enter");
+    let got = received("second");
+    h.wait_for("the comments", |_, _| got().ends_with("this\x1b[201~\r"))
+        .await;
+    assert!(h.desktop.session().find(window).is_none());
+    // An old menu's choice does nothing.
+    run(&mut h, &format!("review.send {} {}", window.0, second.0));
+    let screen = h.screen();
+    assert!(screen.contains("that review is closed"), "{screen}");
+
+    // The editor opens over the window, not behind it.
+    let window = review(&mut h);
+    let before = open(&h);
+    h.type_text("e");
+    assert_eq!(open(&h), before + 1);
+    let editor = h.desktop.focused().expect("the editor");
+    assert_ne!(editor, window);
+    let ws = h.desktop.session().active();
+    assert!(ws.is_floating(editor));
+    assert_eq!(ws.float_rect(editor), ws.float_rect(window));
+    run(&mut h, "pane.kill");
+}
+
+/// The review of a folder is there again after a restart.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_review_comes_back_with_the_session() {
+    let place = tempfile::tempdir().expect("tempdir");
+    let launcher = std::sync::Arc::new(Reviews {
+        dir: place.path().to_owned(),
+        said: Said::default(),
+        typed: std::sync::Arc::default(),
+        busy: std::sync::Arc::default(),
+    });
+    let mut h = Harness::with_launcher(None, "", |_| {}, Some(launcher));
+    h.desktop.run(
+        format!("review.open {}", place.path().display())
+            .parse()
+            .expect("a command"),
+    );
+    assert!(h.screen().contains("Review: proj"));
+    let snap = h.desktop.snapshot();
+    let config = Config::load(&h.desktop_config()).expect("config");
+    let (tx, _rx) = mpsc::channel(1024);
+    let (again, skipped) =
+        Desktop::from_snapshot(h.opts.clone(), config, tx, &snap).expect("restores");
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert_eq!(again.session().active().floats.len(), 1);
+}
+
+/// An agent whose hooks say nothing may be asking something: the comments
+/// go into its prompt, and the Enter is the user's. One that takes no pastes
+/// gets nothing: each line would be a message.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_review_presses_enter_only_where_hooks_speak() {
+    for (paste, says) in [
+        ("", "does not take pasted text now"),
+        ("\\033[?2004h", "look at codex, then press Enter"),
+    ] {
+        let place = tempfile::tempdir().expect("tempdir");
+        let dir = place.path().join("proj");
+        std::fs::create_dir_all(dir.join(".git")).expect("mkdir");
+        // Found by its program's name alone.
+        let codex = place.path().join("codex");
+        std::fs::copy("/bin/sh", &codex).expect("a stand-in");
+        let mut h = Harness::with_launcher(
+            None,
+            "",
+            |_| {},
+            Some(std::sync::Arc::new(Reviews {
+                dir: dir.clone(),
+                said: Said::default(),
+                typed: std::sync::Arc::default(),
+                busy: std::sync::Arc::default(),
+            })),
+        );
+        h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
+        let shell = h.pane();
+        // The shell said its folder at its prompt, which is not the agent's.
+        h.type_text(&format!(
+            "printf '\\033]7;file://%s\\033\\\\' '{}'; cd '{}' && stty raw -echo && printf '{paste}rea''dy' && '{}' -c 'cat > heard; :'\n",
+            place.path().display(),
+            dir.display(),
+            codex.display()
+        ));
+        h.wait_for("the stand-in", |s, _| {
+            s.contains("ready") && s.contains(":codex*")
+        })
+        .await;
+        h.desktop.run("review.open".parse().expect("a command"));
+        let window = h.desktop.focused().expect("the window");
+        assert_ne!(window, shell);
+        h.type_text("s");
+        let screen = h.screen();
+        assert!(screen.contains(says), "{screen}");
+        assert!(
+            h.outbox
+                .iter()
+                .any(|m| matches!(m, ServerMsg::Clipboard(t) if t == "please fix\nthis"))
+        );
+        let got = || std::fs::read_to_string(dir.join("heard")).unwrap_or_default();
+        if paste.is_empty() {
+            // Still in the review.
+            assert_eq!(h.desktop.focused(), Some(window));
+            assert_eq!(got(), "");
+        } else {
+            h.wait_for("the comments", |_, _| {
+                got() == "\x1b[200~please fix\rthis\x1b[201~"
+            })
+            .await;
+            assert_eq!(h.desktop.focused(), Some(shell));
+        }
+    }
+}
+
+/// TermOS's own agent gets them too: sent when it is ready, else left in
+/// its prompt.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reviews_comments_reach_termos_own_agent() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let place = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(place.path().join(".git")).expect("mkdir");
+    let typed = std::sync::Arc::<std::sync::Mutex<Vec<(String, bool)>>>::default();
+    let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut h = Harness::with_launcher(
+        None,
+        "",
+        |_| {},
+        Some(std::sync::Arc::new(Reviews {
+            dir: place.path().to_owned(),
+            said: Said::default(),
+            typed: std::sync::Arc::clone(&typed),
+            busy: std::sync::Arc::clone(&busy),
+        })),
+    );
+    let run = |h: &mut Harness, command: &str| {
+        h.desktop.run(command.parse().expect("a command"));
+    };
+    run(&mut h, "agent.open");
+    let agent = h.desktop.focused().expect("the agent");
+    for (works, says) in [
+        (false, "sent the review to Agent"),
+        (true, "in Agent's prompt"),
+    ] {
+        busy.store(works, Relaxed);
+        run(&mut h, "review.open");
+        h.type_text("s");
+        assert_eq!(h.desktop.focused(), Some(agent));
+        let screen = h.screen();
+        assert!(screen.contains(says), "{screen}");
+        let last = typed.lock().expect("lock").last().cloned();
+        assert_eq!(last, Some(("please fix\nthis".to_owned(), !works)));
+    }
 }

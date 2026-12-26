@@ -41,14 +41,33 @@ pub enum AppEffect {
     /// Close the app's window, then paste text into the pane that gets
     /// the focus (as if typed with bracketed paste).
     PasteAndClose(String),
-    /// Text for the agent working in a worktree (`dir`): typed into its
-    /// agent pane as its next message, or, with none running, given to a
-    /// new one there as its first (D-114).
+    /// A review's comments for the agent that works in the checkout `dir`
+    /// (D-114, D-139): its next message. With none running there, the
+    /// first message of a new one. The window closes once they are on
+    /// their way; until then it keeps them.
     TellAgent {
-        worktree: String,
+        /// The worktree TermOS made there, by its name.
+        worktree: Option<String>,
         dir: std::path::PathBuf,
         text: String,
     },
+}
+
+/// What the agent that works in a folder last said, when its turn ended.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AgentSaid {
+    /// `claude`, `codex`, `gemini` or TermOS's agent's title.
+    pub who: String,
+    pub text: Arc<str>,
+}
+
+impl std::fmt::Debug for AgentSaid {
+    // What an agent says can quote anything: not in logs (D-017).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSaid")
+            .field("who", &self.who)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An image an app shows. The desktop draws it for each client the best
@@ -124,6 +143,40 @@ pub trait App: Send {
     /// Text for the agent can then be pasted into it (`pane.ask-agent`).
     fn works_in(&self) -> Option<std::path::PathBuf> {
         None
+    }
+    /// What the agent in this window said when its last turn ended; `None`
+    /// while it works, and for everything else.
+    fn said(&self) -> Option<Arc<str>> {
+        None
+    }
+    /// The checkout whose changes this window reviews: the desktop tells it
+    /// what the agent there last said ([`App::agents_said`]), and shows it
+    /// instead of opening a second one.
+    fn reviews(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// The settings were loaded again.
+    fn config_changed(&mut self, config: &crate::config::Config) {
+        let _ = config;
+    }
+    /// The last words of the agents in [`App::reviews`]' folder; none while
+    /// one of them works: what it does is not in them yet.
+    fn agents_said(&mut self, said: Vec<AgentSaid>) {
+        let _ = said;
+    }
+    /// The first message for a new agent's window: into its prompt, once
+    /// there is one (it may first ask which model to use).
+    fn first_message(&mut self, text: &str) {
+        let _ = self.handle_paste(text);
+    }
+    /// What was written here for somebody and not sent yet: it is kept when
+    /// the window closes.
+    fn unsent(&self) -> Option<String> {
+        None
+    }
+    /// The folder this window is about, for what is opened from it.
+    fn folder(&self) -> Option<std::path::PathBuf> {
+        self.reviews().or_else(|| self.works_in())
     }
     /// Window title.
     fn title(&self) -> String;
@@ -213,8 +266,8 @@ pub trait Launcher: Send + Sync {
         Err(format!("{cli} has no accounts here"))
     }
 
-    /// The worktree `name` (empty: the one `ctx.cwd` is in) as a workspace
-    /// is laid out (D-114).
+    /// The worktree `name` (empty: the one `ctx.cwd` is in; its folder: that
+    /// one, whatever others are called) as a workspace is laid out (D-114).
     fn worktree(&self, name: &str, _ctx: &LaunchContext<'_>) -> Result<WorktreeLayout, String> {
         let _ = name;
         Err("worktrees are not part of this build".into())
@@ -271,6 +324,8 @@ pub struct AccountInfo {
     pub title: String,
     /// The one in use.
     pub active: bool,
+    /// The CLI is on this computer.
+    pub installed: bool,
 }
 
 impl std::fmt::Debug for dyn Launcher {
@@ -291,6 +346,8 @@ pub enum LaunchKind {
     Audit,
     /// The command center (`center.open`, D-093).
     Center,
+    /// What the agents did each day (`agent.days`, D-139).
+    AgentDays,
     /// The usage app: every agent CLI account (`usage.open`, D-097).
     Usage,
     /// The coding harness, planning the argument as its goal
@@ -301,6 +358,11 @@ pub enum LaunchKind {
     Packages,
     /// A worktree's review window (`worktree.review [name]`, D-114).
     WorktreeReview,
+    /// The review window of the checkout a folder is in, against its last
+    /// commit (`review.open [folder]`, D-139).
+    Review,
+    /// The same against a branch: "BRANCH FOLDER" (`review.since`).
+    ReviewSince,
     /// The harness running a best-of-N: "SPEC PROMPT" (`harness.best`,
     /// D-114).
     HarnessBest,

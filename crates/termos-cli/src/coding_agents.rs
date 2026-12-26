@@ -174,17 +174,7 @@ pub(crate) fn env(k: &str) -> Option<String> {
 pub(crate) fn termos_exe() -> anyhow::Result<PathBuf> {
     let exe = std::env::current_exe().context("cannot find the termos program")?;
     let real = exe.canonicalize().unwrap_or(exe);
-    Ok(if cfg!(windows) { plain(real) } else { real })
-}
-
-/// Windows' canonical paths are verbatim (`\\?\D:\…`); the plain form
-/// works the same and reads better in the CLIs' settings.
-fn plain(p: PathBuf) -> PathBuf {
-    let text = p.to_string_lossy();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => p,
-    }
+    Ok(termos_core::paths::plain(real))
 }
 
 /// How long a CLI may take to add or remove an MCP server.
@@ -877,21 +867,6 @@ mod tests {
         ok.args(["-c", "echo done"]);
         let out = output_within(ok, std::time::Duration::from_secs(10)).expect("ran");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
-    }
-
-    #[test]
-    fn verbatim_paths_are_made_plain() {
-        assert_eq!(
-            plain(PathBuf::from(r"\\?\D:\a\termos.exe")),
-            PathBuf::from(r"D:\a\termos.exe")
-        );
-        // A network path keeps its verbatim form.
-        let unc = PathBuf::from(r"\\?\UNC\host\share\termos.exe");
-        assert_eq!(plain(unc.clone()), unc);
-        assert_eq!(
-            plain(PathBuf::from("/usr/bin/termos")),
-            PathBuf::from("/usr/bin/termos")
-        );
     }
 
     #[test]

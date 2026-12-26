@@ -388,6 +388,7 @@ async fn long_commands_say_so_where_no_one_looks() {
         conversation: None,
         account: None,
         cwd: None,
+        said: None,
     };
     h.desktop.agent_event(done.clone()).expect("a pane");
     h.wait_for("its end", |_, d| {

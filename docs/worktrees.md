@@ -101,30 +101,27 @@ before it runs them ([trust.md](trust.md)).
 
 ## Reviewing
 
-`worktree.review` (◆ Menu → AI agents → **Review this worktree**) opens the
-review window for the worktree of the pane you are in; `worktree.review NAME`
-for another.
+`C-b v` in one of its panes, ◆ Menu → AI agents → **Review changes here**, or
+`worktree.review NAME` for another one, opens the review window
+([review.md](review.md)).
 
 ```
  fix-login  termos/fix-login → main  ports 20010-20019   1 commit, changes not committed, +3 -1
  [Send to agent (2)] [Commit] [Merge] [Pull request] [Archive] [Discard] [Open]
-M src/login.rs     +1 -1 │ @@ -1,3 +1,3 @@
-? notes.md         +2 -0 │    1    1   fn login() {
-                         │    2      -     check(user)
-                         │         2 +     check(user, password)
+ M src/login.rs     +1 -1 │ @@ -1,3 +1,3 @@
+ ? notes.md         +2 -0 │    1    1   fn login() {
+                          │    2      -     check(user)
+                          │         2 +     check(user, password)
  2 comments for the agent (last: also check the password); s sends them
- ↑↓ move · Tab files/diff · c comment · s send to agent · C commit · m merge · p pull request …
+ ↑↓ move · Tab files/diff · v read · c comment · s send · e editor …
 ```
 
 - **What it shows:** every file changed against the branch the worktree
-  started from: its commits, edits not committed yet, and new files. It
-  looks again every few seconds while it is on screen.
-- **Comments:** `Tab` to the diff, move to a line, `c`, type, Enter. On the
-  file list, `c` comments on the whole file. `u` removes the last one.
-- **Send to agent (`s`):** the comments go to the worktree's agent as its
-  next message, with the file, line and the line's text, and the review
-  window closes so you can watch it work. When no agent is running there, a
-  new one starts in the worktree with them as its first message.
+  started from: its commits, edits not committed yet, and new files. `b`
+  shows only what is not committed yet.
+- **Comments (`c`), sent with `s`,** go to the worktree's agent as its next
+  message. When no agent is running there, a new one starts in the worktree
+  with them as its first message.
 - **Commit (`C`), Merge (`m`), Pull request (`p`), Archive (`a`), Discard
   (`d`):** each runs `termos worktree …` in a window, where git's editor,
   hooks and questions work as usual. **Open (`o`)** goes to its workspace.
@@ -232,9 +229,9 @@ The harness uses worktrees too ([harness.md](harness.md)):
   there.
 - **Sending to an agent that is not running** starts a new conversation in
   the worktree with your comments; the earlier one is not continued.
-- **Agents with a pane** are found by the worktree's workspace, or by their
-  folder (which macOS and Windows report only for some programs). Keep the
-  agent in its workspace.
+- **An agent typed into a shell** is found by its folder, which macOS and
+  Windows report only for some programs. There its hooks help
+  ([attention.md](attention.md)).
 - **Windows paths:** deep folders inside a worktree (such as
   `node_modules`) can pass Windows' 260-character limit; set `[worktrees]
   root` to a short folder, or turn on git's `core.longpaths`.

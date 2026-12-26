@@ -14,6 +14,8 @@ use anyhow::{Context as _, bail};
 use clap::Subcommand;
 use termos_core::config::Config;
 use termos_core::paths::Paths;
+use termos_devkit::changes;
+use termos_devkit::checkout::Checkout as _;
 use termos_devkit::leaks;
 use termos_devkit::worktrees::{
     self, Forge, Merged, NewWorktree, ProjectSettings, Repo, State, Store, Worktree, WorktreeError,
@@ -219,7 +221,7 @@ pub(crate) fn worktree_command(
         }
         WorktreeCmd::Diff { name } => {
             let wt = active(&store, &cwd, name.as_deref())?;
-            print!("{}", worktrees::diff_text(&wt)?);
+            print!("{}", changes::diff_text(&wt)?);
             Ok(ExitCode::SUCCESS)
         }
         WorktreeCmd::Env { name } => {
@@ -276,8 +278,10 @@ pub(crate) fn worktree_command(
             let wt = active(&store, &cwd, name.as_deref())?;
             if !yes
                 && !confirm(&format!(
-                    "Discard {}: its folder and branch {}, changes included?",
-                    wt.name, wt.branch
+                    "Discard {} ({}): its folder and branch {}, changes included?",
+                    wt.name,
+                    wt.path.display(),
+                    wt.branch
                 ))?
             {
                 println!("termos: kept");
@@ -329,9 +333,13 @@ fn short(base: &str) -> &str {
     }
 }
 
-/// `name`, else the worktree `cwd` is in.
+/// `name` (or a folder in it, which no two worktrees share), else the
+/// worktree `cwd` is in.
 fn resolve(store: &Store, cwd: &Path, name: Option<&str>) -> anyhow::Result<Worktree> {
     match name {
+        Some(n) if Path::new(n).is_absolute() => store
+            .containing(Path::new(n))
+            .ok_or_else(|| anyhow::anyhow!("{n} is not in a worktree TermOS made")),
         Some(n) => Ok(store.get(Repo::find(cwd).ok().as_ref(), n)?),
         None => store.containing(cwd).ok_or_else(|| {
             anyhow::anyhow!(
@@ -357,7 +365,7 @@ fn active(store: &Store, cwd: &Path, name: Option<&str>) -> anyhow::Result<Workt
 /// Stops before credentials reach a commit, a branch or a remote (D-131):
 /// asked in a terminal, refused elsewhere, let through with
 /// `--allow-secrets`.
-fn no_secrets(found: Vec<leaks::Leak>, allow: bool, doing: &str) -> anyhow::Result<()> {
+pub(crate) fn no_secrets(found: Vec<leaks::Leak>, allow: bool, doing: &str) -> anyhow::Result<()> {
     if found.is_empty() || allow {
         return Ok(());
     }
@@ -452,7 +460,7 @@ fn list(store: &Store, cwd: &Path, all: bool, everywhere: bool) -> anyhow::Resul
             ' '
         };
         let what = if w.active() {
-            match worktrees::changes(&w) {
+            match changes::of(&w) {
                 Ok(c) => {
                     let mut parts = Vec::new();
                     if c.ahead > 0 {
@@ -509,7 +517,7 @@ fn status(wt: &Worktree) -> anyhow::Result<()> {
         println!("  {}", wt.state.name());
         return Ok(());
     }
-    let c = worktrees::changes(wt)?;
+    let c = changes::of(wt)?;
     println!(
         "  {} commit{} ahead, {} behind{}; +{} -{}",
         c.ahead,
@@ -617,7 +625,7 @@ fn pull_request(
     title: Option<&str>,
     draft: bool,
 ) -> anyhow::Result<()> {
-    let c = worktrees::changes(wt)?;
+    let c = changes::of(wt)?;
     if c.uncommitted {
         bail!(
             "{} has changes not committed; `termos worktree commit {}` first",
@@ -764,7 +772,7 @@ fn offer_changes(store: &Store, cwd: &Path, wt: &Worktree, asked: bool) -> anyho
     if !asked {
         // In a worktree an agent works in, git as TermOS runs it there.
         let any = match store.containing(cwd).filter(Worktree::active) {
-            Some(w) => worktrees::changes(&w)?.uncommitted,
+            Some(w) => changes::of(&w)?.uncommitted,
             None => worktrees::has_changes(cwd),
         };
         if !any {

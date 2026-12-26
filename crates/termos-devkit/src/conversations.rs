@@ -6,11 +6,15 @@
 //!   `<account>/projects/<folder>/<id>.jsonl`, the folder named after the
 //!   working directory (every character but ASCII letters and digits made
 //!   `-`), with its sub-agents and tool results in `<id>/` beside it and
-//!   file snapshots in `<account>/file-history/<id>/`. It resumes one
-//!   from its file's path (`claude --resume <path>`).
+//!   file snapshots in `<account>/file-history/<id>/`. Folders can share a
+//!   name (`my_app` and `my-app`), and a long one is cut short, so what
+//!   the records say (`cwd`) decides. It resumes one from its file's path
+//!   (`claude --resume <path>`).
 //! - Codex keeps `<account>/sessions/YYYY/MM/DD/rollout-…-<id>.jsonl`,
 //!   whose first line (`session_meta`) names the folder and the id; it
 //!   finds one by id (`codex resume <id>`), looking through `sessions/`.
+//!   Going back to an earlier turn starts a second file for the same
+//!   conversation, `rollout-…-<id>_<file's own id>.jsonl`.
 //!
 //! - Gemini CLI keeps `<.gemini>/tmp/<project>/chats/session-…-<id>.jsonl`,
 //!   the project's folder named in `projects.json` (with a
@@ -18,10 +22,10 @@
 //!   session; it resumes one by id (`gemini --resume <id>`).
 //!
 //! The files are copied, never moved: the first account keeps its copy.
-//! These are the CLIs' own formats, not interfaces; only the names and
-//! the first line are read.
+//! These are the CLIs' own formats, not interfaces; only the names, the
+//! folder in the records and the first line are read.
 
-use std::io::{self, BufRead as _};
+use std::io::{self, BufRead as _, Read, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -38,12 +42,60 @@ pub struct Conversation {
     pub relative: PathBuf,
 }
 
-/// Claude Code's folder name for a working directory.
+/// The longest line read; a longer one is passed over.
+pub(crate) const LONGEST_LINE: usize = 4 * 1024 * 1024;
+/// How much of a log's start is read to find its first record.
+const HEAD: u64 = 1024 * 1024;
+/// The end of a log, where Claude Code looks for its name and for where it
+/// was moved to (it writes them again as the log grows).
+pub(crate) const TAIL: u64 = 64 * 1024;
+/// The most logs opened to find a folder's conversation.
+const OPENED: usize = 500;
+
+/// Claude Code's folder name for a working directory (it replaces UTF-16
+/// units: an emoji becomes `--`).
 pub fn project_folder(cwd: &Path) -> String {
-    cwd.to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
+    let mut name = String::new();
+    for c in cwd.to_string_lossy().chars() {
+        if c.is_ascii_alphanumeric() {
+            name.push(c);
+        } else {
+            name.extend(std::iter::repeat_n('-', c.len_utf16()));
+        }
+    }
+    name
+}
+
+/// Reads line by line until `each` says stop (`false`); it gets each line
+/// and how much was read with it. A line longer than `longest` is passed
+/// over without being held, and so is one that is not UTF-8.
+pub(crate) fn each_line(
+    from: impl Read,
+    longest: usize,
+    each: &mut dyn FnMut(&str, u64) -> bool,
+) -> io::Result<()> {
+    let mut from = io::BufReader::with_capacity(64 * 1024, from);
+    let mut line = Vec::new();
+    let mut read = 0;
+    loop {
+        line.clear();
+        let n = (&mut from)
+            .take(longest as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        read += n as u64;
+        if n > longest && line.last() != Some(&b'\n') {
+            read += from.skip_until(b'\n')? as u64;
+            continue;
+        }
+        if let Ok(line) = std::str::from_utf8(&line)
+            && !each(line.trim(), read)
+        {
+            return Ok(());
+        }
+    }
 }
 
 fn modified(p: &Path) -> SystemTime {
@@ -62,33 +114,107 @@ fn newest_jsonl(dir: &Path) -> Vec<PathBuf> {
                 .collect()
         })
         .unwrap_or_default();
-    files.sort_by_key(|p| std::cmp::Reverse(modified(p)));
+    files.sort_by_cached_key(|p| std::cmp::Reverse(modified(p)));
     files
+}
+
+/// Claude Code's conversations in one of its log folders, newest first:
+/// not its sub-agents' logs (`agent-….jsonl`) nor the copies it sets aside
+/// (`<id>.orphaned-….jsonl`).
+fn claude_logs(dir: &Path) -> Vec<PathBuf> {
+    let mut logs = newest_jsonl(dir);
+    logs.retain(|p| {
+        p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+            !s.starts_with("agent-") && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+    });
+    logs
+}
+
+/// The folder a Claude Code log says it is for.
+enum Recorded {
+    /// The conversation was moved to this one.
+    Moved(PathBuf),
+    /// Its first record was made here.
+    First(PathBuf),
+}
+
+fn claude_folder(log: &Path) -> Option<Recorded> {
+    let text = |line: &str, key: &str| {
+        line.contains(&format!("\"{key}\":"))
+            .then(|| serde_json::from_str::<serde_json::Value>(line).ok())
+            .flatten()
+            .and_then(|v| v.get(key).and_then(|f| f.as_str()).map(PathBuf::from))
+            .filter(|f| !f.as_os_str().is_empty())
+    };
+    let mut file = std::fs::File::open(log).ok()?;
+    let size = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(TAIL))).ok()?;
+    let mut moved = None;
+    each_line((&file).take(TAIL), LONGEST_LINE, &mut |line, _| {
+        if let Some(f) = text(line, "relocatedCwd") {
+            moved = Some(f);
+        }
+        true
+    })
+    .ok()?;
+    if let Some(f) = moved {
+        return Some(Recorded::Moved(f));
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut first = None;
+    each_line((&file).take(HEAD), LONGEST_LINE, &mut |line, _| {
+        first = text(line, "cwd");
+        first.is_none()
+    })
+    .ok()?;
+    first.map(Recorded::First)
+}
+
+/// Whether two paths are the same folder.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    a == b || real(a) == real(b)
+}
+
+/// Claude Code's newest conversation for `cwd`.
+fn claude_latest(home: &Path, cwd: &Path) -> Option<PathBuf> {
+    let projects = home.join("projects");
+    let own = projects.join(project_folder(cwd));
+    let here = claude_logs(&own)
+        .into_iter()
+        .find(|log| match claude_folder(log) {
+            Some(Recorded::Moved(f)) => same_folder(&f, cwd),
+            // Its first rows can be gone, and what is left be from after
+            // a `cd` into a subfolder.
+            Some(Recorded::First(f)) => f.starts_with(cwd) || same_folder(&f, cwd),
+            None => true,
+        });
+    here.or_else(|| {
+        // A long name is cut short, and it can be chosen
+        // (`CLAUDE_CODE_PROJECT_DIR_NAME`): then only the records tell.
+        let mut logs: Vec<PathBuf> = std::fs::read_dir(&projects)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| *p != own)
+            .flat_map(|p| claude_logs(&p))
+            .collect();
+        logs.sort_by_cached_key(|p| std::cmp::Reverse(modified(p)));
+        logs.into_iter()
+            .take(OPENED)
+            .find(|log| match claude_folder(log) {
+                Some(Recorded::Moved(f) | Recorded::First(f)) => same_folder(&f, cwd),
+                None => false,
+            })
+    })
 }
 
 /// The newest conversation `tool` keeps in `home` for `cwd`.
 pub fn latest(tool: Tool, home: &Path, cwd: &Path) -> Option<Conversation> {
     match tool {
         Tool::Claude => {
-            let projects = home.join("projects");
-            let name = project_folder(cwd);
-            // Long paths are cut short (and a hash added): a folder that
-            // starts the same way.
-            let dir = if projects.join(&name).is_dir() {
-                projects.join(&name)
-            } else {
-                let start: String = name.chars().take(200).collect();
-                std::fs::read_dir(&projects)
-                    .ok()?
-                    .flatten()
-                    .map(|e| e.path())
-                    .find(|p| {
-                        p.is_dir()
-                            && p.file_name()
-                                .is_some_and(|n| n.to_string_lossy().starts_with(&start))
-                    })?
-            };
-            let path = newest_jsonl(&dir).into_iter().next()?;
+            let path = claude_latest(home, cwd)?;
             let id = path.file_stem()?.to_string_lossy().into_owned();
             let relative = path.strip_prefix(home).ok()?.to_owned();
             Some(Conversation {
@@ -121,13 +247,10 @@ pub fn latest(tool: Tool, home: &Path, cwd: &Path) -> Option<Conversation> {
         Tool::Codex => {
             let mut files = Vec::new();
             walk(&home.join("sessions"), 4, &mut files);
-            files.sort_by_key(|p| std::cmp::Reverse(modified(p)));
-            let want = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
-            files.into_iter().take(500).find_map(|path| {
+            files.sort_by_cached_key(|p| std::cmp::Reverse(modified(p)));
+            files.into_iter().take(OPENED).find_map(|path| {
                 let (id, folder) = codex_meta(&path)?;
-                let folder = PathBuf::from(folder);
-                let folder = folder.canonicalize().unwrap_or(folder);
-                if folder != want {
+                if !same_folder(Path::new(&folder), cwd) {
                     return None;
                 }
                 let relative = path.strip_prefix(home).ok()?.to_owned();
@@ -181,13 +304,17 @@ pub fn find(tool: Tool, home: &Path, cwd: &Path, id: &str) -> Option<Conversatio
         Tool::Codex => {
             let mut files = Vec::new();
             walk(&home.join("sessions"), 4, &mut files);
-            let suffix = format!("-{id}.jsonl");
+            // A conversation taken back to an earlier turn goes on in a
+            // newer file.
             files
                 .into_iter()
-                .find(|p| {
+                .filter(|p| {
                     p.file_name()
-                        .is_some_and(|n| n.to_string_lossy().ends_with(&suffix))
+                        .and_then(|n| n.to_str())
+                        .and_then(codex_thread)
+                        == Some(id)
                 })
+                .max_by_key(|p| modified(p))
                 .and_then(found)
         }
         Tool::Gemini => {
@@ -228,14 +355,40 @@ fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 }
 
 fn first_line(path: &Path) -> Option<serde_json::Value> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut line = String::new();
-    io::BufReader::new(file).read_line(&mut line).ok()?;
-    serde_json::from_str(&line).ok()
+    let file = std::fs::File::open(path)
+        .ok()?
+        .take(LONGEST_LINE as u64 + 1);
+    let mut first = None;
+    each_line(file, LONGEST_LINE, &mut |line, _| {
+        first = serde_json::from_str(line).ok();
+        false
+    })
+    .ok()?;
+    first
+}
+
+/// The conversation's id in the name of a Codex file:
+/// `rollout-2026-11-04T10-00-00-<id>.jsonl`, or `<id>_<file's own id>`.
+pub(crate) fn codex_thread(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    let ids = rest.get("2026-11-04T10-00-00".len()..)?.strip_prefix('-')?;
+    let id = ids.split_once('_').map_or(ids, |(thread, _)| thread);
+    (!id.is_empty()).then_some(id)
+}
+
+/// Whether a Codex session is one of its own (a sub-agent, a review of
+/// what it is about to run), by `session_meta`'s `source`: those are
+/// `{"subagent": …}` and `{"internal": …}`. One it does not know is not.
+pub(crate) fn codex_own(source: Option<&serde_json::Value>) -> bool {
+    source.is_some_and(|s| {
+        ["subagent", "internal"]
+            .iter()
+            .any(|k| s.get(k).is_some() || s.as_str() == Some(k))
+    })
 }
 
 /// Gemini CLI's `projects.json`: folders and their project names.
-fn gemini_projects(home: &Path) -> serde_json::Map<String, serde_json::Value> {
+pub(crate) fn gemini_projects(home: &Path) -> serde_json::Map<String, serde_json::Value> {
     std::fs::read_to_string(home.join("projects.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -303,16 +456,17 @@ fn carry_gemini(c: &Conversation, to: &Path) -> io::Result<Conversation> {
     })
 }
 
-/// A Codex session's id and folder, from its first line.
+/// A Codex session's id and folder, from its first line; none when it is
+/// one of Codex's own.
 fn codex_meta(path: &Path) -> Option<(String, String)> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut line = String::new();
-    io::BufReader::new(file).read_line(&mut line).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&line).ok()?;
+    let v = first_line(path)?;
     if v.get("type").and_then(|t| t.as_str()) != Some("session_meta") {
         return None;
     }
     let p = v.get("payload")?;
+    if codex_own(p.get("source")) {
+        return None;
+    }
     let id = p.get("id").and_then(|i| i.as_str())?.to_owned();
     let cwd = p.get("cwd").and_then(|c| c.as_str())?.to_owned();
     Some((id, cwd))
@@ -522,5 +676,180 @@ mod tests {
         std::fs::write(day.join("rollout-2026-11-05T10-00-00-t-99.jsonl"), "{}\n").expect("write");
         assert!(find(Tool::Codex, &codex, &work, "t-99").is_some());
         assert!(find(Tool::Codex, &codex, &work, "t-9").is_none());
+    }
+
+    #[test]
+    fn a_line_that_is_too_long_is_passed_over_whole() {
+        let text = b"ab\n123456789{}\n \xff\n12345\ncd";
+        let mut lines = Vec::new();
+        each_line(&text[..], 5, &mut |line, read| {
+            lines.push((line.to_owned(), read));
+            true
+        })
+        .expect("read");
+        let lines: Vec<(&str, u64)> = lines.iter().map(|(l, n)| (l.as_str(), *n)).collect();
+        assert_eq!(lines, [("ab", 3), ("12345", 24), ("cd", 26)]);
+    }
+
+    /// Writes a Claude Code log whose first row was made in `cwd`.
+    fn claude_log(home: &Path, folder: &str, id: &str, cwd: &str) -> PathBuf {
+        let dir = home.join("projects").join(folder);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join(format!("{id}.jsonl"));
+        let row = serde_json::json!({ "type": "user", "cwd": cwd });
+        std::fs::write(&path, format!("{{\"type\":\"mode\"}}\n{row}\n")).expect("write");
+        path
+    }
+
+    fn at(path: &Path, seconds: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| {
+                f.set_modified(
+                    SystemTime::UNIX_EPOCH
+                        + std::time::Duration::from_secs(1_790_000_000 + seconds),
+                )
+            })
+            .expect("time");
+    }
+
+    #[test]
+    fn a_folder_whose_name_only_starts_the_same_is_another_project() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        claude_log(home, "-w-app-old", "c1", "/w/app-old");
+        for cwd in ["/w/app", "/w/ap", "/w", "/"] {
+            assert_eq!(latest(Tool::Claude, home, Path::new(cwd)), None, "{cwd}");
+        }
+        // Nothing in the log says whose it is: still not this folder's.
+        std::fs::write(home.join("projects/-w-app-old/c1.jsonl"), "{}\n").expect("write");
+        assert_eq!(latest(Tool::Claude, home, Path::new("/w/app")), None);
+    }
+
+    #[test]
+    fn two_projects_that_share_a_log_folder_are_told_apart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        at(&claude_log(home, "-w-my-app", "under", "/w/my_app"), 1);
+        at(&claude_log(home, "-w-my-app", "dash", "/w/my-app"), 2);
+        let id = |cwd: &str| latest(Tool::Claude, home, Path::new(cwd)).map(|c| c.id);
+        assert_eq!(id("/w/my_app").as_deref(), Some("under"));
+        assert_eq!(id("/w/my-app").as_deref(), Some("dash"));
+        assert_eq!(id("/w/my.app"), None);
+        // One that began in the folder and whose first rows were trimmed
+        // after a `cd` is still the folder's.
+        at(&claude_log(home, "-w-my-app", "deep", "/w/my-app/src"), 3);
+        assert_eq!(id("/w/my-app").as_deref(), Some("deep"));
+        // One that was moved to another folder is that folder's.
+        let moved = claude_log(home, "-w-my-app", "moved", "/w/my-app");
+        let mut text = std::fs::read_to_string(&moved).expect("read");
+        text.push_str("{\"type\":\"relocated\",\"relocatedCwd\":\"/w/my_app\"}\n");
+        std::fs::write(&moved, text).expect("write");
+        at(&moved, 4);
+        assert_eq!(id("/w/my-app").as_deref(), Some("deep"));
+        assert_eq!(id("/w/my_app").as_deref(), Some("moved"));
+    }
+
+    #[test]
+    fn a_log_folder_with_a_cut_or_chosen_name_is_known_by_its_records() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let long = format!("/w/{}", "deep/".repeat(60));
+        let long = long.trim_end_matches('/');
+        let start: String = project_folder(Path::new(long)).chars().take(200).collect();
+        at(
+            &claude_log(
+                home,
+                &format!("{start}-abc123"),
+                "other",
+                &format!("{long}x"),
+            ),
+            2,
+        );
+        assert_eq!(latest(Tool::Claude, home, Path::new(long)), None);
+        at(
+            &claude_log(home, &format!("{start}-def456"), "mine", long),
+            1,
+        );
+        let c = latest(Tool::Claude, home, Path::new(long)).expect("found");
+        assert_eq!(c.id, "mine");
+        at(&claude_log(home, "work", "chosen", "/w/app"), 1);
+        let c = latest(Tool::Claude, home, Path::new("/w/app")).expect("found");
+        assert_eq!(c.id, "chosen");
+    }
+
+    #[test]
+    fn set_aside_copies_and_sub_agents_are_no_conversations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let id = "11111111-2222-4333-8444-555555555555";
+        at(&claude_log(home, "-w-app", id, "/w/app"), 1);
+        at(
+            &claude_log(home, "-w-app", &format!("{id}.orphaned-17-ab"), "/w/app"),
+            2,
+        );
+        at(&claude_log(home, "-w-app", "agent-a1b2c3", "/w/app"), 3);
+        let c = latest(Tool::Claude, home, Path::new("/w/app")).expect("found");
+        assert_eq!(c.id, id);
+    }
+
+    #[test]
+    fn claude_makes_two_dashes_of_an_emoji() {
+        // It replaces UTF-16 units, not characters.
+        assert_eq!(project_folder(Path::new("/w/é\u{1f980}x")), "-w----x");
+    }
+
+    fn codex_log(home: &Path, name: &str, id: &str, source: serde_json::Value) -> PathBuf {
+        let day = home.join("sessions/2026/11/04");
+        std::fs::create_dir_all(&day).expect("mkdir");
+        let path = day.join(format!("rollout-2026-11-04T10-00-00-{name}.jsonl"));
+        let meta = serde_json::json!({
+            "type": "session_meta",
+            "payload": { "id": id, "cwd": "/w/app", "source": source },
+        });
+        std::fs::write(&path, format!("{meta}\n")).expect("write");
+        path
+    }
+
+    #[test]
+    fn codexs_own_sessions_are_not_the_folders_conversation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        use serde_json::json;
+        at(&codex_log(home, "a1", "a1", json!("cli")), 1);
+        at(
+            &codex_log(
+                home,
+                "a2",
+                "a2",
+                json!({ "subagent": { "thread_spawn": { "depth": 1 } } }),
+            ),
+            2,
+        );
+        at(
+            &codex_log(home, "a3", "a3", json!({ "internal": "guardian" })),
+            3,
+        );
+        let id = || latest(Tool::Codex, home, Path::new("/w/app")).map(|c| c.id);
+        assert_eq!(id().as_deref(), Some("a1"));
+        // A source this version does not know is a conversation.
+        at(&codex_log(home, "a4", "a4", json!({ "custom": "x" })), 4);
+        assert_eq!(id().as_deref(), Some("a4"));
+    }
+
+    #[test]
+    fn a_reverted_codex_thread_is_found_in_its_newest_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let source = serde_json::json!("cli");
+        at(&codex_log(home, "t-1", "t-1", source.clone()), 1);
+        let reverted = codex_log(home, "t-1_r-2", "t-1", source);
+        at(&reverted, 2);
+        let c = find(Tool::Codex, home, Path::new("/w/app"), "t-1").expect("found");
+        assert_eq!(c.path, reverted);
+        // The second part names the file, not the thread.
+        assert_eq!(find(Tool::Codex, home, Path::new("/w/app"), "r-2"), None);
+        assert_eq!(find(Tool::Codex, home, Path::new("/w/app"), "1"), None);
     }
 }

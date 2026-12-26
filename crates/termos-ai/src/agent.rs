@@ -104,6 +104,16 @@ impl View {
         }
     }
 
+    /// Its last answer, when the last turn ended in this window and nothing
+    /// was asked since (D-139).
+    pub fn last_words(&self) -> Option<std::sync::Arc<str>> {
+        self.finished.as_ref()?;
+        self.items.iter().rev().find_map(|i| match i {
+            Item::Assistant { text, .. } if !text.trim().is_empty() => Some(text.as_str().into()),
+            _ => None,
+        })
+    }
+
     fn turn_finished(&mut self) {
         let answer = self.items.iter().rev().find_map(|i| match i {
             Item::Assistant { text, .. } => text.lines().map(str::trim).find(|l| !l.is_empty()),
@@ -608,9 +618,13 @@ struct Session {
     audit: Option<AuditLog>,
     history_dir: Option<PathBuf>,
     created: String,
+    /// When something was last said, by either side.
+    updated: String,
     profile: String,
     workspace: PathBuf,
     journal: Option<Arc<Journal>>,
+    /// Nobody talks to it.
+    headless: bool,
 }
 
 /// Waits for an input the predicate accepts; `None` when the window
@@ -898,14 +912,18 @@ impl Session {
             logs: Some(RunLogs::new(&launch.paths.state_dir)),
         };
         // The session's identity, audit log and history.
-        let (id, messages, usage, created) = match resumed {
-            Some(s) => (s.id, s.messages, s.usage, s.created),
-            None => (
-                history::new_id(),
-                Vec::new(),
-                Usage::default(),
-                jiff::Timestamp::now().to_string(),
-            ),
+        let (id, messages, usage, created, updated) = match resumed {
+            Some(s) => (s.id, s.messages, s.usage, s.created, s.updated),
+            None => {
+                let now = jiff::Timestamp::now().to_string();
+                (
+                    history::new_id(),
+                    Vec::new(),
+                    Usage::default(),
+                    now.clone(),
+                    now,
+                )
+            }
         };
         let mut audit = match AuditLog::open(&audit::dir(&launch.paths.state_dir), &id) {
             Ok(a) => Some(a),
@@ -967,14 +985,26 @@ impl Session {
             audit,
             history_dir,
             created,
+            updated,
             profile: launch.profile.clone(),
             workspace,
             journal: launch.journal.clone(),
+            headless: launch.headless.is_on(),
         })
     }
 
-    fn save(&self) {
+    /// After something was said.
+    fn save(&mut self) {
+        self.updated = jiff::Timestamp::now().to_string();
+        self.write_down();
+    }
+
+    /// The conversation as it is; one without a word is none.
+    fn write_down(&self) {
         let Some(dir) = &self.history_dir else { return };
+        if self.messages.is_empty() {
+            return;
+        }
         let saved = Saved {
             version: 1,
             id: self.id.clone(),
@@ -983,10 +1013,11 @@ impl Session {
             model: self.model.clone(),
             workspace: self.workspace.clone(),
             created: self.created.clone(),
-            updated: jiff::Timestamp::now().to_string(),
+            updated: self.updated.clone(),
             messages: self.messages.clone(),
             usage: self.usage,
             audit_head: self.audit.as_ref().map(|a| a.head().to_owned()),
+            headless: self.headless,
         };
         if let Err(e) = saved.save(dir) {
             tracing::warn!("cannot save the conversation: {e}");
@@ -1419,7 +1450,8 @@ impl Session {
                 state: "ended".into(),
             });
         }
-        self.save();
+        // Closing it is no part of the conversation: its time stays.
+        self.write_down();
         let hub = std::mem::take(&mut self.tools.mcp);
         hub.shutdown().await;
     }

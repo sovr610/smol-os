@@ -61,9 +61,11 @@ Never close the user's panes.
 `layout.select tiled`, `monitor.open`, `markdown.open README.md`,
 `files.open .`, `center.open` (AI agents and the system, live). TermOS
 refuses some: quitting, closing panes, the computer's power and lock, typing
-into several panes at once, recording, layout files and saved commands. Change
-the user's layout or workspaces only when they ask.
+into several panes at once, recording, layout files, saved commands, and
+commits from a review. Change the user's layout or workspaces only when they
+ask.
 
 Useful `tos` verbs: `tos split right -- CMD`, `tos float -- CMD`, `tos zoom`,
 `tos title NAME`, `tos layout NAME`, `tos workspace new`, `tos files [DIR]`,
-`tos monitor`, `tos center`, `tos usage`, `tos info` (this pane and session).
+`tos review` (the user's window on what changed here), `tos monitor`,
+`tos center`, `tos usage`, `tos info` (this pane and session).

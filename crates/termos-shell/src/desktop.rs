@@ -56,6 +56,7 @@ mod attend;
 mod find;
 mod menus;
 pub(crate) mod power;
+mod review;
 mod sound;
 mod tools;
 mod wall;
@@ -105,11 +106,16 @@ pub struct Pane {
     pub attention: Option<Attention>,
     /// The agent CLI its hooks reported, for restoring it (D-116).
     pub hooked: Option<Hooked>,
+    /// Its agent is in the middle of a turn, as its hooks say (D-139).
+    working: bool,
     /// An agent here asked and has no answer yet. Unlike the mark, looking
     /// around in its question does not end it.
     asked: bool,
     /// What its app window last said it wants the user for (D-132).
     app_attention: Option<termos_core::app::AppAttention>,
+    /// What its agent said when its last turn ended; gone when it works on
+    /// (D-139).
+    said: Option<std::sync::Arc<str>>,
 }
 
 /// What runs in an agent CLI's window.
@@ -576,6 +582,9 @@ pub struct Desktop {
     armed: BTreeMap<PaneId, Option<Instant>>,
     /// The question about a project's own commands that is open (D-135).
     asking: Option<tools::AskingProject>,
+    /// Reviews' comments waiting for the user to pick an agent, by the
+    /// review's window (D-139).
+    comments: BTreeMap<PaneId, review::Comments>,
     /// The drop-down terminal, and the pane that had the focus before it
     /// showed (D-120).
     quick: Option<PaneId>,
@@ -743,6 +752,7 @@ impl Desktop {
             search_wake: None,
             armed: BTreeMap::new(),
             asking: None,
+            comments: BTreeMap::new(),
             quick: None,
             quick_back: None,
             sync: std::collections::BTreeSet::new(),
@@ -1414,6 +1424,8 @@ impl Desktop {
                 own_program,
                 ran: None,
                 told: None,
+                said: None,
+                working: false,
                 answering: false,
                 app_attention: None,
             },
@@ -1520,16 +1532,19 @@ impl Desktop {
         let cmd: Command = reopen
             .parse()
             .map_err(|e: crate::commands::CommandError| e.0)?;
-        let app = match &cmd {
-            Command::CenterOpen | Command::UsageOpen | Command::PackagesOpen => {
-                let kind = match cmd {
-                    Command::CenterOpen => termos_core::app::LaunchKind::Center,
-                    Command::UsageOpen => termos_core::app::LaunchKind::Usage,
-                    _ => termos_core::app::LaunchKind::Packages,
-                };
-                self.launcher_app(kind, "")?
-            }
-            _ => self
+        use termos_core::app::LaunchKind;
+        let launched = match &cmd {
+            Command::CenterOpen => Some((LaunchKind::Center, "")),
+            Command::UsageOpen => Some((LaunchKind::Usage, "")),
+            Command::PackagesOpen => Some((LaunchKind::Packages, "")),
+            Command::AgentDays => Some((LaunchKind::AgentDays, "")),
+            Command::ReviewOpen(dir) => Some((LaunchKind::Review, dir.as_str())),
+            Command::ReviewSince(arg) => Some((LaunchKind::ReviewSince, arg.as_str())),
+            _ => None,
+        };
+        let app = match launched {
+            Some((kind, arg)) => self.launcher_app(kind, arg)?,
+            None => self
                 .build_app(&cmd)
                 .ok_or_else(|| format!("`{reopen}` opens no app window"))?,
         };
@@ -1572,6 +1587,8 @@ impl Desktop {
                 own_program: false,
                 ran: None,
                 told: None,
+                said: None,
+                working: false,
                 answering: false,
                 app_attention: None,
             },
@@ -1706,21 +1723,23 @@ impl Desktop {
 
     fn launch(&mut self, kind: termos_core::app::LaunchKind, arg: &str) {
         match self.launcher_app(kind, arg) {
-            Ok(app) => {
-                let id = self.open_app(app);
-                // Agent windows are working windows: give them most of the
-                // screen.
-                let area = self.layout_area();
-                let rect = Rect::new(
-                    area.x + area.w / 20,
-                    area.y + area.h / 20,
-                    area.w - area.w / 10,
-                    area.h - area.h / 10,
-                );
-                self.session.active_mut().set_float_rect(id, rect, area);
-            }
+            Ok(app) => self.open_launched(app),
             Err(e) => self.notify(Level::Error, e),
         }
+    }
+
+    /// Opens a window the launcher made: a working window, over most of the
+    /// screen.
+    fn open_launched(&mut self, app: Box<dyn App>) {
+        let id = self.open_app(app);
+        let area = self.layout_area();
+        let rect = Rect::new(
+            area.x + area.w / 20,
+            area.y + area.h / 20,
+            area.w - area.w / 10,
+            area.h - area.h / 10,
+        );
+        self.session.active_mut().set_float_rect(id, rect, area);
     }
 
     /// A launch context for the launcher's calls.
@@ -1878,12 +1897,7 @@ impl Desktop {
                 return;
             }
         };
-        if let Some(idx) = self
-            .session
-            .workspaces
-            .iter()
-            .position(|w| w.name == layout.name)
-        {
+        if let Some(idx) = self.worktree_workspace(&layout.name, &layout.path) {
             self.session.select(idx);
             return;
         }
@@ -1900,7 +1914,7 @@ impl Desktop {
                 .launcher_app_in(termos_core::app::LaunchKind::Agent, "", dir.clone())
                 .map(|mut app| {
                     if let Some(p) = prompt {
-                        let _ = app.handle_paste(p);
+                        app.first_message(p);
                     }
                     // Not a window here first: it is the workspace's own.
                     let id = self.alloc_id();
@@ -1949,103 +1963,6 @@ impl Desktop {
         self.build_workspace(&spec, &layout.path, &layout.name, Some(first));
         if let Some(note) = layout.note {
             self.notify(Level::Warn, note);
-        }
-    }
-
-    /// A review's comments for the agent of a worktree (D-114): pasted into
-    /// its agent pane and sent, or, with none running, the first prompt of
-    /// a new one there (in the worktree's workspace, opened if need be).
-    fn tell_agent(&mut self, worktree: &str, dir: &std::path::Path, text: &str) {
-        let area = self.layout_area();
-        let in_workspace: Vec<PaneId> = self
-            .session
-            .workspaces
-            .iter()
-            .filter(|w| w.name == worktree)
-            .flat_map(Workspace::panes)
-            .collect();
-        let is_agent = |p: &Pane| p.agent.is_some() && matches!(p.kind, PaneKind::Term { .. });
-        let cwd_of = |p: &Pane| match &p.kind {
-            PaneKind::Term { pty, .. } => p.cwd.clone().or_else(|| pty.foreground_cwd()),
-            PaneKind::App(_) => None,
-        };
-        // Folders compared with links resolved (macOS's /var is
-        // /private/var).
-        let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
-        let dir = canon(dir);
-        let running = in_workspace
-            .into_iter()
-            .find(|id| self.panes.get(id).is_some_and(is_agent))
-            .or_else(|| {
-                self.panes
-                    .iter()
-                    .find(|(_, p)| {
-                        is_agent(p) && cwd_of(p).is_some_and(|c| canon(&c).starts_with(&dir))
-                    })
-                    .map(|(id, _)| *id)
-            });
-        if let Some(id) = running {
-            let bytes = match self.panes.get(&id).map(|p| &p.kind) {
-                Some(PaneKind::Term { vt, .. }) => encode_paste(text, &vt.modes()),
-                _ => return,
-            };
-            self.write_to_pane(id, bytes);
-            self.write_to_pane(id, b"\r".to_vec());
-            if let Some(w) = self.session.find(id) {
-                self.session.select(w);
-                self.session.active_mut().set_focus(id);
-            }
-            self.notify(
-                Level::Info,
-                format!("sent the review to {worktree}'s agent"),
-            );
-            return;
-        }
-        // None running: one with the comments as its first message.
-        let agent = self.launch_context().and_then(|(launcher, cwd)| {
-            let ctx = termos_core::app::LaunchContext {
-                config: &self.config,
-                paths: &self.opts.paths,
-                cwd: cwd.as_deref(),
-                socket: self.opts.server_socket.as_deref(),
-                session: &self.session.name,
-            };
-            launcher.worktree(worktree, &ctx).ok()?.agent
-        });
-        let Some(preset) = agent.filter(|a| !first_prompt_args(a, "").is_empty()) else {
-            self.copy_text(text.to_owned(), ClipSource::App("review".into()));
-            self.notify(
-                Level::Info,
-                "no agent CLI for this worktree: the comments are on the clipboard to paste",
-            );
-            return;
-        };
-        if let Some(w) = self
-            .session
-            .workspaces
-            .iter()
-            .position(|w| w.name == worktree)
-        {
-            self.session.select(w);
-            match self.spawn_agent_pane(
-                &preset,
-                Some(dir.to_owned()),
-                (area.w / 2, area.h),
-                Some(text),
-            ) {
-                Ok(id) => {
-                    if !self
-                        .session
-                        .active_mut()
-                        .add_split(id, SplitHow::Auto, area)
-                    {
-                        self.session.active_mut().add_float(id, area);
-                    }
-                }
-                Err(e) => self.notify(Level::Error, format!("cannot start {preset}: {e}")),
-            }
-        } else {
-            self.open_worktree_with(worktree, area, FirstMessage::Text(text));
         }
     }
 
@@ -2204,14 +2121,31 @@ impl Desktop {
 
     /// The focused pane's working directory, for new panes.
     fn focused_cwd(&self) -> Option<PathBuf> {
-        let pane = self.panes.get(&self.focused()?)?;
-        match &pane.kind {
-            PaneKind::Term { pty, .. } => pane.cwd.clone().or_else(|| pty.foreground_cwd()),
-            PaneKind::App(_) => None,
+        let id = self.focused()?;
+        match &self.panes.get(&id)?.kind {
+            PaneKind::Term { .. } => self.cwd_of(id),
+            PaneKind::App(app) => app.folder(),
         }
     }
 
+    /// Closes a pane; what was written in its window and went nowhere is on
+    /// the clipboard then.
     fn close_pane(&mut self, id: PaneId) {
+        let unsent = self.panes.get(&id).and_then(|p| match &p.kind {
+            PaneKind::App(app) => app.unsent(),
+            PaneKind::Term { .. } => None,
+        });
+        if let Some(text) = unsent {
+            self.copy_quietly(text, ClipSource::App("review".into()));
+            self.notify(
+                Level::Info,
+                "the comments were not sent: they are on the clipboard",
+            );
+        }
+        self.remove_pane(id);
+    }
+
+    fn remove_pane(&mut self, id: PaneId) {
         let active = self.session.active();
         if active.is_floating(id) {
             let area = self.layout_area();
@@ -2245,6 +2179,7 @@ impl Desktop {
         }
         self.ui.drag = None;
         self.armed.remove(&id);
+        self.comments.remove(&id);
         self.sync.remove(&id);
         self.stop_recording(id);
         if self.quick == Some(id) {
@@ -2957,11 +2892,14 @@ impl Desktop {
                 worktree,
                 dir,
                 text,
-            } => {
-                // The review is done; the agent's pane is what to watch now.
-                self.close_pane(id);
-                self.tell_agent(&worktree, &dir, &text);
-            }
+            } => self.send_review(
+                id,
+                review::Comments {
+                    worktree,
+                    dir,
+                    text,
+                },
+            ),
         }
     }
 
@@ -3498,27 +3436,22 @@ impl Desktop {
             Command::SoundRefresh => self.sound_command(sound::SoundChange::Refresh),
             Command::ClockZone(z) => self.set_time_zone(&z),
             Command::WorktreeReview(name) => {
-                // A review of it already open comes forward instead.
-                let open = (!name.is_empty())
-                    .then(|| format!("worktree.review {name}"))
-                    .and_then(|want| {
-                        self.panes.iter().find_map(|(id, p)| match &p.kind {
-                            PaneKind::App(app)
-                                if app.reopen().as_deref() == Some(want.as_str()) =>
-                            {
-                                Some(*id)
-                            }
-                            _ => None,
-                        })
-                    });
-                match open.and_then(|id| Some((id, self.session.find(id)?))) {
-                    Some((id, w)) => {
-                        self.session.select(w);
-                        self.session.active_mut().set_focus(id);
-                    }
-                    None => self.launch(termos_core::app::LaunchKind::WorktreeReview, &name),
+                self.open_review(termos_core::app::LaunchKind::WorktreeReview, &name);
+            }
+            Command::ReviewOpen(dir) => {
+                self.open_review(termos_core::app::LaunchKind::Review, &dir);
+            }
+            Command::ReviewSince(arg) => {
+                self.open_review(termos_core::app::LaunchKind::ReviewSince, &arg);
+            }
+            Command::ReviewSend(window, to) => self.review_send(window, &to),
+            Command::ReviewCommit(dir) => {
+                if let Some(dir) = self.folder_named(&dir, "review.commit") {
+                    let dir = dir.display().to_string();
+                    self.open_termos_window(&["commit", "--wait", &dir], "commit", area);
                 }
             }
+            Command::WorktreeAt(arg) => self.worktree_at(&arg, area),
             Command::WorktreeRun(rest) => {
                 let mut args = vec!["worktree", "--wait"];
                 args.extend(rest.split_whitespace());
@@ -3534,6 +3467,7 @@ impl Desktop {
             }
             Command::AccountUse(arg) => self.use_account(&arg),
             Command::UsageOpen => self.launch(termos_core::app::LaunchKind::Usage, ""),
+            Command::AgentDays => self.launch(termos_core::app::LaunchKind::AgentDays, ""),
             Command::HarnessOpen(goal) => {
                 self.launch(termos_core::app::LaunchKind::Harness, &goal);
             }
@@ -3560,10 +3494,16 @@ impl Desktop {
             Command::FileEdit(path) => {
                 // `PATH:LINE[:COL]` opens the editor at the line (D-118),
                 // unless that is itself the name of a file.
+                let one_less = path
+                    .rsplit_once(':')
+                    .and_then(|(p, l)| Some((p, Some(l.parse::<u32>().ok()?), None)));
                 let (file, line, column) = if self.resolve_path(&path).exists() {
                     (path.as_str(), None, None)
                 } else {
-                    termos_term::links::split_line(&path)
+                    // `img:3:12`: line 12 of the file `img:3`, if there is one.
+                    one_less
+                        .filter(|(p, ..)| self.resolve_path(p).exists())
+                        .unwrap_or_else(|| termos_term::links::split_line(&path))
                 };
                 let path = self.resolve_path(file);
                 let (program, mut args) = self.edit_command();
@@ -3591,11 +3531,15 @@ impl Desktop {
                 let estimate = (area.w / 2, area.h);
                 match self.spawn_pane(cwd, estimate, Some((program.clone(), args))) {
                     Ok(id) => {
-                        if !self
-                            .session
-                            .active_mut()
-                            .add_split(id, SplitHow::Auto, area)
-                        {
+                        // From a floating window: over it, not behind it.
+                        let over = self
+                            .focused()
+                            .and_then(|f| self.session.active().float_rect(f));
+                        let ws = self.session.active_mut();
+                        if let Some(rect) = over {
+                            ws.add_float(id, area);
+                            ws.set_float_rect(id, rect, area);
+                        } else if !ws.add_split(id, SplitHow::Auto, area) {
                             self.close_pane(id);
                             self.notify(Level::Warn, "no space for new pane");
                         }
@@ -3729,7 +3673,12 @@ impl Desktop {
                 // `task <name>` is typed; build, run and test are listed.
                 Command::Task(ref t) if !matches!(t.as_str(), "build" | "run" | "test") => continue,
                 // Only examples of what can be typed after them.
-                Command::WorktreeRun(_) | Command::HarnessBest(_) | Command::PkgRun(_) => continue,
+                Command::WorktreeRun(_)
+                | Command::WorktreeAt(_)
+                | Command::ReviewSince(_)
+                | Command::ReviewSend(..)
+                | Command::HarnessBest(_)
+                | Command::PkgRun(_) => continue,
                 Command::WorktreeNew(ref t)
                 | Command::WorktreeOpen(ref t)
                 | Command::WorktreeReview(ref t)
@@ -3838,6 +3787,11 @@ impl Desktop {
                     h.set_limit(config.clipboard.history);
                 }
                 self.config = config;
+                for p in self.panes.values_mut() {
+                    if let PaneKind::App(app) = &mut p.kind {
+                        app.config_changed(&self.config);
+                    }
+                }
                 self.refresh_themes();
                 self.sync_wallpaper();
                 self.ui.key_state = KeyState::Normal;

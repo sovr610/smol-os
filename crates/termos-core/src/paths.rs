@@ -232,6 +232,17 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// A canonical path as people and programs write it. Windows' are verbatim
+/// (`\\?\D:\…`), which `cmd.exe` and some editors do not take as a folder;
+/// elsewhere they are the same.
+pub fn plain(p: PathBuf) -> PathBuf {
+    let text = p.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +379,20 @@ mod tests {
         );
         let dir = tempfile::tempdir().expect("tempdir");
         ensure_private_dir(&dir.path().join("a").join("b")).expect("created");
+    }
+
+    #[test]
+    fn verbatim_paths_are_made_plain() {
+        assert_eq!(
+            plain(PathBuf::from(r"\\?\D:\a\termos.exe")),
+            PathBuf::from(r"D:\a\termos.exe")
+        );
+        // A network path keeps its verbatim form.
+        let unc = PathBuf::from(r"\\?\UNC\host\share\termos.exe");
+        assert_eq!(plain(unc.clone()), unc);
+        assert_eq!(
+            plain(PathBuf::from("/usr/bin/termos")),
+            PathBuf::from("/usr/bin/termos")
+        );
     }
 }

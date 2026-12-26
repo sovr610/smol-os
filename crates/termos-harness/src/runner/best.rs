@@ -342,7 +342,7 @@ impl Attempt {
             self.shared.update(|v| v.tasks[self.index].held = Some(why));
         }
         let w = wt.clone();
-        let changed = blocking(move || worktrees::changes(&w)).await;
+        let changed = blocking(move || termos_devkit::changes::of(&w)).await;
         if let Ok(c) = &changed {
             let stat = (c.added(), c.removed(), c.files.len());
             self.shared

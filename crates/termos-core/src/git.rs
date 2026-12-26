@@ -10,54 +10,179 @@
 //! In worktrees TermOS made, `termos_devkit::worktrees` knows the git
 //! folder on record and uses that one.
 
+use std::io::{Error, ErrorKind, Read as _, Result};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
+
+/// The longest a git command that only looks may take: a named pipe where
+/// git expects a file, or a network folder that is gone, never ends.
+pub const LIMIT: Duration = Duration::from_secs(120);
+
+/// What a command said ([`run`]).
+#[derive(Debug)]
+pub struct Said {
+    pub out: Vec<u8>,
+    /// `out` is only its beginning; the command was ended.
+    pub cut: bool,
+    /// Its error messages.
+    pub err: Vec<u8>,
+    pub status: ExitStatus,
+}
+
+/// Runs a git command that only looks, within [`LIMIT`]; at most `most`
+/// bytes of its output.
+pub fn run(mut c: Command, most: Option<u64>) -> Result<Said> {
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    let complaint = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut e) = err {
+            let _ = e.by_ref().take(16 * 1024).read_to_end(&mut text);
+            let _ = std::io::copy(&mut e, &mut std::io::sink());
+        }
+        text
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(o) = out {
+            let _ = o
+                .take(most.map_or(u64::MAX, |m| m.saturating_add(1)))
+                .read_to_end(&mut bytes);
+        }
+        let _ = tx.send(bytes);
+    });
+    let Ok(mut out) = rx.recv_timeout(LIMIT) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let minutes = LIMIT.as_secs() / 60;
+        return Err(Error::new(
+            ErrorKind::TimedOut,
+            format!("git took longer than {minutes} minutes"),
+        ));
+    };
+    let cut = most.is_some_and(|m| out.len() as u64 > m);
+    if cut {
+        // It waits to print the rest.
+        let _ = child.kill();
+        out.truncate(usize::try_from(most.unwrap_or_default()).unwrap_or(usize::MAX));
+    }
+    Ok(Said {
+        out,
+        cut,
+        status: child.wait()?,
+        err: complaint.join().unwrap_or_default(),
+    })
+}
+
+/// What git has against a folder it cannot be asked about ([`look`]):
+/// `bad config line 3 in file .git/config`.
+pub fn complaint(dir: &Path) -> Option<String> {
+    let mut ask = base(dir);
+    ask.args(["rev-parse", "--git-dir"]);
+    let said = run(ask, None).ok()?;
+    let text = String::from_utf8_lossy(&said.err);
+    let line = text.lines().next().filter(|_| !said.status.success())?;
+    Some(line.trim_start_matches("fatal: ").trim().to_owned())
+}
+
+/// Which git there is: its first two numbers.
+pub fn version() -> Option<(u32, u32)> {
+    let out = Command::new("git").arg("--version").output().ok()?;
+    parse_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `git version 2.39.5 (Apple Git-154)`
+fn parse_version(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.split_whitespace().nth(2)?.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Git for looking at a repository ([`look`]).
+#[derive(Debug)]
+pub struct Look {
+    pub git: Command,
+    /// The repository has filters of its own (git-crypt, `git lfs install
+    /// --local`), which did not run: a file that needs one can look
+    /// changed.
+    pub filters_aside: bool,
+}
 
 /// `git -C dir` for a command that only reads (`status`, `rev-parse`,
 /// `diff --no-ext-diff --no-textconv`), so that nothing in the repository
 /// makes it run a program. With `status` and `diff`, pass
 /// [`NO_SUBMODULES`]: git looks into a submodule with that one's settings.
+/// Never for a commit: without its filters a secret file would go in as it
+/// is.
 ///
-/// `None` without git, or when the repository's filters cannot be told.
-pub fn look(dir: &Path) -> Option<Command> {
-    let out = base(dir)
-        .args(["config", "--show-scope", "-z", "--name-only"])
-        .args(["--get-regexp", r"^filter\."])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+/// `None` without git, or when the repository's programs cannot be told.
+pub fn look(dir: &Path) -> Option<Look> {
+    let mut ask = base(dir);
+    ask.args(["config", "--show-scope", "-z", "--name-only"])
+        .args(["--get-regexp", r"^(filter|hook|lfs\.extension)\."]);
+    let out = run(ask, None).ok()?;
     let mut git = base(dir);
-    match out.status.code() {
-        Some(0) => {
-            let text = String::from_utf8(out.stdout).ok()?;
-            let mut drivers: Vec<&str> = Vec::new();
-            let mut parts = text.split('\0');
-            while let (Some(scope), Some(name)) = (parts.next(), parts.next()) {
-                // The user's own filters (git-lfs) stay.
-                if matches!(scope, "system" | "global" | "command") {
-                    continue;
-                }
-                let driver = name.strip_prefix("filter.")?.rsplit_once('.')?.0;
-                // `-c` ends the name at the first `=`.
-                if driver.contains(['=', '\n']) {
-                    return None;
-                }
-                if !drivers.contains(&driver) {
-                    drivers.push(driver);
-                }
-            }
-            for d in drivers {
-                for set in ["clean=", "smudge=", "process=", "required=false"] {
-                    git.arg("-c").arg(format!("filter.{d}.{set}"));
-                }
-            }
-        }
+    let mut filters: Vec<&str> = Vec::new();
+    let mut hooks: Vec<&str> = Vec::new();
+    let text = match out.status.code() {
+        Some(0) => String::from_utf8(out.out).ok()?,
         // There are none.
-        Some(1) => {}
+        Some(1) => String::new(),
         _ => return None,
+    };
+    let mut parts = text.split('\0');
+    while let (Some(scope), Some(name)) = (parts.next(), parts.next()) {
+        // The user's own (git-lfs) stay.
+        if matches!(scope, "system" | "global" | "command") {
+            continue;
+        }
+        let (list, rest) = if name.starts_with("lfs.extension.") {
+            // A program that git-lfs runs for the user's own filter.
+            (&mut filters, "lfs.clean")
+        } else if let Some(rest) = name.strip_prefix("filter.") {
+            (&mut filters, rest)
+        } else {
+            // Hooks named in the settings (git 2.54), which
+            // `core.hooksPath` does not switch off.
+            (&mut hooks, name.strip_prefix("hook.")?)
+        };
+        // `hook.jobs` is a setting for all of them, and names none.
+        let Some((own, _)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        // `-c` ends the name at the first `=`.
+        if own.contains(['=', '\n']) {
+            return None;
+        }
+        if !list.contains(&own) {
+            list.push(own);
+        }
     }
-    Some(git)
+    for f in &filters {
+        for set in ["clean=", "smudge=", "process=", "required=false"] {
+            git.arg("-c").arg(format!("filter.{f}.{set}"));
+        }
+    }
+    for h in &hooks {
+        git.arg("-c").arg(format!("hook.{h}.enabled=false"));
+    }
+    Some(Look {
+        git,
+        filters_aside: !filters.is_empty(),
+    })
 }
+
+/// What git takes from its environment about which repository it is in: a
+/// shell that TermOS was started from may have set it.
+pub const ENVIRONMENT: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
 
 /// See [`look`].
 pub const NO_SUBMODULES: &str = "--ignore-submodules=dirty";
@@ -75,12 +200,21 @@ fn base(dir: &Path) -> Command {
                 "core.hooksPath=/dev/null"
             },
         ])
+        // A signature is checked with a program the settings can name.
+        .args(["-c", "log.showSignature=false"])
+        // A folder that only looks like a repository, inside another.
+        .args(["-c", "safe.bareRepository=explicit"])
         // Nothing is written, and nothing fetched.
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "none")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // `git replace` can show another file than the one there is.
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .stdin(Stdio::null());
+    for var in ENVIRONMENT {
+        c.env_remove(var);
+    }
     c
 }
 
@@ -129,6 +263,7 @@ mod tests {
         touch("one\n", 10);
         let out = look(&repo)
             .expect("git")
+            .git
             .args(status)
             .output()
             .expect("git");
@@ -136,6 +271,7 @@ mod tests {
         touch("two\n", 20);
         let out = look(&repo)
             .expect("git")
+            .git
             .args(status)
             .output()
             .expect("git");
@@ -149,8 +285,98 @@ mod tests {
             .output();
         assert!(ran.exists());
 
+        let seen = look(&repo).expect("git");
+        assert!(seen.filters_aside);
+
+        // A key's signature on a commit, a hook in the settings.
+        std::fs::remove_file(&ran).expect("remove");
+        git(&["config", "log.showSignature", "true"]);
+        git(&["config", "gpg.program", &program]);
+        git(&["config", "hook.mine.command", &program]);
+        git(&["config", "hook.mine.event", "post-index-change"]);
+        let log = ["log", "-1", "--format=%s"];
+        let out = look(&repo).expect("git").git.args(log).output();
+        assert_eq!(out.expect("git").stdout, b"x\n");
+        let args: Vec<_> = look(&repo)
+            .expect("git")
+            .git
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"hook.mine.enabled=false".to_owned()));
+        assert!(!ran.exists());
+
         // A filter whose name cannot be set aside.
         git(&["config", "filter.a=b.clean", &program]);
         assert!(look(&repo).is_none());
+    }
+
+    #[test]
+    fn gits_version_is_read() {
+        for (text, v) in [
+            ("git version 2.25.1", Some((2, 25))),
+            ("git version 2.39.5 (Apple Git-154)", Some((2, 39))),
+            ("git version 2.47.1.windows.1\n", Some((2, 47))),
+            ("something else", None),
+        ] {
+            assert_eq!(parse_version(text), v, "{text}");
+        }
+        assert!(version().is_some_and(|v| v >= (2, 26)));
+    }
+
+    #[test]
+    fn output_is_cut_and_messages_are_kept() {
+        let git = |args: &[&str]| {
+            let mut c = Command::new("git");
+            c.args(args);
+            c
+        };
+        let said = run(git(&["--version"]), Some(3)).expect("git");
+        assert_eq!((said.out.as_slice(), said.cut), (&b"git"[..], true));
+        let said = run(git(&["--version"]), None).expect("git");
+        assert!(said.status.success() && !said.cut && said.out.len() > 5);
+        let said = run(git(&["no-such-command"]), None).expect("git");
+        assert!(!said.status.success() && !said.err.is_empty());
+    }
+
+    /// Git LFS is the user's own filter; a repository can name a program
+    /// that it runs.
+    #[test]
+    fn a_program_named_to_git_lfs_does_not_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output();
+            assert!(out.expect("git").status.success(), "{args:?}");
+        };
+        run(&["init", "-q"]);
+        let quiet = look(dir.path()).expect("git");
+        assert!(!quiet.filters_aside);
+        run(&["config", "hook.jobs", "2"]);
+        assert!(look(dir.path()).is_some(), "it names no hook");
+        run(&["config", "lfs.extension.mine.clean", "anything"]);
+        let got = look(dir.path()).expect("git");
+        let args: Vec<_> = got.git.get_args().collect();
+        assert!(got.filters_aside);
+        assert!(args.contains(&std::ffi::OsStr::new("filter.lfs.clean=")));
+    }
+
+    #[test]
+    fn a_folder_that_looks_like_a_repository_is_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bare = dir.path().join("docs");
+        let out = Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(&bare)
+            .output();
+        assert!(out.expect("git").status.success());
+        let out = look(&bare).map(|mut l| {
+            let out = l.git.args(["rev-parse", "--git-dir"]).output();
+            out.expect("git").status.success()
+        });
+        assert_ne!(out, Some(true));
     }
 }

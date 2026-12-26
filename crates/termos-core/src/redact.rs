@@ -34,6 +34,8 @@ static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\b[rs]k_live_[A-Za-z0-9]{20,}",
         r"\bAGE-SECRET-KEY-1[0-9A-Z]{50,}",
         r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{16,}",
+        // A JSON web token.
+        r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
         r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)",
     ]
     .iter()
@@ -44,7 +46,7 @@ static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// `name = value` where the name says it is secret: the value goes.
 static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b([A-Za-z0-9_\-]*(?:api[_\-]?key|secret|token|password|passwd)[A-Za-z0-9_\-]*)(["']?\s*[:=]\s*["']?)([^\s"',;]{6,})"#,
+        r#"(?i)\b([A-Za-z0-9_\-]*(?:api[_\-]?key|secret|token|password|passwd|passphrase|[_\-]pass|[_\-]pwd)[A-Za-z0-9_\-]*)(["']?\s*[:=]\s*["']?)([^\s"',;]{6,})"#,
     )
     .expect("a valid built-in pattern")
 });
@@ -52,9 +54,23 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
 /// `--password VALUE`: the next word goes.
 static FLAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(^|\s)(--?(?:[a-z0-9]+[_\-])*(?:api[_\-]?key|secret|token|password|passwd))([ \t]+["']?)([^\s"',;<\[\-][^\s"',;]{5,})"#,
+        r#"(?i)(^|\s)(--?(?:[a-z0-9]+[_\-])*(?:api[_\-]?key|secret|token|password|passwd|passphrase))([ \t]+["']?)([^\s"',;<\[\-][^\s"',;]{5,})"#,
     )
     .expect("a valid built-in pattern")
+});
+
+/// A password in a place of its own: in an address
+/// (`postgres://user:PASSWORD@host`), in a header with name and password, in
+/// `curl -u user:PASSWORD`. The part before it stays.
+static IN_PLACE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]{0,64}:)([^\s/@]{3,})(@)",
+        r#"(?i)\b(authorization["']?\s*[:=]\s*["']?basic\s+)([a-z0-9+/=]{8,})()"#,
+        r#"(?i)(\bcurl\b[^\n]*?\s(?:-u|--user|--proxy-user)[ =]*["']?[^\s:"']+:)([^\s"']{3,})()"#,
+    ]
+    .iter()
+    .map(|p| Regex::new(p).expect("a valid built-in pattern"))
+    .collect()
 });
 
 /// Whether a value is a word of a sentence: letters in one case, or with a
@@ -226,6 +242,19 @@ impl Redactor {
         }
         // `$TOKEN` names a variable; nothing to hide.
         let plain = |v: &str| v.starts_with('$') || v == MARK;
+        for re in IN_PLACE.iter() {
+            if re.is_match(&out) {
+                out = re
+                    .replace_all(&out, |c: &regex::Captures<'_>| {
+                        if plain(&c[2]) {
+                            c[0].to_owned()
+                        } else {
+                            format!("{}{MARK}{}", &c[1], &c[3])
+                        }
+                    })
+                    .into_owned();
+            }
+        }
         // `token-refresh: finished`, `api-token-svc: https://…`,
         // `auth_token::expiry`
         let said = |c: &regex::Captures<'_>| {
@@ -274,6 +303,48 @@ impl Redactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passwords_in_their_places_are_masked() {
+        let m = Redactor::new();
+        for (text, masked) in [
+            (
+                "connect to postgres://admin:S3cretPw99@db.example.org/prod",
+                "connect to postgres://admin:[redacted]@db.example.org/prod",
+            ),
+            (
+                "https://bob:hunter22x@git.example.org/repo",
+                "https://bob:[redacted]@git.example.org/repo",
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==",
+                "Authorization: Basic [redacted]",
+            ),
+            (
+                "curl -s -u bob:hunter22x https://x",
+                "curl -s -u bob:[redacted] https://x",
+            ),
+            ("export DB_PASS=hunter22x", "export DB_PASS=[redacted]"),
+            ("passphrase: hunter22x", "passphrase: [redacted]"),
+            (
+                "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+                "jwt [redacted]",
+            ),
+        ] {
+            assert_eq!(m.text(text), masked);
+        }
+        for plain in [
+            "https://example.org:8080/a@b",
+            "git@github.com:owner/repo.git",
+            "postgres://$USER:$PASSWORD@db/prod",
+            "docker run -u 1000:1000 image",
+            "uses basic authentication here",
+            "bypass=nothing-to-see",
+            "12 tests pass: 123456 checks",
+        ] {
+            assert_eq!(m.text(plain), plain);
+        }
+    }
 
     #[test]
     fn only_real_credentials_stop_a_commit() {

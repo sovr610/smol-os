@@ -201,3 +201,17 @@ path = "fuzz_targets/gallery_index.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "talks"
+path = "fuzz_targets/talks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "git_changes"
+path = "fuzz_targets/git_changes.rs"
+test = false
+doc = false
+bench = false

@@ -25,6 +25,8 @@ use crate::coding_agents::{accounts, describe, env, home, say};
 
 /// The most of a hook's JSON read.
 const MAX_INPUT: u64 = 1024 * 1024;
+/// The longest last message passed on whole.
+const MAX_SAID: usize = 64 * 1024;
 
 /// What a hook reported, for the server's `agent.event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +36,9 @@ pub(crate) struct Reported {
     pub message: String,
     pub conversation: Option<String>,
     pub cwd: Option<String>,
+    /// All it said at the end of a turn, for the review of its work
+    /// (D-139). Not when it is too long: half of it would mislead.
+    pub said: Option<String>,
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -151,11 +156,20 @@ pub(crate) fn translate(cli: &str, v: &Value) -> Option<Reported> {
             _ => return None,
         },
     };
+    let said = (kind == "done")
+        .then(|| {
+            text(v, "last_assistant_message")
+                .or_else(|| text(v, "prompt_response"))
+                .or_else(|| text(v, "last-assistant-message"))
+        })
+        .flatten()
+        .filter(|s| s.len() <= MAX_SAID);
     Some(Reported {
         kind,
         message: message.chars().take(500).collect(),
         conversation,
         cwd,
+        said,
     })
 }
 
@@ -225,6 +239,9 @@ fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
     }
     if let Some(d) = r.cwd {
         params["cwd"] = Value::from(d);
+    }
+    if let Some(s) = r.said {
+        params["said"] = Value::from(s);
     }
     let t = crate::Target {
         socket,

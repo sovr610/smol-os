@@ -34,17 +34,24 @@ pub struct Saved {
     pub usage: Usage,
     /// The audit log's last hash, so a log cut short shows (D-062).
     pub audit_head: Option<String>,
+    /// Nobody talked to it: a harness task, `termos agent ask`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
 }
 
 impl Saved {
-    /// The first thing the user asked, shortened, for lists.
-    pub fn title(&self) -> String {
-        let first = self
-            .messages
+    /// The first thing the user asked.
+    pub fn first_words(&self) -> String {
+        self.messages
             .iter()
             .find(|m| m.role == Role::User && !m.text().trim().is_empty())
             .map(Message::text)
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// [`Saved::first_words`] shortened, for lists.
+    pub fn title(&self) -> String {
+        let first = self.first_words();
         let one_line = first.split_whitespace().collect::<Vec<_>>().join(" ");
         if one_line.chars().count() > 60 {
             format!("{}…", one_line.chars().take(59).collect::<String>())
@@ -133,6 +140,7 @@ mod tests {
             )],
             usage: Usage::default(),
             audit_head: None,
+            headless: false,
         };
         assert!(valid_id(&s.id), "{}", s.id);
         s.save(dir.path()).expect("save");

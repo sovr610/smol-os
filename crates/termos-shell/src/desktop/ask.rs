@@ -170,7 +170,7 @@ pub(super) fn is_shell(name: &str) -> bool {
 
 /// How well an agent's folder fits a command's: the same project counts,
 /// whichever is further in.
-fn same_project(agent: Option<&Path>, command: Option<&Path>) -> bool {
+pub(super) fn same_project(agent: Option<&Path>, command: Option<&Path>) -> bool {
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
     let top = |p: PathBuf| {
         p.ancestors()
@@ -186,11 +186,28 @@ fn same_project(agent: Option<&Path>, command: Option<&Path>) -> bool {
 
 impl Desktop {
     /// Where a pane's program is.
-    fn cwd_of(&self, id: PaneId) -> Option<PathBuf> {
+    pub(super) fn cwd_of(&self, id: PaneId) -> Option<PathBuf> {
         let p = self.panes.get(&id)?;
-        match &p.kind {
-            PaneKind::Term { pty, .. } => p.cwd.clone().or_else(|| pty.foreground_cwd()),
-            PaneKind::App(app) => app.works_in(),
+        let PaneKind::Term { pty, .. } = &p.kind else {
+            let PaneKind::App(app) = &p.kind else {
+                return None;
+            };
+            return app.works_in();
+        };
+        // What an agent's hooks said, where the system does not know.
+        let hooked = || p.hooked.as_ref().filter(|h| h.running)?.cwd.clone();
+        // A shell says its folder at its prompt, and PowerShell's is known
+        // from there only. A program it started since can be elsewhere:
+        // `cd ../other && claude`.
+        if pty.foreground_name().is_none_or(|n| is_shell(&n)) {
+            p.cwd
+                .clone()
+                .or_else(|| pty.foreground_cwd())
+                .or_else(hooked)
+        } else {
+            pty.foreground_cwd()
+                .or_else(hooked)
+                .or_else(|| p.cwd.clone())
         }
     }
 
@@ -239,7 +256,7 @@ impl Desktop {
 
     /// The name of the agent in a pane: its own window, a CLI typed into a
     /// shell, or TermOS's own.
-    fn agent_in(&self, id: PaneId) -> Option<String> {
+    pub(super) fn agent_in(&self, id: PaneId) -> Option<String> {
         let p = self.panes.get(&id)?;
         match &p.kind {
             PaneKind::App(app) => app.works_in().map(|_| app.title()),
@@ -293,7 +310,7 @@ impl Desktop {
 
     /// Whether the agent in `id` waits for an answer: what is pasted would
     /// go into its question.
-    fn asks(&self, id: PaneId) -> bool {
+    pub(super) fn asks(&self, id: PaneId) -> bool {
         self.panes.get(&id).is_some_and(|p| match &p.kind {
             PaneKind::Term { .. } => p.asked,
             PaneKind::App(app) => matches!(app.attention(), Some(AppAttention::NeedsYou(_))),
@@ -324,7 +341,7 @@ impl Desktop {
         };
         let text = question(&block, &place);
         if let Some(preset) = start {
-            self.start_agent_with(preset, cwd, &text);
+            self.start_agent_with(preset, cwd, &text, false);
             return;
         }
         let Some(to) = self.agent_for(from, cwd.as_deref()) else {
@@ -374,29 +391,42 @@ impl Desktop {
     }
 
     /// Goes to a pane, wherever it is.
-    fn show_pane(&mut self, id: PaneId) {
+    pub(super) fn show_pane(&mut self, id: PaneId) {
         if self.focus_pane(Some(id)).is_err() {
             tracing::debug!("no pane {id} to show");
         }
     }
 
-    /// No agent: a menu of those that can be started with the question.
-    fn offer_agents(&mut self, block: &Block) {
+    /// The agents that can be started, each entry running what `command`
+    /// makes of its name: the CLIs on this computer, and TermOS's own.
+    pub(super) fn new_agent_entries(
+        &self,
+        verb: &str,
+        command: &dyn Fn(String) -> Command,
+    ) -> Vec<Entry> {
         let accounts = self.agent_accounts();
         let mut entries: Vec<Entry> = CLIS
             .iter()
             .filter_map(|cli| {
-                let a = accounts.iter().find(|a| a.cli == *cli && a.active)?;
+                let a = accounts
+                    .iter()
+                    .find(|a| a.cli == *cli && a.active && a.installed)?;
                 Some(Entry::item(
-                    format!("Ask {}", a.cli_title),
-                    Command::AskAgent(Some((*cli).to_owned())),
+                    format!("{verb} {}", a.cli_title),
+                    command((*cli).to_owned()),
                 ))
             })
             .collect();
         entries.push(Entry::item(
-            "Ask TermOS's agent",
-            Command::AskAgent(Some("termos".into())),
+            format!("{verb} TermOS's agent"),
+            command("termos".into()),
         ));
+        entries
+    }
+
+    /// No agent: a menu of those that can be started with the question.
+    fn offer_agents(&mut self, block: &Block) {
+        let entries = self.new_agent_entries("Ask", &|cli| Command::AskAgent(Some(cli)));
         let area = self.layout_area();
         let title = format!("No agent here: `{}`", short(&block.command, 24));
         self.open_menu(&title, entries, area.x + area.w / 3, area.y + area.h / 3);
@@ -405,30 +435,42 @@ impl Desktop {
         }
     }
 
-    /// A new agent beside the command, with `text` as its first message.
-    fn start_agent_with(&mut self, preset: &str, cwd: Option<PathBuf>, text: &str) {
+    /// A new agent beside the command, with `text` as its first message;
+    /// `tile`: as a tile even with a floating window in front. Whether it
+    /// started.
+    pub(super) fn start_agent_with(
+        &mut self,
+        preset: &str,
+        cwd: Option<PathBuf>,
+        text: &str,
+        tile: bool,
+    ) -> bool {
         if preset == "termos" {
             match self.launcher_app_in(LaunchKind::Agent, "", cwd) {
                 Ok(mut app) => {
-                    let _ = app.handle_paste(text);
+                    app.first_message(text);
                     self.open_app(app);
+                    return true;
                 }
                 Err(e) => self.notify(Level::Error, e),
             }
-            return;
+            return false;
         }
         if first_prompt_args(preset, "").is_empty() {
             self.notify(
                 Level::Error,
-                format!("`pane.ask-agent` starts claude, codex, gemini or termos, not {preset}"),
+                format!(
+                    "claude, codex, gemini or termos can be started with a message, not {preset}"
+                ),
             );
-            return;
+            return false;
         }
         let area = self.layout_area();
         // Beside a floating window a tile would be hidden behind it.
-        let floats = self
-            .focused()
-            .is_some_and(|p| self.session.active().is_floating(p));
+        let floats = !tile
+            && self
+                .focused()
+                .is_some_and(|p| self.session.active().is_floating(p));
         match self.spawn_agent_pane(preset, cwd, (area.w / 2, area.h), Some(text)) {
             Ok(id) => {
                 let ws = self.session.active_mut();
@@ -437,8 +479,12 @@ impl Desktop {
                 }
                 self.dirty = true;
                 self.layout_changed = true;
+                true
             }
-            Err(e) => self.notify(Level::Error, format!("cannot start {preset}: {e}")),
+            Err(e) => {
+                self.notify(Level::Error, format!("cannot start {preset}: {e}"));
+                false
+            }
         }
     }
 }

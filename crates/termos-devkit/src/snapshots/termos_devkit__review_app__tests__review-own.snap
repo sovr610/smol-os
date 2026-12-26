@@ -1,0 +1,18 @@
+---
+source: crates/termos-devkit/src/review_app.rs
+expression: "render(&mut a, 110, 14)"
+---
+ api  fix, since the last commit   +1611 -96, 1 of 6 read
+ [Send to agent] [Commit] [Since a branch]
+✓M src/schema.rs            +900 -0 │ @@ -0,0 +1,2 @@
+ M src/big.rs                +80 -5 │         1 + # Notes
+ M src/login.rs               +1 -1 │         2 + todo
+ A tests/login.rs           +200 -0 │
+ M README.md                 +30 -0 │
+▸ 1 lock and generated  +400 -90    │
+                                    │
+                                    │
+                                    │
+                                    │
+ claude's last message does not name 1 file (!): src/schema.rs
+ ↑↓ move · Tab files/diff · v read · c comment · s send · e editor · C commit · b compare · t order · r refre

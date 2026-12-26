@@ -728,6 +728,7 @@ impl termos_core::app::Launcher for TwoAccounts {
         ["default", "work"]
             .iter()
             .map(|n| termos_core::app::AccountInfo {
+                installed: true,
                 cli: "claude".into(),
                 cli_title: "Claude Code".into(),
                 name: (*n).into(),

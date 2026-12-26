@@ -10,9 +10,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Stdio;
 
-use termos_core::git::{NO_SUBMODULES, look};
+use termos_core::git::{NO_SUBMODULES, look, run};
 
 /// How much a mark says, for folders: the strongest wins.
 fn weight(c: char) -> u8 {
@@ -100,8 +99,10 @@ pub fn in_repository(dir: &Path) -> bool {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = look(dir)?.args(args).stderr(Stdio::null()).output().ok()?;
-    out.status.success().then_some(out.stdout)
+    let mut git = look(dir)?.git;
+    git.args(args);
+    let said = run(git, None).ok()?;
+    said.status.success().then_some(said.out)
 }
 
 /// The marks of `dir`'s entries; `None` outside a repository or without

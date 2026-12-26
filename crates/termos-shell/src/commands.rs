@@ -9,6 +9,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use termos_core::ids::PaneId;
 use termos_render::theme::ThemeBase;
 use termos_wm::layout::{Direction, Preset};
 use termos_wm::workspace::{Snap, SplitHow};
@@ -192,6 +193,21 @@ pub enum Command {
     WorktreeReview(String),
     /// `termos worktree ARGS` in a window: "merge fix-login".
     WorktreeRun(String),
+    /// The same for the worktree in a folder: "merge /path" (two
+    /// repositories can have worktrees of one name).
+    WorktreeAt(String),
+    /// What the agents did each day (D-139).
+    AgentDays,
+    /// The review window of the checkout a folder is in (empty: the focused
+    /// pane's), against its last commit (D-139).
+    ReviewOpen(String),
+    /// The same against a branch: `BRANCH [FOLDER]`.
+    ReviewSince(String),
+    /// `termos commit` for this checkout, in a window.
+    ReviewCommit(String),
+    /// The comments of the review in this window to an agent: its pane, a
+    /// CLI to start, or `copy` (the menu's choice).
+    ReviewSend(PaneId, String),
     /// Lock the screen (a TermOS image's console, D-124).
     SessionLock,
     /// Lock, then suspend the machine (an image).
@@ -403,6 +419,10 @@ pub const COMMANDS: &[CommandInfo] = &[
         arg: Some("default"),
     },
     info("agent.resume", "AI agent: resume a conversation"),
+    info(
+        "agent.days",
+        "AI agents: what they did each day, by title and folder",
+    ),
     CommandInfo {
         name: "agent.external",
         description: "External agent (Claude Code, Codex…)",
@@ -449,6 +469,19 @@ pub const COMMANDS: &[CommandInfo] = &[
         "worktree.review",
         "Worktree: review its changes, answer its agent, merge",
     ),
+    info(
+        "review.open",
+        "Review: what changed here since the last commit",
+    ),
+    info(
+        "review.commit",
+        "Commit here: shows what changed and asks first",
+    ),
+    CommandInfo {
+        name: "review.since",
+        description: "Review: what changed here since this branch",
+        arg: Some("main"),
+    },
     CommandInfo {
         name: "worktree.run",
         description: "Worktree: `termos worktree` in a window",
@@ -606,10 +639,12 @@ pub const COMMANDS: &[CommandInfo] = &[
 
 /// Commands whose argument is the rest of the line: a path, spaces and
 /// all. The flag says whether the path may be left out.
-const PATH_COMMANDS: [(&str, bool); 6] = [
+const PATH_COMMANDS: [(&str, bool); 8] = [
     ("image.open", false),
     ("markdown.open", false),
     ("files.open", true),
+    ("review.open", true),
+    ("review.commit", true),
     // Before `file.open`, which it starts with.
     ("file.open-system", false),
     ("file.open", false),
@@ -621,6 +656,8 @@ fn path_command(name: &str, path: String) -> Option<Command> {
         "image.open" => Command::ImageOpen(path),
         "markdown.open" => Command::MarkdownOpen(path),
         "files.open" => Command::FilesOpen(path),
+        "review.open" => Command::ReviewOpen(path),
+        "review.commit" => Command::ReviewCommit(path),
         "file.open" => Command::FileOpen(path),
         "file.edit" => Command::FileEdit(path),
         "file.open-system" => Command::FileOpenSystem(path),
@@ -746,6 +783,39 @@ impl FromStr for Command {
                     Command::SnippetRun(rest)
                 });
             }
+        }
+        // What to do, then a folder with its spaces (D-139).
+        if let Some(rest) = s.trim_start().strip_prefix("worktree.at ") {
+            let (verb, dir) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+            let known = ["commit", "merge", "pr", "archive", "discard", "open"];
+            if !known.contains(&verb) || dir.trim().is_empty() {
+                return Err(CommandError(
+                    "`worktree.at` needs commit, merge, pr, archive, discard or open, and a folder"
+                        .into(),
+                ));
+            }
+            return Ok(Command::WorktreeAt(format!("{verb} {}", dir.trim())));
+        }
+        // A branch, then a folder with its spaces (D-139).
+        if let Some(rest) = s.trim_start().strip_prefix("review.since")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                return Err(CommandError("`review.since` needs a branch: main".into()));
+            }
+            return Ok(Command::ReviewSince(rest.to_owned()));
+        }
+        if let Some(rest) = s.trim_start().strip_prefix("review.send ") {
+            return match rest.trim().split_once(' ') {
+                Some((window, to)) => match window.parse::<u64>() {
+                    Ok(w) => Ok(Command::ReviewSend(PaneId(w), to.trim().to_owned())),
+                    Err(_) => Err(CommandError(format!("`{window}` is not a window"))),
+                },
+                None => Err(CommandError(
+                    "`review.send` needs a window and an agent".into(),
+                )),
+            };
         }
         // A goal is the rest of the line too (D-100).
         if let Some(rest) = s.trim_start().strip_prefix("harness.open")
@@ -895,6 +965,7 @@ impl FromStr for Command {
                 )),
             },
             "agent.update" => no_arg(Command::AgentUpdate),
+            "agent.days" => no_arg(Command::AgentDays),
             "usage.open" => no_arg(Command::UsageOpen),
             "agent.swap" => match arg {
                 Some(a) => Ok(Command::AgentSwap(a.trim().to_owned())),
@@ -1146,6 +1217,14 @@ impl fmt::Display for Command {
             Command::WorktreeReview(n) if n.is_empty() => f.write_str("worktree.review"),
             Command::WorktreeReview(n) => write!(f, "worktree.review {n}"),
             Command::WorktreeRun(a) => write!(f, "worktree.run {a}"),
+            Command::WorktreeAt(a) => write!(f, "worktree.at {a}"),
+            Command::AgentDays => f.write_str("agent.days"),
+            Command::ReviewOpen(d) if d.is_empty() => f.write_str("review.open"),
+            Command::ReviewOpen(d) => write!(f, "review.open {d}"),
+            Command::ReviewSince(a) => write!(f, "review.since {a}"),
+            Command::ReviewCommit(d) if d.is_empty() => f.write_str("review.commit"),
+            Command::ReviewCommit(d) => write!(f, "review.commit {d}"),
+            Command::ReviewSend(w, to) => write!(f, "review.send {} {to}", w.0),
         }
     }
 }
@@ -1228,6 +1307,23 @@ mod tests {
             ("worktree.open fix", Command::WorktreeOpen("fix".into())),
             ("worktree.start fix", Command::WorktreeStart("fix".into())),
             ("worktree.review fix", Command::WorktreeReview("fix".into())),
+            ("agent.days", Command::AgentDays),
+            (
+                "worktree.at merge /a b/c",
+                Command::WorktreeAt("merge /a b/c".into()),
+            ),
+            ("review.open", Command::ReviewOpen(String::new())),
+            ("review.open /a b/c", Command::ReviewOpen("/a b/c".into())),
+            ("review.since main", Command::ReviewSince("main".into())),
+            ("review.commit /a", Command::ReviewCommit("/a".into())),
+            (
+                "review.since main /a b",
+                Command::ReviewSince("main /a b".into()),
+            ),
+            (
+                "review.send 7 codex",
+                Command::ReviewSend(PaneId(7), "codex".into()),
+            ),
             ("pane.ask-agent", Command::AskAgent(None)),
             (
                 "pane.ask-agent codex",
@@ -1245,6 +1341,8 @@ mod tests {
             );
         }
         assert!("worktree.run".parse::<Command>().is_err());
+        assert!("worktree.at forget /a".parse::<Command>().is_err());
+        assert!("worktree.at merge ".parse::<Command>().is_err());
         assert_eq!(
             "harness.best claude:2,codex add retries".parse::<Command>(),
             Ok(Command::HarnessBest("claude:2,codex add retries".into()))

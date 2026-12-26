@@ -820,8 +820,9 @@ pub struct CenterConfig {
     /// How often CPU, memory and network are recorded, also while the
     /// command center is closed: "1m", "5m" or "off".
     pub sample: SampleEvery,
-    /// Claude Code's and Codex CLI's own usage: token counts, models and
-    /// times read from their session logs, never their text (D-094).
+    /// Reading the agent CLIs' session logs: token counts, models and times
+    /// for their usage, never the text (D-094); titles and folders for the
+    /// list of what they did each day, when it is opened (D-139).
     pub cli_usage: bool,
 }
 
@@ -1161,7 +1162,7 @@ sandbox = true           # in the agent sandbox where there is one (Linux)
 # The command center's history: AI usage, tool calls and the machine's load.
 keep-days = 7            # days kept on disk (1 to 365)
 sample = "1m"            # CPU, memory and network every "1m" or "5m", or "off"
-cli-usage = true         # Claude Code's and Codex's tokens from their logs (numbers only)
+cli-usage = true         # read the agent CLIs' logs: tokens; titles and folders for agent.days
 
 [clipboard]
 # Copies remembered for the clipboard manager (prefix =), newest first.
@@ -1220,7 +1221,7 @@ codex-daemon = false          # let Codex windows share its background server
 # [agents.termos-mcp]
 # register = true
 # deny = []                   # e.g. ["read_pane", "send_to_pane"]
-# deny-commands = ["session.quit", "client.detach", "workspace.kill", "pane.kill", "system.*", "session.lock", "clock.zone", "workspace.sync", "pane.sync", "pane.record", "layout.open", "snippet.run"]
+# deny-commands = ["session.quit", "client.detach", "workspace.kill", "pane.kill", "system.*", "session.lock", "clock.zone", "workspace.sync", "pane.sync", "pane.record", "layout.open", "snippet.run", "review.commit", "review.send"]
 # Their hooks, which mark an agent that needs you or finished (docs/attention.md).
 # [agents.hooks]
 # register = true

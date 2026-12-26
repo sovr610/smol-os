@@ -382,7 +382,7 @@ fn review_comments_reach_the_agent() {
     common::write_script(
         &claude,
         &format!(
-            "#!/bin/sh\necho \"started: $*\" >> '{h}'\necho stand-in claude\nwhile IFS= read -r line; do echo \"heard: $line\" >> '{h}'; done\n",
+            "#!/bin/sh\necho \"started: $*\" >> '{h}'\nprintf 'stand-in claude\\033[?2004h\\n'\nwhile IFS= read -r line; do echo \"heard: $line\" >> '{h}'; done\n",
             h = heard.display()
         ),
     );
@@ -447,7 +447,7 @@ fn review_comments_reach_the_agent() {
     comment(&t, "please keep it short");
     t.wait_for("the review closed", T, |s| !s.contains("Review: wt2"));
     wait("the comment in the agent", &|l| {
-        l.contains("heard: Review comments on your changes in this worktree (branch termos/wt2):")
+        l.contains("Review comments on your changes in this worktree (branch termos/wt2):")
             && l.contains("heard: - a.txt: please keep it short")
     });
 
@@ -571,4 +571,93 @@ fn a_new_worktree_knows_its_task_and_brings_changes() {
         &["worktree", "new", "more", "--no-setup", "--with-changes"],
     );
     assert!(text.contains("1 changed, 0 new"), "{text}");
+}
+
+/// Two repositories, each with a worktree of one name: a review and all it
+/// does is about the one in its folder.
+#[cfg(unix)]
+#[test]
+fn worktrees_of_one_name_are_told_apart() {
+    use std::time::Duration;
+    const T: Duration = Duration::from_secs(30);
+    let bin = tempfile::tempdir().expect("tempdir");
+    let heard = bin.path().join("heard");
+    common::write_script(
+        &bin.path().join("claude"),
+        &format!(
+            "#!/bin/sh\necho \"in $PWD: $*\" >> '{}'\nexec sleep 60\n",
+            heard.display()
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let env = common::Env::with_vars(
+        &format!(
+            "{CONFIG}agent = \"claude\"\n[agents.external.claude]\nsandbox = false\n[agents.skills]\ninstall = false\n"
+        ),
+        vec![("PATH", path.into())],
+    );
+    let mine = project(&env);
+    let other = env.path().join("other");
+    git(env.path(), &["clone", "-q", "proj", "other"]);
+    let made = |root: &Path| {
+        let out = run(&env, root, &["worktree", "new", "same", "--no-setup"]);
+        let folder = out.lines().find_map(|l| l.split(" in ").nth(1));
+        std::fs::canonicalize(folder.expect("its folder")).expect("there")
+    };
+    let (mine, other) = (made(&mine), made(&other));
+    assert_ne!(mine, other);
+    for (dir, text) in [(&mine, "one\nmine\n"), (&other, "one\nother\n")] {
+        std::fs::write(dir.join("a.txt"), text).expect("write");
+    }
+    let t = common::Termos::start_in(std::sync::Arc::clone(&env));
+    t.wait_ready();
+    // The other one is open as a workspace, with its agent.
+    t.send(format!("cd '{}'\r", other.display()).as_bytes());
+    t.wait_for("the folder", T, |s| s.matches("$ ").count() > 1);
+    let msg = |method: &str, arg: &str| {
+        let arg = serde_json::json!({ "arg": arg }).to_string();
+        assert!(env.run(&["msg", method, &arg]).status.success());
+    };
+    msg("worktree.open", "same");
+    let log = || std::fs::read_to_string(&heard).unwrap_or_default();
+    let wait = |what: &str, ok: &dyn Fn() -> bool| {
+        let end = std::time::Instant::now() + T;
+        while !ok() {
+            assert!(
+                std::time::Instant::now() < end,
+                "timed out waiting for {what}: {}\n{}",
+                log(),
+                t.screen()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let in_other = format!("in {}: ", other.display());
+    wait("the other's agent", &|| log().contains(&in_other));
+
+    // Comments on mine start an agent in mine, though one of the other's
+    // runs in a workspace of that name.
+    msg("review.open", &mine.display().to_string());
+    t.wait_for("my change", T, |s| {
+        s.contains("Review: same") && s.contains("+ mine")
+    });
+    t.send(b"conly mine\r");
+    t.wait_for("the comment", T, |s| s.contains("[Send to agent (1)]"));
+    t.send(b"s");
+    let in_mine = format!("in {}: Review comments", mine.display());
+    wait("an agent in mine", &|| log().contains(&in_mine));
+    assert_eq!(log().matches("only mine").count(), 1, "{}", log());
+
+    // Thrown away: this one.
+    msg("review.open", &mine.display().to_string());
+    t.wait_for("my change again", T, |s| s.contains("+ mine"));
+    t.send(b"d");
+    t.wait_for("the question", T, |s| s.contains("Discard same"));
+    t.send(b"y\r");
+    wait("it is gone", &|| !mine.exists());
+    assert!(other.join("a.txt").exists());
 }

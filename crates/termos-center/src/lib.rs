@@ -9,6 +9,8 @@
 //! stop an agent, approve or deny its call, end a process, close or go to
 //! a pane, open the related window or log.
 //!
+//! - [`days`], [`days_app`]: what the agents did each day (D-139), and its
+//!   window.
 //! - [`sampler`]: records the machine's load in the journal every minute.
 //! - [`data`]: what the window shows, gathered on a thread of its own, and
 //!   the history's charts and totals.
@@ -16,6 +18,8 @@
 
 pub mod app;
 pub mod data;
+pub mod days;
+pub mod days_app;
 pub mod sampler;
 pub mod theirs;
 pub mod usage;

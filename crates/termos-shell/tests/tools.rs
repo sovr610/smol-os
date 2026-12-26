@@ -461,6 +461,7 @@ async fn typing_reaches_every_synced_pane_until_it_stops() {
                 conversation: None,
                 account: None,
                 cwd: None,
+                said: None,
             })
             .expect("a pane");
     }
@@ -483,6 +484,7 @@ async fn typing_reaches_every_synced_pane_until_it_stops() {
             conversation: None,
             account: None,
             cwd: None,
+            said: None,
         })
         .expect("a pane");
     assert!(!h.screen().contains("PAUSED"));

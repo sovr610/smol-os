@@ -263,7 +263,7 @@ const SETTINGS: &[Setting] = &[
         "center",
         "cli-usage",
         "CLI agents' usage",
-        "Claude Code and Codex tokens from their logs, not text",
+        "From their logs: tokens, and titles for the list of days",
         Kind::Bool,
     ),
     s(

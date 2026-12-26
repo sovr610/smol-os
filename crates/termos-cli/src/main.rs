@@ -29,6 +29,7 @@ mod opener;
 mod password;
 mod pkg_cmd;
 mod probe;
+mod review_cmd;
 #[cfg(any(windows, test))]
 mod shadow;
 mod shim;
@@ -241,6 +242,9 @@ enum Cmd {
         #[command(subcommand)]
         action: worktree_cmd::WorktreeCmd,
     },
+    /// Commit in your own checkout: shows what changed and asks, then runs
+    /// git's commit with your hooks and editor.
+    Commit(review_cmd::CommitArgs),
     /// Whether a repository may run its own hooks, MCP servers, setup
     /// commands and tasks when agents work there.
     Trust(trust_cmd::TrustArgs),
@@ -520,6 +524,10 @@ fn run_cli(args: impl IntoIterator<Item = String>) -> anyhow::Result<ExitCode> {
             *wait,
             worktree_cmd::worktree_command(action, &paths, &config_path),
         ),
+        Some(Cmd::Commit(args)) => agents::pause(
+            args.wait,
+            review_cmd::commit_command(args, &paths, &config_path),
+        ),
         Some(Cmd::Trust(args)) => trust_cmd::trust_command(args, &paths),
         Some(Cmd::Audit { action }) => agents::audit_command(action, &paths),
         Some(Cmd::Play {
@@ -691,6 +699,7 @@ fn run(cli: &Cli, paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Resu
             | Cmd::Harness { .. }
             | Cmd::Account { .. }
             | Cmd::Worktree { .. }
+            | Cmd::Commit(_)
             | Cmd::Trust(_)
             | Cmd::Audit { .. }
             | Cmd::Sandbox { .. }

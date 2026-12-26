@@ -13,6 +13,7 @@ publish.workspace = true
 [dependencies]
 flate2.workspace = true
 globset.workspace = true
+jiff.workspace = true
 ratatui-core.workspace = true
 regex.workspace = true
 secrecy.workspace = true
@@ -20,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
+tempfile.workspace = true
 termos-core.workspace = true
 termos-render.workspace = true
 thiserror.workspace = true
@@ -43,7 +45,6 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 insta.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

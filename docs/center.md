@@ -94,7 +94,7 @@ secret.
 [center]
 keep-days = 7      # 1 to 365
 sample = "1m"      # "1m", "5m", or "off" to not record the machine
-cli-usage = true   # Claude Code's and Codex's tokens, read from their logs
+cli-usage = true   # the agent CLIs' logs: their tokens here, titles in agent.days
 ```
 
 All three are in Settings too, under Command center. Claude Code's and

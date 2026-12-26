@@ -149,7 +149,11 @@ fn command_icon(c: &Command) -> Option<Icon> {
         | Command::WorktreeNew(_)
         | Command::WorktreeOpen(_)
         | Command::WorktreeReview(_)
-        | Command::WorktreeRun(_) => Icon::Git,
+        | Command::WorktreeRun(_)
+        | Command::WorktreeAt(_)
+        | Command::ReviewOpen(_)
+        | Command::ReviewSince(_)
+        | Command::ReviewCommit(_) => Icon::Git,
         Command::ClipboardOpen => Icon::Clipboard,
         Command::AgentOpen(_)
         | Command::AgentResume(_)
@@ -161,7 +165,8 @@ fn command_icon(c: &Command) -> Option<Icon> {
         | Command::UsageOpen
         | Command::HarnessOpen(_)
         | Command::HarnessBest(_)
-        | Command::AgentSwap(_) => Icon::Agent,
+        | Command::AgentSwap(_)
+        | Command::AgentDays => Icon::Agent,
         Command::AuditOpen(_) => Icon::Audit,
         Command::CenterOpen => Icon::Center,
         Command::PackagesOpen | Command::PkgRun(_) | Command::DevrootCreate => Icon::Archive,

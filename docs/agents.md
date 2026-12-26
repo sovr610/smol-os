@@ -79,7 +79,9 @@ The workspace, the folder the agent works in, is the focused pane's folder
 when you open the window.
 
 **Resuming:** `C-b A` (or "agent.resume") lists saved conversations; Enter
-continues one. `termos agent history` lists them in the shell. Conversations
+continues one. `termos agent history` lists them in the shell, and
+[what the agents did each day](review.md#what-agents-did-each-day) lists them
+with those of Claude Code, Codex and Gemini CLI. Conversations
 are kept in `~/.local/state/termos/agents/` (mode 0600, tool output redacted);
 `[agents] history = false` keeps none.
 
@@ -437,6 +439,7 @@ so they can work with your desktop:
     "system.*", "session.lock", "clock.zone",
     "workspace.sync", "pane.sync", "pane.record",
     "layout.open", "snippet.run",
+    "review.commit", "review.send",
   ]
   ```
 
@@ -478,6 +481,10 @@ time. It reads them from the session logs they keep (`~/.claude/projects`,
 times; the text in those files is skipped, never kept or shown. Costs are
 not computed for them (on a subscription there are none per token). Turn it
 off with `[center] cli-usage = false`, or in Settings.
+
+One window does show something of the text, when you open it: the list of
+[what the agents did each day](review.md#what-agents-did-each-day), by title
+and folder. The same setting turns the CLIs' part of it off.
 
 An MCP server of your own that does not start says why in the agent's
 window: the last lines it printed, with keys masked.

@@ -139,6 +139,10 @@ pub const DENIED_COMMANDS: &[&str] = &[
     "pane.record",
     "layout.open",
     "snippet.run",
+    // A commit in the user's checkout, and their comments, are theirs to
+    // send (D-139).
+    "review.commit",
+    "review.send",
 ];
 
 impl Default for TermosMcpConfig {

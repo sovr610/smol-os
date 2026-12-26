@@ -54,7 +54,7 @@ pub(crate) fn took(d: Duration) -> String {
 
 impl Desktop {
     /// Where `id` is, for messages: `1:api`.
-    fn place_of(&self, id: PaneId) -> String {
+    pub(super) fn place_of(&self, id: PaneId) -> String {
         self.session
             .workspaces
             .iter()
@@ -131,6 +131,15 @@ impl Desktop {
         if matches!(ev.kind, EventKind::Failed | EventKind::Done) {
             pane.told = Some((Instant::now(), ev.kind == EventKind::Failed));
         }
+        // A question comes in the middle of a turn.
+        pane.working = matches!(ev.kind, EventKind::Working | EventKind::NeedsYou);
+        if ev.kind != EventKind::NeedsYou {
+            pane.said = ev
+                .said
+                .as_deref()
+                .filter(|s| ev.kind == EventKind::Done && !s.trim().is_empty())
+                .map(std::sync::Arc::from);
+        }
         let message = said(&ev.message);
         match ev.kind {
             EventKind::NeedsYou | EventKind::Failed => self.needs_you(id, &ev.cli, &message),
@@ -144,6 +153,7 @@ impl Desktop {
             }
             EventKind::Started => {}
         }
+        self.tell_reviews();
         Ok(())
     }
 
@@ -175,7 +185,11 @@ impl Desktop {
             return;
         }
         pane.app_attention.clone_from(&now);
+        if matches!(now, Some(AppAttention::Done(_))) {
+            pane.told = Some((Instant::now(), false));
+        }
         let who = app.title();
+        let agent = app.works_in().is_some();
         let had = pane.attention.take().is_some();
         self.dirty |= had;
         match now {
@@ -194,6 +208,9 @@ impl Desktop {
                 self.turn_done(id, &who, &said(&m));
             }
             None => {}
+        }
+        if agent {
+            self.tell_reviews();
         }
     }
 

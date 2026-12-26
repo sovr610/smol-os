@@ -14,9 +14,9 @@
 //! - **Ports:** each worktree gets a block of free ports from
 //!   `[worktrees] port-range`, recorded so two never share one, passed to
 //!   its programs as `PORT` and `TERMOS_PORT_<n>` ([`Worktree::env`]).
-//! - **Review:** [`changes`] lists what changed against the base (commits
-//!   and edits not yet committed, untracked files too) and [`file_diff`]
-//!   gives a file's diff as numbered lines.
+//! - **Review:** [`crate::changes`] lists what changed against the base
+//!   (commits and edits not yet committed, untracked files too), and gives
+//!   a file's diff as numbered lines.
 //! - **Finishing:** [`commit_all`], [`merge`] (in the checkout of the base
 //!   branch, or in memory with `git merge-tree` when it is not checked
 //!   out), [`Store::archive`] (the folder removed, the branch kept),
@@ -33,6 +33,9 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use termos_core::config::WorktreesConfig;
+
+use crate::changes::Since;
+use crate::checkout::{Checkout, inner_repositories};
 
 /// The registry, in `<data>/worktrees/`.
 pub const REGISTRY: &str = "registry.toml";
@@ -73,9 +76,9 @@ pub enum WorktreeError {
     Inside(String),
 }
 
-type Result<T> = std::result::Result<T, WorktreeError>;
+pub(crate) type Result<T> = std::result::Result<T, WorktreeError>;
 
-fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> WorktreeError + '_ {
+pub(crate) fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> WorktreeError + '_ {
     move |source| WorktreeError::Io {
         path: path.to_owned(),
         source,
@@ -95,26 +98,35 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> WorktreeError + '_ {
 //   filters. The setting is not enough, `.gitmodules` overrides it;
 // - a worktree's git folder is named, not read from the `.git` file in it
 //   ([`Worktree::git_dir`], [`git_at`]).
+// An agent may be at work there, so a question never takes the lock on
+// git's index (`GIT_OPTIONAL_LOCKS`, D-139): its own `git add` would fail.
 
 /// Whether the repository's hooks run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Hooks {
+pub enum Hooks {
     Off,
     On,
 }
 
 /// `git -C dir`, never asking on the terminal.
-fn git_cmd(dir: &Path, hooks: Hooks) -> Command {
+pub(crate) fn git_cmd(dir: &Path, hooks: Hooks) -> Command {
     let mut c = Command::new("git");
     c.arg("-C")
         .arg(dir)
         .args(["-c", "core.fsmonitor=false"])
+        // Signatures are checked with a program that the settings can name.
+        .args(["-c", "log.showSignature=false"])
         // A push or merge does not go into repositories inside; a push
         // stops when they have commits their remote lacks.
         .args(["-c", "submodule.recurse=false"])
         .args(["-c", "push.recurseSubmodules=check"])
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null());
+    // The folder says which repository it is.
+    for var in termos_core::git::ENVIRONMENT {
+        c.env_remove(var);
+    }
     if hooks == Hooks::Off {
         c.args(["-c", NO_HOOKS]);
     }
@@ -134,7 +146,7 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     output(git_cmd(dir, Hooks::Off), args, &[])
 }
 
-fn output(mut cmd: Command, args: &[&str], env: &[(String, String)]) -> Result<String> {
+pub(crate) fn output(mut cmd: Command, args: &[&str], env: &[(String, String)]) -> Result<String> {
     let out = cmd
         .args(args)
         .envs(env.iter().map(|(k, v)| (k, v)))
@@ -147,7 +159,7 @@ fn output(mut cmd: Command, args: &[&str], env: &[(String, String)]) -> Result<S
     }
 }
 
-fn git_failed(args: &[&str], out: &std::process::Output) -> WorktreeError {
+pub(crate) fn git_failed(args: &[&str], out: &std::process::Output) -> WorktreeError {
     let err = String::from_utf8_lossy(&out.stderr);
     let message = err
         .lines()
@@ -176,7 +188,7 @@ fn git_ok(dir: &Path, args: &[&str]) -> bool {
     succeeds(git_cmd(dir, Hooks::Off), args)
 }
 
-fn succeeds(mut cmd: Command, args: &[&str]) -> bool {
+pub(crate) fn succeeds(mut cmd: Command, args: &[&str]) -> bool {
     cmd.args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -233,10 +245,15 @@ pub fn current_branch_at(dir: &Path) -> Option<String> {
 }
 
 /// Does not look into repositories inside the checkout (see [`git_cmd`]).
-pub(crate) const NO_INNER: &str = "--ignore-submodules=dirty";
+pub const NO_INNER: &str = "--ignore-submodules=dirty";
 
-/// `git status` for programs.
-const STATUS: &[&str] = &["status", "--porcelain", NO_INNER];
+/// `git status` for programs; new files too, whatever the settings say.
+const STATUS: &[&str] = &[
+    "status",
+    "--porcelain",
+    "--untracked-files=normal",
+    NO_INNER,
+];
 
 /// Whether `dir`'s checkout has changes not committed (untracked files
 /// too).
@@ -271,9 +288,22 @@ pub fn canonical(p: &Path) -> PathBuf {
     }
 }
 
+/// A small file git keeps. What only has its name, such as a pipe from an
+/// archive, would never end.
+pub(crate) fn read_small(file: &Path) -> Option<String> {
+    use std::io::Read as _;
+    if !std::fs::metadata(file).ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    let f = std::fs::File::open(file).ok()?;
+    f.take(64 * 1024).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
 /// The folder a `gitdir: …` file names.
 fn read_git_file(file: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(file).ok()?;
+    let text = read_small(file)?;
     let to = text.strip_prefix("gitdir:")?.trim();
     Some(file.parent()?.join(to))
 }
@@ -291,9 +321,9 @@ fn common_dir(repo: &Path) -> Option<PathBuf> {
     }
     // A submodule, or a repository with a separate git folder.
     let dir = read_git_file(&git)?;
-    match std::fs::read_to_string(dir.join("commondir")) {
-        Ok(c) => Some(dir.join(c.trim())),
-        Err(_) => Some(dir),
+    match read_small(&dir.join("commondir")) {
+        Some(c) => Some(dir.join(c.trim())),
+        None => Some(dir),
     }
 }
 
@@ -302,7 +332,7 @@ fn common_dir(repo: &Path) -> Option<PathBuf> {
 fn linked_git_dir(repo: &Path, path: &Path) -> Option<PathBuf> {
     let list = std::fs::read_dir(common_dir(repo)?.join("worktrees")).ok()?;
     list.flatten().map(|e| e.path()).find(|dir| {
-        std::fs::read_to_string(dir.join("gitdir")).is_ok_and(|g| {
+        read_small(&dir.join("gitdir")).is_some_and(|g| {
             dir.join(g.trim())
                 .parent()
                 .is_some_and(|at| same_path(at, path))
@@ -312,7 +342,7 @@ fn linked_git_dir(repo: &Path, path: &Path) -> Option<PathBuf> {
 
 /// Git in the checkout of `repo` at `path`: the main one, or a worktree,
 /// whose git folder is named as the repository records it.
-fn git_at(repo: &Path, path: &Path, hooks: Hooks) -> Command {
+pub(crate) fn git_at(repo: &Path, path: &Path, hooks: Hooks) -> Command {
     let mut c = git_cmd(path, hooks);
     if let Some(dir) = linked_git_dir(repo, path) {
         c.arg("--git-dir").arg(dir).arg("--work-tree").arg(path);
@@ -327,7 +357,7 @@ fn git_at(repo: &Path, path: &Path, hooks: Hooks) -> Command {
 pub fn main_checkout(top: &Path) -> PathBuf {
     let main = || {
         let own = read_git_file(&top.join(".git"))?;
-        let shared = own.join(std::fs::read_to_string(own.join("commondir")).ok()?.trim());
+        let shared = own.join(read_small(&own.join("commondir"))?.trim());
         let main = canonical(&shared);
         let main = main
             .file_name()
@@ -336,7 +366,7 @@ pub fn main_checkout(top: &Path) -> PathBuf {
         linked_git_dir(main, top)?;
         Some(main.to_owned())
     };
-    main().unwrap_or_else(|| canonical(top))
+    termos_core::paths::plain(main().unwrap_or_else(|| canonical(top)))
 }
 
 // ---------------------------------------------------------------- repo
@@ -518,35 +548,12 @@ impl Worktree {
         })
     }
 
-    fn command(&self, hooks: Hooks) -> Result<Command> {
-        let mut c = git_cmd(&self.path, hooks);
-        c.arg("--git-dir")
-            .arg(self.git_dir()?)
-            .arg("--work-tree")
-            .arg(&self.path);
-        Ok(c)
-    }
-
-    /// Runs git in the worktree; its standard output, or its error.
-    pub fn git(&self, args: &[&str]) -> Result<String> {
-        output(self.command(Hooks::Off)?, args, &[])
-    }
-
-    fn git_ok(&self, args: &[&str]) -> bool {
-        self.command(Hooks::Off).is_ok_and(|c| succeeds(c, args))
-    }
-
-    /// Git in the worktree for something the user asked for by name (a
-    /// commit, a push): their hooks, editor and terminal.
-    pub fn user_git(&self) -> Result<Command> {
-        let mut c = self.command(Hooks::On)?;
-        c.stdin(Stdio::inherit()).env_remove("GIT_TERMINAL_PROMPT");
-        // The status in the editor's commit message looks into
-        // repositories inside.
-        if inner_repositories(self).is_ok_and(|i| !i.is_empty()) {
-            c.args(["-c", "commit.status=false"]);
+    /// What its review compares it with.
+    pub fn since(&self) -> Since {
+        Since::Base {
+            branch: self.base.clone(),
+            commit: self.base_commit.clone(),
         }
-        Ok(c)
     }
 
     /// Its ports as text: `20010-20019`.
@@ -1435,44 +1442,6 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------- review
-
-/// A changed file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Change {
-    pub path: String,
-    /// Where a renamed file was.
-    pub old_path: Option<String>,
-    /// `A`dded, `M`odified, `D`eleted, `R`enamed, `?` untracked, …
-    pub status: char,
-    /// Lines added and removed (`None`: binary).
-    pub added: Option<u32>,
-    pub removed: Option<u32>,
-}
-
-/// What a worktree changed against its base.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Changes {
-    pub files: Vec<Change>,
-    /// Commits on its branch that the base does not have, and the other
-    /// way round.
-    pub ahead: u32,
-    pub behind: u32,
-    /// Edits (or untracked files) not committed yet.
-    pub uncommitted: bool,
-    /// Where the diff starts.
-    pub merge_base: String,
-}
-
-impl Changes {
-    pub fn added(&self) -> u32 {
-        self.files.iter().filter_map(|f| f.added).sum()
-    }
-    pub fn removed(&self) -> u32 {
-        self.files.iter().filter_map(|f| f.removed).sum()
-    }
-}
-
 /// Where `wt`'s changes start: the merge base of its base and `HEAD`.
 pub(crate) fn merge_base(wt: &Worktree) -> Result<String> {
     let base = if wt.git_ok(&["rev-parse", "--verify", "--quiet", &wt.base]) {
@@ -1484,286 +1453,6 @@ pub(crate) fn merge_base(wt: &Worktree) -> Result<String> {
         .git(&["merge-base", base, "HEAD"])
         .map(|s| s.trim().to_owned())
         .unwrap_or_else(|_| wt.base_commit.clone()))
-}
-
-/// Parses `git diff --name-status -z -M` and `--numstat -z -M` together.
-pub fn parse_changes(name_status: &str, numstat: &str) -> Vec<Change> {
-    let mut files = Vec::new();
-    let mut it = name_status.split('\0').filter(|s| !s.is_empty());
-    while let Some(code) = it.next() {
-        let status = code.chars().next().unwrap_or('M');
-        let (old_path, path) = if matches!(status, 'R' | 'C') {
-            let old = it.next().unwrap_or_default().to_owned();
-            (Some(old), it.next().unwrap_or_default().to_owned())
-        } else {
-            (None, it.next().unwrap_or_default().to_owned())
-        };
-        files.push(Change {
-            path,
-            old_path,
-            status,
-            added: None,
-            removed: None,
-        });
-    }
-    // numstat -z: "a\tr\tpath\0", or for a rename "a\tr\t\0old\0new\0".
-    let mut parts = numstat.split('\0');
-    while let Some(head) = parts.next() {
-        if head.is_empty() {
-            continue;
-        }
-        let mut cols = head.splitn(3, '\t');
-        let (a, r, p) = (
-            cols.next().unwrap_or_default(),
-            cols.next().unwrap_or_default(),
-            cols.next().unwrap_or_default(),
-        );
-        let path = if p.is_empty() {
-            let _old = parts.next();
-            parts.next().unwrap_or_default().to_owned()
-        } else {
-            p.to_owned()
-        };
-        if let Some(f) = files.iter_mut().find(|f| f.path == path) {
-            f.added = a.parse().ok();
-            f.removed = r.parse().ok();
-        }
-    }
-    files
-}
-
-/// Lines in a text file (`None`: binary or too large to show).
-fn text_lines(path: &Path) -> Option<Vec<String>> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > 512 * 1024 {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.iter().take(8000).any(|&b| b == 0) {
-        return None;
-    }
-    Some(
-        String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(str::to_owned)
-            .collect(),
-    )
-}
-
-/// What `wt` changed against its base: its commits and its edits.
-pub fn changes(wt: &Worktree) -> Result<Changes> {
-    let mb = merge_base(wt)?;
-    let ns = wt.git(&["diff", NO_INNER, "--name-status", "-z", "-M", &mb])?;
-    let num = wt.git(&["diff", NO_INNER, "--numstat", "-z", "-M", &mb])?;
-    let mut files = parse_changes(&ns, &num);
-    let untracked = wt.git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
-    for p in untracked.split('\0').filter(|s| !s.is_empty()) {
-        let lines = text_lines(&wt.path.join(p));
-        files.push(Change {
-            path: p.to_owned(),
-            old_path: None,
-            status: '?',
-            added: lines.map(|l| u32::try_from(l.len()).unwrap_or(u32::MAX)),
-            removed: Some(0),
-        });
-    }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    let base = if wt.git_ok(&["rev-parse", "--verify", "--quiet", &wt.base]) {
-        wt.base.clone()
-    } else {
-        wt.base_commit.clone()
-    };
-    let counts = wt
-        .git(&[
-            "rev-list",
-            "--left-right",
-            "--count",
-            &format!("{base}...HEAD"),
-        ])
-        .unwrap_or_default();
-    let mut n = counts
-        .split_whitespace()
-        .map(|x| x.parse::<u32>().unwrap_or(0));
-    let behind = n.next().unwrap_or(0);
-    let ahead = n.next().unwrap_or(0);
-    let uncommitted = !wt.git(STATUS)?.trim().is_empty();
-    Ok(Changes {
-        files,
-        ahead,
-        behind,
-        uncommitted,
-        merge_base: mb,
-    })
-}
-
-/// What a diff line is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineKind {
-    /// `diff --git`, `index`, `---`, `+++`.
-    Header,
-    /// `@@ -a,b +c,d @@`.
-    Hunk,
-    Add,
-    Del,
-    Context,
-    /// A note in place of a diff (binary, too large).
-    Note,
-}
-
-/// A line of a file's diff, with its numbers in the old and new file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffLine {
-    pub kind: LineKind,
-    pub text: String,
-    pub old: Option<u32>,
-    pub new: Option<u32>,
-}
-
-/// Parses a unified diff into numbered lines.
-pub fn parse_diff(text: &str) -> Vec<DiffLine> {
-    let mut out = Vec::new();
-    let (mut old, mut new) = (0u32, 0u32);
-    let mut in_hunk = false;
-    for line in text.lines() {
-        if line.starts_with("@@") {
-            // @@ -a[,b] +c[,d] @@
-            let nums: Vec<u32> = line
-                .split_whitespace()
-                .skip(1)
-                .take(2)
-                .filter_map(|t| t[1..].split(',').next()?.parse().ok())
-                .collect();
-            if let [a, c] = nums[..] {
-                old = a;
-                new = c;
-            }
-            in_hunk = true;
-            out.push(DiffLine {
-                kind: LineKind::Hunk,
-                text: line.to_owned(),
-                old: None,
-                new: None,
-            });
-        } else if !in_hunk || line.starts_with("diff --git") {
-            in_hunk = false;
-            out.push(DiffLine {
-                kind: LineKind::Header,
-                text: line.to_owned(),
-                old: None,
-                new: None,
-            });
-        } else if let Some(t) = line.strip_prefix('+') {
-            out.push(DiffLine {
-                kind: LineKind::Add,
-                text: t.to_owned(),
-                old: None,
-                new: Some(new),
-            });
-            new += 1;
-        } else if let Some(t) = line.strip_prefix('-') {
-            out.push(DiffLine {
-                kind: LineKind::Del,
-                text: t.to_owned(),
-                old: Some(old),
-                new: None,
-            });
-            old += 1;
-        } else if line.starts_with('\\') {
-            out.push(DiffLine {
-                kind: LineKind::Note,
-                text: line.to_owned(),
-                old: None,
-                new: None,
-            });
-        } else {
-            let t = line.strip_prefix(' ').unwrap_or(line);
-            out.push(DiffLine {
-                kind: LineKind::Context,
-                text: t.to_owned(),
-                old: Some(old),
-                new: Some(new),
-            });
-            old += 1;
-            new += 1;
-        }
-    }
-    out
-}
-
-/// A changed file's diff against the base.
-pub fn file_diff(wt: &Worktree, change: &Change, merge_base: &str) -> Result<Vec<DiffLine>> {
-    if change.status == '?' {
-        let p = wt.path.join(&change.path);
-        return Ok(match text_lines(&p) {
-            Some(lines) => lines
-                .into_iter()
-                .zip(1u32..)
-                .map(|(text, n)| DiffLine {
-                    kind: LineKind::Add,
-                    text,
-                    old: None,
-                    new: Some(n),
-                })
-                .collect(),
-            None => vec![DiffLine {
-                kind: LineKind::Note,
-                text: "a new binary or large file".to_owned(),
-                old: None,
-                new: None,
-            }],
-        });
-    }
-    let mut args = vec![
-        "diff",
-        NO_INNER,
-        "--no-color",
-        "--no-ext-diff",
-        "-M",
-        merge_base,
-        "--",
-    ];
-    if let Some(o) = &change.old_path {
-        args.push(o);
-    }
-    args.push(&change.path);
-    let text = wt.git(&args)?;
-    let lines = parse_diff(&text);
-    if change.added.is_none() && !lines.iter().any(|l| l.kind == LineKind::Hunk) {
-        let mut l = lines;
-        l.push(DiffLine {
-            kind: LineKind::Note,
-            text: "a binary file".to_owned(),
-            old: None,
-            new: None,
-        });
-        return Ok(l);
-    }
-    Ok(lines)
-}
-
-/// The whole diff against the base, as text: committed and not, new
-/// files included (written here, so the index is left alone).
-pub fn diff_text(wt: &Worktree) -> Result<String> {
-    let mb = merge_base(wt)?;
-    let mut text = wt.git(&["diff", NO_INNER, "--no-color", "--no-ext-diff", "-M", &mb])?;
-    let untracked = wt.git(&["ls-files", "-z", "--others", "--exclude-standard"])?;
-    for p in untracked.split('\0').filter(|s| !s.is_empty()) {
-        text.push_str(&format!(
-            "diff --git a/{p} b/{p}\nnew file\n--- /dev/null\n+++ b/{p}\n"
-        ));
-        match text_lines(&wt.path.join(p)) {
-            Some(lines) => {
-                text.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
-                for l in lines {
-                    text.push('+');
-                    text.push_str(&l);
-                    text.push('\n');
-                }
-            }
-            None => text.push_str("Binary or large file\n"),
-        }
-    }
-    Ok(text)
 }
 
 // ---------------------------------------------------------------- finishing
@@ -1789,25 +1478,40 @@ fn identity(wt: &Worktree) -> Vec<(String, String)> {
     }
 }
 
-/// Stages every change in the worktree, like `git add -A`, without looking
+/// Stages every change in a checkout ([`stage_known`]). A repository
+/// somebody made there is refused: the commit would name one of its
+/// commits, without the files.
+pub fn stage_all<C: Checkout + ?Sized>(wt: &C) -> Result<()> {
+    let made = stage_known(wt)?;
+    if made.is_empty() {
+        return Ok(());
+    }
+    Err(WorktreeError::Inside(format!(
+        "{0} is a repository of its own in {1}, so a commit would not have its files. Delete {0}/.git to commit them here, or make it a submodule (`git submodule add`)",
+        made.join(", "),
+        wt.label()
+    )))
+}
+
+/// Stages every change in a checkout, like `git add -A`, without looking
 /// into repositories inside it: git runs `status` in each, with that
 /// repository's own filters and programs. Of those, only which commit
-/// they are at is recorded. A repository somebody made there is refused:
-/// the commit would name one of its commits, without the files.
-pub fn stage_all(wt: &Worktree) -> Result<()> {
+/// they are at is recorded. The ones somebody made there, which are no
+/// submodules, stay out: which ones.
+pub fn stage_known<C: Checkout + ?Sized>(wt: &C) -> Result<Vec<String>> {
     let recorded =
         |path: &str| wt.git_ok(&["rev-parse", "-q", "--verify", &format!("HEAD:{path}")]);
     let mut inner = inner_repositories(wt)?;
     let mut taken_back = Vec::new();
     for (path, _) in &inner {
-        let dir = wt.path.join(path);
+        let dir = wt.path().join(path);
         let has_git = std::fs::symlink_metadata(dir.join(".git")).is_ok();
         let is_dir = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
         let has_files = is_dir && std::fs::read_dir(&dir).is_ok_and(|mut l| l.next().is_some());
         if has_files && !has_git && recorded(path) {
             return Err(WorktreeError::Inside(format!(
                 "{path} is a submodule that is not checked out in {}, but there are files in it now, which a commit would leave out. Move them elsewhere, or run `git submodule update --init {path}` there first",
-                wt.name
+                wt.label()
             )));
         }
         // A file in its place, or an ordinary folder that was staged as a
@@ -1828,7 +1532,7 @@ pub fn stage_all(wt: &Worktree) -> Result<()> {
     args.extend(exclude.iter().map(String::as_str));
     wt.git(&args)?;
     for (path, recorded) in &inner {
-        let dir = wt.path.join(path);
+        let dir = wt.path().join(path);
         if !dir.exists() {
             wt.git(&["update-index", "--force-remove", "--", path])?;
             continue;
@@ -1855,22 +1559,15 @@ pub fn stage_all(wt: &Worktree) -> Result<()> {
         .map(|(p, _)| p)
         .filter(|p| !recorded(p) && !submodules.contains(p))
         .collect();
-    if made.is_empty() {
-        return Ok(());
-    }
     for p in &made {
         wt.git(&["update-index", "--force-remove", "--", p])?;
     }
-    Err(WorktreeError::Inside(format!(
-        "{0} is a repository of its own in {1}, so a commit would not have its files. Delete {0}/.git to commit them here, or make it a submodule (`git submodule add`)",
-        made.join(", "),
-        wt.name
-    )))
+    Ok(made)
 }
 
-/// The submodules that the worktree's `.gitmodules` names.
-fn submodule_paths(wt: &Worktree) -> BTreeSet<String> {
-    std::fs::read_to_string(wt.path.join(".gitmodules"))
+/// The submodules that the checkout's `.gitmodules` names.
+fn submodule_paths<C: Checkout + ?Sized>(wt: &C) -> BTreeSet<String> {
+    read_small(&wt.path().join(".gitmodules"))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
@@ -1886,12 +1583,12 @@ pub fn checked_out_inside(wt: &Worktree) -> Result<Vec<String>> {
     Ok(inner_repositories(wt)?
         .into_iter()
         .map(|(p, _)| p)
-        .filter(|p| std::fs::symlink_metadata(wt.path.join(p).join(".git")).is_ok())
+        .filter(|p| std::fs::symlink_metadata(wt.path().join(p).join(".git")).is_ok())
         .collect())
 }
 
 /// Whether something is staged.
-pub fn has_staged(wt: &Worktree) -> bool {
+pub fn has_staged<C: Checkout + ?Sized>(wt: &C) -> bool {
     !wt.git_ok(&["diff", NO_INNER, "--cached", "--quiet"])
 }
 
@@ -1901,21 +1598,6 @@ fn refuse(leaks: Vec<crate::leaks::Leak>) -> Result<()> {
     } else {
         Err(WorktreeError::Secrets(leaks))
     }
-}
-
-/// The repositories inside the worktree that its index records
-/// (submodules, or a repository somebody made there), with the commit
-/// recorded for each.
-fn inner_repositories(wt: &Worktree) -> Result<Vec<(String, String)>> {
-    let list = wt.git(&["ls-files", "-s", "-z"])?;
-    Ok(list
-        .split('\0')
-        .filter_map(|l| l.strip_prefix("160000 "))
-        .filter_map(|l| {
-            let (meta, path) = l.split_once('\t')?;
-            Some((path.to_owned(), meta.split(' ').next()?.to_owned()))
-        })
-        .collect())
 }
 
 /// Commits every change in the worktree ([`stage_all`]); the new commit,
@@ -2249,6 +1931,7 @@ pub fn names_in(list: &[Worktree], repo: &Repo) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::changes::{LineKind, diff_text, file_diff, of as changes};
 
     /// A repository with one commit on `main`, its own identity, and no
     /// global settings in the way.
@@ -2351,37 +2034,6 @@ mod tests {
             Some("https://github.com/owner/repo/compare/main...termos/x?expand=1")
         );
         assert_eq!(compare_link(&Forge::Other, "a", "b"), None);
-    }
-
-    #[test]
-    fn diffs_parse_with_line_numbers() {
-        let d = "diff --git a/a.txt b/a.txt\nindex 1..2 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n\\ No newline at end of file\n";
-        let l = parse_diff(d);
-        let kinds: Vec<LineKind> = l.iter().map(|x| x.kind).collect();
-        use LineKind::*;
-        assert_eq!(
-            kinds,
-            [
-                Header, Header, Header, Header, Hunk, Context, Del, Add, Context, Note
-            ]
-        );
-        assert_eq!((l[5].old, l[5].new), (Some(1), Some(1)));
-        assert_eq!((l[6].old, l[6].new), (Some(2), None));
-        assert_eq!((l[7].old, l[7].new), (None, Some(2)));
-        assert_eq!((l[8].old, l[8].new), (Some(3), Some(3)));
-        let changes = parse_changes(
-            "M\0a.txt\0R090\0old.rs\0new.rs\0A\0img.png\0",
-            concat!(
-                "1\t1\ta.txt\0",
-                "3\t0\t\0old.rs\0new.rs\0",
-                "-\t-\timg.png\0"
-            ),
-        );
-        assert_eq!(changes.len(), 3);
-        assert_eq!((changes[0].added, changes[0].removed), (Some(1), Some(1)));
-        assert_eq!(changes[1].old_path.as_deref(), Some("old.rs"));
-        assert_eq!((changes[1].status, changes[1].added), ('R', Some(3)));
-        assert_eq!(changes[2].added, None, "binary");
     }
 
     #[test]
@@ -2491,12 +2143,12 @@ mod tests {
             .collect();
         assert_eq!(paths, [("a.txt", 'M'), ("new.txt", '?')]);
         assert_eq!((c.added(), c.removed()), (3, 1));
-        let d = file_diff(&wt, &c.files[0], &c.merge_base).expect("diff");
+        let d = file_diff(&wt, &c.files[0], &c.merge_base, None).expect("diff");
         assert!(
             d.iter()
                 .any(|l| l.kind == LineKind::Add && l.text == "TWO" && l.new == Some(2))
         );
-        let d = file_diff(&wt, &c.files[1], &c.merge_base).expect("diff");
+        let d = file_diff(&wt, &c.files[1], &c.merge_base, None).expect("diff");
         assert_eq!(d.len(), 2);
         assert!(diff_text(&wt).expect("text").contains("+hello"));
 

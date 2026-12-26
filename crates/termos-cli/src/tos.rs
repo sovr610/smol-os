@@ -111,6 +111,13 @@ enum TosCmd {
     Open { target: String },
     /// Browse a folder (default: this one) in the file manager.
     Files { dir: Option<PathBuf> },
+    /// Review what changed in a git folder (default: this one) since its
+    /// last commit, or since a branch.
+    Review {
+        dir: Option<PathBuf>,
+        #[arg(long, value_name = "BRANCH")]
+        since: Option<String>,
+    },
     /// The system monitor.
     Monitor,
     /// The package manager: mise, the dev rootfs, the system's packages,
@@ -490,6 +497,13 @@ fn run(tos: Tos) -> anyhow::Result<ExitCode> {
         TosCmd::Files { dir } => {
             let p = absolute(dir.as_deref().unwrap_or(Path::new(".")))?;
             named(&format!("files.open {}", p.display()))?;
+        }
+        TosCmd::Review { dir, since } => {
+            let p = absolute(dir.as_deref().unwrap_or(Path::new(".")))?;
+            named(&match since {
+                Some(b) => format!("review.since {b} {}", p.display()),
+                None => format!("review.open {}", p.display()),
+            })?;
         }
         TosCmd::Monitor => named("monitor.open")?,
         TosCmd::Packages => named("packages.open")?,

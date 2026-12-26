@@ -68,12 +68,10 @@ impl Desktop {
                 "New worktree for a task",
                 Command::WorktreeNew(String::new()),
             ),
-            Entry::item(
-                "Review this worktree",
-                Command::WorktreeReview(String::new()),
-            ),
+            Entry::item("Review changes here", Command::ReviewOpen(String::new())),
             Entry::item("New conversation", Command::AgentOpen(String::new())),
             Entry::item("Resume a conversation", Command::AgentResume(String::new())),
+            Entry::item("What they did each day", Command::AgentDays),
             Entry::item("Audit logs", Command::AuditOpen(String::new())),
             Entry::Separator,
         ]);
@@ -193,6 +191,7 @@ impl Desktop {
                     Entry::item("Build", Command::Task("build".into())),
                     Entry::item("Run", Command::Task("run".into())),
                     Entry::item("Test", Command::Task("test".into())),
+                    Entry::item("Review changes", Command::ReviewOpen(String::new())),
                     Entry::item("Git", Command::GitOpen),
                     Entry::item("Dev rootfs shell", Command::DevrootEnter),
                 ],
