@@ -20,12 +20,12 @@ use std::collections::BTreeMap;
 use futures_util::future::BoxFuture;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
-use termos_core::config::agents::ProviderKind;
+use termos_core::config::agents::ProviderConfig;
 
-use super::http::{client, for_each_event, network, status_error};
+use super::http::{client, for_each_event, get_json, network, status_error};
 use super::{
-    Block, ChatFuture, ChatRequest, Delta, ErrorKind, Message, ModelInfo, Provider, ProviderError,
-    Reply, Role, StopReason, Usage,
+    Api, Block, ChatFuture, ChatRequest, Delta, ErrorKind, Message, ModelInfo, ProviderError,
+    Reply, Role, StopReason, Usage, errors, tool_input,
 };
 
 /// The API version TermOS speaks.
@@ -38,8 +38,7 @@ const DEFAULT_MAX_TOKENS: u64 = 32_000;
 /// longer, but rarely needs to).
 const MAX_DEFAULT: u64 = 64_000;
 
-pub struct Anthropic {
-    name: String,
+pub(super) struct Anthropic {
     base: String,
     key: SecretString,
     max_tokens: Option<u32>,
@@ -48,12 +47,11 @@ pub struct Anthropic {
 }
 
 impl Anthropic {
-    pub fn new(name: &str, base: String, key: SecretString, max_tokens: Option<u32>) -> Self {
+    pub(super) fn new(cfg: &ProviderConfig, base: String, key: SecretString) -> Self {
         Self {
-            name: name.to_owned(),
             base,
             key,
-            max_tokens,
+            max_tokens: cfg.max_tokens,
             limits: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
@@ -87,18 +85,7 @@ impl Anthropic {
                 path.push_str("&after_id=");
                 path.push_str(&url_escape(id));
             }
-            let resp = self
-                .request(reqwest::Method::GET, &path)?
-                .send()
-                .await
-                .map_err(|e| network(&e))?;
-            if !resp.status().is_success() {
-                return Err(status_error(resp).await);
-            }
-            let page: Value = resp
-                .json()
-                .await
-                .map_err(|e| ProviderError::new(ErrorKind::Protocol, e.to_string()))?;
+            let page = get_json(self.request(reqwest::Method::GET, &path)?).await?;
             let (models, more, last) = parse_models_page(&page)?;
             out.extend(models);
             if !more || last.is_none() {
@@ -152,16 +139,8 @@ impl Anthropic {
     }
 }
 
-impl Provider for Anthropic {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::Anthropic
-    }
-
-    fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
+impl Api for Anthropic {
+    fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
         Box::pin(self.list())
     }
 
@@ -265,7 +244,9 @@ fn message_json(m: &Message) -> Value {
         .content
         .iter()
         .filter_map(|b| match b {
-            Block::Text { text } => Some(json!({"type": "text", "text": text})),
+            Block::Text { text } | Block::Context { text, .. } => {
+                Some(json!({"type": "text", "text": text}))
+            }
             Block::ToolUse { id, name, input } => {
                 Some(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
             }
@@ -433,23 +414,7 @@ impl StreamState {
                 self.stopped = true;
                 return Ok(false);
             }
-            "error" => {
-                let kind_name = v
-                    .pointer("/error/type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("error");
-                let message = v
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("the stream reported an error");
-                let kind = match kind_name {
-                    "overloaded_error" | "rate_limit_error" => ErrorKind::RateLimited,
-                    "api_error" => ErrorKind::Server,
-                    "authentication_error" | "permission_error" => ErrorKind::Auth,
-                    _ => ErrorKind::Request,
-                };
-                return Err(ProviderError::new(kind, format!("{kind_name}: {message}")));
-            }
+            "error" => return Err(errors::in_stream(&v)),
             other => tracing::debug!("anthropic: ignoring a {other} event"),
         }
         Ok(true)
@@ -486,23 +451,8 @@ impl StreamState {
             match b {
                 Building::Text(text) => content.push(Block::Text { text }),
                 Building::Tool { id, name, json } => {
-                    let input = if json.trim().is_empty() {
-                        Ok(json!({}))
-                    } else {
-                        serde_json::from_str::<Value>(&json)
-                            .map_err(|e| e.to_string())
-                            .and_then(|v| {
-                                if v.is_object() {
-                                    Ok(v)
-                                } else {
-                                    Err("the input is not a JSON object".into())
-                                }
-                            })
-                    };
-                    let input = input.unwrap_or_else(|e| {
-                        bad_inputs.push((id.clone(), e));
-                        json!({})
-                    });
+                    let (input, bad) = tool_input(&json);
+                    bad_inputs.extend(bad.map(|why| (id.clone(), why)));
                     content.push(Block::ToolUse { id, name, input });
                 }
                 Building::Thinking {
@@ -525,16 +475,12 @@ impl StreamState {
                 }),
             }
         }
+        let stop = self
+            .stop
+            .unwrap_or_else(|| StopReason::Other("none given".into()));
         Ok(Reply {
-            message: Message {
-                role: Role::Assistant,
-                content,
-            },
-            stop: self
-                .stop
-                .unwrap_or_else(|| StopReason::Other("none given".into())),
-            usage: self.usage,
             bad_inputs,
+            ..Reply::new(content, stop, self.usage)
         })
     }
 }

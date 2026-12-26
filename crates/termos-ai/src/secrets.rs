@@ -11,12 +11,16 @@
 //!   calls may block (D-Bus), so callers run them off the event loop.
 //! - **File:** `<data>/secrets.age`, an age v1 file encrypted to a
 //!   passphrase (scrypt), holding a JSON map of names to values. It is
-//!   unlocked once and kept in memory for the life of the process.
+//!   unlocked once, and its values stay in memory for the life of the
+//!   process. The server, its windows and `termos secret` in a pane all use
+//!   it: each looks before it reads or writes whether another has changed
+//!   it, and writes under a lock (`secrets.lock`).
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -24,6 +28,10 @@ use termos_core::config::agents::{SecretStoreKind, valid_secret_name};
 
 /// The keyring service name entries are kept under.
 pub const KEYRING_SERVICE: &str = "termos";
+
+/// How long another TermOS may take to write the file: a second or two for
+/// each that waits.
+const BUSY: Duration = Duration::from_secs(30);
 
 /// The secrets file in TermOS's data folder.
 pub fn file_path(data_dir: &Path) -> PathBuf {
@@ -71,6 +79,9 @@ impl std::fmt::Display for Backend {
 struct Unlocked {
     passphrase: SecretString,
     values: BTreeMap<String, SecretString>,
+    /// The file they are from, as it was: encrypting makes it another each
+    /// time, whatever its size and time say.
+    sealed: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -153,7 +164,7 @@ impl SecretStore {
 
     /// Whether reading needs [`SecretStore::unlock`] first.
     pub fn is_locked(&self) -> bool {
-        self.backend == Backend::File && self.lock().is_none()
+        self.backend == Backend::File && self.file_exists() && self.lock().is_none()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Unlocked>> {
@@ -163,36 +174,102 @@ impl SecretStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The file as it is now, still encrypted.
+    fn sealed(&self) -> Result<Option<Vec<u8>>, SecretError> {
+        match std::fs::read(&self.path) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(self.file_err(e)),
+        }
+    }
+
+    /// What the file holds now, also when another TermOS has written it
+    /// since. `None`: there is no file.
+    fn current<'a>(
+        &self,
+        open: &'a mut Option<Unlocked>,
+    ) -> Result<Option<&'a mut Unlocked>, SecretError> {
+        let Some(sealed) = self.sealed()? else {
+            *open = None;
+            return Ok(None);
+        };
+        let Some(known) = open.as_mut() else {
+            return Err(SecretError::Locked);
+        };
+        if known.sealed != sealed {
+            match decrypt(&sealed, &known.passphrase) {
+                Ok(values) => {
+                    known.values = values;
+                    known.sealed = sealed;
+                }
+                // It was made anew, with another passphrase.
+                Err(DecryptFailure::Passphrase) => {
+                    *open = None;
+                    return Err(SecretError::Locked);
+                }
+                Err(DecryptFailure::Other(e)) => return Err(self.file_err(e)),
+            }
+        }
+        Ok(open.as_mut())
+    }
+
+    /// Waits until nobody else writes the file, and keeps the others waiting
+    /// as long as what it gives back is there.
+    fn hold(&self) -> Result<Option<std::fs::File>, SecretError> {
+        let path = self.path.with_extension("lock");
+        if let Some(dir) = path.parent() {
+            create_private_dir(dir).map_err(|e| self.file_err(e))?;
+        }
+        let file = private_file().open(&path).map_err(|e| self.file_err(e))?;
+        let until = Instant::now() + BUSY;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(self.file_err("another TermOS is writing it; try again"));
+                }
+                // Some network folders have no locks. A key that cannot be
+                // stored there at all would be worse.
+                Err(std::fs::TryLockError::Error(e)) => {
+                    tracing::warn!("cannot lock {}: {e}", path.display());
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
     /// Unlocks the secrets file with its passphrase.
     pub fn unlock(&self, passphrase: SecretString) -> Result<(), SecretError> {
-        let bytes = match std::fs::read(&self.path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(SecretError::NoFile),
-            Err(e) => return Err(self.file_err(e)),
-        };
-        let values = decrypt(&bytes, &passphrase).map_err(|e| match e {
+        let sealed = self.sealed()?.ok_or(SecretError::NoFile)?;
+        let values = decrypt(&sealed, &passphrase).map_err(|e| match e {
             DecryptFailure::Passphrase => SecretError::BadPassphrase,
-            DecryptFailure::Other(message) => SecretError::File {
-                path: self.path.clone(),
-                message,
-            },
+            DecryptFailure::Other(message) => self.file_err(message),
         })?;
-        *self.lock() = Some(Unlocked { passphrase, values });
+        *self.lock() = Some(Unlocked {
+            passphrase,
+            values,
+            sealed,
+        });
         Ok(())
     }
 
     /// Creates an empty secrets file locked with `passphrase` (and
     /// unlocks it). Refuses to replace an existing file.
     pub fn create(&self, passphrase: SecretString) -> Result<(), SecretError> {
+        let _held = self.hold()?;
         if self.path.exists() {
             return Err(self.file_err("already exists"));
         }
-        let unlocked = Unlocked {
+        let values = BTreeMap::new();
+        let sealed = self.write_file(&values, &passphrase)?;
+        *self.lock() = Some(Unlocked {
             passphrase,
-            values: BTreeMap::new(),
-        };
-        self.write_file(&unlocked)?;
-        *self.lock() = Some(unlocked);
+            values,
+            sealed,
+        });
         Ok(())
     }
 
@@ -214,15 +291,9 @@ impl SecretStore {
                 }
             }
             Backend::File => {
-                let guard = self.lock();
-                let unlocked = match guard.as_ref() {
-                    Some(u) => u,
-                    None if self.path.exists() => return Err(SecretError::Locked),
-                    None => return Err(SecretError::NotFound(name.to_owned())),
-                };
-                unlocked
-                    .values
-                    .get(name)
+                let mut open = self.lock();
+                self.current(&mut open)?
+                    .and_then(|u| u.values.get(name))
                     .map(|v| SecretString::from(v.expose_secret().to_owned()))
                     .ok_or_else(|| SecretError::NotFound(name.to_owned()))
             }
@@ -238,22 +309,24 @@ impl SecretStore {
                 .set_password(value.expose_secret())
                 .map_err(|e| keyring_err(&e)),
             Backend::File => {
-                let mut guard = self.lock();
-                let Some(unlocked) = guard.as_mut() else {
-                    return Err(if self.path.exists() {
-                        SecretError::Locked
-                    } else {
-                        SecretError::NoFile
-                    });
-                };
-                let old = unlocked.values.insert(name.to_owned(), value);
-                if let Err(e) = self.write_file(unlocked) {
-                    // Keep memory and disk the same.
-                    match old {
-                        Some(v) => unlocked.values.insert(name.to_owned(), v),
-                        None => unlocked.values.remove(name),
-                    };
-                    return Err(e);
+                let mut open = self.lock();
+                // Not worth waiting for.
+                if self.current(&mut open)?.is_none() {
+                    return Err(SecretError::NoFile);
+                }
+                let _held = self.hold()?;
+                let known = self.current(&mut open)?.ok_or(SecretError::NoFile)?;
+                let old = known.values.insert(name.to_owned(), value);
+                match self.write_file(&known.values, &known.passphrase) {
+                    Ok(sealed) => known.sealed = sealed,
+                    Err(e) => {
+                        // Keep memory and disk the same.
+                        match old {
+                            Some(v) => known.values.insert(name.to_owned(), v),
+                            None => known.values.remove(name),
+                        };
+                        return Err(e);
+                    }
                 }
                 Ok(())
             }
@@ -270,20 +343,23 @@ impl SecretStore {
                 Err(e) => Err(keyring_err(&e)),
             },
             Backend::File => {
-                let mut guard = self.lock();
-                let Some(unlocked) = guard.as_mut() else {
-                    return if self.path.exists() {
-                        Err(SecretError::Locked)
-                    } else {
-                        Ok(false)
-                    };
-                };
-                let Some(old) = unlocked.values.remove(name) else {
+                let mut open = self.lock();
+                if self.current(&mut open)?.is_none() {
+                    return Ok(false);
+                }
+                let _held = self.hold()?;
+                let Some(known) = self.current(&mut open)? else {
                     return Ok(false);
                 };
-                if let Err(e) = self.write_file(unlocked) {
-                    unlocked.values.insert(name.to_owned(), old);
-                    return Err(e);
+                let Some(old) = known.values.remove(name) else {
+                    return Ok(false);
+                };
+                match self.write_file(&known.values, &known.passphrase) {
+                    Ok(sealed) => known.sealed = sealed,
+                    Err(e) => {
+                        known.values.insert(name.to_owned(), old);
+                        return Err(e);
+                    }
                 }
                 Ok(true)
             }
@@ -295,19 +371,26 @@ impl SecretStore {
     pub fn names(&self) -> Result<Option<Vec<String>>, SecretError> {
         match self.backend {
             Backend::Keyring => Ok(None),
-            Backend::File => match self.lock().as_ref() {
-                Some(u) => Ok(Some(u.values.keys().cloned().collect())),
-                None if self.path.exists() => Err(SecretError::Locked),
-                None => Ok(Some(Vec::new())),
-            },
+            Backend::File => {
+                let mut open = self.lock();
+                let known = self.current(&mut open)?;
+                Ok(Some(known.map_or_else(Vec::new, |u| {
+                    u.values.keys().cloned().collect()
+                })))
+            }
         }
     }
 
-    fn write_file(&self, unlocked: &Unlocked) -> Result<(), SecretError> {
+    /// Writes the file, for whoever holds it ([`Self::hold`]), and gives back
+    /// what is in it now.
+    fn write_file(
+        &self,
+        values: &BTreeMap<String, SecretString>,
+        passphrase: &SecretString,
+    ) -> Result<Vec<u8>, SecretError> {
         let body = FileBody {
             version: 1,
-            secrets: unlocked
-                .values
+            secrets: values
                 .iter()
                 .map(|(k, v)| (k.clone(), v.expose_secret().to_owned()))
                 .collect(),
@@ -317,11 +400,12 @@ impl SecretStore {
         );
         let bytes = encrypt(
             json.expose_secret().as_bytes(),
-            &unlocked.passphrase,
+            passphrase,
             self.work_factor,
         )
         .map_err(|e| self.file_err(e))?;
-        write_private(&self.path, &bytes).map_err(|e| self.file_err(e))
+        write_private(&self.path, &bytes).map_err(|e| self.file_err(e))?;
+        Ok(bytes)
     }
 
     fn file_err(&self, e: impl std::fmt::Display) -> SecretError {
@@ -449,21 +533,28 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         std::process::id()
     ));
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
+    let write = || {
+        let mut f = private_file().truncate(true).open(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        f.sync_all()
+    };
+    write()
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+/// To open a file for writing that is readable only by us where it is new.
+fn private_file() -> std::fs::OpenOptions {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    opts
 }
 
 /// Creates `dir` (and its parents) with mode 0700 on Unix.
@@ -546,6 +637,168 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         assert!(st.create(s("x")).is_err(), "never replaces a file");
+    }
+
+    /// The server has the file open while a key is stored in a pane.
+    #[test]
+    fn a_key_stored_elsewhere_is_there_at_once_and_stays() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (server, pane) = (store(dir.path()), store(dir.path()));
+        let is = |st: &SecretStore, name: &str| {
+            let v = st.get(name).map(|v| v.expose_secret().to_owned());
+            v.map_err(|e| e.to_string())
+        };
+        server.create(s("pass phrase")).expect("create");
+        server.set("one", s("first")).expect("set");
+        pane.unlock(s("pass phrase")).expect("unlock");
+        pane.set("two", s("second")).expect("set");
+        assert_eq!(is(&server, "two").as_deref(), Ok("second"));
+        // As long as the old one.
+        pane.set("one", s("other")).expect("set");
+        assert_eq!(is(&server, "one").as_deref(), Ok("other"));
+        // The server writes: nothing of the pane's goes.
+        server.set("three", s("third")).expect("set");
+        assert_eq!(is(&pane, "one").as_deref(), Ok("other"));
+        assert_eq!(is(&pane, "two").as_deref(), Ok("second"));
+        let all = server.names().expect("names").expect("a file");
+        assert_eq!(all, ["one", "three", "two"]);
+        // What was removed there does not come back from here.
+        assert!(pane.remove("two").expect("remove"));
+        assert!(!server.remove("two").expect("gone"));
+        server.set("three", s("3")).expect("set");
+        assert_eq!(
+            pane.names().expect("names").expect("a file"),
+            ["one", "three"]
+        );
+    }
+
+    #[test]
+    fn a_wrong_passphrase_does_no_harm() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("secrets.age");
+        let old = store(dir.path());
+        old.create(s("the first")).expect("create");
+        old.set("k", s("v")).expect("set");
+        let before = std::fs::read(&file).expect("file");
+        assert!(matches!(
+            old.unlock(s("nope")),
+            Err(SecretError::BadPassphrase)
+        ));
+        assert_eq!(old.get("k").expect("still open").expose_secret(), "v");
+        assert_eq!(std::fs::read(&file).expect("file"), before);
+
+        // The user starts anew. What is still in memory somewhere does not
+        // come back, and does not go over the new file.
+        std::fs::remove_file(&file).expect("remove");
+        assert!(matches!(old.get("k"), Err(SecretError::NotFound(_))));
+        old.unlock(s("the first")).expect_err("no file");
+        let new = store(dir.path());
+        let stale = store(dir.path());
+        std::fs::write(&file, &before).expect("write");
+        stale.unlock(s("the first")).expect("unlock");
+        std::fs::remove_file(&file).expect("remove");
+        new.create(s("the second")).expect("create");
+        new.set("n", s("new")).expect("set");
+        assert!(matches!(stale.set("k", s("v2")), Err(SecretError::Locked)));
+        assert!(matches!(stale.get("k"), Err(SecretError::Locked)));
+        assert!(stale.is_locked());
+        assert_eq!(new.get("n").expect("get").expose_secret(), "new");
+        assert_eq!(new.names().expect("names"), Some(vec!["n".into()]));
+        // One that cannot be read is no reason to write over it either.
+        std::fs::write(&file, b"age-encryption.org/v1\nbroken").expect("write");
+        assert!(matches!(
+            new.set("n", s("x")),
+            Err(SecretError::File { .. })
+        ));
+        assert!(std::fs::read(&file).expect("file").ends_with(b"broken"));
+    }
+
+    /// Nothing to ask a passphrase for.
+    #[test]
+    fn a_file_that_is_not_there_is_not_locked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let st = store(dir.path());
+        assert!(!st.is_locked());
+        assert!(matches!(st.get("k"), Err(SecretError::NotFound(_))));
+        store(dir.path()).create(s("pass phrase")).expect("create");
+        assert!(st.is_locked());
+    }
+
+    /// Whoever can open the lock can keep everybody else from writing.
+    #[cfg(unix)]
+    #[test]
+    fn others_cannot_open_the_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        store(dir.path()).create(s("pass phrase")).expect("create");
+        let lock = std::fs::metadata(dir.path().join("secrets.lock")).expect("lock");
+        assert_eq!(lock.permissions().mode() & 0o777, 0o600);
+    }
+
+    /// The disk is full: what was there stays, and nothing half written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_write_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let st = store(dir.path());
+        st.create(s("pass phrase")).expect("create");
+        st.set("k", s("v")).expect("set");
+        let file = dir.path().join("secrets.age");
+        let before = std::fs::read(&file).expect("file");
+        let tmp = format!(".secrets.age.tmp{}", std::process::id());
+        std::os::unix::fs::symlink("/dev/full", dir.path().join(&tmp)).expect("symlink");
+        assert!(matches!(st.set("k", s("w")), Err(SecretError::File { .. })));
+        assert_eq!(st.get("k").expect("get").expose_secret(), "v");
+        assert_eq!(std::fs::read(&file).expect("file"), before);
+        assert!(dir.path().join(&tmp).symlink_metadata().is_err());
+        st.set("k", s("w")).expect("room again");
+    }
+
+    /// Runs again as other processes, which store their keys at once; in each
+    /// of them two threads do, each with a store of its own.
+    #[test]
+    fn several_at_once_lose_nothing() {
+        const DIR: &str = "TERMOS_TEST_SECRETS";
+        const WHO: &str = "TERMOS_TEST_SECRETS_WHO";
+        const KEYS: usize = 4;
+        let write = |dir: &Path, who: String| {
+            let st = store(dir);
+            st.unlock(s("pass phrase")).expect("unlock");
+            for n in 0..KEYS {
+                st.set(&format!("{who}-{n}"), s(&who)).expect("set");
+            }
+        };
+        if let Some(dir) = std::env::var_os(DIR) {
+            let who = std::env::var(WHO).expect("who");
+            std::thread::scope(|t| {
+                for i in 0..2 {
+                    let (dir, who) = (Path::new(&dir), format!("{who}{i}"));
+                    t.spawn(move || write(dir, who));
+                }
+            });
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let here = store(dir.path());
+        here.create(s("pass phrase")).expect("create");
+        let me = std::env::current_exe().expect("this test");
+        let others: Vec<_> = (0..4)
+            .map(|i| {
+                std::process::Command::new(&me)
+                    .args(["--exact", "secrets::tests::several_at_once_lose_nothing"])
+                    .env(DIR, dir.path())
+                    .env(WHO, format!("p{i}"))
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .expect("spawn")
+            })
+            .collect();
+        for mut o in others {
+            assert!(o.wait().expect("wait").success());
+        }
+        let all = here.names().expect("names").expect("a file");
+        assert_eq!(all.len(), 4 * 2 * KEYS, "{all:?}");
+        assert_eq!(here.get("p31-3").expect("get").expose_secret(), "p31");
     }
 
     #[test]

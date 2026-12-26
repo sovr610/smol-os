@@ -12,9 +12,13 @@
 //! same way again.
 
 pub mod anthropic;
+pub mod errors;
 pub mod http;
 pub mod local;
 pub mod openai;
+mod windows;
+
+pub use errors::{ErrorKind, LONGEST_WAIT, ProviderError, TooLong};
 
 use std::fmt;
 use std::sync::Arc;
@@ -22,8 +26,12 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use termos_core::config::agents::{Price, ProviderConfig, ProviderKind};
+use termos_core::redact::Redactor;
+
+use windows::Windows;
 
 /// A model a provider offers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,6 +67,13 @@ pub enum Role {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
     Text {
+        text: String,
+    },
+    /// Text that TermOS put into a user message, such as the project's rules.
+    /// It is sent like the user's own words, and never shown as theirs.
+    Context {
+        /// What the user reads in its place ("Rules: AGENTS.md").
+        name: String,
         text: String,
     },
     /// The model asks to run a tool.
@@ -100,16 +115,32 @@ impl Message {
         }
     }
 
-    /// The text blocks joined.
+    /// What was said: the text blocks joined, without what TermOS added.
     pub fn text(&self) -> String {
-        self.content
+        self.joined(false)
+    }
+
+    /// All of its text in one, for an API that takes no blocks.
+    pub(crate) fn text_to_send(&self) -> String {
+        self.joined(true)
+    }
+
+    fn joined(&self, context: bool) -> String {
+        let texts: Vec<&str> = self
+            .content
             .iter()
             .filter_map(|b| match b {
                 Block::Text { text } => Some(text.as_str()),
+                Block::Context { text, .. } if context => Some(text.as_str()),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-            .join("")
+            .collect();
+        texts.join(match self.role {
+            // Each was a message of its own, sent before there was an answer.
+            Role::User => "\n\n",
+            // The pieces of one answer.
+            Role::Assistant => "",
+        })
     }
 }
 
@@ -122,8 +153,28 @@ pub struct ToolSpec {
     pub schema: Value,
 }
 
+/// Which tools a conversation has, in short: another value, other tools.
+pub fn tools_hash(tools: &[ToolSpec]) -> String {
+    let sent = serde_json::to_vec(tools).unwrap_or_default();
+    let hash = Sha256::digest(sent);
+    hash.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The input of a tool call as the model wrote it. What cannot be used
+/// becomes an empty object, with the reason ([`Reply::bad_inputs`]).
+pub(crate) fn tool_input(written: &str) -> (Value, Option<String>) {
+    if written.trim().is_empty() {
+        return (json!({}), None);
+    }
+    match serde_json::from_str::<Value>(written) {
+        Ok(v) if v.is_object() => (v, None),
+        Ok(_) => (json!({}), Some("the input is not a JSON object".into())),
+        Err(e) => (json!({}), Some(e.to_string())),
+    }
+}
+
 /// One chat turn to stream.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatRequest {
     pub model: String,
     pub system: String,
@@ -144,6 +195,11 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// All of it. For one reply, that is how long the conversation is then.
+    pub fn total(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_write
+    }
+
     pub fn add(&mut self, other: Usage) {
         self.input += other.input;
         self.output += other.output;
@@ -200,46 +256,18 @@ pub struct Reply {
     pub bad_inputs: Vec<(String, String)>,
 }
 
-/// What went wrong talking to a provider.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{message}")]
-pub struct ProviderError {
-    pub kind: ErrorKind,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorKind {
-    /// The key is missing or refused (401/403).
-    Auth,
-    /// Too many requests, or the service is overloaded: try later.
-    RateLimited,
-    /// The provider failed (5xx).
-    Server,
-    /// The request was refused (4xx): a bad model name, too long…
-    Request,
-    /// Could not connect, or the connection broke.
-    Network,
-    /// The answer was not what the API documents.
-    Protocol,
-    /// Not configured well enough to talk to the provider.
-    Config,
-}
-
-impl ProviderError {
-    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+impl Reply {
+    /// One of the model's `content`, in which every tool call can be used.
+    pub(crate) fn new(content: Vec<Block>, stop: StopReason, usage: Usage) -> Self {
         Self {
-            kind,
-            message: message.into(),
+            message: Message {
+                role: Role::Assistant,
+                content,
+            },
+            stop,
+            usage,
+            bad_inputs: Vec::new(),
         }
-    }
-
-    /// Worth trying the same request again after a pause.
-    pub fn retryable(&self) -> bool {
-        matches!(
-            self.kind,
-            ErrorKind::RateLimited | ErrorKind::Server | ErrorKind::Network
-        )
     }
 }
 
@@ -254,11 +282,76 @@ pub trait Provider: Send + Sync {
     fn kind(&self) -> ProviderKind;
     /// The models it offers, newest first where the API says.
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>>;
+    /// How many tokens `model` takes, conversation and reply together, as far
+    /// as it is known: from the config, a refusal, or the list of models once
+    /// that was asked for. Asks nobody.
+    fn window(&self, model: &str) -> Option<u32>;
     fn chat<'a>(
         &'a self,
         req: &'a ChatRequest,
         on_delta: &'a mut (dyn FnMut(Delta) + Send),
     ) -> ChatFuture<'a>;
+}
+
+/// What differs from API to API. [`Client`] does the rest.
+trait Api: Send + Sync {
+    fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>>;
+    fn chat<'a>(
+        &'a self,
+        req: &'a ChatRequest,
+        on_delta: &'a mut (dyn FnMut(Delta) + Send),
+    ) -> ChatFuture<'a>;
+}
+
+/// A provider over its API.
+struct Client {
+    name: String,
+    kind: ProviderKind,
+    api: Box<dyn Api>,
+    windows: Windows,
+    /// Knows the key: some servers repeat what they refuse.
+    redactor: Redactor,
+}
+
+impl Client {
+    fn masked(&self, mut e: ProviderError) -> ProviderError {
+        e.message = self.redactor.text_known(&e.message);
+        e
+    }
+}
+
+impl Provider for Client {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> ProviderKind {
+        self.kind
+    }
+
+    fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
+        Box::pin(async {
+            let models = self.api.models().await.map_err(|e| self.masked(e))?;
+            self.windows.listed(&models);
+            Ok(models)
+        })
+    }
+
+    fn window(&self, model: &str) -> Option<u32> {
+        self.windows.of(model)
+    }
+
+    fn chat<'a>(
+        &'a self,
+        req: &'a ChatRequest,
+        on_delta: &'a mut (dyn FnMut(Delta) + Send),
+    ) -> ChatFuture<'a> {
+        Box::pin(async move {
+            let went = self.api.chat(req, on_delta).await;
+            self.windows.learn(&req.model, &went);
+            went.map_err(|e| self.masked(e))
+        })
+    }
 }
 
 impl fmt::Debug for dyn Provider {
@@ -311,34 +404,30 @@ pub fn build(
             format!("provider {name}: this build of TermOS has no TLS, so it cannot reach {base}"),
         ));
     }
-    match cfg.kind {
+    let mut redactor = Redactor::new();
+    if let Some(key) = &key {
+        redactor.add(key);
+    }
+    let api: Box<dyn Api> = match cfg.kind {
         ProviderKind::Anthropic => {
             let key = key.ok_or_else(|| missing_key(name))?;
-            Ok(Arc::new(anthropic::Anthropic::new(
-                name,
-                base,
-                key,
-                cfg.max_tokens,
-            )))
+            Box::new(anthropic::Anthropic::new(cfg, base, key))
         }
         ProviderKind::Openai | ProviderKind::Kimi => {
             let key = key.ok_or_else(|| missing_key(name))?;
-            Ok(Arc::new(openai::OpenAi::new(
-                name,
-                cfg.kind,
-                base,
-                Some(key),
-                cfg.max_tokens,
-            )))
+            Box::new(openai::OpenAi::new(cfg, base, Some(key)))
         }
-        ProviderKind::OpenaiCompatible | ProviderKind::Local => Ok(Arc::new(openai::OpenAi::new(
-            name,
-            cfg.kind,
-            base,
-            key,
-            cfg.max_tokens,
-        ))),
-    }
+        ProviderKind::OpenaiCompatible | ProviderKind::Local => {
+            Box::new(openai::OpenAi::new(cfg, base, key))
+        }
+    };
+    Ok(Arc::new(Client {
+        name: name.to_owned(),
+        kind: cfg.kind,
+        api,
+        windows: Windows::new(cfg),
+        redactor,
+    }))
 }
 
 fn missing_key(name: &str) -> ProviderError {
@@ -387,6 +476,74 @@ mod tests {
             ..plain
         };
         assert!((usage.cost(&cached) - (3.0 + 7.5 + 0.6)).abs() < 1e-9);
+    }
+
+    /// What TermOS adds goes to the model with the user's words, and is never
+    /// taken for them.
+    #[test]
+    fn what_termos_adds_is_sent_and_is_nobodys_words() {
+        let text = |t: &str| Block::Text { text: t.into() };
+        let m = Message {
+            role: Role::User,
+            content: vec![
+                Block::Context {
+                    name: "Rules: AGENTS.md".into(),
+                    text: "Use tabs.".into(),
+                },
+                text("Fix it."),
+                // After an answer that was cancelled.
+                text("And the tests."),
+            ],
+        };
+        assert_eq!(m.text(), "Fix it.\n\nAnd the tests.");
+        let req = ChatRequest {
+            model: "fixture-model".into(),
+            messages: Arc::new(vec![m.clone()]),
+            ..ChatRequest::default()
+        };
+        for kind in [
+            ProviderKind::Openai,
+            ProviderKind::Kimi,
+            ProviderKind::Local,
+        ] {
+            let body = openai::request_body(&req, kind, None);
+            assert_eq!(
+                body["messages"],
+                json!([{"role": "user", "content": "Use tabs.\n\nFix it.\n\nAnd the tests."}])
+            );
+        }
+        let body = anthropic::request_body(&req, 100);
+        assert_eq!(
+            body["messages"],
+            json!([{"role": "user", "content": [
+                {"type": "text", "text": "Use tabs."},
+                {"type": "text", "text": "Fix it."},
+                {"type": "text", "text": "And the tests."},
+            ]}])
+        );
+        let saved = serde_json::to_value(&m).expect("json");
+        assert_eq!(saved["content"][0]["type"], "context");
+        assert_eq!(serde_json::from_value::<Message>(saved).expect("back"), m);
+        // The pieces of an answer belong together.
+        let answer = Message {
+            role: Role::Assistant,
+            content: vec![text("Do"), text("ne.")],
+        };
+        assert_eq!(answer.text(), "Done.");
+    }
+
+    #[test]
+    fn other_tools_have_another_hash() {
+        let tool = |description: &str| ToolSpec {
+            name: "list_dir".into(),
+            description: description.into(),
+            schema: json!({"type": "object"}),
+        };
+        let one = tools_hash(&[tool("List a folder")]);
+        assert_eq!(one, tools_hash(&[tool("List a folder")]));
+        assert_eq!(one.len(), 32);
+        assert_ne!(one, tools_hash(&[tool("List a directory")]));
+        assert_ne!(one, tools_hash(&[]));
     }
 
     #[test]

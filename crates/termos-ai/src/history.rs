@@ -18,8 +18,19 @@ pub fn dir(state_dir: &Path) -> PathBuf {
     state_dir.join("agents")
 }
 
+/// A result of a tool that is not sent any more, to save room. It stays in
+/// [`Saved::messages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftOut {
+    /// Which message, and which of its blocks: the ids of calls can repeat.
+    pub message: usize,
+    pub block: usize,
+    /// What is sent in its place, the same each time.
+    pub instead: String,
+}
+
 /// A saved conversation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     pub version: u32,
     pub id: String,
@@ -37,6 +48,26 @@ pub struct Saved {
     /// Nobody talked to it: a harness task, `termos agent ask`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
+    /// The system prompt it was last sent with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    /// The tools it was last sent with ([`crate::provider::tools_hash`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_hash: Option<String>,
+    /// The results that are not sent whole, in the order of their places.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shortened: Vec<LeftOut>,
+    /// The thinking in the messages before this one is not sent: what it was
+    /// about is not there any more in the same words.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub thinking_from: usize,
+    /// How many tokens the model takes, as far as it was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u32>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Saved {
@@ -123,6 +154,42 @@ pub fn list(dir: &Path) -> Vec<Saved> {
 mod tests {
     use super::*;
 
+    /// A file of a TermOS that knew nothing of what was added since.
+    #[test]
+    fn old_conversations_are_still_read() {
+        const ID: &str = "20261102-101500-0a1b2c";
+        const FILE: &str = include_str!("../tests/fixtures/history/20261102-101500-0a1b2c.json");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join(format!("{ID}.json"));
+        std::fs::write(&file, FILE).expect("write");
+        let old = Saved::load(dir.path(), ID).expect("load");
+        assert_eq!(old.title(), "What does add() do?");
+        assert_eq!(old.messages.len(), 4);
+        assert_eq!((&old.system, &old.tools_hash), (&None, &None));
+        assert_eq!((old.thinking_from, old.window), (0, None));
+        assert!(old.shortened.is_empty() && !old.headless);
+        // Nothing is made up when it is written again.
+        old.save(dir.path()).expect("save");
+        let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("json");
+        let again = std::fs::read_to_string(&file).expect("read");
+        assert_eq!(json(&again), json(FILE));
+
+        let new = Saved {
+            system: Some("You are a test.".into()),
+            tools_hash: Some("ab".into()),
+            shortened: vec![LeftOut {
+                message: 2,
+                block: 0,
+                instead: "[left out]".into(),
+            }],
+            thinking_from: 3,
+            window: Some(8192),
+            ..old
+        };
+        new.save(dir.path()).expect("save");
+        assert_eq!(Saved::load(dir.path(), ID).expect("load"), new);
+    }
+
     #[test]
     fn save_load_list() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -138,9 +205,7 @@ mod tests {
             messages: vec![Message::user_text(
                 "  fix   the failing test in src/lib.rs, please, it has been broken since yesterday afternoon",
             )],
-            usage: Usage::default(),
-            audit_head: None,
-            headless: false,
+            ..Saved::default()
         };
         assert!(valid_id(&s.id), "{}", s.id);
         s.save(dir.path()).expect("save");

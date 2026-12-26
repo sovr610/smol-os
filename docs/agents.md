@@ -74,6 +74,8 @@ profiles.
   is told), **Esc** stops the turn. File changes show as a diff.
 - The header shows the tokens used, the cost when the model's prices are known,
   and what sandbox commands run in.
+- The line above the input shows how full the model's context is, once it is
+  known: `context 12.4k / 200k` ([how much a model takes](#how-much-a-model-takes)).
 
 The workspace, the folder the agent works in, is the focused pane's folder
 when you open the window.
@@ -93,6 +95,7 @@ kind = "anthropic"        # anthropic | openai | kimi | openai-compatible | loca
 key = "keyring:<secret>"  # not needed for local servers
 base-url = "…"            # each kind but openai-compatible has one (local: the model router)
 max-tokens = 32000        # most tokens per reply (default: the model's limit, at most 64000)
+context = 32768           # tokens its models take, where the server does not say
 
 [agents.providers.<name>.prices."<model id>"]   # US$ per million tokens
 input = 3.0
@@ -132,6 +135,32 @@ Costs are shown only for models with known prices: from `prices` in the config,
 or from the provider's model list where it has them (OpenRouter's does). When a
 provider cannot list its models, type the model's id in the picker.
 
+### How much a model takes
+
+A model takes a limited number of tokens: the whole conversation, with every
+file and output in it, and the reply. TermOS learns the number from the
+provider's list of models, or from the server when it refuses a conversation
+that is too long. OpenAI's list does not have it, and **Ollama** neither
+says it nor refuses: it leaves out the oldest part of the conversation without a
+word. Set `context` for those, to what the server was started with (Ollama:
+`OLLAMA_CONTEXT_LENGTH`). It counts for all models of that provider.
+
+### When a provider refuses
+
+The window says what is wrong and what to do.
+
+| What it says | What TermOS does |
+| --- | --- |
+| too many requests, overloaded, failed, no connection | tries again, four times in all, unless a part of the answer is there. It waits as long as the server asks, up to a minute; if that is longer, it says when to come back |
+| the key is missing, wrong, or may not do this | stops. Store the right key, then open the conversation again (`C-b A`) |
+| no credit left, or a spending limit reached | stops: asking again would not help |
+| the conversation is too long for the model | stops. Start a new conversation |
+| an answer TermOS does not understand, such as a web page | stops. The `base-url` is wrong, or something else answered: a proxy, or a network that wants you to sign in |
+
+A turn that ends this way counts as failed: the window asks for you, and
+`termos agent ask` ends with status 1, also when a part of the answer was
+already there.
+
 ## Keys
 
 API keys never go in the config. It names them, `keyring:<name>`, and they are
@@ -143,7 +172,7 @@ kept in:
   secrets file** `~/.local/share/termos/secrets.age`: an
   [age](https://age-encryption.org) file locked with a passphrase you choose.
   The first agent window asks for the passphrase, and the file stays unlocked
-  until the server stops.
+  until the server stops. A key you store or remove in a pane counts at once.
 
 ```toml
 [secrets]

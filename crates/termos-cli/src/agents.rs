@@ -336,6 +336,8 @@ fn ask_command(
         model: ask.model.clone(),
         headless: termos_ai::tools::Headless::ReadOnly,
         turns: None,
+        rules: None,
+        skills: Vec::new(),
     };
     let shown = std::sync::Mutex::new(std::collections::HashSet::<String>::new());
     let verbose = ask.verbose;
@@ -733,10 +735,10 @@ pub(crate) fn agent_command(
         }
         AgentCmd::Models { provider } => {
             let agents = crate::local_provider::with(&config);
-            let Some(pcfg) = agents.providers.get(provider) else {
+            let Some(cfg) = agents.providers.get(provider) else {
                 bail!("no provider named {provider} under [agents.providers]");
             };
-            let key = match &pcfg.key {
+            let key = match &cfg.key {
                 Some(r) => {
                     let store = open_store(&config, paths, false)?;
                     if store.is_locked() {
@@ -753,7 +755,7 @@ pub(crate) fn agent_command(
                 .enable_all()
                 .build()?;
             // A `local` provider without an address uses the model router.
-            let mut pcfg = pcfg.clone();
+            let mut pcfg = cfg.clone();
             let mut key = key;
             if termos_ai::provider::uses_router(&pcfg) {
                 let helper = std::env::current_exe().ok();
@@ -771,7 +773,7 @@ pub(crate) fn agent_command(
                 .map_err(|e| anyhow::anyhow!(e.message))?;
             let models = rt
                 .block_on(p.list_models())
-                .map_err(|e| anyhow::anyhow!("{provider}: {e}"))?;
+                .map_err(|e| anyhow::anyhow!(e.while_listing(provider, cfg)))?;
             for m in models {
                 let mut extra = Vec::new();
                 if let Some(n) = &m.name {

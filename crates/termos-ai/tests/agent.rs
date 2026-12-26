@@ -22,6 +22,7 @@ use termos_core::config::agents::{
 use termos_core::ids::PaneId;
 use termos_core::input::KeyEvent;
 use termos_core::paths::Paths;
+use termos_core::rules::{RuleFile, Rules};
 
 const CANARY: &str = "sk-canary-0000-1111-2222-3333-4444";
 
@@ -198,10 +199,8 @@ fn a_session_fixes_a_bug_with_approvals() {
     agents.providers.insert(
         "lab".into(),
         ProviderConfig {
-            kind: ProviderKind::OpenaiCompatible,
             base_url: Some(format!("{}/v1", server.base)),
             key: Some(SecretRef::parse("keyring:lab").expect("ref")),
-            max_tokens: None,
             prices: [(
                 "fixture-coder".to_owned(),
                 termos_core::config::agents::Price {
@@ -212,6 +211,7 @@ fn a_session_fixes_a_bug_with_approvals() {
                 },
             )]
             .into(),
+            ..ProviderConfig::new(ProviderKind::OpenaiCompatible)
         },
     );
     agents
@@ -237,6 +237,8 @@ fn a_session_fixes_a_bug_with_approvals() {
         model: None,
         headless: termos_ai::tools::Headless::Off,
         turns: None,
+        rules: None,
+        skills: Vec::new(),
     })
     .expect("start");
     let live = list.rows();
@@ -540,11 +542,9 @@ fn headless_launch(
     agents.providers.insert(
         "lab".into(),
         ProviderConfig {
-            kind: ProviderKind::OpenaiCompatible,
             base_url: Some(format!("{base}/v1")),
             key: key.map(|k| SecretRef::parse(k).expect("ref")),
-            max_tokens: None,
-            prices: Default::default(),
+            ..ProviderConfig::new(ProviderKind::OpenaiCompatible)
         },
     );
     Launch {
@@ -567,6 +567,8 @@ fn headless_launch(
         model: model.map(str::to_owned),
         headless: termos_ai::tools::Headless::Off,
         turns: None,
+        rules: None,
+        skills: Vec::new(),
     }
 }
 
@@ -722,4 +724,539 @@ async fn a_headless_ask_says_what_it_would_have_asked() {
         err.contains("--provider") && err.contains("lab, other"),
         "{err}"
     );
+}
+
+/// A reply with these counts.
+fn says(text: &str, input: u64, output: u64) -> Answer {
+    Answer::Stream(vec![
+        chunk(serde_json::json!({"content": text}), Some("stop")),
+        format!(
+            "data: {}\n\n",
+            serde_json::json!({"choices": [], "usage": {"prompt_tokens": input, "completion_tokens": output}})
+        ),
+        "data: [DONE]\n\n".into(),
+    ])
+}
+
+fn count(server: &MockServer, path: &str) -> usize {
+    let all = server.requests();
+    all.iter().filter(|r| r.path.ends_with(path)).count()
+}
+
+/// Sends `text` and waits for the answer to it.
+fn say(handle: &agent::Handle, text: &str) {
+    let answers = |v: &agent::View| {
+        let done = |i: &&Item| matches!(i, Item::Assistant { done: true, .. });
+        v.items.iter().filter(done).count()
+    };
+    let before = answers(&handle.view.lock().expect("view"));
+    handle.send(Input::Send(text.into()));
+    wait_until(handle, "an answer", |v| {
+        v.phase == Phase::Ready && answers(v) > before
+    });
+}
+
+/// Closes the session and waits until it has saved the conversation.
+fn closed(handle: &agent::Handle, state: &std::path::Path) -> Saved {
+    let id = handle.view.lock().expect("view").session_id.clone();
+    handle.send(Input::Close);
+    let log = audit::dir(state).join(format!("{id}.jsonl"));
+    let start = Instant::now();
+    loop {
+        let saved = Saved::load(&history::dir(state), &id).expect("saved");
+        if audit::read(&log)
+            .expect("audit")
+            .iter()
+            .any(|e| matches!(&e.event, audit::Event::Note { text } if text.contains("closed")))
+            && audit::verify_with_head(&log, saved.audit_head.as_deref()).is_ok()
+        {
+            return saved;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "not closed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The rows of the agent's window at this width.
+fn rows(handle: &agent::Handle, width: u16) -> Vec<String> {
+    use ratatui_core::{buffer::Buffer, layout::Rect};
+    use termos_core::app::App as _;
+    let area = Rect::new(0, 0, width, 12);
+    let mut buf = Buffer::empty(area);
+    let mut window = termos_ai::ui::AgentWindow::attach(handle.clone());
+    window.render(area, &mut buf, &termos_render::theme::Theme::default());
+    // Closing the window would end the session.
+    std::mem::forget(window);
+    let cells: Vec<&str> = buf.content().iter().map(|c| c.symbol()).collect();
+    cells.chunks(width.into()).map(|r| r.concat()).collect()
+}
+
+/// The model came from the profile, so nobody has looked at the list.
+#[test]
+fn how_full_the_window_is_shows_and_is_asked_for_once() {
+    let server = MockServer::start_on_thread(|req| {
+        if req.path.ends_with("/models") {
+            let list = r#"{"data":[{"id":"fixture-coder","context_length":8192}]}"#;
+            return Answer::Json(200, list.into());
+        }
+        says("Yes.", 3000, 100)
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("project")).expect("ws");
+    let launch = headless_launch(dir.path(), &server.base, None, Some("fixture-coder"));
+    let state = launch.paths.state_dir.clone();
+    let handle = agent::start(launch.clone()).expect("start");
+    // Without a message, and without a key pressed.
+    wait_until(&handle, "the window", |v| v.window == Some(8192));
+    let status = |handle: &agent::Handle, width| rows(handle, width)[10].trim_end().to_owned();
+    assert!(
+        !status(&handle, 106).contains("8.2k"),
+        "nothing is used yet"
+    );
+    say(&handle, "ready?");
+    say(&handle, "and now?");
+    assert_eq!(handle.view.lock().expect("view").used, Some(3100));
+    assert_eq!(count(&server, "/models"), 1);
+    for (width, end) in [
+        (34, " 3.1k / 8.2k"),
+        (70, " context 3.1k / 8.2k"),
+        (106, " context 3.1k / 8.2k"),
+    ] {
+        let line = status(&handle, width);
+        assert!(
+            line.starts_with(" ─ Enter sends") && line.ends_with(end),
+            "{line}"
+        );
+    }
+    let saved = closed(&handle, &state);
+    assert_eq!(saved.window, Some(8192));
+    assert!(saved.system.is_some_and(|s| s.contains("Workspace: ")));
+    assert!(saved.tools_hash.is_some());
+
+    // A conversation that is taken up again knows it from the last time.
+    let deaf = MockServer::start_on_thread(|_| Answer::Json(500, String::new()));
+    let mut again = headless_launch(dir.path(), &deaf.base, None, None);
+    again.resume = Some(saved.id);
+    let handle = agent::start(again).expect("start");
+    wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+    assert_eq!(handle.view.lock().expect("view").window, Some(8192));
+    handle.send(Input::Close);
+
+    // The user said it: nobody is asked.
+    let asked = count(&server, "/models");
+    let mut launch = launch;
+    let lab = launch.agents.providers.get_mut("lab").expect("lab");
+    lab.context = std::num::NonZeroU32::new(4096);
+    let handle = agent::start(launch).expect("start");
+    wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+    say(&handle, "ready?");
+    assert_eq!(handle.view.lock().expect("view").window, Some(4096));
+    assert_eq!(count(&server, "/models"), asked);
+    handle.send(Input::Close);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_busy_server_is_waited_for_and_nothing_is_sent_in_vain() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // How often it is asked until it gives an answer or up.
+    let run = |first: fn() -> Answer| async move {
+        let tries = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&tries);
+        let server = MockServer::start(move |req| {
+            if req.path.ends_with("/models") {
+                Answer::Json(404, String::new())
+            } else if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                first()
+            } else {
+                says("Yes.", 10, 1)
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("project")).expect("ws");
+        let launch = headless_launch(dir.path(), &server.base, None, Some("fixture-coder"));
+        let start = Instant::now();
+        let answer = agent::ask(launch, "ready?".into(), |_| {}).await;
+        let said = answer.map(|a| a.text);
+        (said, tries.load(Ordering::SeqCst), start.elapsed())
+    };
+    let (said, tries, took) = run(|| {
+        Answer::Refused(
+            429,
+            vec![("retry-after-ms", "40".into())],
+            r#"{"error":{"message":"later"}}"#.into(),
+        )
+    })
+    .await;
+    assert_eq!((said.as_deref(), tries), (Ok("Yes."), 2));
+    // Without its word TermOS waits two seconds.
+    assert!(took < Duration::from_millis(1800), "{took:?}");
+
+    let no = |said: Result<String, String>, tries: usize, why: &str| {
+        let e = said.expect_err("no answer");
+        assert!(e.contains(why), "{e}");
+        assert_eq!(tries, 1, "{e}");
+    };
+    let (said, tries, _) = run(|| {
+        Answer::Refused(
+            429,
+            vec![("Retry-After", "3000".into())],
+            r#"{"error":{"message":"later"}}"#.into(),
+        )
+    })
+    .await;
+    no(said, tries, "in 50 minutes");
+    let (said, tries, _) = run(|| {
+        let body = r#"{"error":{"message":"You exceeded your quota","code":"insufficient_quota"}}"#;
+        Answer::Json(429, body.into())
+    })
+    .await;
+    no(said, tries, "add credit");
+    // Tried four times once, as anything that broke off a stream.
+    let (said, tries, _) = run(|| {
+        let body = r#"{"error":{"message":"Too much","code":"context_length_exceeded"}}"#;
+        Answer::Stream(vec![format!("data: {body}\n\n")])
+    })
+    .await;
+    no(said, tries, "Ask for less at once");
+}
+
+/// What was refused for its length shows how long it was.
+#[test]
+fn a_conversation_that_is_too_long_shows_by_how_much() {
+    let server = MockServer::start_on_thread(|req| {
+        if req.path.ends_with("/models") {
+            return Answer::Json(404, String::new());
+        }
+        let body = r#"{"error":{"code":400,"type":"exceed_context_size_error","message":"too long","n_prompt_tokens":9000,"n_ctx":8192}}"#;
+        Answer::Json(400, body.into())
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("project")).expect("ws");
+    let launch = headless_launch(dir.path(), &server.base, None, Some("fixture-coder"));
+    let handle = agent::start(launch).expect("start");
+    wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+    handle.send(Input::Send("all of it".into()));
+    wait_until(&handle, "the refusal", |v| {
+        v.phase == Phase::Ready && v.items.iter().any(|i| matches!(i, Item::Error(_)))
+    });
+    let rows = rows(&handle, 70);
+    assert!(rows[10].ends_with(" context 9.0k / 8.2k "), "{}", rows[10]);
+    assert!(
+        rows.concat().contains("Start a new conversation"),
+        "{rows:?}"
+    );
+    handle.send(Input::Close);
+}
+
+/// They go with the first message, once, and are in no title.
+#[test]
+fn a_projects_rules_are_sent_and_not_taken_for_the_users_words() {
+    const RULES: &str = "Always use tabs.";
+    let server = MockServer::start_on_thread(|req| {
+        if req.path.ends_with("/models") {
+            return Answer::Json(404, String::new());
+        }
+        says("Done.", 50, 5)
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("project")).expect("ws");
+    let mut launch = headless_launch(dir.path(), &server.base, None, Some("fixture-coder"));
+    let rules = Rules {
+        files: vec![RuleFile {
+            path: "AGENTS.md".into(),
+            text: RULES.into(),
+        }],
+    };
+    launch.rules = Some(rules.clone());
+    let list = Agents::default();
+    launch.list = Some(list.clone());
+    let state = launch.paths.state_dir.clone();
+    let handle = agent::start(launch.clone()).expect("start");
+    wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+    say(&handle, "Fix the parser");
+    say(&handle, "And its tests");
+    let shown = |handle: &agent::Handle| {
+        let v = handle.view.lock().expect("view");
+        let line = |i: &Item| match i {
+            Item::User(t) => format!("user: {t}"),
+            Item::Assistant { text, .. } => format!("agent: {text}"),
+            Item::Notice(t) => format!("notice: {t}"),
+            other => format!("{other:?}"),
+        };
+        v.items.iter().map(line).collect::<Vec<_>>()
+    };
+    let talk = [
+        "notice: Rules: AGENTS.md (16 B)",
+        "user: Fix the parser",
+        "agent: Done.",
+        "user: And its tests",
+        "agent: Done.",
+    ];
+    assert_eq!(shown(&handle), talk);
+    assert_eq!(list.rows()[0].title(), "Fix the parser");
+    let saved = closed(&handle, &state);
+    assert_eq!(saved.title(), "Fix the parser");
+    assert_eq!(saved.first_words(), "Fix the parser");
+
+    // Taken up again: the same line in the window, the same words sent.
+    launch.resume = Some(saved.id);
+    launch.rules = None;
+    let handle = agent::start(launch.clone()).expect("start");
+    wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+    assert_eq!(shown(&handle)[..5], talk);
+    say(&handle, "Go on");
+    handle.send(Input::Close);
+    let sent: Vec<serde_json::Value> = server
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/chat/completions"))
+        .map(|r| r.json()["messages"].clone())
+        .collect();
+    assert_eq!(sent.len(), 3);
+    for messages in &sent {
+        assert_eq!(messages[1]["content"], format!("{RULES}\n\nFix the parser"));
+        assert_eq!(messages.to_string().matches(RULES).count(), 1);
+    }
+
+    // Asked without a window, they are no part of the answer.
+    launch.resume = None;
+    launch.rules = Some(rules);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let answer = rt
+        .block_on(agent::ask(launch, "Why?".into(), |_| {}))
+        .expect("answered");
+    assert_eq!((answer.text.as_str(), answer.notes.len()), ("Done.", 0));
+}
+
+/// A conversation of a TermOS that kept less of it, and one with everything
+/// that can be kept: nothing gets lost when they go on.
+#[test]
+fn an_old_conversation_goes_on() {
+    const ID: &str = "20261102-101500-0a1b2c";
+    const FILE: &str = include_str!("fixtures/history/20261102-101500-0a1b2c.json");
+    let server = MockServer::start_on_thread(|req| {
+        if req.path.ends_with("/models") {
+            return Answer::Json(404, String::new());
+        }
+        says("It adds now.", 50, 5)
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("project")).expect("ws");
+    let mut launch = headless_launch(dir.path(), &server.base, None, None);
+    let state = launch.paths.state_dir.clone();
+    let folder = history::dir(&state);
+    std::fs::create_dir_all(&folder).expect("mkdir");
+    std::fs::write(folder.join(format!("{ID}.json")), FILE).expect("write");
+    launch.resume = Some(ID.into());
+    let go_on = || {
+        let handle = agent::start(launch.clone()).expect("start");
+        wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+        say(&handle, "And now?");
+        closed(&handle, &state)
+    };
+    let mut saved = go_on();
+    assert_eq!(saved.title(), "What does add() do?");
+    assert_eq!(saved.messages.len(), 6);
+    assert_eq!(saved.usage.input, 260);
+    let sent = server.requests().pop().expect("a request").json();
+    assert_eq!(sent["model"], "fixture-coder");
+    assert_eq!(sent["messages"][3]["content"], "a - b");
+
+    saved.shortened = vec![history::LeftOut {
+        message: 2,
+        block: 0,
+        instead: "[left out]".into(),
+    }];
+    saved.thinking_from = 3;
+    saved.save(&folder).expect("save");
+    let again = go_on();
+    assert_eq!(again.messages.len(), 8);
+    assert_eq!(again.shortened, saved.shortened);
+    assert_eq!(again.thinking_from, 3);
+}
+
+/// Some servers repeat the key they refuse, or all they were sent.
+#[test]
+fn a_key_that_a_server_repeats_is_not_shown() {
+    let server = MockServer::start_on_thread(|req| {
+        let sent = req.header("authorization").unwrap_or("none").to_owned();
+        // So that the key is where a long message is cut.
+        let body =
+            serde_json::json!({"error": {"message": format!("not {}{sent}", " ·".repeat(235))}});
+        Answer::Json(401, body.to_string())
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("project")).expect("ws");
+    // Once while the models are listed, once in the conversation.
+    for model in [None, Some("fixture-coder")] {
+        let mut launch = headless_launch(dir.path(), &server.base, Some("keyring:lab"), model);
+        let file = termos_ai::secrets::file_path(&launch.paths.data_dir);
+        let store = SecretStore::with_backend(Backend::File, file).with_work_factor(2);
+        store
+            .unlock(SecretString::from("pass".to_owned()))
+            .expect("unlock");
+        store
+            .set("lab", SecretString::from(CANARY.to_owned()))
+            .expect("set");
+        launch.secrets = Arc::new(SecretSlot::with(store));
+        let handle = agent::start(launch).expect("start");
+        let said = if model.is_some() {
+            wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+            handle.send(Input::Send("ready?".into()));
+            wait_until(&handle, "the refusal", |v| {
+                v.items.iter().any(|i| matches!(i, Item::Error(_)))
+            });
+            format!("{:?}", handle.view.lock().expect("view").items)
+        } else {
+            wait_until(&handle, "the question", |v| {
+                matches!(v.phase, Phase::PickModel { .. })
+            });
+            format!("{:?}", handle.view.lock().expect("view").phase)
+        };
+        assert!(
+            said.contains("refused the API key (HTTP 401: not"),
+            "{said}"
+        );
+        assert!(said.contains("termos secret set lab"), "{said}");
+        assert!(!said.contains(&CANARY[..6]), "{said}");
+        handle.send(Input::Close);
+    }
+    let sent = server.requests();
+    assert!(sent.iter().all(|r| {
+        r.header("authorization")
+            .is_some_and(|a| a.contains(CANARY))
+    }));
+}
+
+/// A part of an answer is no answer, also when nobody is there to see the
+/// error under it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_answer_that_broke_off_is_not_taken_for_one() {
+    let server = MockServer::start(|req| {
+        if req.path.ends_with("/models") {
+            return Answer::Json(404, String::new());
+        }
+        let error = r#"{"error":{"message":"Your credit is gone","code":"insufficient_quota"}}"#;
+        Answer::Stream(vec![
+            chunk(serde_json::json!({"content": "All 3 tests pass and"}), None),
+            format!("data: {error}\n\n"),
+        ])
+    })
+    .await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("project")).expect("ws");
+    let launch = headless_launch(dir.path(), &server.base, None, Some("fixture-coder"));
+    let e = agent::ask(launch, "do they pass?".into(), |_| {})
+        .await
+        .expect_err("broken off");
+    assert!(e.contains("has no credit left"), "{e}");
+}
+
+/// A turn without an answer is no finished one, and the window says so to
+/// whoever looks elsewhere.
+#[test]
+fn a_refused_turn_is_not_a_finished_one() {
+    use termos_core::app::AppAttention;
+    let server = MockServer::start_on_thread(|req| {
+        if req.path.ends_with("/models") {
+            return Answer::Json(404, String::new());
+        }
+        if req.json()["messages"].to_string().contains("too much") {
+            return Answer::Json(400, r#"{"error":{"message":"prompt is too long"}}"#.into());
+        }
+        says("The parser is fixed.", 50, 5)
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("project")).expect("ws");
+    let mut launch = headless_launch(dir.path(), &server.base, None, Some("fixture-coder"));
+    let list = Agents::default();
+    launch.list = Some(list.clone());
+    let handle = agent::start(launch).expect("start");
+    wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+    say(&handle, "Fix the parser");
+    let attention = || handle.view.lock().expect("view").attention();
+    assert_eq!(
+        attention(),
+        Some(AppAttention::Done("The parser is fixed.".into()))
+    );
+    handle.send(Input::Send("too much".into()));
+    wait_until(&handle, "the refusal", |v| {
+        v.phase == Phase::Ready && matches!(v.items.last(), Some(Item::Error(_)))
+    });
+    let Some(AppAttention::Failed(what)) = attention() else {
+        panic!("{:?}", attention());
+    };
+    assert!(
+        what.starts_with("The conversation is too long for the model"),
+        "{what}"
+    );
+    assert_eq!(list.rows()[0].state, State::Failed);
+    assert_eq!(handle.view.lock().expect("view").last_words(), None);
+    handle.seen();
+    assert_eq!(list.rows()[0].state, State::Idle);
+    handle.send(Input::Close);
+}
+
+/// The wait for a busy server says how long it is, whatever the server has to
+/// say, and ends when the user wants.
+#[test]
+fn a_wait_says_how_long_and_can_be_ended() {
+    let server = MockServer::start_on_thread(|req| {
+        if req.path.ends_with("/models") {
+            return Answer::Json(404, String::new());
+        }
+        let long = format!(
+            r#"{{"error":{{"message":"Rate limit reached {}"}}}}"#,
+            "for you ".repeat(40)
+        );
+        Answer::Refused(429, vec![("Retry-After", "45".into())], long)
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("project")).expect("ws");
+    let launch = headless_launch(dir.path(), &server.base, None, Some("fixture-coder"));
+    let handle = agent::start(launch).expect("start");
+    wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+    handle.send(Input::Send("ready?".into()));
+    wait_until(&handle, "the wait", |v| v.status.contains("Rate limit"));
+    let line = rows(&handle, 60)[10].clone();
+    assert!(line.contains("trying again in 45 s"), "{line}");
+    let start = Instant::now();
+    handle.send(Input::Cancel);
+    wait_until(&handle, "the end of it", |v| v.phase == Phase::Ready);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(count(&server, "/chat/completions"), 1);
+    handle.send(Input::Close);
+}
+
+/// What was known of the server last time ends when it takes more.
+#[test]
+fn a_window_from_the_last_time_can_be_out_of_date() {
+    let server = MockServer::start_on_thread(|req| {
+        if req.path.ends_with("/models") {
+            return Answer::Json(404, String::new());
+        }
+        says("Yes.", 9000, 100)
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("project")).expect("ws");
+    let mut launch = headless_launch(dir.path(), &server.base, None, Some("fixture-coder"));
+    let state = launch.paths.state_dir.clone();
+    let handle = agent::start(launch.clone()).expect("start");
+    wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+    say(&handle, "ready?");
+    let mut saved = closed(&handle, &state);
+    saved.window = Some(8192);
+    saved.save(&history::dir(&state)).expect("save");
+
+    launch.resume = Some(saved.id);
+    let handle = agent::start(launch).expect("start");
+    wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+    assert_eq!(handle.view.lock().expect("view").window, Some(8192));
+    say(&handle, "and now?");
+    assert_eq!(handle.view.lock().expect("view").window, None);
+    assert_eq!(closed(&handle, &state).window, None);
 }

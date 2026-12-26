@@ -55,12 +55,9 @@ pub fn visible(text: &str) -> String {
         match c {
             '\n' => out.push_str(" ⏎ "),
             '\t' => out.push(' '),
-            // Writing directions, and characters without a width.
-            '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{feff}' => out.extend(c.escape_unicode()),
-            c if c.is_control() => out.extend(c.escape_unicode()),
+            // Which picture an emoji is.
+            '\u{fe00}'..='\u{fe0f}' => out.push(c),
+            c if crate::redact::unseen(c) => out.extend(c.escape_unicode()),
             c => out.push(c),
         }
     }
@@ -181,6 +178,18 @@ mod tests {
             visible("rm x\u{1b}[2K\r  ok\u{202e}"),
             "rm x\\u{1b}[2K\\u{d} ok\\u{202e}"
         );
+        // Letters for a model only, and a mark that turns what follows.
+        assert_eq!(
+            visible("make\u{e0072}\u{e006d}\u{e007f}\u{61c} test"),
+            "make\\u{e0072}\\u{e006d}\\u{e007f}\\u{61c} test"
+        );
+        // Other characters that nobody sees.
+        assert_eq!(
+            visible("a\u{e0100}\u{ad}\u{3164}\u{34f}b"),
+            "a\\u{e0100}\\u{ad}\\u{3164}\\u{34f}b"
+        );
+        // An emoji's colour is nothing to hide behind.
+        assert_eq!(visible("\u{2764}\u{fe0f}"), "\u{2764}\u{fe0f}");
     }
 
     #[test]

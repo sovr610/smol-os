@@ -232,6 +232,63 @@ fn an_agent_session_leaves_no_key_behind() {
     }
 }
 
+/// The server has the secrets file open when another process stores a key: the
+/// next window has it, and what the server knew does not go over it.
+#[test]
+fn a_key_stored_while_the_server_runs_is_there() {
+    let (base, bodies) = mock_provider(|_| {
+        vec![
+            chunk(serde_json::json!({"content": "Ready."}), Some("stop")),
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":34}}\n\n"
+                .into(),
+            "data: [DONE]\n\n".into(),
+        ]
+    });
+    let provider = |name: &str| {
+        format!(
+            "[agents.providers.{name}]\nkind = \"openai-compatible\"\nbase-url = \"{base}/v1\"\n\
+             key = \"keyring:{name}\"\ncontext = 8192\n\
+             [agents.profiles.{name}]\nprovider = \"{name}\"\nmodel = \"fixture-model\"\n"
+        )
+    };
+    let env = Env::new(&format!(
+        "[secrets]\nstore = \"file\"\n{}{}",
+        provider("early"),
+        provider("late")
+    ));
+    let file = termos_ai::secrets::file_path(&env.paths().data_dir);
+    let here = SecretStore::with_backend(Backend::File, file).with_work_factor(4);
+    let secret = |s: &str| SecretString::from(s.to_owned());
+    here.create(secret("pass phrase")).expect("create");
+    here.set("early", secret("sk-fixture-early")).expect("set");
+
+    let t = Termos::start_in(Arc::clone(&env));
+    t.wait_ready();
+    let open = |profile: &str| {
+        let arg = serde_json::json!({"arg": profile}).to_string();
+        let out = env.run(&["msg", "agent.open", &arg]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    open("early");
+    t.wait_for("the passphrase prompt", T, |s| s.contains("passphrase ›"));
+    t.send(b"pass phrase\r");
+    t.wait_for("the agent", T, |s| s.contains("early fixture-model"));
+
+    here.set("late", secret("sk-fixture-late")).expect("set");
+    open("late");
+    t.wait_for("the other agent", T, |s| s.contains("late fixture-model"));
+    t.send(b"ready?\r");
+    // And how full its model is.
+    t.wait_for("the answer", T, |s| {
+        s.contains("Ready.") && s.contains("1.2k / 8.2k")
+    });
+    assert_eq!(bodies.lock().expect("lock").len(), 1);
+}
+
 /// The model reads the question's file, then answers with what it read.
 fn read_then_answer(req: &serde_json::Value) -> Vec<String> {
     let results: Vec<String> = req["messages"]

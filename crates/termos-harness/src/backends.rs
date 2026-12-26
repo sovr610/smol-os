@@ -1066,6 +1066,8 @@ async fn run_api(
     let launch = termos_ai::agent::Launch {
         // Its work is in a worktree, and goes with that.
         turns: None,
+        rules: None,
+        skills: Vec::new(),
         agents: api.agents.clone(),
         secrets: Arc::clone(&api.secrets),
         paths: api.paths.clone(),

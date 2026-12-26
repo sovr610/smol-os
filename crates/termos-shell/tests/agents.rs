@@ -508,6 +508,10 @@ async fn only_the_user_types_into_a_question() {
     let paste = |d: &mut Desktop| d.run_as(Some(C), "paste".parse().expect("a command"));
     assert!(h.desktop.for_control(paste).is_err());
     assert_eq!(h.window.read(|w| w.pasted.clone()), "");
+    // One whose last turn failed asks nothing.
+    h.window
+        .read(|w| w.wants = Some(AppAttention::Failed("lab failed".into())));
+    assert!(h.desktop.for_control(paste).is_ok());
 
     // A person's paste is theirs, and counts as an answer. What they typed
     // may have been a stray key, or the first of several: until the agent

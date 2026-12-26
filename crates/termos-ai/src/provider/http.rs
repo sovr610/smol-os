@@ -16,8 +16,18 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use serde_json::Value;
 
-use super::{ErrorKind, ProviderError};
+use super::{ErrorKind, ProviderError, errors};
 use crate::sse::{SseEvent, SseParser};
+
+/// The most that is kept of an answer that should have been a stream.
+const PLAIN: usize = 64 * 1024;
+/// The most that is read of a refusal: some servers send back all they were
+/// sent.
+const REFUSAL: usize = 1024 * 1024;
+/// The most that is read of a list of models. The longest known are a few MB.
+const LIST: usize = 32 * 1024 * 1024;
+/// How long a list may take: somebody waits for it.
+const LISTING: Duration = Duration::from_secs(60);
 
 /// Whether this build can make HTTPS requests.
 pub(crate) fn tls_available() -> bool {
@@ -64,28 +74,51 @@ pub(crate) fn network(e: &reqwest::Error) -> ProviderError {
     ProviderError::new(ErrorKind::Network, message)
 }
 
-/// Turns a non-success response into an error, with the API's own
-/// message when its body has one (`{"error": {"message": …}}`).
+/// Adds what comes of `resp` to `body`, up to `most` bytes. Whether that was
+/// all of it.
+async fn read(
+    resp: reqwest::Response,
+    most: usize,
+    body: &mut Vec<u8>,
+) -> Result<bool, ProviderError> {
+    let mut chunks = resp.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|e| network(&e))?;
+        let room = most - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if chunk.len() > room {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Asks for a list and reads it.
+pub(crate) async fn get_json(req: reqwest::RequestBuilder) -> Result<Value, ProviderError> {
+    let resp = req.timeout(LISTING).send().await.map_err(|e| network(&e))?;
+    if !resp.status().is_success() {
+        return Err(status_error(resp).await);
+    }
+    let mut body = Vec::new();
+    if !read(resp, LIST, &mut body).await? {
+        return Err(ProviderError::new(
+            ErrorKind::Protocol,
+            format!("a list longer than {} MB", LIST >> 20),
+        ));
+    }
+    serde_json::from_slice(&body).map_err(|e| {
+        let page = errors::web_page(&String::from_utf8_lossy(&body));
+        ProviderError::new(ErrorKind::Protocol, page.unwrap_or_else(|| e.to_string()))
+    })
+}
+
+/// The error of a refused request, with what its body and headers say.
 pub(crate) async fn status_error(resp: reqwest::Response) -> ProviderError {
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    let detail = serde_json::from_str::<Value>(&body)
-        .ok()
-        .and_then(|v| {
-            let err = v.get("error")?;
-            err.get("message")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| err.as_str().map(str::to_owned))
-        })
-        .unwrap_or_else(|| body.chars().take(300).collect());
-    let kind = match status.as_u16() {
-        401 | 403 => ErrorKind::Auth,
-        408 | 409 | 429 | 529 => ErrorKind::RateLimited,
-        500..=599 => ErrorKind::Server,
-        _ => ErrorKind::Request,
-    };
-    ProviderError::new(kind, format!("HTTP {}: {}", status.as_u16(), detail.trim()))
+    let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+    let mut body = Vec::new();
+    // A refusal that breaks off is still one.
+    let _ = read(resp, REFUSAL, &mut body).await;
+    errors::refused(status, &headers, &String::from_utf8_lossy(&body))
 }
 
 /// Reads a response body as server-sent events, handing each to `on`
@@ -96,16 +129,36 @@ pub(crate) async fn for_each_event(
 ) -> Result<(), ProviderError> {
     let mut parser = SseParser::new();
     let mut body = resp.bytes_stream();
+    // What came before any event: some answer 200, and then with an error in
+    // place of a stream (OpenRouter), or with a page.
+    let mut plain = Some(Vec::new());
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(|e| network(&e))?;
         let events = parser
             .feed(&chunk)
             .map_err(|e| ProviderError::new(ErrorKind::Protocol, e.to_string()))?;
+        if !events.is_empty() {
+            plain = None;
+        } else if let Some(p) = plain.as_mut().filter(|p| p.len() < PLAIN) {
+            p.extend_from_slice(&chunk);
+        }
         for ev in events {
             if !on(ev)? {
                 return Ok(());
             }
         }
     }
-    Ok(())
+    let Some(plain) = plain else { return Ok(()) };
+    let plain = String::from_utf8_lossy(&plain);
+    let protocol = |what: String| Err(ProviderError::new(ErrorKind::Protocol, what));
+    if let Ok(v) = serde_json::from_str::<Value>(&plain) {
+        let error = v.get("error").or_else(|| v.pointer("/0/error"));
+        return match error.filter(|e| !e.is_null()) {
+            Some(_) => Err(errors::in_stream(&v)),
+            None => protocol("an answer in one piece, not a stream".into()),
+        };
+    }
+    // Nothing, comments, or an event that broke off: whoever reads the events
+    // knows that the end is missing.
+    errors::web_page(&plain).map_or(Ok(()), protocol)
 }

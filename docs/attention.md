@@ -47,8 +47,8 @@ message says so.
 Where nothing is asked, no key is lost.
 
 **TermOS's own agent and the harness** are marked the same way: an agent
-window that asks to run a command, a plan that waits for you, a run that
-finished or failed. In the window you are in there is only the mark, no
+window that asks to run a command or got no answer from its provider, a plan
+that waits for you, a run that finished or failed. In the window you are in there is only the mark, no
 toast.
 
 **When Claude Code's turn stops with an error**, it is marked in the same way,

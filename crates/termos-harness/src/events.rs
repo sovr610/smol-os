@@ -432,15 +432,11 @@ pub fn is_plan_limit(message: &str) -> bool {
 pub fn is_limit(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     is_plan_limit(message)
-        || [
-            "rate limit",
-            "too many requests",
-            "429",
-            "quota",
-            "try again in",
-        ]
-        .iter()
-        .any(|k| m.contains(k))
+        || ["rate limit", "too many requests", "quota", "try again in"]
+            .iter()
+            .any(|k| m.contains(k))
+        // The status, not a part of "14290 tokens".
+        || m.split(|c: char| !c.is_alphanumeric()).any(|w| w == "429")
 }
 
 #[cfg(test)]
@@ -655,6 +651,10 @@ not json at all
             )]
         );
         assert!(is_limit("stream error: 429 Too Many Requests"));
+        assert!(is_limit("lab failed (HTTP 429: later)."));
+        assert!(!is_limit(
+            "request (14290 tokens) exceeds the available context size (8192 tokens)"
+        ));
         assert!(!is_limit("cargo test failed: 3 tests"));
     }
 }

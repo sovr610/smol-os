@@ -342,7 +342,7 @@ impl Desktop {
         self.dirty |= had;
         match now {
             Some(AppAttention::Done(_)) if looking => self.seen_app(id),
-            Some(AppAttention::NeedsYou(m)) if looking => {
+            Some(AppAttention::NeedsYou(m) | AppAttention::Failed(m)) if looking => {
                 pane.attention = Some(Attention {
                     need: Need::You,
                     since: Instant::now(),
@@ -351,7 +351,9 @@ impl Desktop {
                 });
                 self.dirty = true;
             }
-            Some(AppAttention::NeedsYou(m)) => self.needs_you(id, &who, &m),
+            Some(AppAttention::NeedsYou(m) | AppAttention::Failed(m)) => {
+                self.needs_you(id, &who, &m);
+            }
             Some(AppAttention::Done(m)) => {
                 self.turn_done(id, &who, &said(&m));
             }

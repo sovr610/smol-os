@@ -15,16 +15,15 @@
 use futures_util::future::BoxFuture;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
-use termos_core::config::agents::ProviderKind;
+use termos_core::config::agents::{ProviderConfig, ProviderKind};
 
-use super::http::{client, for_each_event, network, status_error};
+use super::http::{client, for_each_event, get_json, network, status_error};
 use super::{
-    Block, ChatFuture, ChatRequest, Delta, ErrorKind, ListedPrice, Message, ModelInfo, Provider,
-    ProviderError, Reply, Role, StopReason, Usage,
+    Api, Block, ChatFuture, ChatRequest, Delta, ErrorKind, ListedPrice, Message, ModelInfo,
+    ProviderError, Reply, Role, StopReason, Usage, errors, tool_input,
 };
 
-pub struct OpenAi {
-    name: String,
+pub(super) struct OpenAi {
     kind: ProviderKind,
     base: String,
     key: Option<SecretString>,
@@ -32,23 +31,16 @@ pub struct OpenAi {
 }
 
 impl OpenAi {
-    pub fn new(
-        name: &str,
-        kind: ProviderKind,
-        base: String,
-        key: Option<SecretString>,
-        max_tokens: Option<u32>,
-    ) -> Self {
+    pub(super) fn new(cfg: &ProviderConfig, base: String, key: Option<SecretString>) -> Self {
         Self {
-            name: name.to_owned(),
-            kind,
+            kind: cfg.kind,
             base,
             key,
-            max_tokens,
+            max_tokens: cfg.max_tokens,
         }
     }
 
-    fn request(
+    pub(super) fn request(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -69,20 +61,13 @@ impl OpenAi {
         Ok(req)
     }
 
-    async fn list(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        let resp = self
-            .request(reqwest::Method::GET, "/models")?
-            .send()
-            .await
-            .map_err(|e| network(&e))?;
-        if !resp.status().is_success() {
-            return Err(status_error(resp).await);
-        }
-        let page: Value = resp
-            .json()
-            .await
-            .map_err(|e| ProviderError::new(ErrorKind::Protocol, e.to_string()))?;
-        parse_models(&page)
+    pub(super) async fn list(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        parse_models(&get_json(self.request(reqwest::Method::GET, "/models")?).await?)
+    }
+
+    /// Most tokens for the reply, where somebody said it.
+    pub(super) fn max_tokens(&self, req: &ChatRequest) -> Option<u64> {
+        req.max_tokens.or(self.max_tokens.map(u64::from))
     }
 
     async fn turn(
@@ -90,11 +75,7 @@ impl OpenAi {
         req: &ChatRequest,
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<Reply, ProviderError> {
-        let body = request_body(
-            req,
-            self.kind,
-            req.max_tokens.or(self.max_tokens.map(u64::from)),
-        );
+        let body = request_body(req, self.kind, self.max_tokens(req));
         let resp = self
             .request(reqwest::Method::POST, "/chat/completions")?
             .header("content-type", "application/json")
@@ -106,21 +87,13 @@ impl OpenAi {
             return Err(status_error(resp).await);
         }
         let mut state = StreamState::new(self.kind);
-        for_each_event(resp, |ev| state.event(&ev.data, on_delta)).await?;
+        for_each_event(resp, |ev| state.event(&ev.event, &ev.data, on_delta)).await?;
         state.finish()
     }
 }
 
-impl Provider for OpenAi {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn kind(&self) -> ProviderKind {
-        self.kind
-    }
-
-    fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
+impl Api for OpenAi {
+    fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
         Box::pin(self.list())
     }
 
@@ -168,10 +141,17 @@ pub(crate) fn parse_models(page: &Value) -> Result<Vec<ModelInfo>, ProviderError
                     .filter(|n| *n != id)
                     .map(str::to_owned),
                 id,
-                context: m
-                    .get("context_length")
-                    .or_else(|| m.get("context_window"))
-                    .and_then(Value::as_u64),
+                // What the server was started with, before what the model
+                // could take: llama.cpp, vLLM; then OpenRouter, Moonshot and
+                // TermOS's router; then others.
+                context: [
+                    "/meta/n_ctx",
+                    "/max_model_len",
+                    "/context_length",
+                    "/context_window",
+                ]
+                .iter()
+                .find_map(|field| m.pointer(field)?.as_u64()),
                 max_output: m
                     .pointer("/top_provider/max_completion_tokens")
                     .and_then(Value::as_u64),
@@ -247,7 +227,7 @@ fn message_json(m: &Message, kind: ProviderKind) -> Vec<Value> {
                     _ => None,
                 })
                 .collect();
-            let text = m.text();
+            let text = m.text_to_send();
             if !text.is_empty() {
                 out.push(json!({"role": "user", "content": text}));
             }
@@ -327,6 +307,7 @@ impl StreamState {
 
     fn event(
         &mut self,
+        name: &str,
         data: &str,
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<bool, ProviderError> {
@@ -341,13 +322,8 @@ impl StreamState {
                 format!("a stream chunk that is not JSON: {e}"),
             )
         })?;
-        if let Some(err) = v.get("error") {
-            let message = err
-                .get("message")
-                .and_then(Value::as_str)
-                .or_else(|| err.as_str())
-                .unwrap_or("the stream reported an error");
-            return Err(ProviderError::new(ErrorKind::Server, message));
+        if name == "error" || v.get("error").is_some_and(|e| !e.is_null()) {
+            return Err(errors::in_stream(&v));
         }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
             let get = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);
@@ -449,21 +425,8 @@ impl StreamState {
             } else {
                 call.id
             };
-            let input = if call.args.trim().is_empty() {
-                json!({})
-            } else {
-                match serde_json::from_str::<Value>(&call.args) {
-                    Ok(v) if v.is_object() => v,
-                    Ok(_) => {
-                        bad_inputs.push((id.clone(), "the input is not a JSON object".into()));
-                        json!({})
-                    }
-                    Err(e) => {
-                        bad_inputs.push((id.clone(), e.to_string()));
-                        json!({})
-                    }
-                }
-            };
+            let (input, bad) = tool_input(&call.args);
+            bad_inputs.extend(bad.map(|why| (id.clone(), why)));
             content.push(Block::ToolUse {
                 id,
                 name: call.name,
@@ -481,13 +444,8 @@ impl StreamState {
             Some(other) => StopReason::Other(other.to_owned()),
         };
         Ok(Reply {
-            message: Message {
-                role: Role::Assistant,
-                content,
-            },
-            stop,
-            usage: self.usage,
             bad_inputs,
+            ..Reply::new(content, stop, self.usage)
         })
     }
 }
@@ -506,7 +464,7 @@ mod tests {
         let mut on = |d: Delta| deltas.push(d);
         let mut parser = SseParser::new();
         for ev in parser.feed(stream.as_bytes()).expect("sse") {
-            match state.event(&ev.data, &mut on) {
+            match state.event(&ev.event, &ev.data, &mut on) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => return (Err(e), deltas),

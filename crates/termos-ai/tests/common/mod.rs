@@ -36,6 +36,8 @@ impl Recorded {
 /// How to answer.
 pub enum Answer {
     Json(u16, String),
+    /// A refusal with these headers.
+    Refused(u16, Vec<(&'static str, String)>, String),
     /// An event stream, written in these pieces.
     Stream(Vec<String>),
 }
@@ -79,10 +81,19 @@ impl MockServer {
                         return;
                     };
                     recorded.lock().expect("lock").push(req.clone());
-                    match respond(&req) {
-                        Answer::Json(status, body) => {
+                    let answer = match respond(&req) {
+                        Answer::Json(status, body) => Answer::Refused(status, Vec::new(), body),
+                        other => other,
+                    };
+                    match answer {
+                        Answer::Json(..) => {}
+                        Answer::Refused(status, headers, body) => {
+                            let more: String = headers
+                                .iter()
+                                .map(|(k, v)| format!("{k}: {v}\r\n"))
+                                .collect();
                             let head = format!(
-                                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{more}content-length: {}\r\nconnection: close\r\n\r\n",
                                 body.len()
                             );
                             let _ = sock.write_all(head.as_bytes()).await;

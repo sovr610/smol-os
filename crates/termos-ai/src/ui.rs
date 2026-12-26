@@ -148,6 +148,8 @@ impl AgentLauncher {
             headless: crate::tools::Headless::Off,
             // It knows the settings of the moment.
             turns: self.turns.clone(),
+            rules: None,
+            skills: Vec::new(),
         }
     }
 }
@@ -321,7 +323,8 @@ fn term_lines(term: &termos_term::AlacrittyVt, width: u16, indent: u16) -> Vec<L
 fn human(n: u64) -> String {
     match n {
         0..=999 => n.to_string(),
-        1_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
+        1_000..=99_949 => format!("{:.1}k", n as f64 / 1e3),
+        99_950..=999_499 => format!("{:.0}k", n as f64 / 1e3),
         _ => format!("{:.1}M", n as f64 / 1e6),
     }
 }
@@ -926,7 +929,25 @@ impl App for AgentWindow {
             hint.to_owned(),
             style(theme, |t| t.overlay_muted),
         ));
-        put_line(buf, inner, status_y, &Line::from(status));
+        // How full the model's window is, at the right end.
+        let mut left = inner;
+        if matches!(view.phase, Phase::Ready | Phase::Busy | Phase::Confirm(_))
+            && let (Some(used), Some(window)) = (view.used, view.window)
+        {
+            let label = if inner.width < 60 { "" } else { "context " };
+            let text = format!(" {label}{} / {}", human(used), human(window.into()));
+            let full = used.saturating_mul(10) >= u64::from(window) * 8;
+            let width = (text.width() as u16).min(inner.width);
+            left.width -= width;
+            let right = TuiRect::new(inner.x + left.width, inner.y, width, inner.height);
+            let st = if full {
+                fg(theme, |c| c.warn)
+            } else {
+                style(theme, |t| t.overlay_muted)
+            };
+            put_line(buf, right, status_y, &Line::from(Span::styled(text, st)));
+        }
+        put_line(buf, left, status_y, &Line::from(status));
         let masked = matches!(view.phase, Phase::NeedPassphrase { .. });
         let prompt = if masked { "passphrase › " } else { "› " };
         let (text, _cursor) = self
@@ -1619,6 +1640,22 @@ impl App for AuditViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_stay_short() {
+        for (n, shown) in [
+            (999, "999"),
+            (8192, "8.2k"),
+            (99_949, "99.9k"),
+            (99_960, "100k"),
+            (131_072, "131k"),
+            (999_499, "999k"),
+            (999_600, "1.0M"),
+            (1_048_576, "1.0M"),
+        ] {
+            assert_eq!(human(n), shown);
+        }
+    }
 
     #[test]
     fn wrapping_and_the_input_line() {

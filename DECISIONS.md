@@ -2135,6 +2135,21 @@ rewrite history.
 - **Alternatives:** letting llama.cpp choose the context (one model could take nearly all of a machine's memory); four slots, its default (two windows share one context, and a full one ends both); measuring with `llama-fit-params` (needs llama.cpp and the model first); reading each file's list of tensors for the exact size of the table (a request for every file of a repository before a choice); stopping a model that answers (its client asks again, and the two stop each other in turn); the newest build (nothing for Intel Macs).
 - **Known limits:** compute buffers are a rule of thumb. A second window on the same model waits its turn, and an earlier conversation of more than 512 MiB is read again. Integrated AMD GPUs count only their own small memory. An architecture TermOS does not know may get a shorter context than it could have. A changed `[models]` counts after `termos models stop`.
 
+## D-149: M14f, its base: errors that say what they are, the model's window, and keys that are there at once
+- **Status:** Accepted · 2026-12-26 · amends D-058 (errors of providers, the secrets file), D-059 (what a conversation keeps) and D-132 (what a window wants the user for)
+- **Context:** A conversation that was too long, and an account without credit, looked like any other refusal, or, inside a stream, like a failure of the server, and were sent four times. An answer that broke off counted as one. Nobody knew how much a model takes. The server read the secrets file once: a key stored in a pane was missing until a restart, and the server's next write deleted it.
+- **Decision:**
+  - **One reader for all errors,** in a refusal and inside a stream: the API's names first, then its words. "Too long" and "no credit" are kinds of their own and are never sent again. A web page is said to be one. Each kind tells the user what to do.
+  - **A server is waited for as long as it asks,** a minute at most; beyond that the user is told when to come back.
+  - **A turn that ends in an error has failed,** also when a part of the answer was there: `termos agent ask` ends with status 1, the harness goes on to the next backend, and the window asks for the user.
+  - **One client around every API** learns the windows and takes the key out of each error, so that no caller can forget it.
+  - **The model's window** comes from `context` in the provider's table, a refusal, or the list of models, asked for once in the background. A refusal counts more than a list or a setting.
+  - **What TermOS adds to a message** is a block of its own: sent as text, shown by its name, never taken for the user's words.
+  - **A conversation keeps** the system prompt and a hash of the tools it was sent with, the window, and which results are left out, with the words in their place.
+  - **The secrets file** is compared before each use and written under a lock. With another passphrase it is locked again, and never written over.
+- **Alternatives:** asking for the list before the first message (a wait each time); length, time and inode of the secrets file (two writes in one tick look the same); a daemon for the keys; masking the key where an error is shown (one place forgotten is enough).
+- **Known limits:** Ollama cuts silently, so `context` has to be set there. Servers that name nothing are known by their words, which can change. Where a file system has no locks, two writers at once can lose a key. An older TermOS cannot open a conversation with such a block.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

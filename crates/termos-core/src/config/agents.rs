@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer};
@@ -267,10 +268,27 @@ pub struct ProviderConfig {
     /// Most tokens one reply may have (default: what the provider lists
     /// for the model, else 32000).
     pub max_tokens: Option<u32>,
+    /// How many tokens its models take, conversation and reply together,
+    /// for a server that does not say.
+    pub context: Option<NonZeroU32>,
     /// Prices in US dollars per million tokens, by model id. Costs are
     /// shown only for models priced here or by the provider's own list.
     #[serde(default)]
     pub prices: BTreeMap<String, Price>,
+}
+
+impl ProviderConfig {
+    /// One of `kind` with nothing else said.
+    pub fn new(kind: ProviderKind) -> Self {
+        Self {
+            kind,
+            base_url: None,
+            key: None,
+            max_tokens: None,
+            context: None,
+            prices: BTreeMap::new(),
+        }
+    }
 }
 
 /// Prices in US dollars per million tokens.
@@ -523,6 +541,22 @@ mod tests {
         assert!(!err.contains("abcdefghijklmnop"), "{err}");
         assert!(SecretRef::parse("keyring:").is_err());
         assert!(SecretRef::parse("keyring:a/b").is_err());
+    }
+
+    #[test]
+    fn a_provider_can_say_how_much_its_models_take() {
+        let parse = |line: &str| {
+            toml::from_str::<ProviderConfig>(&format!("kind = \"openai-compatible\"\n{line}\n"))
+        };
+        let c = parse("context = 32768").expect("parses");
+        assert_eq!(c.context.map(NonZeroU32::get), Some(32768));
+        assert_eq!(
+            parse("").expect("parses"),
+            ProviderConfig::new(ProviderKind::OpenaiCompatible)
+        );
+        for bad in ["context = 0", "context = -1", "context = \"32K\""] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

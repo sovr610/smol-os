@@ -130,6 +130,8 @@ impl std::fmt::Debug for AppWaker {
 pub enum AppAttention {
     /// It waits for an answer.
     NeedsYou(String),
+    /// Something it was doing failed. It asks nothing: anybody may write to it.
+    Failed(String),
     /// Something it was doing finished.
     Done(String),
 }

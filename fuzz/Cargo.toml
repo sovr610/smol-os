@@ -231,6 +231,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "provider_errors"
+path = "fuzz_targets/provider_errors.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "check_failures"
 path = "fuzz_targets/check_failures.rs"
 test = false

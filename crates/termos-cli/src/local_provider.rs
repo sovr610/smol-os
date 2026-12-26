@@ -34,13 +34,9 @@ fn add(agents: &mut AgentsConfig, models: &[String]) {
     if models.is_empty() || !wanted(agents) {
         return;
     }
-    // As it would be written, with the defaults for all else.
-    let written = serde_json::json!({"kind": "local"});
-    let Ok(provider) = serde_json::from_value::<ProviderConfig>(written) else {
-        return;
-    };
     let before: Vec<String> = agents.providers.keys().cloned().collect();
-    agents.providers.insert(NAME.into(), provider);
+    let router = ProviderConfig::new(ProviderKind::Local);
+    agents.providers.insert(NAME.into(), router);
     let (provider, model) = match (before.as_slice(), models) {
         // It is the only one, and has the one model.
         ([], [model]) => (NAME, Some(model)),

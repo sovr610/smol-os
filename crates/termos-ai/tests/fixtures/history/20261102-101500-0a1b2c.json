@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "id": "20261102-101500-0a1b2c",
+  "profile": "default",
+  "provider": "lab",
+  "model": "fixture-coder",
+  "workspace": "/w/project",
+  "created": "2026-11-02T10:15:00Z",
+  "updated": "2026-11-02T10:16:30Z",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "What does add() do?"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "opaque",
+          "provider": "anthropic",
+          "raw": {
+            "type": "thinking",
+            "thinking": "",
+            "signature": "c2ln"
+          },
+          "shown": null
+        },
+        {
+          "type": "text",
+          "text": "Let me look."
+        },
+        {
+          "type": "tool_use",
+          "id": "call_0",
+          "name": "read_file",
+          "input": {
+            "path": "src/lib.rs"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_0",
+          "content": "a - b",
+          "is_error": false
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "It subtracts."
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "input": 210,
+    "output": 24,
+    "cache_read": 100,
+    "cache_write": 0
+  },
+  "audit_head": null
+}

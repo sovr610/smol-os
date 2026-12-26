@@ -22,16 +22,21 @@ use termos_core::agents::{
     Used,
 };
 use termos_core::app::{AppAttention, AppWaker};
-use termos_core::config::agents::{AgentsConfig, Price, ProfileConfig, SecretStoreKind};
+use termos_core::config::agents::{
+    AgentsConfig, Price, ProfileConfig, ProviderConfig, SecretStoreKind,
+};
+use termos_core::config::models::human_bytes;
 use termos_core::journal::{self, Journal};
 use termos_core::paths::Paths;
+use termos_core::rules::{Rules, Skill};
 use termos_core::runs::RunLogs;
 use termos_core::turns::{Moment, Turn, TurnHook};
 use termos_term::{AlacrittyVt, VtBackend};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::audit::{self, AuditLog, Event};
-use crate::history::{self, Saved};
+use crate::history::{self, LeftOut, Saved};
 use crate::mcp;
 use crate::policy::{Decision, Policy, SessionApprovals};
 use crate::provider::{
@@ -66,11 +71,18 @@ pub struct View {
     pub usage: Usage,
     /// US dollars so far, when the model's prices are known.
     pub cost: Option<f64>,
+    /// How long the conversation is, in tokens as its provider counts them,
+    /// and how much the model takes: each when it is known.
+    pub used: Option<u64>,
+    pub window: Option<u32>,
     pub sandbox: String,
     pub session_id: String,
     /// The last turn finished in this window and nothing was asked since:
     /// the first line of its answer (not of a conversation resumed).
     pub finished: Option<String>,
+    /// The last turn ended without an answer, and nothing was asked since: the
+    /// first line of why.
+    pub failed: Option<String>,
     /// The user has looked since it last came to where it is.
     pub seen: bool,
     /// The window's pane.
@@ -91,9 +103,12 @@ impl View {
             workspace,
             usage: Usage::default(),
             cost: None,
+            used: None,
+            window: None,
             sandbox: String::new(),
             session_id: String::new(),
             finished: None,
+            failed: None,
             seen: false,
             place: None,
             generation: 0,
@@ -109,7 +124,10 @@ impl View {
             Phase::PickProvider { .. } => you("asks which provider to use"),
             Phase::PickModel { .. } => you("asks which model to use"),
             Phase::Failed(why) => you(why.lines().next().unwrap_or_default()),
-            Phase::Ready => self.finished.clone().map(AppAttention::Done),
+            Phase::Ready => match &self.failed {
+                Some(why) => Some(AppAttention::Failed(why.clone())),
+                None => self.finished.clone().map(AppAttention::Done),
+            },
             Phase::Starting | Phase::Busy => None,
         }
     }
@@ -122,6 +140,7 @@ impl View {
             | Phase::PickProvider { .. }
             | Phase::PickModel { .. } => State::Asks,
             Phase::Failed(_) if !self.seen => State::Failed,
+            Phase::Ready if self.failed.is_some() && !self.seen => State::Failed,
             Phase::Ready if self.finished.is_some() => State::Finished { seen: self.seen },
             Phase::Failed(_) | Phase::Ready => State::Idle,
             Phase::Starting | Phase::Busy => State::WORKING,
@@ -144,6 +163,14 @@ impl View {
             _ => None,
         });
         self.finished = Some(answer.unwrap_or_default().to_owned());
+    }
+
+    fn turn_failed(&mut self) {
+        let why = self.items.iter().rev().find_map(|i| match i {
+            Item::Error(e) => e.lines().next(),
+            _ => None,
+        });
+        self.failed = Some(why.unwrap_or_default().to_owned());
     }
 
     /// The text item being streamed, started if needed.
@@ -319,6 +346,11 @@ pub struct Launch {
     /// Told where each turn begins and ends (the undo, D-141). Not for a
     /// headless session: its project is a worktree, or it changes nothing.
     pub turns: Option<TurnHook>,
+    /// The project's rules, to go with the first message. Whether they may be
+    /// used is settled by whoever gives them.
+    pub rules: Option<Rules>,
+    /// The skills it may load.
+    pub skills: Vec<Skill>,
 }
 
 impl std::fmt::Debug for Launch {
@@ -489,7 +521,7 @@ impl Listed {
             row.set_title(first);
         }
         row.used = Some(Used {
-            tokens: v.usage.input + v.usage.output + v.usage.cache_read + v.usage.cache_write,
+            tokens: v.usage.total(),
             cost: v.cost,
         });
         row.can_stop = matches!(v.phase, Phase::Starting | Phase::Busy | Phase::Confirm(_));
@@ -605,9 +637,11 @@ pub async fn ask(
         .map_err(|e| e.unwrap_or_else(|| "the session ended".into()))?;
     let turn = session.turn(prompt, &mut rx).await;
     session.end().await;
-    if turn.is_err() {
-        return Err("the session ended".into());
-    }
+    let failed = match turn {
+        Ok(()) => false,
+        Err(Interrupt::Failed) => true,
+        Err(Interrupt::Cancelled | Interrupt::Closed) => return Err("the session ended".into()),
+    };
     let v = view
         .lock()
         .map_err(|_| "the session's view is gone".to_owned())?;
@@ -640,7 +674,8 @@ pub async fn ask(
             _ => {}
         }
     }
-    if texts.is_empty() {
+    // What was said before the answer broke off is no answer.
+    if failed || texts.is_empty() {
         let mut why = errors;
         why.extend(notes);
         return Err(if why.is_empty() {
@@ -708,6 +743,8 @@ impl Shared {
 enum Interrupt {
     Cancelled,
     Closed,
+    /// The provider gave no answer, or not all of one; the user was told why.
+    Failed,
 }
 
 async fn run(launch: Launch, shared: Shared, mut rx: mpsc::UnboundedReceiver<Input>) {
@@ -729,7 +766,7 @@ async fn run(launch: Launch, shared: Shared, mut rx: mpsc::UnboundedReceiver<Inp
     while let Some(input) = rx.recv().await {
         match input {
             Input::Send(text) => {
-                shared.update(|v| v.finished = None);
+                shared.update(|v| (v.finished, v.failed) = (None, None));
                 shared.phase(Phase::Busy, "thinking…");
                 session.tell_turn(Moment::Begins).await;
                 let turn = session.turn(text, &mut rx).await;
@@ -741,6 +778,10 @@ async fn run(launch: Launch, shared: Shared, mut rx: mpsc::UnboundedReceiver<Inp
                     }
                     Err(Interrupt::Cancelled) => {
                         shared.notice("cancelled");
+                        shared.phase(Phase::Ready, "");
+                    }
+                    Err(Interrupt::Failed) => {
+                        shared.update(View::turn_failed);
                         shared.phase(Phase::Ready, "");
                     }
                     Err(Interrupt::Closed) => break,
@@ -758,12 +799,23 @@ struct Session {
     id: String,
     provider: Arc<dyn Provider>,
     provider_name: String,
+    /// As the config has it.
+    provider_cfg: ProviderConfig,
     model: String,
     price: Option<Price>,
+    /// The model's window when the conversation was saved.
+    saved_window: Option<u32>,
+    /// Asks for the list of models; ends with the session.
+    _listing: JoinSet<()>,
     system: String,
     tools: Toolbox,
+    tools_hash: String,
+    /// Not sent yet.
+    rules: Option<Rules>,
     approvals: SessionApprovals,
     messages: Vec<Message>,
+    shortened: Vec<LeftOut>,
+    thinking_from: usize,
     usage: Usage,
     audit: Option<AuditLog>,
     history_dir: Option<PathBuf>,
@@ -928,6 +980,7 @@ impl Session {
             }
         }
         // A `local` provider without an address uses the model router.
+        let provider_cfg = pcfg.clone();
         let mut pcfg = pcfg;
         let mut key = key;
         let mut routed = None;
@@ -979,10 +1032,13 @@ impl Session {
                         Some("the provider lists no models: type one".to_owned()),
                     ),
                     Ok(m) => (m, None),
-                    Err(e) => (
-                        Vec::new(),
-                        Some(format!("could not list models ({e}): type one")),
-                    ),
+                    Err(e) => {
+                        let why = e.while_listing(&provider_name, &provider_cfg);
+                        (
+                            Vec::new(),
+                            Some(format!("{why} You can type a model's id.")),
+                        )
+                    }
                 };
                 shared.phase(
                     Phase::PickModel {
@@ -1007,6 +1063,7 @@ impl Session {
             Some((url, token)) => provider::local::note(url, token, &model).await,
             None => None,
         };
+        let listed_before = resumed.is_none() && chosen.is_none();
         // Sandbox, policy, tools.
         let caps = sandbox::probe(launch.helper.as_deref()).clone();
         let confinement = caps.confinement(profile.sandbox);
@@ -1074,21 +1131,29 @@ impl Session {
             mcp: hub,
             headless: launch.headless.clone(),
             logs: Some(RunLogs::new(&launch.paths.state_dir)),
+            skills: launch.skills.clone(),
         };
+        let tools_hash = provider::tools_hash(&tools.specs());
         // The session's identity, audit log and history.
-        let (id, messages, usage, created, updated) = match resumed {
-            Some(s) => (s.id, s.messages, s.usage, s.created, s.updated),
-            None => {
-                let now = jiff::Timestamp::now().to_string();
-                (
-                    history::new_id(),
-                    Vec::new(),
-                    Usage::default(),
-                    now.clone(),
-                    now,
-                )
+        let Saved {
+            id,
+            messages,
+            usage,
+            created,
+            updated,
+            shortened,
+            thinking_from,
+            window: saved_window,
+            ..
+        } = resumed.unwrap_or_else(|| {
+            let now = jiff::Timestamp::now().to_string();
+            Saved {
+                id: history::new_id(),
+                created: now.clone(),
+                updated: now,
+                ..Saved::default()
             }
-        };
+        });
         let mut audit = match AuditLog::open(&audit::dir(&launch.paths.state_dir), &id) {
             Ok(a) => Some(a),
             Err(e) => {
@@ -1120,8 +1185,10 @@ impl Session {
             .history
             .then(|| history::dir(&launch.paths.state_dir));
         let cost = price.map(|p| usage.cost(&p));
+        let window = provider.window(&model).or(saved_window);
         shared.update(|v| {
             v.model.clone_from(&model);
+            v.window = window;
             v.sandbox.clone_from(&sandbox_line);
             v.session_id.clone_from(&id);
             v.usage = usage;
@@ -1135,17 +1202,38 @@ impl Session {
             }
             v.items.extend(note.map(Item::Notice));
         });
+        let mut listing = JoinSet::new();
+        // The list says how much the model takes. Once: a list without it will
+        // not have it later.
+        if !listed_before && provider.window(&model).is_none() {
+            let (provider, model, shared) = (Arc::clone(&provider), model.clone(), shared.clone());
+            listing.spawn(async move {
+                if let Err(e) = provider.list_models().await {
+                    tracing::debug!("no list of models: {:?}", e.kind);
+                }
+                if let Some(w) = provider.window(&model) {
+                    shared.update(|v| v.window = Some(w));
+                }
+            });
+        }
         Ok(Self {
             shared: shared.clone(),
             id,
             provider,
             provider_name,
+            provider_cfg,
             model,
             price,
+            saved_window,
+            _listing: listing,
             system,
             tools,
+            tools_hash,
+            rules: launch.rules.clone(),
             approvals: SessionApprovals::default(),
             messages,
+            shortened,
+            thinking_from,
             usage,
             audit,
             history_dir,
@@ -1158,6 +1246,11 @@ impl Session {
             headless: launch.headless.is_on(),
             turns: launch.turns.clone(),
         })
+    }
+
+    /// How many tokens the model takes, as far as it is known.
+    fn window(&self) -> Option<u32> {
+        self.provider.window(&self.model).or(self.saved_window)
     }
 
     /// After something was said.
@@ -1198,6 +1291,11 @@ impl Session {
             usage: self.usage,
             audit_head: self.audit.as_ref().map(|a| a.head().to_owned()),
             headless: self.headless,
+            system: Some(self.system.clone()),
+            tools_hash: Some(self.tools_hash.clone()),
+            shortened: self.shortened.clone(),
+            thinking_from: self.thinking_from,
+            window: self.window(),
         };
         if let Err(e) = saved.save(dir) {
             tracing::warn!("cannot save the conversation: {e}");
@@ -1248,23 +1346,30 @@ impl Session {
         rx: &mut mpsc::UnboundedReceiver<Input>,
     ) -> Result<(), Interrupt> {
         let text = self.tools.redactor.text_known(&text);
+        let mut said = Vec::new();
         if self.messages.is_empty() {
             // Not when the window was opened, which can be days before.
             self.created = jiff::Timestamp::now().to_string();
+            if let Some(rules) = self.rules.take() {
+                let (name, text) = (rules.name(), self.tools.redactor.text_known(&rules.text()));
+                self.shared.notice(context_line(&name, &text));
+                said.push(Block::Context { name, text });
+            }
         }
         self.shared
             .update(|v| v.items.push(Item::User(text.clone())));
+        said.push(Block::Text { text });
         // After a cancelled reply the last message is the user's: add to it.
         match self.messages.last_mut() {
-            Some(m) if m.role == Role::User => m.content.push(Block::Text { text }),
-            _ => self.messages.push(Message::user_text(text)),
+            Some(m) if m.role == Role::User => m.content.extend(said),
+            _ => self.messages.push(Message {
+                role: Role::User,
+                content: said,
+            }),
         }
         self.save();
         for _ in 0..MAX_ROUNDS {
             let reply = self.ask_model(rx).await?;
-            let Some(reply) = reply else {
-                return Ok(());
-            };
             let calls: Vec<(String, String, serde_json::Value)> = reply
                 .message
                 .content
@@ -1349,12 +1454,11 @@ impl Session {
         Ok(())
     }
 
-    /// Streams the model's reply, retrying what can be retried. `None`:
-    /// it failed and the user was told.
+    /// Streams the model's reply, retrying what can be retried.
     async fn ask_model(
         &mut self,
         rx: &mut mpsc::UnboundedReceiver<Input>,
-    ) -> Result<Option<Reply>, Interrupt> {
+    ) -> Result<Reply, Interrupt> {
         let req = ChatRequest {
             model: self.model.clone(),
             system: self.system.clone(),
@@ -1363,7 +1467,9 @@ impl Session {
             max_tokens: None,
         };
         let mut wait = Duration::from_secs(2);
-        for attempt in 1..=TRIES {
+        let mut tries = 0;
+        loop {
+            tries += 1;
             self.shared.update(|v| v.status = "thinking…".into());
             let shared = self.shared.clone();
             let mut streamed = false;
@@ -1403,23 +1509,44 @@ impl Session {
                         });
                     }
                     let (usage, cost) = (self.usage, self.price.map(|p| self.usage.cost(&p)));
+                    // Not every server counts.
+                    let used = Some(reply.usage.total()).filter(|t| *t > 0);
+                    // The server was started again with more room.
+                    let beyond = |w: &u32| used.is_some_and(|u| u > u64::from(*w));
+                    self.saved_window = self.saved_window.filter(|w| !beyond(w));
+                    let window = self.window();
                     self.shared.update(|v| {
                         v.usage = usage;
                         v.cost = cost;
+                        v.used = used.or(v.used);
+                        v.window = window;
                     });
-                    return Ok(Some(reply));
-                }
-                Err(e) if e.retryable() && !streamed && attempt < TRIES => {
-                    self.retry_pause(&e, wait, rx).await?;
-                    wait *= 2;
+                    return Ok(reply);
                 }
                 Err(e) => {
-                    self.shared.error(describe_error(&e, &self.provider_name));
-                    return Ok(None);
+                    if !streamed
+                        && tries < TRIES
+                        && let Some(pause) = e.wait(wait)
+                    {
+                        self.retry_pause(&e, pause, rx).await?;
+                        wait *= 2;
+                        continue;
+                    }
+                    let (sent, window) = (e.too_long.and_then(|t| t.sent), self.window());
+                    self.shared.update(|v| {
+                        v.used = sent.or(v.used);
+                        v.window = window;
+                    });
+                    let (name, cfg) = (&self.provider_name, &self.provider_cfg);
+                    self.shared.error(if self.headless {
+                        e.for_asker(name, cfg)
+                    } else {
+                        e.for_user(name, cfg)
+                    });
+                    return Err(Interrupt::Failed);
                 }
             }
         }
-        Ok(None)
     }
 
     async fn retry_pause(
@@ -1428,8 +1555,10 @@ impl Session {
         wait: Duration,
         rx: &mut mpsc::UnboundedReceiver<Input>,
     ) -> Result<(), Interrupt> {
-        self.shared
-            .update(|v| v.status = format!("{e}; trying again in {}s…", wait.as_secs()));
+        self.shared.update(|v| {
+            // The server's words can be longer than the line.
+            v.status = format!("trying again in {:.0} s: {e}", wait.as_secs_f64().ceil())
+        });
         tokio::select! {
             () = tokio::time::sleep(wait) => Ok(()),
             i = next_interrupt(rx) => Err(i),
@@ -1803,14 +1932,9 @@ fn summarize(call: &Call, tools: &Toolbox) -> String {
     }
 }
 
-fn describe_error(e: &ProviderError, provider: &str) -> String {
-    use crate::provider::ErrorKind;
-    match e.kind {
-        ErrorKind::Auth => format!(
-            "{provider} refused the API key ({e}); store the right one with `termos secret set <name>`"
-        ),
-        _ => format!("{provider}: {e}"),
-    }
+/// What stands in the window for a [`Block::Context`].
+fn context_line(name: &str, text: &str) -> String {
+    format!("{name} ({})", human_bytes(text.len() as u64))
 }
 
 /// Transcript items for a stored message (when resuming).
@@ -1818,6 +1942,9 @@ fn push_message_items(v: &mut View, m: &Message) {
     for b in &m.content {
         match (m.role, b) {
             (Role::User, Block::Text { text }) => v.items.push(Item::User(text.clone())),
+            (_, Block::Context { name, text }) => {
+                v.items.push(Item::Notice(context_line(name, text)));
+            }
             (Role::Assistant, Block::Text { text }) => v.items.push(Item::Assistant {
                 text: text.clone(),
                 done: true,

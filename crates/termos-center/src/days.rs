@@ -359,9 +359,7 @@ pub(crate) mod tests {
             messages: vec![termos_ai::provider::Message::user_text(
                 "Explain the parser",
             )],
-            usage: termos_ai::provider::Usage::default(),
-            audit_head: None,
-            headless: false,
+            ..termos_ai::history::Saved::default()
         }
         .save(&termos_ai::history::dir(&p.state_dir))
         .expect("saved");

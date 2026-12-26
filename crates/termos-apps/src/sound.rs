@@ -151,8 +151,8 @@ impl SoundPage {
                 return (format!("cannot switch to {name}: {e}"), false);
             }
             let saved = config.map(|path| {
-                crate::config_edit::edit(&path, |d| {
-                    crate::config_edit::table(d, "sound")
+                termos_core::config_edit::edit(&path, |d| {
+                    termos_core::config_edit::table(d, "sound")
                         .insert("device", toml_edit::value(name.as_str()));
                 })
             });

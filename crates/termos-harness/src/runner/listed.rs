@@ -123,7 +123,9 @@ impl Listed {
                 Phase::Review if v.question.is_none() => Asks::Plan,
                 _ => Asks::Other,
             };
-            let (AppAttention::NeedsYou(text) | AppAttention::Done(text)) = what;
+            let (AppAttention::NeedsYou(text)
+            | AppAttention::Failed(text)
+            | AppAttention::Done(text)) = what;
             let new = Question::new(kind, &text);
             let same = plan.question.take().filter(|q| q.text() == new.text());
             same.unwrap_or(new)
@@ -200,7 +202,7 @@ fn state(v: &RunView, said: Option<&AppAttention>, seen: bool) -> Option<State> 
                 State::Failed
             }
         }
-        (_, Some(AppAttention::NeedsYou(_))) => State::Asks,
+        (_, Some(AppAttention::NeedsYou(_) | AppAttention::Failed(_))) => State::Asks,
         (_, Some(AppAttention::Done(_))) => State::Finished { seen },
         (_, None) => State::Idle,
     })

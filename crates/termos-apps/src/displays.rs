@@ -123,8 +123,8 @@ impl DisplaysPage {
     /// Writes the page into the config, then asks for a reload.
     fn save(&mut self, what: String) -> AppEffect {
         let (rows, mirror) = (&self.rows, self.mirror);
-        let saved = crate::config_edit::edit(&self.config, |doc| {
-            let kms = crate::config_edit::table(doc, "kms");
+        let saved = termos_core::config_edit::edit(&self.config, |doc| {
+            let kms = termos_core::config_edit::table(doc, "kms");
             kms.insert("displays", value(if mirror { "mirror" } else { "extend" }));
             let mut list = ArrayOfTables::new();
             for r in rows {

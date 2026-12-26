@@ -11,7 +11,7 @@
 //! - [`transport`]: the channel pair a frontend and the server talk over,
 //!   in-process or bridged to the socket, and control calls.
 //! - [`config`] and [`watch`]: `config.toml` with precise errors and hot
-//!   reload.
+//!   reload. [`config_edit`]: changing it from a window.
 //! - [`local`]: local IPC endpoints (Unix sockets, Windows named pipes)
 //!   with peer identity.
 //! - [`paths`]: XDG directories. [`log`]: file logging.
@@ -19,6 +19,7 @@
 //! - [`redact`]: keeping secrets out of logs, records and commits.
 //! - [`trust`]: which repositories may run their own commands. [`git`]:
 //!   looking at one that may not. [`project`]: whose settings count.
+//!   [`rules`]: what a project tells agents, and the skills it brings.
 //! - [`agents`]: every agent at work, in one list: who writes it, who shows
 //!   it, and how a person's answer finds its question.
 //! - [`status`]: the words in which a program says what it is doing.
@@ -36,6 +37,7 @@ pub mod app;
 pub mod cast;
 pub mod clipboard;
 pub mod config;
+pub mod config_edit;
 pub mod git;
 pub mod ids;
 pub mod input;
@@ -52,6 +54,7 @@ pub mod programs;
 pub mod project;
 pub mod proto;
 pub mod redact;
+pub mod rules;
 pub mod runs;
 pub mod secret_env;
 pub mod snippets;

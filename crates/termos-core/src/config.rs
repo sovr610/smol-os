@@ -1201,6 +1201,7 @@ undo-days = 7                 # for so many days, also when undo is switched off
 # key = "keyring:anthropic"
 # base-url = "https://api.anthropic.com"
 # max-tokens = 32000
+# context = 32768             # what its models take, where the server does not say (Ollama)
 # [agents.providers.anthropic.prices."<model id>"]   # US$ per million tokens
 # input = 3.0
 # output = 15.0

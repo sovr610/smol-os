@@ -22,7 +22,6 @@
 pub mod archive;
 pub mod bluetooth;
 pub mod clipboard;
-pub mod config_edit;
 pub mod displays;
 pub mod drives;
 pub mod du;

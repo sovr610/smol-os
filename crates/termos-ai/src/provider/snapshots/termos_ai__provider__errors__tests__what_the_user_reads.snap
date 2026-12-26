@@ -1,0 +1,104 @@
+---
+source: crates/termos-ai/src/provider/errors.rs
+expression: "lines.join(\"\\n\")"
+---
+a wrong key:
+  lab refused the API key (HTTP 401: Incorrect API key): store the right one with `termos secret set work`. Then open the conversation again.
+  no window: lab refused the API key (HTTP 401: Incorrect API key): store the right one with `termos secret set work`.
+  listing: lab refused the API key (HTTP 401: Incorrect API key): store the right one with `termos secret set work`.
+no key:
+  lab wants an API key (HTTP 401: Invalid API Key): store it with `termos secret set lab` and add `key = "keyring:lab"` to [agents.providers.lab]. Then open the conversation again.
+  no window: lab wants an API key (HTTP 401: Invalid API Key): store it with `termos secret set lab` and add `key = "keyring:lab"` to [agents.providers.lab].
+  listing: lab wants an API key (HTTP 401: Invalid API Key): store it with `termos secret set lab` and add `key = "keyring:lab"` to [agents.providers.lab].
+the router's key:
+  The model router was started again (HTTP 401: a valid router token is required). Open the conversation again.
+  no window: The model router was started again (HTTP 401: a valid router token is required).
+  listing: The model router was started again (HTTP 401: a valid router token is required).
+not allowed:
+  lab does not let this key do that (HTTP 403: no access to this model): look up at the provider what it may do, or store another with `termos secret set work`. Then open the conversation again.
+  no window: lab does not let this key do that (HTTP 403: no access to this model): look up at the provider what it may do, or store another with `termos secret set work`.
+  listing: lab does not let this key do that (HTTP 403: no access to this model): look up at the provider what it may do, or store another with `termos secret set work`.
+moderated:
+  lab refused the request (HTTP 403: flagged: violence). Say it in other words, or use another model.
+  no window: lab refused the request (HTTP 403: flagged: violence). Say it in other words, or use another model.
+  listing: lab does not list its models (HTTP 403: flagged: violence).
+no credit:
+  The account at lab has no credit left, or is at its spending limit (HTTP 429: You exceeded your current quota): add credit or raise the limit there. Then send a message to go on.
+  no window: The account at lab has no credit left, or is at its spending limit (HTTP 429: You exceeded your current quota): add credit or raise the limit there.
+  listing: The account at lab has no credit left, or is at its spending limit (HTTP 429: You exceeded your current quota): add credit or raise the limit there.
+busy:
+  lab had too many requests (HTTP 429: Rate limit reached). Wait a little, then send a message to go on.
+  no window: lab had too many requests (HTTP 429: Rate limit reached).
+  listing: lab had too many requests (HTTP 429: Rate limit reached).
+busy for long:
+  lab had too many requests (HTTP 429: Rate limit reached). It takes requests again in 25 minutes.
+  no window: lab had too many requests (HTTP 429: Rate limit reached). It takes requests again in 25 minutes.
+  listing: lab had too many requests (HTTP 429: Rate limit reached).
+busy for hours:
+  lab had too many requests (HTTP 429: Rate limit reached). It takes requests again in 5 hours.
+  no window: lab had too many requests (HTTP 429: Rate limit reached). It takes requests again in 5 hours.
+  listing: lab had too many requests (HTTP 429: Rate limit reached).
+busy for weeks:
+  lab had too many requests (HTTP 429: Rate limit reached). It takes requests again in 24 days.
+  no window: lab had too many requests (HTTP 429: Rate limit reached). It takes requests again in 24 days.
+  listing: lab had too many requests (HTTP 429: Rate limit reached).
+overloaded:
+  lab is overloaded (HTTP 529: Overloaded). Wait a little, then send a message to go on.
+  no window: lab is overloaded (HTTP 529: Overloaded).
+  listing: lab is overloaded (HTTP 529: Overloaded).
+it failed:
+  lab failed (HTTP 500: oops). Send a message to try again.
+  no window: lab failed (HTTP 500: oops).
+  listing: lab failed (HTTP 500: oops).
+too long:
+  The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Start a new conversation.
+  no window: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Ask for less at once.
+  listing: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it).
+too long, own server:
+  The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Start a new conversation, or give the model a larger context on its server.
+  no window: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Ask for less at once, or give the model a larger context on its server.
+  listing: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it).
+too long, router:
+  The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Start a new conversation, or give it more room (`[models] context` in config.toml).
+  no window: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Ask for less at once, or give it more room (`[models] context` in config.toml).
+  listing: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it).
+no such model:
+  lab refused the request (HTTP 404: The model does not exist). `termos agent models lab` lists its models; open the agent again to use one.
+  no window: lab refused the request (HTTP 404: The model does not exist). `termos agent models lab` lists its models.
+  listing: lab does not list its models (HTTP 404: The model does not exist).
+a bad request:
+  lab refused the request (HTTP 400: Invalid value: tools[0]). If it stays that way, start a new conversation.
+  no window: lab refused the request (HTTP 400: Invalid value: tools[0]).
+  listing: lab does not list its models (HTTP 400: Invalid value: tools[0]).
+a wrong address:
+  lab gave an answer that TermOS does not understand (HTTP 404: 404 page not found). Is the `base-url` in [agents.providers.lab] right?
+  no window: lab gave an answer that TermOS does not understand (HTTP 404: 404 page not found). Is the `base-url` in [agents.providers.lab] right?
+  listing: lab does not list its models (HTTP 404: 404 page not found). Is the `base-url` in [agents.providers.lab] right?
+offline:
+  The connection to lab failed (the reply stopped before it was complete). Is this computer online? Send a message to try again.
+  no window: The connection to lab failed (the reply stopped before it was complete). Is this computer online?
+  listing: The connection to lab failed (the reply stopped before it was complete). Is this computer online?
+offline, own server:
+  The connection to lab failed (the reply stopped before it was complete). Is its server running? Send a message to try again.
+  no window: The connection to lab failed (the reply stopped before it was complete). Is its server running?
+  listing: The connection to lab failed (the reply stopped before it was complete). Is its server running?
+offline, router:
+  The connection to lab failed (the reply stopped before it was complete). Its log is in TermOS's log folder (`models.log`). Send a message to try again.
+  no window: The connection to lab failed (the reply stopped before it was complete). Its log is in TermOS's log folder (`models.log`).
+  listing: The connection to lab failed (the reply stopped before it was complete). Its log is in TermOS's log folder (`models.log`).
+not an API:
+  lab gave an answer that TermOS does not understand (model list without `data`). Is the `base-url` in [agents.providers.lab] right?
+  no window: lab gave an answer that TermOS does not understand (model list without `data`). Is the `base-url` in [agents.providers.lab] right?
+  listing: lab gave an answer that TermOS does not understand (model list without `data`). Is the `base-url` in [agents.providers.lab] right?
+a page:
+  lab gave an answer that TermOS does not understand (HTTP 403: a web page, "Sign in"). Did something else answer: a proxy, or a network that wants you to sign in?
+  no window: lab gave an answer that TermOS does not understand (HTTP 403: a web page, "Sign in"). Did something else answer: a proxy, or a network that wants you to sign in?
+  listing: lab gave an answer that TermOS does not understand (HTTP 403: a web page, "Sign in"). Did something else answer: a proxy, or a network that wants you to sign in?
+a page, router:
+  lab gave an answer that TermOS does not understand (HTTP 404: a web page). Its log is in TermOS's log folder (`models.log`).
+  no window: lab gave an answer that TermOS does not understand (HTTP 404: a web page). Its log is in TermOS's log folder (`models.log`).
+  listing: lab does not list its models (HTTP 404: a web page). Its log is in TermOS's log folder (`models.log`).
+set up wrong:
+  provider lab needs `base-url`
+  no window: provider lab needs `base-url`
+  listing: provider lab needs `base-url`

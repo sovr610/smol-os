@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use termos_core::config::agents::SandboxMode;
+use termos_core::rules::Skill;
 use termos_core::runs::{Query, RunLogs};
 
 use crate::mcp;
@@ -58,6 +59,8 @@ pub struct Toolbox {
     pub headless: Headless,
     /// Where the whole output of its commands is kept (`read_output`).
     pub logs: Option<RunLogs>,
+    /// The skills it was started with.
+    pub skills: Vec<Skill>,
 }
 
 /// What a session with no one there to approve may do (D-098, D-100).
@@ -1327,6 +1330,7 @@ mod tests {
             mcp: mcp::Hub::default(),
             headless: Headless::Off,
             logs: None,
+            skills: Vec::new(),
         }
     }
 

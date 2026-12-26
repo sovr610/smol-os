@@ -635,7 +635,7 @@ impl termos_core::app::Launcher for OpensIt {
 /// tab, and prefix `j` finds them, like the agents in terminals (D-132).
 #[tokio::test]
 async fn an_app_window_that_waits_is_found() {
-    use termos_core::app::AppAttention::{Done, NeedsYou};
+    use termos_core::app::AppAttention::{Done, Failed, NeedsYou};
     let wants = Wants::default();
     let mut h = Harness::with_launcher(
         None,
@@ -689,6 +689,10 @@ async fn an_app_window_that_waits_is_found() {
     run(&mut h, "workspace.new");
     assert_eq!(says(&mut h, None), 0);
     assert!(h.desktop.waiting().is_empty());
+    // A turn that failed is as loud as a question.
+    assert_eq!(says(&mut h, Some(Failed("no credit left".into()))), 1);
+    assert_eq!(h.desktop.waiting().len(), 1);
+    assert_eq!(says(&mut h, None), 0);
     // Finished: a quiet mark.
     assert_eq!(says(&mut h, Some(Done("All done here.".into()))), 0);
     assert_eq!(h.desktop.waiting().len(), 1);
