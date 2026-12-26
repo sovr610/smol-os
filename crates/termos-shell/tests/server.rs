@@ -138,7 +138,8 @@ impl Screen {
     /// Applies frames until `pred(screen)` holds; returns the cells sent.
     async fn until(&mut self, what: &str, pred: impl Fn(&str) -> bool) -> usize {
         let mut cells = 0;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        // A busy machine takes long to compile a widget.
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
         loop {
             if pred(&self.text()) {
                 return cells;
@@ -239,6 +240,11 @@ async fn frames_are_incremental_and_idle_is_silent() {
     assert_eq!(s.session, "main");
     s.ready().await;
     run_shell(&mut s, &common::echo_split("rea", "dy"), "ready").await;
+    // On macOS `sh` starts `bash` in its place: the first key after that
+    // brings the pane's name up to date as well.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.key(KeyEvent::ch('P'));
+    s.until("echoed P", |t| t.contains('P')).await;
     // Let the prompt settle, then make sure nothing else arrives: no
     // timers, no redraws while idle.
     tokio::time::sleep(Duration::from_millis(300)).await;

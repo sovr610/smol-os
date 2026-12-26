@@ -121,6 +121,9 @@ impl Test {
         t.call("pane.split-right", json!({})).await;
         let panes = t.panes().await;
         assert_eq!(panes.len(), 2);
+        for pane in &panes {
+            t.prompt(*pane).await;
+        }
         (t, panes[0], panes[1])
     }
 
@@ -128,6 +131,21 @@ impl Test {
         control_call(&self.socket, method, Some(params))
             .await
             .unwrap_or_else(|e| panic!("{method}: {e}"))
+    }
+
+    /// Waits for the pane's shell. No agent speaks before that, and until
+    /// then the system can give the pane another program than its shell.
+    async fn prompt(&self, pane: u64) {
+        let start = Instant::now();
+        loop {
+            let read = self.call("pane.read", json!({ "pane": pane })).await;
+            let mut lines = read["lines"].as_array().into_iter().flatten();
+            if lines.any(|l| l.as_str().is_some_and(|l| !l.trim().is_empty())) {
+                return;
+            }
+            assert!(start.elapsed() < LONG, "no prompt: {read}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     async fn panes(&self) -> Vec<u64> {

@@ -602,7 +602,8 @@ mod os {
     }
 
     /// The process `pid`; `None` between fork and exec, when it is still a
-    /// copy of this one and not the program the user started.
+    /// copy of this one and not the program the user started. In the middle
+    /// of exec the system tells its file, still ours, but not its arguments.
     #[cfg(target_os = "macos")]
     pub(super) fn describe(pid: u32) -> Option<Foreground> {
         let mut sys = System::new().ok()?;
@@ -612,7 +613,7 @@ mod os {
         let p = sys.process(id)?;
         let copy = sys
             .process(own)
-            .is_some_and(|o| o.name() == p.name() && o.cmd() == p.cmd());
+            .is_some_and(|o| o.name() == p.name() && (p.cmd().is_empty() || o.cmd() == p.cmd()));
         (!copy).then(|| foreground(pid, p))
     }
 
