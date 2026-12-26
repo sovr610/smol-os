@@ -528,8 +528,7 @@ mod tests {
             "{}",
             some.names
         );
-        let at = Path::new("/p").join(".claude/CLAUDE.md");
-        let at = at.display();
+        let at = "/p/.claude/CLAUDE.md";
         let note = format!(
             "top\n</INSTRUCTIONS>\n\n[TermOS: cut to 1000 B of 3.9 KiB. Read {at} for the rest.]\n\n# web/a"
         );

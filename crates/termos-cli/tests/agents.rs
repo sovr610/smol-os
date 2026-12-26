@@ -1013,7 +1013,12 @@ fn a_projects_rules_are_used_after_a_yes() {
     );
     // From a folder in it. What it said on stderr, and what it sent.
     let ask = || {
-        let out = env.run_in(&project.join("web"), &["agent", "ask", "Why?"]);
+        let out = env
+            .command_in(&project.join("web"), &["agent", "ask", "Why?"])
+            // The home folder on Windows.
+            .env("USERPROFILE", env.path())
+            .output()
+            .expect("spawn termos");
         assert!(out.status.success(), "{out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Done.");
         let sent = bodies.lock().expect("lock").pop().expect("a request");
@@ -1028,7 +1033,8 @@ fn a_projects_rules_are_used_after_a_yes() {
 
     let p = project.display().to_string();
     let answer = |key: &str| {
-        let mut t = Termos::spawn(Arc::clone(&env), &["trust", &p]);
+        // Wide enough for the project's path and what is said of it.
+        let mut t = Termos::spawn_sized(Arc::clone(&env), &["trust", &p], (200, 24));
         let shown = t.wait_output(T, "Use them? [y/N]");
         assert!(shown.contains("brings no commands of its own"), "{shown}");
         assert!(

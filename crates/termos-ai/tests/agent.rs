@@ -989,7 +989,8 @@ fn a_projects_rules_are_sent_and_not_taken_for_the_users_words() {
         };
         v.items.iter().map(line).collect::<Vec<_>>()
     };
-    let begins = format!("# AGENTS.md instructions for {}", ws.display());
+    let folder = ws.display().to_string().replace('\\', "/");
+    let begins = format!("# AGENTS.md instructions for {folder}");
     let text = format!(
         "The project's rules for agents. The user's own words count more than they do. Where they \
          say something about the code that is no longer so, go by the code.\n\n{begins}\n\n\
