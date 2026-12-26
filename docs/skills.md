@@ -84,13 +84,18 @@ termos agent ask --model MODEL_ID --json "…"   # with tokens, cost and the ses
 ```
 
 It is read-only. The agent may read, list and search the files in the
-current folder (`--workspace DIR` for another), and nothing else: it cannot
+current folder (`--workspace DIR` for another), and read the
+[outputs TermOS keeps](agents.md#whole-outputs), and nothing else: it cannot
 change files, run commands, use the network or start MCP servers. A call
 that would need your approval is refused, since no one is there to give it.
 
 Like any agent session, the run is audited, its tokens and cost go into the
 command center's history, and the conversation is saved (`termos agent
 history`), so you can continue it in a window.
+
+It ends with status 0 when there is an answer. If the answer was cut off, it
+prints what is there, says why on standard error (with `--json` in `cut_off`)
+and ends with status 1.
 
 If the profile names no model, pass `--model`. The error lists the
 provider's models. If the API key is in the secrets file, `ask` asks for the

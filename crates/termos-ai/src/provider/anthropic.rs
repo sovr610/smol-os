@@ -14,6 +14,11 @@
 //!   no `thinking` setting: each model's own default applies.
 //! - Prompt caching is on (`cache_control` at the top level): an agent
 //!   resends its whole conversation every turn.
+//! - When a conversation gets long, the API leaves out old results of tools
+//!   by itself (`context_management`). TermOS must not: the API checks that
+//!   nothing before a `thinking` block has changed since the model wrote it.
+//!   A server at another address may not know that field and gets it only
+//!   until it says so.
 
 use std::collections::BTreeMap;
 
@@ -24,8 +29,8 @@ use termos_core::config::agents::ProviderConfig;
 
 use super::http::{client, for_each_event, get_json, network, status_error};
 use super::{
-    Api, Block, ChatFuture, ChatRequest, Delta, ErrorKind, Message, ModelInfo, ProviderError,
-    Reply, Role, StopReason, Usage, errors, tool_input,
+    Api, Block, ChatFuture, ChatRequest, Cleared, Delta, ErrorKind, Message, ModelInfo,
+    ProviderError, Reply, Role, StopReason, Usage, default_base_url, errors, tool_input,
 };
 
 /// The API version TermOS speaks.
@@ -38,22 +43,51 @@ const DEFAULT_MAX_TOKENS: u64 = 32_000;
 /// longer, but rarely needs to).
 const MAX_DEFAULT: u64 = 64_000;
 
+/// The beta that `context_management` belongs to, and its edit for old
+/// results of tools.
+const CLEARING: &str = "context-management-2025-06-27";
+const CLEAR_RESULTS: &str = "clear_tool_uses_20250919";
+/// The beta that `thinking.block_binding` belongs to.
+const BINDING: &str = "thinking-binding-controls-2026-08-01";
+/// How many of the last results always stay.
+const KEEP: usize = 3;
+
 pub(super) struct Anthropic {
     base: String,
     key: SecretString,
     max_tokens: Option<u32>,
     /// Output limits from the model list, by id.
     limits: std::sync::Mutex<BTreeMap<String, u64>>,
+    /// Whether the server knows [`CLEARING`], as far as it has shown it.
+    clears: std::sync::Mutex<Option<bool>>,
 }
 
 impl Anthropic {
     pub(super) fn new(cfg: &ProviderConfig, base: String, key: SecretString) -> Self {
+        let own = Some(base.as_str()) == default_base_url(cfg.kind);
         Self {
             base,
             key,
             max_tokens: cfg.max_tokens,
             limits: std::sync::Mutex::new(BTreeMap::new()),
+            clears: std::sync::Mutex::new(own.then_some(true)),
         }
+    }
+
+    fn learned_clearing(&self, knows: bool) {
+        if let Ok(mut c) = self.clears.lock() {
+            *c = Some(knows);
+        }
+    }
+
+    /// Whether `e` can be about [`CLEARING`]. A server that has not shown yet
+    /// that it knows it may refuse it in any words.
+    fn refuses_clearing(&self, e: &ProviderError) -> bool {
+        let said = e.message.to_lowercase().replace(['-', '_'], " ");
+        e.kind == ErrorKind::Request
+            && !e.thinking_is_bound()
+            && (said.contains("context management")
+                || self.clears().is_none() && matches!(e.status, Some(400 | 422)))
     }
 
     fn request(
@@ -122,19 +156,53 @@ impl Anthropic {
         req: &ChatRequest,
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<Reply, ProviderError> {
-        let body = request_body(req, self.max_tokens_for(req));
-        let resp = self
-            .request(reqwest::Method::POST, "/v1/messages")?
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()
-            .await
-            .map_err(|e| network(&e))?;
-        if !resp.status().is_success() {
-            return Err(status_error(resp).await);
-        }
+        let mut clearing = clearing(req).filter(|_| self.clears() != Some(false));
+        let mut refused: Option<ProviderError> = None;
+        let resp = loop {
+            let mut body = request_body(req, self.max_tokens_for(req));
+            let mut betas = Vec::new();
+            if let Some(edits) = &clearing {
+                body["context_management"] = json!({"edits": [edits]});
+                betas.push(CLEARING);
+            }
+            if req.drop_thinking {
+                betas.push(BINDING);
+            }
+            let mut post = self
+                .request(reqwest::Method::POST, "/v1/messages")?
+                .header("content-type", "application/json");
+            if !betas.is_empty() {
+                post = post.header("anthropic-beta", betas.join(","));
+            }
+            let resp = post
+                .body(body.to_string())
+                .send()
+                .await
+                .map_err(|e| network(&e))?;
+            let now = match resp.status().is_success() {
+                true => Ok(resp),
+                false => Err(status_error(resp).await),
+            };
+            // What else is wrong is refused without the field, too.
+            let same = |was: &ProviderError| now.as_ref().is_err_and(|e| e.message == was.message);
+            if refused.as_ref().is_some_and(|was| !same(was)) {
+                tracing::info!("a server does not know context_management");
+                self.learned_clearing(false);
+            }
+            match now {
+                Ok(resp) => break resp,
+                Err(e) if clearing.is_some() && self.refuses_clearing(&e) => {
+                    refused = Some(e);
+                    clearing = None;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let mut state = StreamState::default();
         for_each_event(resp, |ev| state.event(&ev.event, &ev.data, on_delta)).await?;
+        if state.context_management {
+            self.learned_clearing(true);
+        }
         state.finish()
     }
 }
@@ -142,6 +210,14 @@ impl Anthropic {
 impl Api for Anthropic {
     fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
         Box::pin(self.list())
+    }
+
+    fn clears(&self) -> Option<bool> {
+        self.clears.lock().map_or(None, |c| *c)
+    }
+
+    fn takes_back(&self) -> Option<&'static str> {
+        Some("anthropic")
     }
 
     fn chat<'a>(
@@ -232,7 +308,44 @@ pub(crate) fn request_body(req: &ChatRequest, max_tokens: u64) -> Value {
         body.insert("tools".into(), Value::Array(tools));
     }
     body.insert("cache_control".into(), json!({"type": "ephemeral"}));
+    if req.drop_thinking {
+        // `adaptive` is what these models do without the field, too.
+        body.insert(
+            "thinking".into(),
+            json!({
+                "type": "adaptive",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            }),
+        );
+    }
     Value::Object(body)
+}
+
+/// Which old results of tools the API leaves out, once the conversation is
+/// long. Many at once: each time, what follows them is no longer cached.
+/// `None` while nobody knows how much the model takes.
+fn clearing(req: &ChatRequest) -> Option<Value> {
+    let window = u64::from(req.window?);
+    if req.tools.is_empty() {
+        return None;
+    }
+    // What just came back has not been read yet, all of it.
+    let unread = req.messages.last().map_or(0, |m| {
+        let is_result = |b: &&Block| matches!(b, Block::ToolResult { .. });
+        m.content.iter().filter(is_result).count()
+    });
+    let mut edit = json!({
+        "type": CLEAR_RESULTS,
+        "trigger": {"type": "input_tokens", "value": window * 6 / 10},
+        "keep": {"type": "tool_uses", "value": unread.max(KEEP)},
+        "clear_at_least": {"type": "input_tokens", "value": window / 5},
+    });
+    let offered = |name: &&&str| req.tools.iter().any(|t| t.name == **name);
+    let never: Vec<&&str> = crate::room::NEVER.iter().filter(offered).collect();
+    if !never.is_empty() {
+        edit["exclude_tools"] = json!(never);
+    }
+    Some(edit)
 }
 
 fn message_json(m: &Message) -> Value {
@@ -293,6 +406,10 @@ struct StreamState {
     usage: Usage,
     stop: Option<StopReason>,
     stopped: bool,
+    /// The server has said something of [`CLEARING`], if only that there was
+    /// nothing to do.
+    context_management: bool,
+    cleared: Option<Cleared>,
 }
 
 fn proto(msg: impl Into<String>) -> ProviderError {
@@ -409,6 +526,7 @@ impl StreamState {
                 if let Some(u) = v.get("usage") {
                     self.read_usage(u);
                 }
+                self.read_edits(&v);
             }
             "message_stop" => {
                 self.stopped = true;
@@ -418,6 +536,25 @@ impl StreamState {
             other => tracing::debug!("anthropic: ignoring a {other} event"),
         }
         Ok(true)
+    }
+
+    fn read_edits(&mut self, event: &Value) {
+        let Some(said) = event.get("context_management").filter(|m| m.is_object()) else {
+            return;
+        };
+        self.context_management = true;
+        let edits = said.get("applied_edits").and_then(Value::as_array);
+        for e in edits.into_iter().flatten() {
+            if e.get("type").and_then(Value::as_str) != Some(CLEAR_RESULTS) {
+                continue;
+            }
+            let get = |k: &str| e.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let cleared = Cleared {
+                results: get("cleared_tool_uses"),
+                tokens: get("cleared_input_tokens"),
+            };
+            self.cleared = Some(cleared).filter(|c| c.results > 0);
+        }
     }
 
     fn read_usage(&mut self, u: &Value) {
@@ -480,6 +617,7 @@ impl StreamState {
             .unwrap_or_else(|| StopReason::Other("none given".into()));
         Ok(Reply {
             bad_inputs,
+            cleared: self.cleared,
             ..Reply::new(content, stop, self.usage)
         })
     }
@@ -663,10 +801,83 @@ mod tests {
                 description: "List a folder".into(),
                 schema: json!({"type": "object"}),
             }]),
-            max_tokens: None,
+            ..ChatRequest::default()
         };
         insta::assert_snapshot!(
             serde_json::to_string_pretty(&request_body(&req, 1000)).expect("json")
+        );
+    }
+
+    /// What it is asked to leave out by itself. The names are those of the
+    /// document on context editing.
+    #[test]
+    fn old_results_are_left_out_by_the_api() {
+        let tool = |name: &str| ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            schema: json!({"type": "object"}),
+        };
+        let result = Block::ToolResult {
+            tool_use_id: "t".into(),
+            content: "a".into(),
+            is_error: false,
+        };
+        let mut req = ChatRequest {
+            tools: Arc::new(vec![tool("read_file"), tool("skill")]),
+            messages: Arc::new(vec![Message {
+                role: Role::User,
+                content: vec![result; 5],
+            }]),
+            ..ChatRequest::default()
+        };
+        assert_eq!(clearing(&req), None, "nobody knows the window");
+        req.window = Some(200_000);
+        assert_eq!(
+            clearing(&req),
+            Some(json!({
+                "type": "clear_tool_uses_20250919",
+                "trigger": {"type": "input_tokens", "value": 120_000},
+                // All that has just come back, though more than three.
+                "keep": {"type": "tool_uses", "value": 5},
+                "clear_at_least": {"type": "input_tokens", "value": 40_000},
+                "exclude_tools": ["skill"],
+            }))
+        );
+        req.tools = Arc::default();
+        assert_eq!(clearing(&req), None);
+
+        // At its own address it is known to do it, elsewhere it has to show.
+        let at = |base: &str| {
+            let cfg = ProviderConfig::new(termos_core::config::agents::ProviderKind::Anthropic);
+            Anthropic::new(&cfg, base.into(), SecretString::from("k".to_owned())).clears()
+        };
+        assert_eq!(at("https://api.anthropic.com"), Some(true));
+        assert_eq!(at("https://proxy.example"), None);
+    }
+
+    #[test]
+    fn what_was_left_out_is_read() {
+        let end = |more: &str| {
+            format!(
+                "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":9}}{more}}}\n\n\
+                 event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            )
+        };
+        let cleared = |more: &str| replay(&end(more)).0.expect("reply").cleared;
+        assert_eq!(cleared(""), None);
+        assert_eq!(cleared(r#","context_management":null"#), None);
+        assert_eq!(
+            cleared(r#","context_management":{"applied_edits":[]}"#),
+            None
+        );
+        assert_eq!(
+            cleared(
+                r#","context_management":{"applied_edits":[{"type":"clear_thinking_20251015","cleared_thinking_turns":3,"cleared_input_tokens":15000},{"type":"clear_tool_uses_20250919","cleared_tool_uses":8,"cleared_input_tokens":50000}]}"#
+            ),
+            Some(Cleared {
+                results: 8,
+                tokens: 50_000
+            })
         );
     }
 

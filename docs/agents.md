@@ -174,6 +174,39 @@ says it nor refuses: it leaves out the oldest part of the conversation without a
 word. Set `context` for those, to what the server was started with (Ollama:
 `OLLAMA_CONTEXT_LENGTH`). It counts for all models of that provider.
 
+### When a conversation gets long
+
+An agent reads much more than it says: files, searches, the output of commands.
+TermOS keeps room for the work:
+
+- **One result has its limit:** a quarter of what the model takes, and half for
+  all calls of one answer together, but 60 KB at most (a command's output 30 KB).
+  A long file comes in parts, and the agent goes on where it was cut. Of anything
+  else it can [read the rest](#whole-outputs).
+- **When the next request would not fit,** old results of tools are left out, the
+  oldest first, until half of the room is free. In their place the model reads
+  what was there and, where it can have it again, how:
+  `[Left out by TermOS to save room: read_file src/net.rs, 312 lines. Read it again if you need it.]`
+  The window says so.
+- **Never left out:** what you said, what the agent said, and the results the
+  model has not read yet.
+- **Nothing is lost:** the saved conversation has every result as the agent got
+  it (`[agents] history = false` saves none).
+- **Anthropic** does this by itself, from 60% on. TermOS asks for it, because its
+  models refuse a conversation in which something was changed afterwards. The
+  window says once when it begins.
+
+If a provider refuses a conversation as too long all the same, TermOS makes it
+shorter and tries again, twice at most. Then the last results are cut, too, where
+they were too long together. When nothing more can be left out, the window says
+so: **`n` and Enter** starts a new conversation in the same window, with what you
+said last on the line. The old one stays in the list (`C-b A`).
+
+**Ollama:** with `context` set, TermOS leaves out old results before Ollama cuts
+the beginning off, and with it the instructions. Without it, the window tells you
+when Ollama seems to have read only a part of what it was sent. If `context` is
+less than the model takes, the window says that, too.
+
 ### When a provider refuses
 
 The window says what is wrong and what to do.
@@ -183,12 +216,18 @@ The window says what is wrong and what to do.
 | too many requests, overloaded, failed, no connection | tries again, four times in all, unless a part of the answer is there. It waits as long as the server asks, up to a minute; if that is longer, it says when to come back |
 | the key is missing, wrong, or may not do this | stops. Store the right key, then open the conversation again (`C-b A`) |
 | no credit left, or a spending limit reached | stops: asking again would not help |
-| the conversation is too long for the model | stops. Start a new conversation |
+| the conversation is too long for the model | leaves out old results of tools and tries again, twice at most ([more](#when-a-conversation-gets-long)). Then it stops: `n` and Enter starts a new conversation |
 | an answer TermOS does not understand, such as a web page | stops. The `base-url` is wrong, the server does not have the API you set with `api`, or something else answered: a proxy, or a network that wants you to sign in |
 
 A turn that ends this way counts as failed: the window asks for you, and
 `termos agent ask` ends with status 1, also when a part of the answer was
 already there.
+
+**An answer that is cut off** is not a finished one either: it reached the most
+tokens a reply may have (`max-tokens`), or the conversation fills all that the
+model takes. The window says which, as far as TermOS knows; send a message to go
+on. `termos agent ask` prints what is there and ends with status 1, and a task of
+the harness is not done.
 
 ## Keys
 
@@ -290,12 +329,15 @@ An agent sees the end of a long output. The first error is often far above.
 TermOS keeps the whole output of the commands its agent runs, and of
 [best-of-N](harness.md#best-of-n)'s tests, and gives the run's id (for the
 tests in the task's details, and at the end of `termos harness best`):
-`read_output` reads any part of it or searches it.
+`read_output` reads any part of it or searches it. So it is with every other
+result that was too long for the agent: a page it fetched, a search, the answer
+of an MCP server. Of those it sees the start. They are kept with
+`[agents] history = false`, too.
 
 - **Where:** `~/.local/state/termos/runs/`, readable by you only.
 - **Masked** line by line before it is written, like the audit log.
 - **Kept:** the last 50 runs, 7 days at most; of one run 10 MiB (its start and
-  its end). A command whose output the agent has seen whole is not kept.
+  its end). What the agent has seen whole is not kept.
 - **Read in parts:** at most 30 KB at once, and 500 characters of a line.
 
 ## The sandbox
@@ -702,8 +744,9 @@ presets` lists them.
 
 ## Limits
 
-- Conversations are not compacted: a very long one eventually exceeds the
-  model's context; start a new one.
+- Old results of tools are left out of a long conversation, but what you and the
+  agent said is not summarised: in the end that alone fills the model's context.
+  Then start a new conversation.
 - The agent sees text, not images.
 - On macOS commands are confirm-only (no sandbox).
 - On Windows `cmd`'s `del` is refused in the sandbox. `rmdir` and

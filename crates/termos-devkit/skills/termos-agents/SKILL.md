@@ -30,6 +30,8 @@ termos agent ask --provider openrouter --model MODEL_ID --json "…"
   back.
 - `--json` prints the answer with the model, its tokens, its cost when known
   and the saved conversation's id. `-v` shows the files it reads on stderr.
+- Status 1 means that there is no answer, or only a part of one: stderr says
+  why (with `--json`, `cut_off`). Ask for less at once.
 - `termos agent models PROVIDER` lists a provider's models; `termos model
   list` lists the local ones. Pick a model only from those lists; never
   guess an id.

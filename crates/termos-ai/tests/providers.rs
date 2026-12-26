@@ -35,7 +35,7 @@ fn request(model: &str) -> ChatRequest {
             description: "Run a command".into(),
             schema: serde_json::json!({"type": "object", "properties": {"command": {"type": "string"}}}),
         }]),
-        max_tokens: None,
+        ..ChatRequest::default()
     }
 }
 

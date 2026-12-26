@@ -97,6 +97,13 @@ impl ProviderError {
             )
     }
 
+    /// Something that a model had read before it thought has changed since,
+    /// and Anthropic's API does not take that thinking back. It has no code
+    /// for it: its documents say to look for these words.
+    pub fn thinking_is_bound(&self) -> bool {
+        self.message.contains("bound to a different conversation")
+    }
+
     /// How long to wait before the same request is sent again: what the
     /// server says, else `planned`. `None`: it is not sent again.
     pub fn wait(&self, planned: Duration) -> Option<Duration> {
@@ -143,12 +150,13 @@ impl ProviderError {
                 } else {
                     ""
                 };
+                // Whoever says it has left out what may be.
                 let less = if window {
-                    "Start a new conversation"
+                    "send `n` to start a new one"
                 } else {
-                    "Ask for less at once"
+                    "ask for less at once"
                 };
-                format!("{less}{more}.")
+                format!("Nothing more of it can be left out: {less}{more}.")
             }
             (ErrorKind::Request, _) if self.names_the_other_api(cfg) => {
                 let newer = super::uses_responses(cfg);

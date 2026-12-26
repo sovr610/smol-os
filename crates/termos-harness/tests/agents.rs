@@ -1317,6 +1317,11 @@ fn tokens_of_a_task_that_failed_are_counted_once() {
 /// A provider that asks for one command in each turn, then answers, by either
 /// of OpenAI's APIs.
 fn provider(command: &'static str) -> String {
+    provider_that_ends(command, "stop")
+}
+
+/// The same, and why its answer ends.
+fn provider_that_ends(command: &'static str, why: &'static str) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let base = format!("http://{}/v1", listener.local_addr().expect("addr"));
     std::thread::spawn(move || {
@@ -1363,7 +1368,7 @@ fn provider(command: &'static str) -> String {
             } else {
                 let last = req["messages"].as_array().and_then(|m| m.last()).cloned();
                 let (delta, end) = if last.is_some_and(|m| m["role"] == "tool") {
-                    (json!({"content": "done"}), "stop")
+                    (json!({"content": "done"}), why)
                 } else {
                     let call = json!({"index": 0, "id": "c1", "type": "function", "function":
                         {"name": "run_command", "arguments": arguments}});
@@ -1385,6 +1390,62 @@ fn provider(command: &'static str) -> String {
     base
 }
 
+/// A part of an answer is no finished task. What it cost counts, and it can be
+/// gone on with.
+#[test]
+fn an_api_task_that_was_cut_off_is_not_done() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = provider_that_ends("cargo test", "length");
+    let config = config(&format!(
+        "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"{base}\"\ncontext = 500\n"
+    ));
+    let api = api(dir.path(), &config);
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("mkdir");
+    let a = attempt("lab", &config, &project);
+    let (out, notes) = run(&a, &Bin::new(dir.path()), Some(&api));
+    assert!(!out.ok && !out.limit, "{out:?}");
+    assert!(
+        out.text.starts_with("The answer is cut off: ") && out.text.ends_with("\n\ndone"),
+        "{}",
+        out.text
+    );
+    assert!(out.tokens.total() > 0 && out.session.is_some());
+    // What was refused, and nothing else, is what was refused.
+    assert!(
+        out.denied.iter().all(|d| d.contains(" refused: ")),
+        "{:?}",
+        out.denied
+    );
+    assert!(!notes.contains("refused: "), "{notes}");
+    assert!(
+        notes.contains("lab seems to have read only the end"),
+        "{notes}"
+    );
+}
+
+fn api(dir: &Path, config: &Config) -> ApiContext {
+    let paths = termos_core::paths::Paths {
+        config_dir: dir.join("config"),
+        state_dir: dir.join("state"),
+        runtime_dir: dir.join("run"),
+        data_dir: dir.join("data"),
+    };
+    ApiContext {
+        agents: config.agents.clone(),
+        secrets: Arc::new(SecretSlot::new(
+            SecretStoreKind::File,
+            paths.data_dir.clone(),
+        )),
+        paths,
+        helper: None,
+        config_file: None,
+        home: Some(dir.join("home")),
+        record_dir: None,
+        journal: None,
+    }
+}
+
 /// An API conversation counts from its beginning, and one that is not kept
 /// is a new one. Without a sandbox its commands need the same yes.
 #[test]
@@ -1394,33 +1455,15 @@ fn an_api_task_goes_on_in_its_conversation() {
     }
 }
 
-fn goes_on_with(api: &str) {
+fn goes_on_with(which: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
     let base = provider("cargo test");
     let config = config(&format!(
-        "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"{base}\"\napi = \"{api}\"\n\
+        "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"{base}\"\napi = \"{which}\"\n\
          [agents.providers.lab.prices.fixture]\ninput = 1000.0\noutput = 1000.0\n\
          [agents.profiles.default]\nsandbox = \"off\"\n"
     ));
-    let paths = termos_core::paths::Paths {
-        config_dir: dir.path().join("config"),
-        state_dir: dir.path().join("state"),
-        runtime_dir: dir.path().join("run"),
-        data_dir: dir.path().join("data"),
-    };
-    let mut api = ApiContext {
-        agents: config.agents.clone(),
-        secrets: Arc::new(SecretSlot::new(
-            SecretStoreKind::File,
-            paths.data_dir.clone(),
-        )),
-        paths,
-        helper: None,
-        config_file: None,
-        home: Some(dir.path().join("home")),
-        record_dir: None,
-        journal: None,
-    };
+    let mut api = api(dir.path(), &config);
     let project = dir.path().join("project");
     std::fs::create_dir_all(&project).expect("mkdir");
     let mut a = attempt("lab", &config, &project);

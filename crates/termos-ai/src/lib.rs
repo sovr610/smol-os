@@ -9,6 +9,8 @@
 //!   clients over one [`sse`] parser. Models are listed, never hardcoded.
 //! - [`agent`]: a session's loop on its own thread: stream, ask, run,
 //!   repeat; cancellation, retries, token and cost accounting.
+//! - `room`: how much of the model's window a conversation takes, and which
+//!   results of tools go when it is full.
 //! - [`tools`]: files, code search, PTY-backed commands, fetch, MCP.
 //! - [`policy`]: the permission engine; [`sandbox`]: bubblewrap and
 //!   Landlock; [`audit`]: the hash-chained log; [`redact`]: keeping
@@ -28,6 +30,7 @@ pub mod mcp_server;
 pub mod policy;
 pub mod provider;
 pub use termos_core::redact;
+mod room;
 pub mod sandbox;
 pub mod secrets;
 pub mod sse;

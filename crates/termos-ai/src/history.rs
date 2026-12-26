@@ -29,6 +29,14 @@ pub struct LeftOut {
     pub instead: String,
 }
 
+/// How long a conversation was after an answer, as its provider counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Length {
+    /// Of so many messages, the first ones.
+    pub messages: usize,
+    pub tokens: u64,
+}
+
 /// A saved conversation.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
@@ -64,6 +72,9 @@ pub struct Saved {
     /// How many tokens the model takes, as far as it was known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<u32>,
+    /// Without it, it is estimated from the text alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<Length>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -168,6 +179,7 @@ mod tests {
         assert_eq!((&old.system, &old.tools_hash), (&None, &None));
         assert_eq!((old.thinking_from, old.window), (0, None));
         assert!(old.shortened.is_empty() && !old.headless);
+        assert_eq!(old.length, None);
         // Nothing is made up when it is written again.
         old.save(dir.path()).expect("save");
         let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("json");
@@ -184,6 +196,10 @@ mod tests {
             }],
             thinking_from: 3,
             window: Some(8192),
+            length: Some(Length {
+                messages: 4,
+                tokens: 260,
+            }),
             ..old
         };
         new.save(dir.path()).expect("save");

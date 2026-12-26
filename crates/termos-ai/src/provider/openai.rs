@@ -108,6 +108,10 @@ impl Api for OpenAi {
         Box::pin(self.list())
     }
 
+    fn takes_back(&self) -> Option<&'static str> {
+        (self.kind == ProviderKind::Kimi).then_some(ProviderKind::Kimi.name())
+    }
+
     fn chat<'a>(
         &'a self,
         req: &'a ChatRequest,
@@ -545,7 +549,7 @@ mod tests {
             system: String::new(),
             messages: Arc::new(vec![Message::user_text("fix it"), reply.message.clone()]),
             tools: Arc::new(Vec::new()),
-            max_tokens: None,
+            ..ChatRequest::default()
         };
         let body = request_body(&req, ProviderKind::Kimi, None);
         assert_eq!(
@@ -605,7 +609,7 @@ mod tests {
                 description: "List a folder".into(),
                 schema: json!({"type": "object"}),
             }]),
-            max_tokens: None,
+            ..ChatRequest::default()
         };
         insta::assert_snapshot!(
             serde_json::to_string_pretty(&request_body(&req, ProviderKind::Openai, Some(2048)))

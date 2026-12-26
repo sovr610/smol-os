@@ -1090,6 +1090,7 @@ async fn run_api(
     };
     // Each tool once, when it finishes.
     let shown = Mutex::new(std::collections::HashSet::<String>::new());
+    let note = Arc::clone(&progress);
     let watcher = move |v: &View| {
         use termos_ai::agent::{Item, ToolState};
         let Ok(mut shown) = shown.lock() else { return };
@@ -1136,15 +1137,22 @@ async fn run_api(
                 cache_read: ans.usage.cache_read,
                 cache_write: ans.usage.cache_write,
             };
+            for n in ans.notes.iter().filter(|n| !ans.refused.contains(n)) {
+                note(Progress::Note(n.clone()));
+            }
             Outcome {
-                ok: true,
-                text: ans.text,
+                // A part of an answer is no finished task.
+                ok: ans.cut_off.is_none(),
+                text: match ans.cut_off {
+                    Some(why) => format!("{why}\n\n{}", ans.text),
+                    None => ans.text,
+                },
                 tokens: total.since(earlier.0),
                 cost: ans.cost.map(|c| (c - earlier.1.unwrap_or(0.0)).max(0.0)),
                 session: Some(ans.session),
                 session_tokens: total,
                 session_cost: ans.cost,
-                denied: ans.notes,
+                denied: ans.refused,
                 ..Outcome::default()
             }
         }

@@ -5609,6 +5609,7 @@ dependencies = [
  "jiff",
  "keyring",
  "landlock",
+ "proptest",
  "ratatui-core",
  "ratatui-widgets",
  "regex",

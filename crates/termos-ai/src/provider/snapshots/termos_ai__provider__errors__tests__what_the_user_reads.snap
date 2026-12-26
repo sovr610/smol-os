@@ -51,16 +51,16 @@ it failed:
   no window: lab failed (HTTP 500: oops).
   listing: lab failed (HTTP 500: oops).
 too long:
-  The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Start a new conversation.
-  no window: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Ask for less at once.
+  The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Nothing more of it can be left out: send `n` to start a new one.
+  no window: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Nothing more of it can be left out: ask for less at once.
   listing: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it).
 too long, own server:
-  The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Start a new conversation, or give the model a larger context on its server.
-  no window: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Ask for less at once, or give the model a larger context on its server.
+  The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Nothing more of it can be left out: send `n` to start a new one, or give the model a larger context on its server.
+  no window: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Nothing more of it can be left out: ask for less at once, or give the model a larger context on its server.
   listing: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it).
 too long, router:
-  The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Start a new conversation, or give it more room (`[models] context` in config.toml).
-  no window: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Ask for less at once, or give it more room (`[models] context` in config.toml).
+  The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Nothing more of it can be left out: send `n` to start a new one, or give it more room (`[models] context` in config.toml).
+  no window: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it). Nothing more of it can be left out: ask for less at once, or give it more room (`[models] context` in config.toml).
   listing: The conversation is too long for the model (HTTP 400: request (14290 tokens) exceeds the available context size (8192 tokens), try increasing it).
 no such model:
   lab refused the request (HTTP 404: The model does not exist). `termos agent models lab` lists its models; open the agent again to use one.

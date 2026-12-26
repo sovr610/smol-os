@@ -9,7 +9,8 @@
 //! for [`Block::Opaque`]: blocks a provider needs back unchanged on later
 //! turns (Anthropic's `thinking` blocks with their signatures, the items of
 //! OpenAI's Responses API), kept verbatim. Histories are append-only, so what
-//! was sent once is sent the same way again.
+//! was sent once is sent the same way again, until the conversation gets too
+//! long (`crate::room`).
 
 pub mod anthropic;
 pub mod errors;
@@ -175,6 +176,23 @@ pub(crate) fn tool_input(written: &str) -> (Value, Option<String>) {
     }
 }
 
+/// The blocks of a message that go back with the next request, to a provider
+/// that takes the [`Block::Opaque`] of `own` back ([`Provider::takes_back`]).
+/// What another one gave means nothing to it.
+pub(crate) fn sent_back<'a>(
+    own: Option<&'static str>,
+    content: &'a [Block],
+) -> impl Iterator<Item = &'a Block> {
+    let is_own =
+        move |b: &Block| matches!(b, Block::Opaque { provider, .. } if own == Some(provider));
+    // The items of the Responses API have the text and the calls in them.
+    let all_in_them = own == Some(responses::TAG) && content.iter().any(is_own);
+    content.iter().filter(move |b| match b {
+        Block::Opaque { .. } => is_own(b),
+        _ => !all_in_them,
+    })
+}
+
 /// One chat turn to stream.
 #[derive(Debug, Clone, Default)]
 pub struct ChatRequest {
@@ -184,6 +202,20 @@ pub struct ChatRequest {
     pub tools: Arc<Vec<ToolSpec>>,
     /// Most tokens for the reply; `None`: the provider's default.
     pub max_tokens: Option<u64>,
+    /// How many tokens the model takes, where it is known: for a provider
+    /// that leaves out old results of tools by itself.
+    pub window: Option<u32>,
+    /// What an earlier message says is not what it was when the model
+    /// thought about it: the provider may drop that thinking.
+    pub drop_thinking: bool,
+}
+
+/// What a provider left out of a conversation by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cleared {
+    /// Results of tools.
+    pub results: u64,
+    pub tokens: u64,
 }
 
 /// Tokens a turn used.
@@ -256,6 +288,8 @@ pub struct Reply {
     /// Tool calls whose input was not valid JSON: id → problem. Their
     /// [`Block::ToolUse`] carries an empty object instead.
     pub bad_inputs: Vec<(String, String)>,
+    /// What the model did not see of the conversation.
+    pub cleared: Option<Cleared>,
 }
 
 impl Reply {
@@ -269,6 +303,7 @@ impl Reply {
             stop,
             usage,
             bad_inputs: Vec::new(),
+            cleared: None,
         }
     }
 }
@@ -288,6 +323,12 @@ pub trait Provider: Send + Sync {
     /// as it is known: from the config, a refusal, or the list of models once
     /// that was asked for. Asks nobody.
     fn window(&self, model: &str) -> Option<u32>;
+    /// Whether it leaves out old results of tools by itself when a
+    /// conversation gets long ([`ChatRequest::window`]). `None`: it has not
+    /// shown it yet.
+    fn clears(&self) -> Option<bool>;
+    /// Whose [`Block::Opaque`] it takes back: its own. `None`: it takes none.
+    fn takes_back(&self) -> Option<&'static str>;
     fn chat<'a>(
         &'a self,
         req: &'a ChatRequest,
@@ -298,6 +339,12 @@ pub trait Provider: Send + Sync {
 /// What differs from API to API. [`Client`] does the rest.
 trait Api: Send + Sync {
     fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>>;
+    fn clears(&self) -> Option<bool> {
+        Some(false)
+    }
+    fn takes_back(&self) -> Option<&'static str> {
+        None
+    }
     fn chat<'a>(
         &'a self,
         req: &'a ChatRequest,
@@ -341,6 +388,14 @@ impl Provider for Client {
 
     fn window(&self, model: &str) -> Option<u32> {
         self.windows.of(model)
+    }
+
+    fn clears(&self) -> Option<bool> {
+        self.api.clears()
+    }
+
+    fn takes_back(&self) -> Option<&'static str> {
+        self.api.takes_back()
     }
 
     fn chat<'a>(

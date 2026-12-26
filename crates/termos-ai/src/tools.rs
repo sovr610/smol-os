@@ -14,13 +14,15 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use termos_core::config::agents::SandboxMode;
+use termos_core::config::models::human_bytes;
 use termos_core::rules::Skill;
-use termos_core::runs::{Query, RunLogs};
+use termos_core::runs::{KeyLines, Query, RunLogs};
 
 use crate::mcp;
 use crate::policy::{Action, Decision, Policy, SessionApprovals};
 use crate::provider::ToolSpec;
 use crate::redact::Redactor;
+use crate::room;
 use crate::sandbox::{self, Capabilities};
 
 /// Lines `read_file` returns unless asked for fewer.
@@ -35,9 +37,11 @@ const LIST_ENTRIES: usize = 500;
 const SEARCH_MATCHES: usize = 200;
 /// Most text a command's result keeps (its end).
 const COMMAND_OUTPUT: usize = 30 * 1024;
-/// Most bytes `fetch_url` reads, and returns as text.
+/// Most text of any other result (its start). There can be less room for it
+/// ([`room::Share`]).
+const RESULT: usize = 60 * 1024;
+/// Most bytes `fetch_url` reads.
 const FETCH_BYTES: usize = 2 * 1024 * 1024;
-const FETCH_TEXT: usize = 60 * 1024;
 
 /// Where commands run.
 #[derive(Debug, Clone)]
@@ -83,7 +87,7 @@ impl Headless {
 }
 
 /// The tools a read-only session is offered.
-pub const READ_ONLY_TOOLS: &[&str] = &["read_file", "list_dir", "search_code"];
+pub const READ_ONLY_TOOLS: &[&str] = &["read_file", "list_dir", "search_code", "read_output"];
 /// The tools an unattended session that may edit is offered.
 pub const EDIT_TOOLS: &[&str] = &[
     "read_file",
@@ -212,7 +216,7 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
     vec![
         spec(
             "read_file",
-            "Read a text file. Lines come numbered (`N\\t…`). Paths are relative to the workspace.",
+            "Read a text file. Lines come numbered (`N\\t…`). A long file comes in parts: the last line says which, and the offset to go on with. Paths are relative to the workspace.",
             json!({"type": "object", "properties": {
                 "path": {"type": "string"},
                 "offset": {"type": "integer", "description": "First line to read (1-based)"},
@@ -594,9 +598,83 @@ impl Toolbox {
         })
     }
 
-    /// Runs a prepared, permitted call. `on_output` sees a command's
-    /// output as it arrives.
-    pub async fn run(&self, call: &Call, on_output: &mut (dyn FnMut(&[u8]) + Send)) -> Output {
+    /// Runs a prepared, permitted call. Its result has at most `room` bytes.
+    /// `on_output` sees a command's output as it arrives.
+    pub async fn run(
+        &self,
+        call: &Call,
+        room: usize,
+        on_output: &mut (dyn FnMut(&[u8]) + Send),
+    ) -> Output {
+        let out = self.result_of(call, room, on_output).await;
+        Output {
+            text: self.fit(&call.tool, &call.args, out.text, room),
+            is_error: out.is_error,
+        }
+    }
+
+    /// The result `text` of `tool` in at most `room` bytes: its start, but a
+    /// command's end, and where all of it is.
+    pub(crate) fn fit(&self, tool: &str, args: &Value, text: String, room: usize) -> String {
+        let room = room.min(RESULT);
+        if text.len() <= room {
+            return text;
+        }
+        if tool == "read_file"
+            && let Some(less) = room::less_of_a_file(&text, room)
+        {
+            return less;
+        }
+        // Whole: at the cut a secret would not look like one any more.
+        let text = self.redactor.text(&text);
+        if text.len() <= room {
+            return text;
+        }
+        let about = room::about(tool, args);
+        let note = |shown: usize| {
+            let kept = self.logs.as_ref()?;
+            kept.keep(&about, &text, shown, self.redactor.clone())
+        };
+        // The words after the text.
+        let most = room.saturating_sub(160);
+        if tool == "run_command" {
+            let (how, output) = text.split_once('\n').unwrap_or(("", &text));
+            let (before, output) = left_out_before(output);
+            let end = end_of(output, most.saturating_sub(how.len()), before);
+            // It says already where all of it is.
+            if room::run_of(output).is_some() {
+                return format!("{how}\n{end}");
+            }
+            let whole = match note(0) {
+                Some((run, _)) => format!("\n[the whole output: {}{run:?}]", room::WHOLE),
+                None => String::new(),
+            };
+            return format!("{how}\n{end}{whole}");
+        }
+        let start = room::start_of(&text, most);
+        let (some, all) = (
+            human_bytes(start.len() as u64),
+            human_bytes(text.len() as u64),
+        );
+        let rest = if tool == "read_output" {
+            "; ask for fewer lines at once".to_owned()
+        } else if let Some((run, line)) = note(start.len()) {
+            format!(". All of it: {}{run:?}, from line {line} on", room::WHOLE)
+        } else {
+            String::new()
+        };
+        format!(
+            "{}\n[cut here: {some} of {all}{rest}]",
+            start.trim_end_matches('\n')
+        )
+    }
+
+    async fn result_of(
+        &self,
+        call: &Call,
+        room: usize,
+        on_output: &mut (dyn FnMut(&[u8]) + Send),
+    ) -> Output {
         match &call.kind {
             Kind::Read {
                 path,
@@ -604,11 +682,14 @@ impl Toolbox {
                 limit,
             } => read_file(&self.show(path), path, *offset, *limit),
             Kind::List { path } => list_dir(path),
-            Kind::Output { id, query } => match self.logs.as_ref().map(|l| l.read(id, query)) {
-                Some(Ok(text)) => Output::ok(text),
-                Some(Err(e)) => Output::err(e),
-                None => Output::err("no outputs are kept here"),
-            },
+            Kind::Output { id, query } => {
+                let read = |l: &RunLogs| l.read_within(id, query, room);
+                match self.logs.as_ref().map(read) {
+                    Some(Ok(text)) => Output::ok(text),
+                    Some(Err(e)) => Output::err(e),
+                    None => Output::err("no outputs are kept here"),
+                }
+            }
             Kind::Search {
                 pattern,
                 path,
@@ -649,14 +730,14 @@ impl Toolbox {
                 line,
                 timeout,
                 network,
-            } => self.run_command(line, *timeout, *network, on_output).await,
+            } => {
+                let run = self.run_command(line, *timeout, *network, room, on_output);
+                run.await
+            }
             Kind::Fetch { url } => fetch(url).await,
             Kind::Mcp { server, tool } => {
                 let (text, is_error) = self.mcp.call(server, tool, &call.args).await;
-                Output {
-                    text: truncate_end(&text, FETCH_TEXT),
-                    is_error,
-                }
+                Output { text, is_error }
             }
         }
     }
@@ -666,8 +747,11 @@ impl Toolbox {
         line: &str,
         timeout: Duration,
         network: bool,
+        room: usize,
         on_output: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Output {
+        // Its status and where the rest is take some of it.
+        let most = room.saturating_sub(200).min(COMMAND_OUTPUT);
         let (argv, env) = shell_command(line);
         let shape = crate::policy::classify(line);
         let spec = sandbox::Spec {
@@ -701,6 +785,7 @@ impl Toolbox {
             env,
             &self.policy.workspace,
             timeout,
+            most,
             &mut |bytes: &[u8]| {
                 if let Some(l) = &mut log {
                     l.write(bytes);
@@ -717,8 +802,9 @@ impl Toolbox {
                 let kept = log.finish(&how, 0);
                 if let Some(id) = kept.id {
                     out.text.push_str(&format!(
-                        "\n[the whole output, {} lines: read_output with run {id:?}]",
-                        kept.lines
+                        "\n[the whole output, {} lines: {}{id:?}]",
+                        kept.lines,
+                        room::WHOLE
                     ));
                 }
             } else {
@@ -790,12 +876,13 @@ fn windows_inner_command(comspec: &str, line: &str) -> String {
 }
 
 /// Runs `argv` on a PTY, feeding its output to `on_output`; the result
-/// is its exit code and the end of its output as plain text.
+/// is its exit code and the end of its output as plain text, `most` bytes.
 pub async fn run_on_pty(
     argv: &[String],
     extra_env: Vec<(String, String)>,
     cwd: &Path,
     timeout: Duration,
+    most: usize,
     on_output: &mut (dyn FnMut(&[u8]) + Send),
     redactor: &Redactor,
 ) -> Output {
@@ -855,17 +942,18 @@ pub async fn run_on_pty(
             },
             () = &mut deadline => {
                 pty.kill();
-                let text = plain_text(&raw);
-                return Output::err(redactor.text(&format!(
+                let text = redactor.text(&plain_text(&raw));
+                return Output::err(format!(
                     "timed out after {}s and was stopped. Output so far:\n{}",
                     timeout.as_secs(),
-                    truncate_end(&text, COMMAND_OUTPUT)
-                )));
+                    truncate_end(&text, most)
+                ));
             }
         }
     };
-    let text = plain_text(&raw);
-    let mut text = truncate_end(&text, COMMAND_OUTPUT);
+    // Before it is cut: the end of a key does not look like one.
+    let text = redactor.text(&plain_text(&raw));
+    let mut text = truncate_end(&text, most);
     if dropped && !text.starts_with('[') {
         text = format!("[earlier output left out]\n{text}");
     }
@@ -881,7 +969,7 @@ pub async fn run_on_pty(
         text
     };
     Output {
-        text: redactor.text(&format!("{status}\n{body}")),
+        text: format!("{status}\n{body}"),
         is_error: failed,
     }
 }
@@ -900,7 +988,7 @@ pub fn plain_text(bytes: &[u8]) -> String {
 }
 
 /// What `read_output` is for: also in TermOS's MCP server.
-pub(crate) const READ_OUTPUT: &str = "Read or search the whole output of a command that TermOS ran (by its run id), when you were given only the end of it: the first error is often far above. With `search`, the lines that contain that text; without, lines from `from` on, or the last ones. Each line has its number.";
+pub(crate) const READ_OUTPUT: &str = "Read or search the whole output of a command that TermOS ran (by its run id), when you were given only the end of it: the first error is often far above. The same for any other result that was cut and names a run. With `search`, the lines that contain that text; without, lines from `from` on, or the last ones. Each line has its number.";
 
 pub(crate) fn read_output_schema() -> Value {
     json!({"type": "object", "properties": {
@@ -930,16 +1018,35 @@ const LEFT_OUT: &str = "left out]\n";
 
 /// The end of `text`, at most `max` bytes, cut at a line.
 pub(crate) fn truncate_end(text: &str, max: usize) -> String {
-    if text.len() <= max {
+    end_of(text, max, 0)
+}
+
+/// The same of a text whose first `before` lines are left out already.
+fn end_of(text: &str, max: usize, before: usize) -> String {
+    if text.len() <= max && before == 0 {
         return text.to_owned();
     }
+    let max = max.min(text.len());
     let mut start = text.len() - max;
     while !text.is_char_boundary(start) {
         start += 1;
     }
-    let start = text[start..].find('\n').map_or(start, |n| start + n + 1);
-    let left_out = text[..start].lines().count();
+    if start > 0 {
+        start = text[start..].find('\n').map_or(start, |n| start + n + 1);
+    }
+    let left_out = before + text[..start].lines().count();
     format!("[{left_out} earlier lines left out]\n{}", &text[start..])
+}
+
+/// How many lines a text says are missing before it, and the text itself.
+fn left_out_before(text: &str) -> (usize, &str) {
+    let said = || {
+        let (n, rest) = text
+            .strip_prefix('[')?
+            .split_once(" earlier lines left out]\n")?;
+        Some((n.parse().ok()?, rest))
+    };
+    said().unwrap_or((0, text))
 }
 
 fn read_existing(path: &Path) -> Result<Option<String>, String> {
@@ -975,24 +1082,22 @@ fn read_file(shown: &str, path: &Path, offset: usize, limit: usize) -> Output {
     if total == 0 {
         return Output::ok(format!("{shown} is empty"));
     }
-    let mut out = String::new();
-    for (i, l) in text.lines().enumerate().skip(offset - 1).take(limit) {
-        let l = if l.chars().count() > LINE_CHARS {
-            let cut: String = l.chars().take(LINE_CHARS).collect();
-            format!("{cut}… [line cut at {LINE_CHARS} characters]")
-        } else {
-            l.to_owned()
-        };
-        out.push_str(&format!("{}\t{l}\n", i + 1));
-    }
-    let last = (offset - 1 + limit).min(total);
     if offset > total {
         return Output::err(format!("{shown} has only {total} lines"));
     }
-    if last < total || offset > 1 {
-        out.push_str(&format!("[lines {offset}-{last} of {total}]\n"));
-    }
-    Output::ok(out)
+    let mut keys = KeyLines::default();
+    let rows: Vec<String> = text
+        .lines()
+        .map(|l| keys.hide(l))
+        .skip(offset - 1)
+        .take(limit)
+        .map(|l| match l.char_indices().nth(LINE_CHARS) {
+            Some((end, _)) => format!("{}… [line cut at {LINE_CHARS} characters]", &l[..end]),
+            None => l.into_owned(),
+        })
+        .collect();
+    let numbered = (offset..).zip(rows.iter().map(String::as_str));
+    Output::ok(room::file_rows(numbered, total, usize::MAX))
 }
 
 fn write_file(shown: &str, path: &Path, content: &str) -> Output {
@@ -1211,19 +1316,13 @@ async fn fetch(url: &str) -> Output {
     } else {
         raw.into_owned()
     };
-    let mut text = if text.len() > FETCH_TEXT {
-        let mut end = FETCH_TEXT;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}\n[cut at {} KiB]", &text[..end], FETCH_TEXT / 1024)
+    // First, as the end of a long page is not seen.
+    let stopped = if cut {
+        " [download stopped at 2 MiB]"
     } else {
-        text
+        ""
     };
-    if cut {
-        text.push_str("\n[download stopped at 2 MiB]");
-    }
-    let out = format!("HTTP {}\n{text}", status.as_u16());
+    let out = format!("HTTP {}{stopped}\n{text}", status.as_u16());
     if status.is_success() {
         Output::ok(out)
     } else {
@@ -1467,8 +1566,12 @@ mod tests {
     }
 
     async fn run(tb: &Toolbox, tool: &str, args: Value) -> Output {
+        within(tb, usize::MAX, tool, args).await
+    }
+
+    async fn within(tb: &Toolbox, room: usize, tool: &str, args: Value) -> Output {
         let call = tb.prepare("id", tool, &args).expect("prepared");
-        tb.run(&call, &mut |_| {}).await
+        tb.run(&call, room, &mut |_| {}).await
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1485,7 +1588,10 @@ mod tests {
             json!({"path": "src/lib.rs", "offset": 2, "limit": 1}),
         )
         .await;
-        assert_eq!(out.text, "2\t    a - b\n[lines 2-2 of 3]\n");
+        assert_eq!(
+            out.text,
+            "2\t    a - b\n[lines 2-2 of 3; go on with offset 3]\n"
+        );
         let out = run(&tb, "list_dir", json!({})).await;
         assert_eq!(out.text, "src/");
         let out = run(&tb, "search_code", json!({"pattern": "a - b"})).await;
@@ -1521,7 +1627,7 @@ mod tests {
                 remember: true,
             }
         );
-        let out = tb.run(&call, &mut |_| {}).await;
+        let out = tb.run(&call, usize::MAX, &mut |_| {}).await;
         assert!(!out.is_error, "{}", out.text);
         assert!(
             std::fs::read_to_string(dir.path().join("src/lib.rs"))
@@ -1529,7 +1635,7 @@ mod tests {
                 .contains("a + b")
         );
         // The same prepared edit again: the file changed under it.
-        assert!(tb.run(&call, &mut |_| {}).await.is_error);
+        assert!(tb.run(&call, usize::MAX, &mut |_| {}).await.is_error);
         // Ambiguous and missing text are refused before asking.
         std::fs::write(dir.path().join("twice.txt"), "x\nx\n").expect("write");
         assert!(
@@ -1569,7 +1675,9 @@ mod tests {
         let (_dir, tb) = ws();
         let mut seen = Vec::new();
         let call = tb.prepare("c", "run_command", &json!({"command": "printf 'a\\033[31mb\\033[0m\\n'; test -t 1 && echo tty; exit 3"})).expect("prepared");
-        let out = tb.run(&call, &mut |b| seen.extend_from_slice(b)).await;
+        let out = tb
+            .run(&call, usize::MAX, &mut |b| seen.extend_from_slice(b))
+            .await;
         assert!(out.is_error);
         assert_eq!(out.text, "exit code 3\nab\ntty");
         assert!(String::from_utf8_lossy(&seen).contains("\x1b[31m"));
@@ -1580,7 +1688,7 @@ mod tests {
                 &json!({"command": "sleep 5", "timeout_secs": 1}),
             )
             .expect("prepared");
-        let out = tb.run(&call, &mut |_| {}).await;
+        let out = tb.run(&call, usize::MAX, &mut |_| {}).await;
         assert!(
             out.is_error && out.text.starts_with("timed out after 1s"),
             "{}",
@@ -1642,6 +1750,7 @@ mod tests {
                 env,
                 dir.path(),
                 Duration::from_secs(30),
+                COMMAND_OUTPUT,
                 &mut |_| {},
                 &Redactor::new(),
             )
@@ -1687,6 +1796,269 @@ mod tests {
         assert_eq!(out.text, "exit code 0\nhi");
     }
 
+    /// What does not fit keeps its start, a command its end; all of it can be
+    /// read in the logs, and a secret at the cut is masked there and here.
+    #[tokio::test(flavor = "current_thread")]
+    async fn what_does_not_fit_is_cut_and_kept() {
+        let (dir, mut tb) = ws();
+        tb.logs = Some(RunLogs::new(&dir.path().join("state")));
+        let rows: String = (1..=500)
+            .map(|n| format!("row {n} of the answer\n"))
+            .collect();
+        let args = json!({"sql": "select"});
+        let cut = tb.fit("mcp__db__query", &args, rows.clone(), 3000);
+        assert!(cut.len() <= 3000 && cut.len() > 2500, "{}", cut.len());
+        assert!(cut.starts_with("row 1 of the answer\nrow 2 "), "{cut}");
+        let note = cut.lines().last().expect("a note");
+        assert!(
+            note.starts_with("[cut here: 2.8 KiB of 10.6 KiB. All of it: read_output with run ")
+        );
+        // From there on it goes on where it was cut.
+        let id = note.split('"').nth(1).expect("the run");
+        let from = note.split("from line ").nth(1).expect("the line");
+        let from: usize = from
+            .split(' ')
+            .next()
+            .expect("a number")
+            .parse()
+            .expect("a number");
+        let rest = run(&tb, "read_output", json!({"run": id, "from": from})).await;
+        let last = cut.lines().rev().nth(1).expect("a row");
+        let number = |l: &str| {
+            l.split("row ")
+                .nth(1)?
+                .split(' ')
+                .next()?
+                .parse::<usize>()
+                .ok()
+        };
+        let next = rest.text.lines().nth(1).expect("a row");
+        assert_eq!(number(next), number(last).map(|n| n + 1));
+
+        // It is one line.
+        let one = "word ".repeat(2000);
+        let cut = tb.fit("mcp__db__query", &args, one.clone(), 2048);
+        assert!(cut.len() <= 2048 && cut.starts_with("word word "));
+        assert!(cut.contains("read_output with run"));
+
+        // The end of an output, what was cut before counted.
+        let of = json!({"command": "make"});
+        let output = format!("exit code 2\n[40 earlier lines left out]\n{rows}\nerror: the last");
+        let cut = tb.fit("run_command", &of, output, 2048);
+        assert!(cut.len() <= 2048, "{}", cut.len());
+        assert!(cut.starts_with("exit code 2\n[4") && cut.contains("error: the last\n[the whole"));
+        let left_out: usize = cut[13..].split(' ').next().expect("n").parse().expect("n");
+        let shown = cut.lines().filter(|l| l.starts_with("row ")).count();
+        assert_eq!(left_out, 40 + 500 - shown);
+
+        // A key that the cut goes through.
+        let key = format!("ghp_{}", "a1B2".repeat(9));
+        let text = format!("{}{key} {}", "x ".repeat(935), "y ".repeat(2000));
+        for tool in ["mcp__db__query", "fetch_url"] {
+            let cut = tb.fit(tool, &args, text.clone(), 2048);
+            assert!(!cut.contains("ghp_a1B2"), "{cut}");
+        }
+        let mut logs = String::new();
+        for f in std::fs::read_dir(dir.path().join("state/runs"))
+            .expect("runs")
+            .flatten()
+        {
+            logs.push_str(&std::fs::read_to_string(f.path()).expect("read"));
+        }
+        assert!(!logs.contains("a1B2") && logs.contains("mcp__db__query"));
+
+        // Without its secrets it fits.
+        let text = format!("token={}\nend", "a1B2".repeat(1000));
+        let cut = tb.fit("mcp__db__query", &args, text, 2048);
+        assert_eq!(cut, "token=[redacted]\nend");
+
+        // Nothing is kept of what fits, and nothing is said of what could not
+        // be kept.
+        let kept = || {
+            std::fs::read_dir(dir.path().join("state/runs"))
+                .expect("runs")
+                .count()
+        };
+        let before = kept();
+        assert_eq!(tb.fit("mcp__db__query", &args, rows.clone(), 1 << 20), rows);
+        assert_eq!(kept(), before);
+        tb.logs = None;
+        let cut = tb.fit("mcp__db__query", &args, rows, 3000);
+        assert!(cut.ends_with(" KiB of 10.6 KiB]"), "{cut}");
+    }
+
+    /// Of a long page the start is given, and all of it is kept.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_long_page_can_be_read_to_its_end() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (dir, mut tb) = ws();
+        tb.logs = Some(RunLogs::new(&dir.path().join("state")));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut head = [0; 2048];
+                let n = sock.read(&mut head).await.expect("read");
+                let long = head[..n].starts_with(b"GET /long");
+                let rows = if long { 300_000 } else { 9000 };
+                let page: String = (1..=rows).map(|n| format!("row {n}\n")).collect();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    page.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                // Of the long one the end is not taken.
+                let _ = sock.write_all(page.as_bytes()).await;
+            }
+        });
+        let args = json!({ "url": format!("{base}/page") });
+        let out = within(&tb, 5000, "fetch_url", args).await.text;
+        assert!(
+            out.starts_with("HTTP 200\nrow 1\nrow 2\n") && out.len() <= 5000,
+            "{out}"
+        );
+        let id = out.rsplit('"').nth(1).expect("the run");
+        let end = run(&tb, "read_output", json!({"run": id, "lines": 3})).await;
+        assert!(end.text.contains("row 9000\n"), "{}", end.text);
+        let args = json!({ "url": format!("{base}/long") });
+        let out = run(&tb, "fetch_url", args).await.text;
+        assert!(out.starts_with("HTTP 200 [download stopped at 2 MiB]\nrow 1\n"));
+        assert!(out.len() <= 60 * 1024);
+        server.abort();
+    }
+
+    /// However much room there is, a result has its limit; and it gets no more
+    /// than there is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_tool_keeps_to_its_room() {
+        let (dir, mut tb) = ws();
+        tb.logs = Some(RunLogs::new(&dir.path().join("state")));
+        let long: String = (1..=1900)
+            .map(|n| format!("line {n} {}\n", "é".repeat(60)))
+            .collect();
+        std::fs::write(dir.path().join("long.txt"), &long).expect("write");
+        std::fs::write(dir.path().join("one.txt"), "é".repeat(5000)).expect("write");
+        for n in 0..300 {
+            std::fs::write(dir.path().join(format!("a long name of a file {n}")), "")
+                .expect("write");
+        }
+        let all = run(&tb, "read_file", json!({"path": "long.txt"}))
+            .await
+            .text;
+        assert!(
+            all.len() <= 60 * 1024 && all.len() > 59 * 1024,
+            "{}",
+            all.len()
+        );
+        let end = all.lines().last().expect("a note");
+        assert!(
+            end.starts_with("[lines 1-4") && end.contains("of 1900; go on with offset 4"),
+            "{end}"
+        );
+        for (tool, args) in [
+            ("read_file", json!({"path": "long.txt"})),
+            ("read_file", json!({"path": "one.txt"})),
+            ("list_dir", json!({})),
+            ("search_code", json!({"pattern": "line"})),
+        ] {
+            for room in [300, 2048, 5000] {
+                let out = within(&tb, room, tool, args.clone()).await;
+                assert!(out.text.len() <= room, "{tool} {room}: {}", out.text.len());
+                assert!(!out.is_error);
+            }
+        }
+        let out = within(&tb, 300, "read_file", json!({"path": "one.txt"})).await;
+        assert!(
+            out.text.starts_with("1\téé") && out.text.contains("[line cut"),
+            "{}",
+            out.text
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_command_keeps_to_its_room() {
+        let (dir, mut tb) = ws();
+        tb.policy.sandbox = SandboxMode::Off;
+        tb.logs = Some(RunLogs::new(&dir.path().join("state")));
+        let line = "i=0; while [ $i -lt 300 ]; do echo \"line $i of the output\"; i=$((i+1)); done; exit 3";
+        let out = within(&tb, 2048, "run_command", json!({"command": line})).await;
+        assert!(
+            out.text.len() <= 2048 && out.text.len() > 1700,
+            "{}",
+            out.text.len()
+        );
+        assert!(out.text.starts_with("exit code 3\n["), "{}", out.text);
+        assert!(out.text.contains(
+            "line 299 of the output\n[the whole output, 302 lines: read_output with run \""
+        ));
+        let id = out.text.split('"').nth(1).expect("the run");
+        let some = within(&tb, 1000, "read_output", json!({"run": id, "from": 2})).await;
+        assert!(
+            some.text.len() <= 1000 && some.text.contains("line 0 of"),
+            "{}",
+            some.text
+        );
+        // Shorter than ever before was cut.
+        let short = run(&tb, "run_command", json!({"command": line})).await;
+        assert!(!short.text.contains("left out"));
+    }
+
+    /// Lines as they are in a key; not one.
+    const KEY: &str = "-----BEGIN PRIVATE KEY-----\n\
+        MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n\
+        Canary0Canary1Canary2Canary3Canary4Canary5Canary6Canary7Canary8C\n\
+        Canary9Canary0Canary1Canary2Canary3Canary4Canary5Canary6Canary7C\n\
+        -----END PRIVATE KEY-----\n";
+
+    /// Its beginning is in the part before: the rest does not look like a key.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_second_half_of_a_key_is_none_to_read() {
+        let (dir, tb) = ws();
+        let text = format!("one\n{KEY}after\n{}", "x\n".repeat(200));
+        std::fs::write(dir.path().join("notes.txt"), text).expect("write");
+        for (args, room) in [
+            (json!({"path": "notes.txt"}), usize::MAX),
+            (json!({"path": "notes.txt"}), 300),
+            (json!({"path": "notes.txt", "offset": 4}), usize::MAX),
+            (
+                json!({"path": "notes.txt", "offset": 5, "limit": 3}),
+                usize::MAX,
+            ),
+        ] {
+            let out = within(&tb, room, "read_file", args).await.text;
+            // As the agent gets it.
+            let out = tb.redactor.text(&out);
+            assert!(!out.contains("Canary") && !out.contains("MII"), "{out}");
+            // The lines keep their numbers, and the last one says how to go on.
+            assert!(out.contains("7\tafter\n"), "{out}");
+            assert!(room > 300 || out.contains("go on with offset"), "{out}");
+        }
+        // A program that looks for a key is none.
+        let code = "if s.starts_with(\"-----BEGIN PRIVATE KEY-----\") {\n    return true;\n}\n";
+        std::fs::write(dir.path().join("a.rs"), code).expect("write");
+        let out = run(&tb, "read_file", json!({"path": "a.rs"})).await.text;
+        assert!(
+            tb.redactor.text(&out).contains("2\t    return true;"),
+            "{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_end_of_a_command_is_masked_before_it_is_cut() {
+        let (dir, mut tb) = ws();
+        tb.policy.sandbox = SandboxMode::Off;
+        std::fs::write(dir.path().join("k"), format!("{KEY}after\n")).expect("write");
+        for line in ["cat k", "cat k; sleep 9"] {
+            let args = json!({"command": line, "timeout_secs": 1});
+            let out = within(&tb, 380, "run_command", args).await.text;
+            assert!(!out.contains("Canary") && out.contains("after"), "{out}");
+        }
+    }
+
     #[test]
     fn plain_text_and_html() {
         assert_eq!(
@@ -1710,5 +2082,9 @@ mod tests {
             truncate_end("a\nb\nc\nd", 3),
             "[3 earlier lines left out]\nd"
         );
+        assert_eq!(left_out_before("[3 earlier lines left out]\nd"), (3, "d"));
+        for other in ["[x earlier lines left out]\nd", "[3 earlier", "d"] {
+            assert_eq!(left_out_before(other), (0, other));
+        }
     }
 }

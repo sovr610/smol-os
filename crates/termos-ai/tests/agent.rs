@@ -918,7 +918,7 @@ async fn a_busy_server_is_waited_for_and_nothing_is_sent_in_vain() {
         Answer::Stream(vec![format!("data: {body}\n\n")])
     })
     .await;
-    no(said, tries, "Ask for less at once");
+    no(said, tries, "ask for less at once");
 }
 
 /// What was refused for its length shows how long it was.
@@ -942,10 +942,7 @@ fn a_conversation_that_is_too_long_shows_by_how_much() {
     });
     let rows = rows(&handle, 70);
     assert!(rows[10].ends_with(" context 9.0k / 8.2k "), "{}", rows[10]);
-    assert!(
-        rows.concat().contains("Start a new conversation"),
-        "{rows:?}"
-    );
+    assert!(rows.concat().contains("send `n` to start"), "{rows:?}");
     handle.send(Input::Close);
 }
 

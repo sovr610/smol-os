@@ -471,6 +471,7 @@ fn agent_ask_answers_on_stdout() {
     assert_eq!(v["answer"], "It says the build needs zig.");
     assert_eq!(v["model"], "fixture-model");
     assert_eq!(v["tokens"]["output"], 7);
+    assert!(v["cut_off"].is_null());
     let session = v["session"].as_str().expect("session").to_owned();
     let sent = bodies.lock().expect("lock").clone();
     assert!(
@@ -496,6 +497,40 @@ fn agent_ask_answers_on_stdout() {
         err.contains("--model") && err.contains("fixture-model"),
         "{err}"
     );
+}
+
+/// A part of an answer is printed, and is no success.
+#[test]
+fn agent_ask_says_that_an_answer_is_cut_off() {
+    let (base, _) = mock_provider(|_| {
+        vec![
+            chunk(
+                serde_json::json!({"content": "The build needs"}),
+                Some("length"),
+            ),
+            "data: [DONE]\n\n".into(),
+        ]
+    });
+    let env = Env::new(&format!(
+        "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"{base}/v1\"\n\
+         [agents.profiles.default]\nmodel = \"fixture-model\"\n"
+    ));
+    let project = env.path().join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    let out = env.run_in(&project, &["agent", "ask", "What does it need?"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "The build needs"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.starts_with("termos: The answer is cut off: "), "{err}");
+
+    let out = env.run_in(&project, &["agent", "ask", "--json", "What does it need?"]);
+    assert_eq!(out.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(v["answer"], "The build needs");
+    assert!(v["cut_off"].as_str().is_some_and(|w| w.contains("cut off")));
 }
 
 #[test]

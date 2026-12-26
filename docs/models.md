@@ -108,7 +108,10 @@ page of code is about 1,000). It costs memory, so TermOS chooses it:
   takes a new number after `termos models stop`.
 
 **Below 16K a model is too short for agent work:** the instructions, the tools
-and one file fill it. `termos model info`, `termos models status` and the agent
+and one file fill it. TermOS leaves out
+[old results of tools](agents.md#when-a-conversation-gets-long) so that a
+conversation goes on, but the model then has to read files again and again.
+`termos model info`, `termos models status` and the agent
 window say so, and why: the model can do no more, your number says so, or the
 free memory does not allow it. Then a smaller quantization or a smaller model
 gives more. So does closing something: the model starts again with more at its

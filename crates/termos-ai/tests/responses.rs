@@ -692,12 +692,23 @@ fn a_reply_that_breaks_off_before_anything_was_shown_is_asked_for_again() {
 /// For `termos agent ask` and the harness, whose answer it would else be.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refusal_is_no_answer_for_a_program() {
-    let said = include_str!("fixtures/responses/refusal.sse");
-    let server = MockServer::start(move |_| Answer::stream_in_pieces(said, 64)).await;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cfg = with_key(config(ProviderKind::Openai, &server.base));
-    let e = agent::ask(launch(dir.path(), cfg), "Do it".into(), |_| {})
-        .await
-        .expect_err("declined");
-    assert_eq!(e, "the model declined (I can't help with that.)");
+    for (said, why) in [
+        (
+            include_str!("fixtures/responses/refusal.sse"),
+            "the model declined (I can't help with that.)",
+        ),
+        // In the middle of an answer.
+        (
+            include_str!("fixtures/responses/filtered.sse"),
+            "the model declined (content filter)",
+        ),
+    ] {
+        let server = MockServer::start(move |_| Answer::stream_in_pieces(said, 64)).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = with_key(config(ProviderKind::Openai, &server.base));
+        let e = agent::ask(launch(dir.path(), cfg), "Do it".into(), |_| {})
+            .await
+            .expect_err("declined");
+        assert_eq!(e, why);
+    }
 }

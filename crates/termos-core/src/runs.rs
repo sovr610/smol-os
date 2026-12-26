@@ -11,6 +11,7 @@
 //! - The last [`KEPT`] runs stay, for [`MAX_AGE`] at most (D-133), readable
 //!   by the user only.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::TryLockError;
 use std::io::{self, BufRead as _, BufWriter, Read as _, Write as _};
@@ -295,14 +296,60 @@ fn is_key_piece(w: &str) -> bool {
 /// Masks one line of which nobody knows what stands above it: it can be out
 /// of the middle of a private key, so what looks like a piece of one goes.
 pub fn mask_alone(mask: &Redactor, l: &str) -> String {
+    hide_pieces(&mask.text(l)).into_owned()
+}
+
+fn hide_pieces(l: &str) -> Cow<'_, str> {
     static PIECE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new("[A-Za-z0-9+/=]{24,}").expect("a valid built-in pattern"));
-    let l = mask.text(l);
     let hide = |c: &regex::Captures<'_>| {
         let piece = &c[0];
         if is_key_piece(piece) { MARK } else { piece }.to_owned()
     };
-    PIECE.replace_all(&l, hide).into_owned()
+    PIECE.replace_all(l, hide)
+}
+
+/// Hides the private keys in a file that is read in parts: a part can begin in
+/// the middle of one. Each line stays one, so their numbers stay, too.
+#[derive(Debug, Default)]
+pub struct KeyLines {
+    /// For so many lines more, those of a key are looked for.
+    left: usize,
+    /// The line before was one of it.
+    body: bool,
+}
+
+impl KeyLines {
+    /// Takes all the lines from the first one on, whichever are shown.
+    pub fn hide<'a>(&mut self, l: &'a str) -> Cow<'a, str> {
+        let header = l
+            .contains("PRIVATE KEY")
+            .then(|| KEY_HEADER.find_iter(l).last())
+            .flatten()
+            // A key in one line is known as it is.
+            .filter(|h| !KEY_END.is_match(&l[h.end()..]));
+        if let Some(h) = header {
+            self.left = KEY_LINES;
+            self.body = false;
+            let after = hide_pieces(&l[h.end()..]);
+            return format!("{}{MARK}{after}", &l[..h.start()]).into();
+        }
+        if self.left == 0 {
+            return l.into();
+        }
+        self.left = if KEY_END.is_match(l) {
+            0
+        } else {
+            self.left - 1
+        };
+        // The end of its text is a short line.
+        if self.body && !l.is_empty() && l.chars().all(is_base64) {
+            return MARK.into();
+        }
+        let shown = hide_pieces(l);
+        self.body = shown != l;
+        shown
+    }
 }
 
 /// The folder of the runs' logs.
@@ -332,13 +379,45 @@ impl RunLogs {
     /// A log for a run of `command` in `cwd`. Without a file (a full disk)
     /// it still keeps the end of the output.
     pub fn start(&self, command: &str, cwd: &Path, mask: Redactor) -> RunLog {
+        let own = format!("$ {}   (in {})", mask.command(command), cwd.display());
+        self.begin(&own, mask)
+    }
+
+    /// Keeps a `text` that no program printed, such as a page that was
+    /// fetched: `what` says what it is. `text` is masked already, and of it
+    /// `shown` bytes were seen. The id to read it by, and the line from which
+    /// on it was not seen. `None`: it could not be kept.
+    pub fn keep(
+        &self,
+        what: &str,
+        text: &str,
+        shown: usize,
+        mask: Redactor,
+    ) -> Option<(String, usize)> {
+        let mut log = self.begin(&mask.text(what), mask);
+        let (mut at, mut from) = (0, None);
+        for l in text.split('\n') {
+            // A page can be one line, and of a line only so much is read.
+            for piece in pieces(l, READ_LINE) {
+                at += piece.len();
+                if at > shown && from.is_none() {
+                    from = Some(log.lines + 1);
+                }
+                log.line(Stream::Out, piece, &mut |_, _| {});
+            }
+            at += 1;
+        }
+        let from = from.unwrap_or(log.lines);
+        Some((log.finish("the end", 0).id?, from))
+    }
+
+    fn begin(&self, own: &str, mask: Redactor) -> RunLog {
         self.prune(KEPT - 1);
         let made = self.create();
         if let Err(e) = &made {
             tracing::warn!("no log of a run in {}: {e}", self.dir.display());
         }
         let (id, file) = made.ok().unzip();
-        let own = format!("$ {}   (in {})", mask.command(command), cwd.display());
         let path = id.as_deref().map(|id| self.file(id));
         let mut log = RunLog {
             id,
@@ -352,7 +431,7 @@ impl RunLogs {
             end: VecDeque::new(),
             end_size: 0,
         };
-        log.line(Stream::Out, &own, &mut |_, _| {});
+        log.line(Stream::Out, own, &mut |_, _| {});
         log
     }
 
@@ -429,6 +508,12 @@ impl RunLogs {
     /// Lines of the run `id`, each with its number, after a line that says
     /// which they are.
     pub fn read(&self, id: &str, q: &Query) -> Result<String, String> {
+        self.read_within(id, q, READ_BYTES)
+    }
+
+    /// The same in about `most` bytes, for who has less room.
+    pub fn read_within(&self, id: &str, q: &Query, most: usize) -> Result<String, String> {
+        let most = most.min(READ_BYTES);
         self.prune(KEPT);
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err(format!("{id:?} is not the id of a run"));
@@ -495,7 +580,8 @@ impl RunLogs {
         for (l, n) in in_order {
             let row = format!("{n:>6}  {}\n", part_of(l, q.search.as_deref()));
             size += row.len();
-            if size > READ_BYTES {
+            // One line at least, or nobody would get any further.
+            if size > most && shown > 0 {
                 break;
             }
             shown += 1;
@@ -549,6 +635,17 @@ fn part_of(l: &str, search: Option<&str>) -> String {
         "{}{part}… ({n} characters)",
         if from > 0 { "…" } else { "" }
     )
+}
+
+/// `l` in pieces of at most `most` characters.
+fn pieces(l: &str, most: usize) -> impl Iterator<Item = &str> {
+    let mut rest = Some(l);
+    std::iter::from_fn(move || {
+        let l = rest?;
+        let end = l.char_indices().nth(most).map_or(l.len(), |(i, _)| i);
+        rest = (end < l.len()).then(|| &l[end..]);
+        Some(&l[..end])
+    })
 }
 
 /// Eight random letters and digits, easy to repeat.
@@ -1050,6 +1147,98 @@ mod tests {
             .and_then(|r| r.split(']').next()?.parse().ok())
             .expect("where to go on");
         assert!(read(Some(next), Some("error here")).contains(&format!("\n{next:>6}  ")));
+    }
+
+    #[test]
+    fn a_key_in_a_file_is_hidden_line_by_line() {
+        let piece = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+        let header = "-----BEGIN RSA PRIVATE KEY-----";
+        let text = format!(
+            "key: {header}\nProc-Type: 4,ENCRYPTED\n  {piece}\n{piece}\nab/1=\n\
+             -----END RSA PRIVATE KEY-----\nafter\nab/1=\n{piece}\n\
+             if s.contains(\"{header}\") {{\nreturn\n}}"
+        );
+        let mut keys = KeyLines::default();
+        let all: Vec<_> = text.lines().map(|l| keys.hide(l).into_owned()).collect();
+        assert_eq!(
+            all,
+            [
+                "key: [redacted]",
+                "Proc-Type: 4,ENCRYPTED",
+                "  [redacted]",
+                "[redacted]",
+                "[redacted]",
+                "-----END RSA PRIVATE KEY-----",
+                "after",
+                "ab/1=",
+                piece,
+                "if s.contains(\"[redacted]\") {",
+                "return",
+                "}",
+            ]
+        );
+        let one = format!("{header}{piece}-----END RSA PRIVATE KEY-----");
+        let mut keys = KeyLines::default();
+        assert_eq!(keys.hide(&one), one, "the redactor knows it");
+    }
+
+    /// A page that is one line, too.
+    #[test]
+    fn a_text_is_kept_and_read_on_from_where_it_was_cut() {
+        let (_dir, l) = logs();
+        let long: String = (0..400).map(|n| format!("é{n:03}")).collect();
+        let text = format!("first\nsecond\n{long}\n\nlast");
+        let read = |shown: usize| {
+            let (id, from) = l
+                .keep("fetch_url http://a/", &text, shown, Redactor::new())
+                .expect("kept");
+            let q = Query {
+                from: Some(from),
+                lines: 100,
+                search: None,
+            };
+            let out = l.read(&id, &q).expect("read");
+            out.lines()
+                .skip(1)
+                .map(|r| r[8..].to_owned())
+                .collect::<Vec<_>>()
+        };
+        let all = read(0);
+        assert_eq!(all[..2], ["first", "second"]);
+        assert_eq!(all[2..6].concat(), long);
+        assert_eq!(all[6..], ["", "last", "[the end]"]);
+        assert_eq!(read("first\n".len()), all[1..]);
+        // In the middle of the long line: its piece again, not the one after.
+        assert_eq!(read("first\nsecond\n".len() + 700), all[3..]);
+        assert_eq!(read(text.len() - 1), all[7..]);
+    }
+
+    /// Whoever has little room gets less, but always a line.
+    #[test]
+    fn less_is_read_where_there_is_less_room() {
+        let (_dir, l) = logs();
+        let mut log = start(&l, Redactor::new());
+        for n in 0..200 {
+            log.write(format!("line {n} {}\n", "y".repeat(80)).as_bytes());
+        }
+        let id = log.finish("exit status 0", 0).id.expect("kept");
+        let q = Query {
+            from: Some(2),
+            lines: 200,
+            search: None,
+        };
+        let some = l.read_within(&id, &q, 1000).expect("read");
+        assert!(some.len() < 1200, "{}", some.len());
+        assert!(
+            some.contains("line 9 ") && some.contains("go on with from 12"),
+            "{some}"
+        );
+        let one = l.read_within(&id, &q, 10).expect("read");
+        assert!(
+            one.contains("line 0 ") && one.contains("go on with from 3"),
+            "{one}"
+        );
+        assert!(l.read(&id, &q).expect("read").contains("line 199 "));
     }
 
     #[test]

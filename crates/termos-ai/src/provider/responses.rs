@@ -36,7 +36,7 @@ use crate::sse::SseParser;
 
 /// Marks what this API gave. Not `openai`: that marks the reasoning of Chat
 /// Completions, also in conversations of older versions.
-const TAG: &str = "openai-responses";
+pub(super) const TAG: &str = "openai-responses";
 
 /// The least the API takes for `max_output_tokens`.
 const LEAST_OUTPUT: u64 = 16;
@@ -162,6 +162,10 @@ impl Responses {
 impl Api for Responses {
     fn models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
         Box::pin(self.server.list())
+    }
+
+    fn takes_back(&self) -> Option<&'static str> {
+        Some(TAG)
     }
 
     fn chat<'a>(

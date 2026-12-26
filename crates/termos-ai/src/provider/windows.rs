@@ -38,11 +38,13 @@ impl Windows {
     pub(super) fn of(&self, model: &str) -> Option<u32> {
         let known = self.known();
         let refused = known.refused.get(model).copied();
-        match (self.set, refused) {
-            // The user can be wrong: what was refused does not fit.
-            (Some(set), Some(refused)) => Some(set.min(refused)),
-            (Some(one), None) | (None, Some(one)) => Some(one),
-            (None, None) => known.listed.get(model).copied(),
+        // The user goes before the list.
+        let said = self.set.or_else(|| known.listed.get(model).copied());
+        // Both can be wrong, and what was refused does not fit. Or the server
+        // was started again since, with less.
+        match (said, refused) {
+            (Some(said), Some(refused)) => Some(said.min(refused)),
+            (said, refused) => said.or(refused),
         }
     }
 
@@ -124,6 +126,10 @@ mod tests {
         w.listed(&[model("a", Some(131_072))]);
         w.learn("a", &reply(8000));
         assert_eq!(w.of("a"), Some(8192));
+        // Started again with less.
+        w.listed(&[model("a", Some(4096))]);
+        assert_eq!(w.of("a"), Some(4096));
+        w.listed(&[model("a", Some(131_072))]);
         w.learn("a", &reply(9000));
         assert_eq!(w.of("a"), Some(131_072));
 

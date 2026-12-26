@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
@@ -36,14 +36,15 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::audit::{self, AuditLog, Event};
-use crate::history::{self, LeftOut, Saved};
+use crate::history::{self, Saved};
 use crate::mcp;
 use crate::policy::{Decision, Policy, SessionApprovals};
 use crate::provider::{
-    self, Block, ChatRequest, Delta, Message, ModelInfo, Provider, ProviderError, Reply, Role,
-    StopReason, Usage,
+    self, Block, ChatRequest, Delta, ErrorKind, Message, ModelInfo, Provider, ProviderError, Reply,
+    Role, StopReason, Usage,
 };
 use crate::redact::Redactor;
+use crate::room::{self, Kept, Talk};
 use crate::sandbox;
 use crate::secrets::{SecretError, SecretStore};
 use crate::tools::{Call, Headless, Output, Preview, SandboxSetup, Toolbox};
@@ -53,6 +54,10 @@ use crate::tools::{Call, Headless, Output, Preview, SandboxSetup, Toolbox};
 const MAX_ROUNDS: usize = 60;
 /// Tries for a request the provider could not take right now.
 const TRIES: u32 = 4;
+/// How often a conversation that is too long is made shorter for one answer.
+const SHORTER: u32 = 2;
+/// The most tokens for a reply where neither the config nor the model says.
+const REPLY: u64 = 32_000;
 /// Size of a command's terminal in the window.
 pub const TERM_COLS: u16 = 100;
 pub const TERM_ROWS: u16 = 12;
@@ -75,6 +80,8 @@ pub struct View {
     /// and how much the model takes: each when it is known.
     pub used: Option<u64>,
     pub window: Option<u32>,
+    /// It is too long for the model, and nothing more of it can be left out.
+    pub full: bool,
     pub sandbox: String,
     pub session_id: String,
     /// The last turn finished in this window and nothing was asked since:
@@ -105,6 +112,7 @@ impl View {
             cost: None,
             used: None,
             window: None,
+            full: false,
             sandbox: String::new(),
             session_id: String::new(),
             finished: None,
@@ -368,7 +376,7 @@ impl std::fmt::Debug for Launch {
 pub struct SecretSlot {
     kind: SecretStoreKind,
     data_dir: PathBuf,
-    store: std::sync::OnceLock<Arc<SecretStore>>,
+    store: OnceLock<Arc<SecretStore>>,
 }
 
 impl SecretSlot {
@@ -376,7 +384,7 @@ impl SecretSlot {
         Self {
             kind,
             data_dir,
-            store: std::sync::OnceLock::new(),
+            store: OnceLock::new(),
         }
     }
 
@@ -585,11 +593,17 @@ const UNATTENDED_NOTE: &str = "\n\nThis is one task of a larger plan, run by Ter
      end with a short summary of what you changed and anything left undone: it is passed to the \
      tasks that follow.";
 
+/// What the user reads for the system prompt of a conversation that began
+/// with another one.
+const NEW_INSTRUCTIONS: &str = "TermOS's instructions, changed since";
+
 /// A headless ask's result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
     /// What the model answered (its text after the question).
     pub text: String,
+    /// Why it is not all of the answer, when it was cut off.
+    pub cut_off: Option<String>,
     pub provider: String,
     pub model: String,
     pub usage: Usage,
@@ -598,8 +612,10 @@ pub struct Answer {
     /// The saved conversation (`[agents] history`), which a window can
     /// continue.
     pub session: String,
-    /// Notices and errors on the way: refused calls, retries, limits.
+    /// Notices and errors on the way: retries, limits, refused calls.
     pub notes: Vec<String>,
+    /// The calls that were refused, and why.
+    pub refused: Vec<String>,
 }
 
 /// Runs one question with no one there to answer the session
@@ -637,9 +653,10 @@ pub async fn ask(
         .map_err(|e| e.unwrap_or_else(|| "the session ended".into()))?;
     let turn = session.turn(prompt, &mut rx).await;
     session.end().await;
-    let failed = match turn {
-        Ok(()) => false,
-        Err(Interrupt::Failed) => true,
+    let (failed, cut) = match turn {
+        Ok(()) => (false, false),
+        Err(Interrupt::Failed) => (true, false),
+        Err(Interrupt::CutOff) => (false, true),
         Err(Interrupt::Cancelled | Interrupt::Closed) => return Err("the session ended".into()),
     };
     let v = view
@@ -659,6 +676,7 @@ pub async fn ask(
     let mut texts = Vec::new();
     let mut notes = Vec::new();
     let mut errors = Vec::new();
+    let mut refused = Vec::new();
     for (n, item) in v.items.iter().enumerate().skip(start) {
         match item {
             Item::Assistant { text, .. } if n >= last_tool && !text.trim().is_empty() => {
@@ -668,7 +686,9 @@ pub async fn ask(
             Item::Error(e) => errors.push(e.clone()),
             Item::Tool(t) => {
                 if let ToolState::Denied(why) = &t.state {
-                    notes.push(format!("{} refused: {why}", t.summary));
+                    let what = format!("{} refused: {why}", t.summary);
+                    notes.push(what.clone());
+                    refused.push(what);
                 }
             }
             _ => {}
@@ -684,15 +704,18 @@ pub async fn ask(
             why.join("; ")
         });
     }
+    let cut_off = if cut { errors.pop() } else { None };
     notes.extend(errors);
     Ok(Answer {
         text: texts.join("\n\n"),
+        cut_off,
         provider: v.provider.clone(),
         model: v.model.clone(),
         usage: v.usage,
         cost: v.cost,
         session: v.session_id.clone(),
         notes,
+        refused,
     })
 }
 
@@ -745,6 +768,8 @@ enum Interrupt {
     Closed,
     /// The provider gave no answer, or not all of one; the user was told why.
     Failed,
+    /// The answer reached a limit in the middle; the user was told which.
+    CutOff,
 }
 
 async fn run(launch: Launch, shared: Shared, mut rx: mpsc::UnboundedReceiver<Input>) {
@@ -780,7 +805,7 @@ async fn run(launch: Launch, shared: Shared, mut rx: mpsc::UnboundedReceiver<Inp
                         shared.notice("cancelled");
                         shared.phase(Phase::Ready, "");
                     }
-                    Err(Interrupt::Failed) => {
+                    Err(Interrupt::Failed | Interrupt::CutOff) => {
                         shared.update(View::turn_failed);
                         shared.phase(Phase::Ready, "");
                     }
@@ -803,19 +828,32 @@ struct Session {
     provider_cfg: ProviderConfig,
     model: String,
     price: Option<Price>,
+    /// The one in the list of models, once that is there.
+    listed_price: Arc<OnceLock<Price>>,
     /// The model's window when the conversation was saved.
     saved_window: Option<u32>,
+    /// It is smaller than this: how long the shortest request was that was
+    /// refused without a number.
+    less_than: Option<u64>,
     /// Asks for the list of models; ends with the session.
-    _listing: JoinSet<()>,
+    listing: JoinSet<()>,
+    /// The router's list says for sure how much a model takes once it runs.
+    list_after_answer: bool,
+    /// The one the conversation began with, unless its tools are others now.
     system: String,
+    /// What it would be now, until the next message.
+    new_system: Option<String>,
     tools: Toolbox,
     tools_hash: String,
     /// Not sent yet.
     rules: Option<Rules>,
     approvals: SessionApprovals,
-    messages: Vec<Message>,
-    shortened: Vec<LeftOut>,
-    thinking_from: usize,
+    talk: Talk,
+    /// The server counts the room for the reply as if it were used.
+    tight: bool,
+    /// How many tokens it read for the answer before, in this turn.
+    last_read: Option<u64>,
+    told: Told,
     usage: Usage,
     audit: Option<AuditLog>,
     history_dir: Option<PathBuf>,
@@ -830,6 +868,18 @@ struct Session {
     /// Nobody talks to it.
     headless: bool,
     turns: Option<TurnHook>,
+}
+
+/// What the user has been told of the conversation's length, so that it is not
+/// said each time.
+#[derive(Debug, Default)]
+struct Told {
+    /// In this turn: old results are left out.
+    left_out: bool,
+    /// The provider leaves them out by itself.
+    cleared: bool,
+    /// The server does not read all it is sent, and says nothing.
+    read_less: bool,
 }
 
 /// Waits for an input the predicate accepts; `None` when the window
@@ -1133,7 +1183,8 @@ impl Session {
             logs: Some(RunLogs::new(&launch.paths.state_dir)),
             skills: launch.skills.clone(),
         };
-        let tools_hash = provider::tools_hash(&tools.specs());
+        let specs = tools.specs();
+        let tools_hash = provider::tools_hash(&specs);
         // The session's identity, audit log and history.
         let Saved {
             id,
@@ -1142,8 +1193,11 @@ impl Session {
             created,
             updated,
             shortened,
-            thinking_from,
+            mut thinking_from,
             window: saved_window,
+            system: began_with,
+            tools_hash: had_tools,
+            length,
             ..
         } = resumed.unwrap_or_else(|| {
             let now = jiff::Timestamp::now().to_string();
@@ -1154,6 +1208,18 @@ impl Session {
                 ..Saved::default()
             }
         });
+        let mut new_system = None;
+        match (began_with, had_tools) {
+            // What the model has thought and what the provider has cached hold
+            // for these words only. What changed is said at the end.
+            (Some(was), Some(had)) if had == tools_hash => {
+                new_system = Some(std::mem::replace(&mut system, was));
+            }
+            // Its thinking was about other tools.
+            (_, Some(_)) => thinking_from = messages.len(),
+            // Of a TermOS that did not keep them.
+            (_, None) => {}
+        }
         let mut audit = match AuditLog::open(&audit::dir(&launch.paths.state_dir), &id) {
             Ok(a) => Some(a),
             Err(e) => {
@@ -1189,34 +1255,36 @@ impl Session {
         shared.update(|v| {
             v.model.clone_from(&model);
             v.window = window;
+            v.used = length.map(|l| l.tokens);
             v.sandbox.clone_from(&sandbox_line);
             v.session_id.clone_from(&id);
             v.usage = usage;
             v.cost = cost;
             v.workspace.clone_from(&workspace);
-            for m in &messages {
-                push_message_items(v, m);
+            for (i, m) in messages.iter().enumerate() {
+                push_message_items(v, m, messages.get(i + 1));
             }
             if !messages.is_empty() {
                 v.items.push(Item::Notice("resumed".into()));
             }
             v.items.extend(note.map(Item::Notice));
         });
-        let mut listing = JoinSet::new();
-        // The list says how much the model takes. Once: a list without it will
-        // not have it later.
-        if !listed_before && provider.window(&model).is_none() {
-            let (provider, model, shared) = (Arc::clone(&provider), model.clone(), shared.clone());
-            listing.spawn(async move {
-                if let Err(e) = provider.list_models().await {
-                    tracing::debug!("no list of models: {:?}", e.kind);
-                }
-                if let Some(w) = provider.window(&model) {
-                    shared.update(|v| v.window = Some(w));
-                }
-            });
-        }
-        Ok(Self {
+        let ask_for_list = !listed_before && provider.window(&model).is_none();
+        let tools_size = serde_json::to_string(&specs).map_or(0, |s| s.len());
+        let kept = Kept {
+            shortened,
+            thinking_from,
+            length,
+        };
+        let talk = Talk::new(
+            provider.kind(),
+            provider.takes_back(),
+            system.len() + tools_size,
+            messages,
+            kept,
+        );
+        let list_after_answer = provider::uses_router(&provider_cfg);
+        let mut session = Self {
             shared: shared.clone(),
             id,
             provider,
@@ -1224,16 +1292,21 @@ impl Session {
             provider_cfg,
             model,
             price,
+            listed_price: Arc::default(),
             saved_window,
-            _listing: listing,
+            less_than: None,
+            listing: JoinSet::new(),
+            list_after_answer,
             system,
+            new_system,
             tools,
             tools_hash,
             rules: launch.rules.clone(),
             approvals: SessionApprovals::default(),
-            messages,
-            shortened,
-            thinking_from,
+            talk,
+            tight: false,
+            last_read: None,
+            told: Told::default(),
             usage,
             audit,
             history_dir,
@@ -1245,12 +1318,200 @@ impl Session {
             journal: launch.journal.clone(),
             headless: launch.headless.is_on(),
             turns: launch.turns.clone(),
-        })
+        };
+        // Once: a list without the window will not have it later.
+        if ask_for_list {
+            session.look_up();
+        }
+        Ok(session)
+    }
+
+    /// Asks in the background for the list of models, which says how much the
+    /// model takes, and what it costs.
+    fn look_up(&mut self) {
+        let (provider, shared) = (Arc::clone(&self.provider), self.shared.clone());
+        let (cfg, model) = (self.provider_cfg.clone(), self.model.clone());
+        let price = Arc::clone(&self.listed_price);
+        self.listing.spawn(async move {
+            match provider.list_models().await {
+                Ok(models) => {
+                    let of_it = models.iter().find(|m| m.id == model);
+                    if let Some(p) = provider::price_for(&cfg, &model, of_it) {
+                        let _ = price.set(p);
+                    }
+                }
+                Err(e) => tracing::debug!("no list of models: {:?}", e.kind),
+            }
+            let window = provider.window(&model);
+            shared.update(|v| {
+                v.window = window.or(v.window);
+                v.cost = v.cost.or_else(|| Some(v.usage.cost(price.get()?)));
+            });
+        });
+    }
+
+    fn price(&self) -> Option<Price> {
+        self.price.or_else(|| self.listed_price.get().copied())
     }
 
     /// How many tokens the model takes, as far as it is known.
     fn window(&self) -> Option<u32> {
         self.provider.window(&self.model).or(self.saved_window)
+    }
+
+    /// The same, or what it takes at most.
+    fn at_most(&self) -> Option<u64> {
+        self.window().map(u64::from).or(self.less_than)
+    }
+
+    /// Before each request: when it would not fit with room for the answer,
+    /// old results of tools go, until the conversation takes half of the
+    /// window. Not where the provider does it, which costs no thinking.
+    fn make_room(&mut self) {
+        let Some(window) = self.at_most() else {
+            return;
+        };
+        if self.provider.clears() == Some(true) {
+            return;
+        }
+        let most = self.provider_cfg.max_tokens.map_or(REPLY, u64::from);
+        let long = self.talk.length();
+        if long + most.min(window / 4) <= window {
+            return;
+        }
+        let gone = self.talk.leave_out(window / 2);
+        if gone > 0 {
+            self.last_read = None;
+            self.write_down();
+        }
+        if gone > 0 && !std::mem::replace(&mut self.told.left_out, true) {
+            self.shared.notice(match gone {
+                1 => "To save room, an old result of a tool is not sent to the model any more."
+                    .into(),
+                n => format!(
+                    "To save room, {n} old results of tools are not sent to the model any more."
+                ),
+            });
+        }
+    }
+
+    /// Some servers leave out the beginning of a conversation that is too long,
+    /// and give an answer (Ollama). Of `sent` tokens, as TermOS estimates
+    /// them, this one read `read`: what the user has to know of that. Also when
+    /// it read more than the model takes, as far as TermOS knows.
+    /// `grown`: how many it read before, and the bytes added since.
+    fn read_less(&mut self, sent: u64, read: u64, grown: Option<(u64, usize)>) -> Option<String> {
+        use termos_core::config::agents::ProviderKind::{Local, OpenaiCompatible};
+        // The others say no.
+        if !matches!(self.provider.kind(), OpenaiCompatible | Local) || self.told.read_less {
+            return None;
+        }
+        // No model takes less than this, and in a few words the instructions
+        // weigh more than what is estimated.
+        let counts = read >= 1000;
+        // Text has six bytes a token at most, TermOS counts with three.
+        let less = counts && read * 2 < sent;
+        // More was sent than before, and it read as much.
+        let stands = counts
+            && grown.is_some_and(|(before, new)| new > 2000 && read < before + new as u64 / 10);
+        let window = self.window().map(u64::from);
+        let name = &self.provider_name;
+        let said = if let Some(w) = window.filter(|w| read > *w) {
+            format!(
+                "{name} counted {read} tokens, more than the model is said to take ({w}). If it \
+                 takes more, set `context` in [agents.providers.{name}] to that, or TermOS leaves \
+                 out more than it has to. If not, it has read only a part."
+            )
+        } else if less || stands || window.is_some_and(|w| sent * 7 / 10 > w) {
+            let then = match window {
+                None => format!(
+                    "Set `context` in [agents.providers.{name}] to what the model takes, and \
+                     TermOS keeps conversations short enough."
+                ),
+                Some(_) => "Nothing more can be left out: start a new one.".to_owned(),
+            };
+            format!(
+                "{name} seems to have read only the end of the conversation, which is about \
+                 {sent} tokens long. {then}"
+            )
+        } else {
+            return None;
+        };
+        self.told.read_less = true;
+        Some(said)
+    }
+
+    /// The provider refused the conversation for its length: makes it shorter,
+    /// as far as that is possible. Whether there is something to try again.
+    fn shorten_after(&mut self, e: &ProviderError, time: u32) -> bool {
+        /// A model that uses tools takes this much.
+        const LEAST: u64 = 4096;
+        let said = e.too_long.unwrap_or_default();
+        let limit = said.limit.or(self.window()).map(u64::from);
+        self.talk.was_too_long(said.sent, limit);
+        let long = self.talk.length();
+        if limit.is_none() {
+            self.less_than = Some(self.less_than.map_or(long, |l| l.min(long)));
+        }
+        // Most of the window is there for the answer: only that was too much.
+        let tight = !self.tight && limit.is_some_and(|l| long < l);
+        self.tight |= tight;
+        let enough = tight && limit.is_some_and(|l| long + l / 4 <= l);
+        let mut window = match limit {
+            Some(l) => l,
+            // Nobody says how much it takes: less than this.
+            None if time == 1 => long / 2,
+            None => LEAST.min(long / 2),
+        };
+        let fits = window - window / 10;
+        if time > 1 {
+            window /= 2;
+        }
+        let tools = &self.tools;
+        let (mut cut, mut gone) = (0, 0);
+        // Less each time: what the model has not read yet has to go in, too.
+        for _ in 0..if enough { 0 } else { 3 } {
+            cut += self
+                .talk
+                .cut_unread(window, &mut |tool, input, text, room| {
+                    tools.fit(tool, input, text.to_owned(), room)
+                });
+            gone += self.talk.leave_out(if time == 1 { window / 2 } else { 0 });
+            if self.talk.length() <= fits {
+                break;
+            }
+            window /= 2;
+        }
+        if cut + gone == 0 && !tight {
+            return false;
+        }
+        self.write_down();
+        self.shared.notice(if gone > 0 {
+            "The conversation was too long for the model. Old results of tools were left out."
+        } else if cut > 0 {
+            "The conversation was too long for the model. The last results of tools were cut."
+        } else {
+            "The conversation and the room for the answer were too long together. The answer gets \
+             less room."
+        });
+        true
+    }
+
+    fn request(&self) -> ChatRequest {
+        let window = self.window();
+        let most = self.provider_cfg.max_tokens.map_or(REPLY, u64::from);
+        let free = window.map(|w| u64::from(w).saturating_sub(self.talk.length()) * 3 / 4);
+        ChatRequest {
+            model: self.model.clone(),
+            system: self.system.clone(),
+            messages: Arc::new(self.talk.sent()),
+            tools: Arc::new(self.tools.specs()),
+            max_tokens: free
+                .filter(|_| self.tight)
+                .map(|f| f.clamp(256, most.max(256))),
+            window,
+            drop_thinking: self.talk.drop_thinking(),
+        }
     }
 
     /// After something was said.
@@ -1278,6 +1539,7 @@ impl Session {
 
     fn write_down(&self) {
         let Some(dir) = &self.history_dir else { return };
+        let kept = self.talk.kept();
         let saved = Saved {
             version: 1,
             id: self.id.clone(),
@@ -1287,15 +1549,16 @@ impl Session {
             workspace: self.workspace.clone(),
             created: self.created.clone(),
             updated: self.updated.clone(),
-            messages: self.messages.clone(),
+            messages: self.talk.messages.clone(),
             usage: self.usage,
             audit_head: self.audit.as_ref().map(|a| a.head().to_owned()),
             headless: self.headless,
             system: Some(self.system.clone()),
             tools_hash: Some(self.tools_hash.clone()),
-            shortened: self.shortened.clone(),
-            thinking_from: self.thinking_from,
+            shortened: kept.shortened,
+            thinking_from: kept.thinking_from,
             window: self.window(),
+            length: kept.length,
         };
         if let Err(e) = saved.save(dir) {
             tracing::warn!("cannot save the conversation: {e}");
@@ -1347,7 +1610,7 @@ impl Session {
     ) -> Result<(), Interrupt> {
         let text = self.tools.redactor.text_known(&text);
         let mut said = Vec::new();
-        if self.messages.is_empty() {
+        if self.talk.messages.is_empty() {
             // Not when the window was opened, which can be days before.
             self.created = jiff::Timestamp::now().to_string();
             if let Some(rules) = self.rules.take() {
@@ -1356,17 +1619,14 @@ impl Session {
                 said.push(Block::Context { name, text });
             }
         }
+        said.extend(self.changed_instructions());
         self.shared
             .update(|v| v.items.push(Item::User(text.clone())));
         said.push(Block::Text { text });
-        // After a cancelled reply the last message is the user's: add to it.
-        match self.messages.last_mut() {
-            Some(m) if m.role == Role::User => m.content.extend(said),
-            _ => self.messages.push(Message {
-                role: Role::User,
-                content: said,
-            }),
-        }
+        self.talk.turn_begins(said);
+        self.told.left_out = false;
+        // Servers leave out the thinking of the turns before.
+        self.last_read = None;
         self.save();
         for _ in 0..MAX_ROUNDS {
             let reply = self.ask_model(rx).await?;
@@ -1381,24 +1641,34 @@ impl Session {
                     _ => None,
                 })
                 .collect();
-            self.messages.push(reply.message.clone());
+            let kept = self.talk.answered(&reply);
             self.save();
+            let truncated = matches!(reply.stop, StopReason::MaxTokens);
             match &reply.stop {
-                StopReason::Refusal(why) => self.shared.notice(format!(
-                    "the model declined{}",
-                    why.as_ref().map(|w| format!(" ({w})")).unwrap_or_default()
-                )),
+                // Also in the middle of an answer, or of a call.
+                StopReason::Refusal(why) => {
+                    let why = why.as_ref().map(|w| format!(" ({w})"));
+                    let why = why.unwrap_or_default();
+                    self.shared.error(format!("the model declined{why}"));
+                    return Err(Interrupt::Failed);
+                }
+                StopReason::MaxTokens if calls.is_empty() => {
+                    self.shared.error(self.how_it_was_cut(&reply));
+                    return Err(Interrupt::CutOff);
+                }
                 StopReason::MaxTokens => self.shared.notice("the reply hit its token limit"),
+                _ if !kept => self.shared.notice("the model gave an empty answer"),
                 StopReason::Other(o) => tracing::debug!("stop reason {o}"),
                 StopReason::EndTurn | StopReason::ToolUse => {}
             }
             if calls.is_empty() {
                 return Ok(());
             }
-            let truncated = matches!(reply.stop, StopReason::MaxTokens);
             let mut results = Vec::new();
             let mut interrupted = None;
-            for (id, name, input) in calls {
+            let mut share = self.talk.share(self.at_most());
+            let many = calls.len();
+            for (n, (id, name, input)) in calls.into_iter().enumerate() {
                 if interrupted.is_some() {
                     results.push(tool_result(
                         &id,
@@ -1426,7 +1696,8 @@ impl Session {
                         is_error: true,
                     }
                 } else {
-                    match self.call_tool(&id, &name, &input, rx).await {
+                    let room = share.next(many - n);
+                    match self.call_tool(&id, &name, &input, room, rx).await {
                         Ok(out) => out,
                         Err(i) => {
                             interrupted = Some(i);
@@ -1437,9 +1708,10 @@ impl Session {
                         }
                     }
                 };
+                share.took(out.text.len());
                 results.push(tool_result(&id, out));
             }
-            self.messages.push(Message {
+            self.talk.messages.push(Message {
                 role: Role::User,
                 content: results,
             });
@@ -1454,20 +1726,68 @@ impl Session {
         Ok(())
     }
 
+    /// The instructions of now, when the model knows others: those the
+    /// conversation began with, which are still sent, or what was said here
+    /// later. It is said in the next message, once.
+    fn changed_instructions(&mut self) -> Option<Block> {
+        let now = self.new_system.take()?;
+        let text = format!(
+            "TermOS's instructions have changed since this conversation began. These replace \
+             them:\n\n{now}"
+        );
+        let told = self.talk.messages.iter().rev().flat_map(|m| &m.content);
+        let mut told = told.filter_map(|b| match b {
+            Block::Context { name, text } if name == NEW_INSTRUCTIONS => Some(text),
+            _ => None,
+        });
+        let known = match told.next() {
+            Some(last) => *last == text,
+            None => now == self.system,
+        };
+        if known {
+            return None;
+        }
+        self.shared.notice(context_line(NEW_INSTRUCTIONS, &text));
+        Some(Block::Context {
+            name: NEW_INSTRUCTIONS.into(),
+            text,
+        })
+    }
+
+    fn how_it_was_cut(&self, reply: &Reply) -> String {
+        let long = reply.usage.total();
+        let why = match self.window().map(u64::from) {
+            Some(w) if long * 100 >= w * 97 => "the conversation fills all that the model takes",
+            Some(_) => {
+                "it reached the most tokens that a reply may have (`max-tokens` in the provider's table)"
+            }
+            None => {
+                "it reached the most tokens that a reply may have (`max-tokens` in the provider's \
+                 table), or all that the model takes"
+            }
+        };
+        let then = if self.headless {
+            ""
+        } else {
+            " Send a message to go on."
+        };
+        format!("The answer is cut off: {why}.{then}")
+    }
+
     /// Streams the model's reply, retrying what can be retried.
     async fn ask_model(
         &mut self,
         rx: &mut mpsc::UnboundedReceiver<Input>,
     ) -> Result<Reply, Interrupt> {
-        let req = ChatRequest {
-            model: self.model.clone(),
-            system: self.system.clone(),
-            messages: Arc::new(self.messages.clone()),
-            tools: Arc::new(self.tools.specs()),
-            max_tokens: None,
-        };
+        self.make_room();
+        let mut req = self.request();
+        let mut sent = self.talk.length_of_plain_text();
+        let new = self.talk.new_bytes();
+        let mut grown = self.last_read.take().map(|before| (before, new));
         let mut wait = Duration::from_secs(2);
         let mut tries = 0;
+        // How often it was changed, for its length and for its thinking.
+        let (mut shorter, mut rethought) = (0, 0);
         loop {
             tries += 1;
             self.shared.update(|v| v.status = "thinking…".into());
@@ -1505,25 +1825,81 @@ impl Session {
                             output: u.output,
                             cache_read: u.cache_read,
                             cache_write: u.cache_write,
-                            cost: self.price.map(|p| u.cost(&p)),
+                            cost: self.price().map(|p| u.cost(&p)),
                         });
                     }
-                    let (usage, cost) = (self.usage, self.price.map(|p| self.usage.cost(&p)));
+                    let (usage, cost) = (self.usage, self.price().map(|p| self.usage.cost(&p)));
                     // Not every server counts.
                     let used = Some(reply.usage.total()).filter(|t| *t > 0);
                     // The server was started again with more room.
                     let beyond = |w: &u32| used.is_some_and(|u| u > u64::from(*w));
                     self.saved_window = self.saved_window.filter(|w| !beyond(w));
+                    self.less_than = self.less_than.filter(|l| used.is_none_or(|u| u < *l));
                     let window = self.window();
                     self.shared.update(|v| {
                         v.usage = usage;
                         v.cost = cost;
                         v.used = used.or(v.used);
                         v.window = window;
+                        v.full = false;
                     });
+                    if std::mem::take(&mut self.list_after_answer) {
+                        self.look_up();
+                    }
+                    let read = reply.usage.input + reply.usage.cache_read + reply.usage.cache_write;
+                    if let Some(notice) = self.read_less(sent, read, grown) {
+                        self.shared.notice(notice);
+                    }
+                    self.last_read = Some(read);
+                    if let Some(c) = reply.cleared
+                        && !std::mem::replace(&mut self.told.cleared, true)
+                    {
+                        self.shared.notice(format!(
+                            "The conversation is long: {} leaves out its oldest results of tools \
+                             (now {}, {} tokens).",
+                            self.provider_name, c.results, c.tokens
+                        ));
+                    }
                     return Ok(reply);
                 }
                 Err(e) => {
+                    let again = !streamed
+                        && match e.kind {
+                            // If it can leave out something itself, that is
+                            // better, and had to wait until the window was
+                            // known.
+                            ErrorKind::TooLong
+                                if req.window.is_none()
+                                    && self.window().is_some()
+                                    && self.provider.clears() != Some(false) =>
+                            {
+                                true
+                            }
+                            ErrorKind::TooLong if shorter < SHORTER => {
+                                shorter += 1;
+                                self.shorten_after(&e, shorter)
+                            }
+                            ErrorKind::Request
+                                if rethought < 2
+                                    && (req.drop_thinking || e.thinking_is_bound()) =>
+                            {
+                                rethought += 1;
+                                tracing::info!("thinking is left out: {e}");
+                                if req.drop_thinking {
+                                    self.talk.leave_out_thinking()
+                                } else {
+                                    self.talk.thinking_is_stale();
+                                    true
+                                }
+                            }
+                            _ => false,
+                        };
+                    if again {
+                        req = self.request();
+                        (sent, grown) = (self.talk.length_of_plain_text(), None);
+                        (tries, wait) = (0, Duration::from_secs(2));
+                        continue;
+                    }
                     if !streamed
                         && tries < TRIES
                         && let Some(pause) = e.wait(wait)
@@ -1533,12 +1909,17 @@ impl Session {
                         continue;
                     }
                     let (sent, window) = (e.too_long.and_then(|t| t.sent), self.window());
+                    let too_long = e.kind == ErrorKind::TooLong;
                     self.shared.update(|v| {
                         v.used = sent.or(v.used);
                         v.window = window;
+                        v.full = too_long && !streamed;
                     });
                     let (name, cfg) = (&self.provider_name, &self.provider_cfg);
-                    self.shared.error(if self.headless {
+                    self.shared.error(if too_long && streamed {
+                        // The next one is made shorter first.
+                        format!("The answer broke off: the conversation got too long ({e}).")
+                    } else if self.headless {
                         e.for_asker(name, cfg)
                     } else {
                         e.for_user(name, cfg)
@@ -1602,6 +1983,7 @@ impl Session {
         id: &str,
         name: &str,
         input: &serde_json::Value,
+        room: usize,
         rx: &mut mpsc::UnboundedReceiver<Input>,
     ) -> Result<Output, Interrupt> {
         let call = match self.tools.prepare(id, name, input) {
@@ -1718,7 +2100,7 @@ impl Session {
             });
         };
         let out = tokio::select! {
-            out = self.tools.run(&call, &mut on_output) => out,
+            out = self.tools.run(&call, room, &mut on_output) => out,
             i = next_interrupt(rx) => {
                 self.finish_call(&call, decision, &reason, Some(&Output { text: "cancelled by the user".into(), is_error: true }));
                 self.set_tool_state(id, ToolState::Cancelled);
@@ -1937,8 +2319,10 @@ fn context_line(name: &str, text: &str) -> String {
     format!("{name} ({})", human_bytes(text.len() as u64))
 }
 
-/// Transcript items for a stored message (when resuming).
-fn push_message_items(v: &mut View, m: &Message) {
+/// Transcript items for a stored message (when resuming) and the `next` one,
+/// which has the results of its calls.
+fn push_message_items(v: &mut View, m: &Message, next: Option<&Message>) {
+    let stopped = room::unanswered(m, next.map_or(&[], |n| &n.content));
     for b in &m.content {
         match (m.role, b) {
             (Role::User, Block::Text { text }) => v.items.push(Item::User(text.clone())),
@@ -1954,7 +2338,11 @@ fn push_message_items(v: &mut View, m: &Message) {
                     id: id.clone(),
                     tool: name.clone(),
                     summary: name.clone(),
-                    state: ToolState::Done,
+                    state: if stopped.contains(&id.as_str()) {
+                        ToolState::Cancelled
+                    } else {
+                        ToolState::Done
+                    },
                     result: None,
                     term: None,
                 })))

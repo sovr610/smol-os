@@ -424,8 +424,9 @@ impl LineEdit {
 /// An agent conversation in a window.
 pub struct AgentWindow {
     handle: Option<Handle>,
-    /// Waiting to start a saved conversation picked from a list.
-    pending_launch: Option<Launch>,
+    /// How it was started, or will be with a saved conversation picked from
+    /// the list: for another conversation in this window.
+    launch: Option<Launch>,
     saved: Vec<Saved>,
     input: LineEdit,
     /// A message for the prompt, once there is one ([`App::first_message`]).
@@ -458,14 +459,15 @@ impl std::fmt::Debug for AgentWindow {
 impl AgentWindow {
     /// A window running a new (or resumed) session.
     pub fn start(launch: Launch) -> std::io::Result<Self> {
-        Ok(Self::with_handle(Some(agent::start(launch)?), None))
+        let handle = agent::start(launch.clone())?;
+        Ok(Self::with_handle(Some(handle), Some(launch)))
     }
 
     /// A window listing saved conversations; Enter resumes one.
     pub fn picker(launch: Launch) -> Self {
         let mut w = Self::with_handle(None, None);
         w.saved = history::list(&history::dir(&launch.paths.state_dir));
-        w.pending_launch = Some(launch);
+        w.launch = Some(launch);
         w
     }
 
@@ -474,10 +476,10 @@ impl AgentWindow {
         Self::with_handle(Some(handle), None)
     }
 
-    fn with_handle(handle: Option<Handle>, pending: Option<Launch>) -> Self {
+    fn with_handle(handle: Option<Handle>, launch: Option<Launch>) -> Self {
         Self {
             handle,
-            pending_launch: pending,
+            launch,
             saved: Vec::new(),
             input: LineEdit::default(),
             first: None,
@@ -536,32 +538,66 @@ impl AgentWindow {
                 AppEffect::Redraw
             }
             KeyCode::Enter => {
-                let (Some(s), Some(mut launch)) =
-                    (self.saved.get(self.sel), self.pending_launch.clone())
+                let (Some(s), Some(mut launch)) = (self.saved.get(self.sel), self.launch.clone())
                 else {
                     return AppEffect::None;
                 };
                 launch.resume = Some(s.id.clone());
                 launch.profile.clone_from(&s.profile);
                 launch.workspace.clone_from(&s.workspace);
-                match agent::start(launch) {
-                    Ok(h) => {
-                        if let Some(w) = &self.waker {
-                            h.set_waker(w.clone());
-                        }
-                        if let Some(p) = &self.place {
-                            h.placed(p);
-                        }
-                        self.handle = Some(h);
-                        self.pending_launch = None;
-                        self.sel = 0;
-                        AppEffect::Redraw
-                    }
-                    Err(e) => AppEffect::Notify(format!("cannot start the agent: {e}")),
-                }
+                self.start_with(launch)
             }
             _ => AppEffect::None,
         }
+    }
+
+    fn start_with(&mut self, launch: Launch) -> AppEffect {
+        match agent::start(launch.clone()) {
+            Ok(h) => {
+                if let Some(w) = &self.waker {
+                    h.set_waker(w.clone());
+                }
+                if let Some(p) = &self.place {
+                    h.placed(p);
+                }
+                // The session before it ends.
+                self.send(Input::Close);
+                self.handle = Some(h);
+                self.launch = Some(launch);
+                (self.sel, self.scroll) = (0, 0);
+                AppEffect::Redraw
+            }
+            Err(e) => AppEffect::Notify(format!("cannot start the agent: {e}")),
+        }
+    }
+
+    /// A new conversation after one that is full, with the same provider and
+    /// model. What the user said last did not get an answer: it is put on the
+    /// line again.
+    fn start_over(&mut self) -> Option<AppEffect> {
+        let mut launch = self.launch.clone()?;
+        let last = {
+            let v = self.handle.as_ref()?.view.lock().ok()?;
+            if !v.full {
+                return None;
+            }
+            launch.resume = None;
+            launch.profile.clone_from(&v.profile);
+            launch.provider = Some(v.provider.clone());
+            launch.model = Some(v.model.clone());
+            launch.workspace.clone_from(&v.workspace);
+            v.items.iter().rev().find_map(|i| match i {
+                Item::User(text) => Some(text.clone()),
+                _ => None,
+            })
+        };
+        let effect = self.start_with(launch);
+        if matches!(effect, AppEffect::Redraw)
+            && let Some(text) = last
+        {
+            self.first_message(&text);
+        }
+        Some(effect)
     }
 }
 
@@ -827,6 +863,11 @@ impl App for AgentWindow {
                     if matches!(phase, Phase::Ready) && !self.input.text.trim().is_empty() {
                         let text = self.input.take();
                         self.scroll = 0;
+                        if text.trim() == "n"
+                            && let Some(effect) = self.start_over()
+                        {
+                            return effect;
+                        }
                         self.send(Input::Send(text));
                     }
                     AppEffect::Redraw
@@ -905,6 +946,7 @@ impl App for AgentWindow {
         let status_y = inner.height - 2;
         let busy = matches!(view.phase, Phase::Busy | Phase::Starting);
         let hint = match &view.phase {
+            Phase::Ready if view.full => "n and Enter: a new conversation · Esc closes",
             Phase::Ready => "Enter sends · Alt+Enter new line · PgUp/PgDn scroll · Esc closes",
             Phase::Busy => "Esc cancels",
             Phase::Confirm(_) => "",

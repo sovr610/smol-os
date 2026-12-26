@@ -371,6 +371,7 @@ fn ask_command(
         let u = answer.usage;
         let v = serde_json::json!({
             "answer": answer.text,
+            "cut_off": answer.cut_off,
             "provider": answer.provider,
             "model": answer.model,
             "tokens": {
@@ -403,6 +404,10 @@ fn ask_command(
                 answer.session
             );
         }
+    }
+    if let Some(why) = &answer.cut_off {
+        eprintln!("termos: {why}");
+        return Ok(ExitCode::FAILURE);
     }
     Ok(ExitCode::SUCCESS)
 }
