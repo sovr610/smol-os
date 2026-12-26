@@ -1346,7 +1346,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 
 **Deliverables**
 - [ ] A start page instead of an error: a CLI, an API key or a local model.
-- [x] A context size that fits agent work instead of 4,096 tokens, and a correct memory estimate. A downloaded chat model is there without settings (D-148).
+- [x] A context size that fits agent work instead of 4,096 tokens, and a correct memory estimate. A downloaded chat model is there without settings (D-148, D-150).
 - [x] What the rest stands on: errors of providers that say what they are and what to do, how full the model's window is, and keys that every window sees at once (D-149).
 - [ ] Conversations that survive a full context.
 - [ ] `AGENTS.md`, `CLAUDE.md` and skills in TermOS's own agent, in trusted repositories.

@@ -25,11 +25,12 @@ use crate::fit::HostCache;
 pub const REPO: &str = "ggml-org/llama.cpp";
 
 /// The llama.cpp build TermOS installs: the newest that has a file for every
-/// system TermOS names (`asset`): the ones after it have none for Macs with
-/// an Intel processor (D-148). llama.cpp's versioned releases (`v1.x`) have
-/// no binaries; each names a nightly build that has them (D-071). TermOS
-/// moves this pin; `[models] llama-cpp-version` overrides it.
-pub const VERSION: &str = "b13186";
+/// system TermOS names (`asset`). Builds after it have none for Macs with an
+/// Intel processor, and one in four has a tag but no files at all (D-150).
+/// llama.cpp's versioned releases (`v1.x`) have no binaries; each names a
+/// nightly build that has them (D-071). TermOS moves this pin;
+/// `[models] llama-cpp-version` overrides it.
+pub const VERSION: &str = "b13171";
 
 /// The build to use: the config's choice, else one from the hardware.
 pub fn choose(config: LlamaBuild, hw: &Accelerators) -> LlamaBuild {
@@ -483,8 +484,8 @@ mod tests {
 
     #[test]
     fn every_named_build_has_one_file_in_the_release() {
-        // The files of the pinned release, from its release-publish.yml: the
-        // release is made only when every one of them was built.
+        // The files of the pinned release. Each could be downloaded when the
+        // list was made; that there is a tag says nothing (D-150).
         let files: Vec<String> = include_str!("../tests/fixtures/llama-release.txt")
             .lines()
             .filter(|l| !l.starts_with('#'))
@@ -536,7 +537,7 @@ mod tests {
     fn tools_and_arguments() {
         assert_eq!(
             mise_tool(LlamaBuild::Cpu, "linux", "x86_64", VERSION).expect("tool"),
-            "github:ggml-org/llama.cpp[asset_pattern=llama-*-bin-ubuntu-x64.*]@b13186"
+            "github:ggml-org/llama.cpp[asset_pattern=llama-*-bin-ubuntu-x64.*]@b13171"
         );
         assert_eq!(
             mise_tool(LlamaBuild::Cuda, "linux", "aarch64", "b1").expect("tool"),

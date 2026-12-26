@@ -29,7 +29,7 @@ pub struct ModelsConfig {
     pub context: Context,
     /// Which llama.cpp build: chosen from the hardware, or forced.
     pub llama_cpp: LlamaBuild,
-    /// The llama.cpp build to install (a release tag such as `b13186`);
+    /// The llama.cpp build to install (a release tag such as `b13171`);
     /// `None`: the one this TermOS was tested with (D-071).
     pub llama_cpp_version: Option<String>,
     /// Your own `llama-server` (a CUDA or ROCm build, say); none: TermOS

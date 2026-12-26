@@ -223,7 +223,7 @@ does not check it.
 
 TermOS uses llama.cpp's official binaries for your machine, installed by
 mise on first use, which checks them against the SHA-256 sums GitHub has for
-them. It installs `b13186`, the newest build with a file for every system in the
+them. It installs `b13171`, the newest build with a file for every system in the
 table (later ones have none for Macs with an Intel processor);
 `[models] llama-cpp-version = "b…"` picks another of llama.cpp's
 [nightly builds](https://github.com/ggml-org/llama.cpp/releases) (its `v1.x`

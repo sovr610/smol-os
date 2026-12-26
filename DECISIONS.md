@@ -2150,6 +2150,12 @@ rewrite history.
 - **Alternatives:** asking for the list before the first message (a wait each time); length, time and inode of the secrets file (two writes in one tick look the same); a daemon for the keys; masking the key where an error is shown (one place forgotten is enough).
 - **Known limits:** Ollama cuts silently, so `context` has to be set there. Servers that name nothing are known by their words, which can change. Where a file system has no locks, two writers at once can lose a key. An older TermOS cannot open a conversation with such a block.
 
+## D-150: M14f: llama.cpp b13171, whose files are there
+- **Status:** Accepted · 2026-12-26 · amends D-148 (the pinned build)
+- **Context:** D-148 chose b13186 by its tag and its workflow. The first run of the `models` job with the real release found no files: many tags of llama.cpp have none, about one in four of the 439 since b13000.
+- **Decision:** b13171, the newest build whose files are there for every system TermOS names, Intel Macs included. All 38 names were tried on GitHub. What TermOS relies on (the flags, the rules for each kind of layer) is the same in both sources. A new pin is chosen by its files, never by its tag; the `models` job checks names and SHA-256 sums on every run.
+- **Alternatives:** the newest build of all (nothing for Intel Macs since b13263); another build for each system (two versions to test against).
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)
