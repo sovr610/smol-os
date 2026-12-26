@@ -620,6 +620,8 @@ struct Session {
     created: String,
     /// When something was last said, by either side.
     updated: String,
+    /// Something was said since it was opened.
+    spoken: bool,
     profile: String,
     workspace: PathBuf,
     journal: Option<Arc<Journal>>,
@@ -986,6 +988,7 @@ impl Session {
             history_dir,
             created,
             updated,
+            spoken: false,
             profile: launch.profile.clone(),
             workspace,
             journal: launch.journal.clone(),
@@ -996,15 +999,28 @@ impl Session {
     /// After something was said.
     fn save(&mut self) {
         self.updated = jiff::Timestamp::now().to_string();
+        self.spoken = true;
         self.write_down();
     }
 
-    /// The conversation as it is; one without a word is none.
+    /// The window closes. One that was only looked at stays as it was: when
+    /// it was, and whether a program had it; only where its audit log ends
+    /// is new.
+    fn save_closed(&self) {
+        if self.spoken {
+            self.write_down();
+        } else if let Some(dir) = &self.history_dir
+            && let Ok(mut saved) = Saved::load(dir, &self.id)
+        {
+            saved.audit_head = self.audit.as_ref().map(|a| a.head().to_owned());
+            if let Err(e) = saved.save(dir) {
+                tracing::warn!("cannot save the conversation: {e}");
+            }
+        }
+    }
+
     fn write_down(&self) {
         let Some(dir) = &self.history_dir else { return };
-        if self.messages.is_empty() {
-            return;
-        }
         let saved = Saved {
             version: 1,
             id: self.id.clone(),
@@ -1049,6 +1065,10 @@ impl Session {
         rx: &mut mpsc::UnboundedReceiver<Input>,
     ) -> Result<(), Interrupt> {
         let text = self.tools.redactor.text_known(&text);
+        if self.messages.is_empty() {
+            // Not when the window was opened, which can be days before.
+            self.created = jiff::Timestamp::now().to_string();
+        }
         self.shared
             .update(|v| v.items.push(Item::User(text.clone())));
         // After a cancelled reply the last message is the user's: add to it.
@@ -1450,8 +1470,7 @@ impl Session {
                 state: "ended".into(),
             });
         }
-        // Closing it is no part of the conversation: its time stays.
-        self.write_down();
+        self.save_closed();
         let hub = std::mem::take(&mut self.tools.mcp);
         hub.shutdown().await;
     }

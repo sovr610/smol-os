@@ -112,7 +112,8 @@ Restore session main saved at 14:02? (y/n)
   - App windows come back in their places, showing what they showed at
     the last save: the file manager's folder, the picture or markdown file
     being viewed, the system monitor, settings, clipboard history, the
-    command center and the usage page. Agent conversations come back with
+    command center and the usage page, reviews (without their comments) and
+    the list of what the agents did. Agent conversations come back with
     `agent.resume`; the tutorial, notifications and harness windows are
     not reopened.
   - Claude Code, Codex and Gemini CLI come back in their panes, in the

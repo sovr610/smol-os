@@ -1135,6 +1135,11 @@ impl Server {
         if let Some(s) = &mut signals {
             s.saved();
         }
+        // Before their last message.
+        for e in self.sessions.values_mut() {
+            e.desktop.keep_all_unsent();
+        }
+        self.deliver();
         let ids: Vec<ClientId> = self.clients.keys().copied().collect();
         for c in ids {
             self.send(
@@ -2161,6 +2166,7 @@ impl Server {
                 let key = self.target(target().as_deref())?;
                 let name = self.session_name(key);
                 if let Some(e) = self.sessions.get_mut(&key) {
+                    e.desktop.keep_all_unsent();
                     e.desktop.end("killed");
                 }
                 Ok(json!({ "killed": name }))

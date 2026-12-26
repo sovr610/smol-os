@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
+use termos_core::paths::plain;
+
 use crate::worktrees::{
     self, Hooks, Result, Worktree, WorktreeError, git_at, git_cmd, git_failed, io_err,
     main_checkout, output, succeeds,
@@ -50,10 +52,15 @@ pub trait Checkout: Send + Sync {
         self.command(Hooks::Off).is_ok_and(|c| succeeds(c, args))
     }
 
+    /// Git with the user's hooks, which find what git by hand gives them. It
+    /// is in the folder and does not name it: hooks would find that too, and
+    /// one that works in another repository take it for that one's.
+    fn plain_git(&self) -> Result<Command>;
+
     /// Git in it for something the user asked for by name (a commit, a
     /// push): their hooks, editor and terminal.
     fn user_git(&self) -> Result<Command> {
-        let mut c = self.command(Hooks::On)?;
+        let mut c = self.plain_git()?;
         c.stdin(Stdio::inherit())
             .env_remove("GIT_TERMINAL_PROMPT")
             .env_remove("GIT_OPTIONAL_LOCKS");
@@ -118,7 +125,12 @@ type IndexId = (u64, Option<SystemTime>, u64);
 impl IndexCopy {
     /// An empty one, in a folder of its own that goes with it.
     pub fn new() -> Result<Self> {
-        let dir = tempfile::Builder::new().prefix("termos-index-").tempdir();
+        let mut new = tempfile::Builder::new();
+        new.prefix("termos-index-");
+        // The names of a project's files are for nobody else on the computer.
+        #[cfg(unix)]
+        new.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let dir = new.tempdir();
         Ok(Self {
             dir: dir.map_err(|e| io_err(&std::env::temp_dir())(e))?,
             of: None,
@@ -212,6 +224,11 @@ impl Checkout for Worktree {
             .arg(&self.path);
         Ok(c)
     }
+    fn plain_git(&self) -> Result<Command> {
+        let mut c = git_cmd(&self.path, Hooks::On);
+        c.arg("--git-dir").arg(Worktree::git_dir(self)?);
+        Ok(c)
+    }
     /// Its settings are the user's repository's, by the git folder on
     /// record: their filters run.
     fn look(&self) -> Result<(Command, bool)> {
@@ -273,8 +290,8 @@ impl Own {
             )));
         }
         Ok(Self {
-            main: main_checkout(&top),
-            top: termos_core::paths::plain(top),
+            main: plain(main_checkout(&top)),
+            top: plain(top),
             git_dir,
         })
     }
@@ -298,6 +315,13 @@ impl Checkout for Own {
     }
     fn command(&self, hooks: Hooks) -> Result<Command> {
         Ok(git_at(&self.main, &self.top, hooks))
+    }
+    fn plain_git(&self) -> Result<Command> {
+        let mut c = git_cmd(&self.top, Hooks::On);
+        if let Some(dir) = worktrees::linked_git_dir(&self.main, &self.top) {
+            c.arg("--git-dir").arg(dir);
+        }
+        Ok(c)
     }
     fn look(&self) -> Result<(Command, bool)> {
         let l = termos_core::git::look(&self.top).ok_or_else(|| {
@@ -341,21 +365,34 @@ impl Position {
 
     /// With what the index in `file` holds.
     fn with_index(at: &Own, file: Option<&Path>) -> Result<Self> {
-        let say = |args: &[&str]| {
-            look_text(at, args)
-                .map(|s| s.trim().to_owned())
-                .unwrap_or_default()
+        // Git says no when there is none; without an answer it is not known.
+        let say = |args: &[&str]| -> Result<String> {
+            let mut c = at.look()?.0;
+            apart(&mut c);
+            c.args(args);
+            let said = termos_core::git::run(c, None).map_err(WorktreeError::NoGit)?;
+            match said.status.code() {
+                Some(0) => Ok(String::from_utf8_lossy(&said.out).trim().to_owned()),
+                Some(_) => Ok(String::new()),
+                None => Err(WorktreeError::Invalid("git was ended".into())),
+            }
         };
         let mut c = at.command(Hooks::Off)?;
+        apart(&mut c);
         if let Some(f) = file {
             c.env("GIT_INDEX_FILE", f);
         }
         Ok(Self {
-            head: say(&["rev-parse", "--verify", "--quiet", "HEAD"]),
-            branch: say(&["symbolic-ref", "--quiet", "HEAD"]),
+            head: say(&["rev-parse", "--verify", "--quiet", "HEAD"])?,
+            branch: say(&["symbolic-ref", "--quiet", "HEAD"])?,
             during: unfinished(at),
             staged: run_look(c, &["ls-files", "-s", "-z"], None)?.0,
         })
+    }
+
+    /// The commit it is on; empty before the first.
+    pub fn head(&self) -> &str {
+        &self.head
     }
 
     /// What git is in the middle of there ([`unfinished`]).
@@ -368,19 +405,40 @@ impl Position {
         (&self.head, &self.branch, self.during) != (&other.head, &other.branch, other.during)
     }
 
-    /// The first commit made here since: its short id and its subject.
-    pub fn next_commit(&self, at: &Own) -> Option<(String, String)> {
+    /// The first commit made here since.
+    pub fn next_commit(&self, at: &Own) -> Option<Made> {
         let since = format!("{}..HEAD", self.head);
-        let mut args = vec!["log", "--reverse", "--format=%h %s"];
+        let mut args = vec!["log", "--reverse", "--format=%H %h %s"];
         if self.head.is_empty() {
             args.push("HEAD");
         } else {
             args.extend(["--ancestry-path", &since]);
         }
         let list = look_text(at, &args).ok()?;
-        let (id, subject) = list.lines().next()?.split_once(' ')?;
-        Some((id.to_owned(), subject.to_owned()))
+        let mut cols = list.lines().next()?.splitn(3, ' ');
+        Some(Made {
+            id: cols.next()?.to_owned(),
+            short: cols.next()?.to_owned(),
+            subject: cols.next().unwrap_or_default().to_owned(),
+        })
     }
+}
+
+/// A commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    pub id: String,
+    pub short: String,
+    pub subject: String,
+}
+
+/// In a process group of its own: a Ctrl-C on the terminal, or a second one,
+/// is not for it.
+fn apart(c: &mut Command) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(c, 0);
+    #[cfg(not(unix))]
+    let _ = c;
 }
 
 /// Everything in the user's checkout, staged in a copy of git's index. It
@@ -593,6 +651,11 @@ impl Checkout for Staging<'_> {
     }
     fn git_dir(&self) -> Result<PathBuf> {
         self.at.git_dir()
+    }
+    fn plain_git(&self) -> Result<Command> {
+        let mut c = self.at.plain_git()?;
+        c.env("GIT_INDEX_FILE", self.index.file());
+        Ok(c)
     }
     fn command(&self, hooks: Hooks) -> Result<Command> {
         let mut c = self.at.command(hooks)?;
@@ -848,7 +911,7 @@ mod tests {
         assert_eq!(listed(), "?? later\n");
         assert_eq!(run(&top, &["show", "HEAD:a.txt"]), "staged\nand not\n");
         assert_eq!(run(&top, &["ls-files"]), "a.txt\nempty\nnew\n");
-        assert_eq!(here.next_commit(&own).expect("a commit").1, "all");
+        assert_eq!(here.next_commit(&own).expect("a commit").subject, "all");
         // Nothing to go back to: there is a commit.
         assert!(!staging.put_back().expect("asked"));
         assert_eq!(listed(), "?? later\n");
@@ -873,9 +936,9 @@ mod tests {
             run(&top, &["switch", "-q", "-c", name]);
         };
         // It changes no file and no staged one: only git's note says so.
-        let merging = |name: &str| {
-            run(&top, &["branch", name, "HEAD~1"]);
-            run(&top, &["update-ref", "MERGE_HEAD", name]);
+        let merging = |_: &str| {
+            let other = run(&top, &["rev-parse", "HEAD~1"]);
+            std::fs::write(top.join(".git/MERGE_HEAD"), other).expect("write");
         };
         for (i, does) in [
             &staged_file as &dyn Fn(&str),
@@ -926,7 +989,54 @@ mod tests {
         assert!(staging.install().expect("installed"));
         assert!(commit(&own, "first"));
         assert_eq!(run(dir.path(), &["status", "--porcelain"]), "");
-        assert_eq!(here.next_commit(&own).expect("a commit").1, "first");
+        assert_eq!(here.next_commit(&own).expect("a commit").subject, "first");
+    }
+
+    /// What is outside the folders of a sparse checkout, and there all the
+    /// same, is listed and committed; what is not there is not deleted.
+    #[test]
+    fn a_sparse_checkout_is_committed_as_listed() {
+        use crate::changes::tests::{repo, run, write};
+        let (_dir, own) = repo();
+        let top = own.path().to_owned();
+        std::fs::create_dir_all(top.join("y")).expect("mkdir");
+        std::fs::create_dir_all(top.join("x")).expect("mkdir");
+        for f in ["x/one", "x/two", "y/three"] {
+            write(&top, f, "1\n");
+        }
+        run(&top, &["add", "-A"]);
+        run(&top, &["commit", "-qm", "more"]);
+        run(&top, &["sparse-checkout", "set", "src"]);
+        assert!(!top.join("x").exists());
+        std::fs::create_dir_all(top.join("x")).expect("mkdir");
+        write(&top, "x/one", "changed\n");
+        write(&top, "x/new", "new\n");
+        let c = crate::changes::look(
+            &own,
+            &crate::changes::Since::LastCommit,
+            &mut crate::changes::Cache::default(),
+        )
+        .expect("a look");
+        let listed: Vec<&str> = c.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(listed, ["x/new", "x/one"]);
+        let here = Position::of(&own).expect("a position");
+        let staging = all_staged(&own, &here);
+        let staged = crate::changes::staged(&staging).expect("listed");
+        assert!(!crate::changes::beyond(&c, &staged), "{staged:?}");
+        assert!(
+            crate::changes::missing(&c, &staged).is_empty(),
+            "{staged:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_of_the_index_is_for_the_user_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let copy = IndexCopy::new().expect("a folder");
+        let dir = copy.file().parent().map(Path::to_owned).expect("a folder");
+        let mode = std::fs::metadata(dir).expect("there").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     /// Another git has the index: waited for, not taken from it.

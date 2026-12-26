@@ -329,7 +329,7 @@ fn common_dir(repo: &Path) -> Option<PathBuf> {
 
 /// The git folder of the worktree of `repo` at `path`, from the main
 /// repository's list of its worktrees.
-fn linked_git_dir(repo: &Path, path: &Path) -> Option<PathBuf> {
+pub(crate) fn linked_git_dir(repo: &Path, path: &Path) -> Option<PathBuf> {
     let list = std::fs::read_dir(common_dir(repo)?.join("worktrees")).ok()?;
     list.flatten().map(|e| e.path()).find(|dir| {
         read_small(&dir.join("gitdir")).is_some_and(|g| {
@@ -366,7 +366,7 @@ pub fn main_checkout(top: &Path) -> PathBuf {
         linked_git_dir(main, top)?;
         Some(main.to_owned())
     };
-    termos_core::paths::plain(main().unwrap_or_else(|| canonical(top)))
+    main().unwrap_or_else(|| canonical(top))
 }
 
 // ---------------------------------------------------------------- repo
@@ -1497,7 +1497,7 @@ pub fn stage_all<C: Checkout + ?Sized>(wt: &C) -> Result<()> {
 /// into repositories inside it: git runs `status` in each, with that
 /// repository's own filters and programs. Of those, only which commit
 /// they are at is recorded. The ones somebody made there, which are no
-/// submodules, stay out: which ones.
+/// submodules, stay out: which ones. (Git stops at one without a commit.)
 pub fn stage_known<C: Checkout + ?Sized>(wt: &C) -> Result<Vec<String>> {
     let recorded =
         |path: &str| wt.git_ok(&["rev-parse", "-q", "--verify", &format!("HEAD:{path}")]);
@@ -1524,11 +1524,30 @@ pub fn stage_known<C: Checkout + ?Sized>(wt: &C) -> Result<Vec<String>> {
         wt.git(&["update-index", "--force-remove", "--", path])?;
     }
     inner.retain(|(p, _)| !taken_back.contains(p));
+    // Git lists what is in a new folder, but a repository as a folder.
+    let new = wt.git(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let submodules = submodule_paths(wt);
+    let apart: Vec<String> = new
+        .split('\0')
+        .filter_map(|p| p.strip_suffix('/'))
+        .filter(|p| !submodules.contains(*p))
+        .map(str::to_owned)
+        .collect();
     let exclude: Vec<String> = inner
         .iter()
-        .map(|(path, _)| format!(":(exclude,literal){path}"))
+        .map(|(path, _)| path)
+        .chain(&apart)
+        .map(|path| format!(":(exclude,literal){path}"))
         .collect();
-    let mut args = vec!["add", "-A", "--", "."];
+    let mut args = vec!["add", "-A"];
+    // Files outside the folders of a sparse checkout, which are there all the
+    // same, and which a look lists. (Git 2.34; it refuses them otherwise.)
+    let sparse = wt.git_ok(&["config", "--type=bool", "--get", "core.sparseCheckout"])
+        && termos_core::git::version().is_some_and(|v| v >= (2, 34));
+    if sparse {
+        args.push("--sparse");
+    }
+    args.extend(["--", "."]);
     args.extend(exclude.iter().map(String::as_str));
     wt.git(&args)?;
     for (path, recorded) in &inner {
@@ -1553,8 +1572,7 @@ pub fn stage_known<C: Checkout + ?Sized>(wt: &C) -> Result<Vec<String>> {
             ])?;
         }
     }
-    let submodules = submodule_paths(wt);
-    let made: Vec<String> = inner_repositories(wt)?
+    let mut made: Vec<String> = inner_repositories(wt)?
         .into_iter()
         .map(|(p, _)| p)
         .filter(|p| !recorded(p) && !submodules.contains(p))
@@ -1562,6 +1580,9 @@ pub fn stage_known<C: Checkout + ?Sized>(wt: &C) -> Result<Vec<String>> {
     for p in &made {
         wt.git(&["update-index", "--force-remove", "--", p])?;
     }
+    made.extend(apart);
+    made.sort_unstable();
+    made.dedup();
     Ok(made)
 }
 

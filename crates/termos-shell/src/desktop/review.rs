@@ -43,6 +43,16 @@ impl Desktop {
         if !dir.is_empty() {
             return Some(self.resolve_path(dir));
         }
+        if self
+            .focused()
+            .is_some_and(|id| self.remote_of(id).is_some())
+        {
+            self.notify(
+                Level::Info,
+                format!("this pane is on another machine; `{command} FOLDER` is for one here"),
+            );
+            return None;
+        }
         let here = self.focused_cwd();
         if here.is_none() {
             self.notify(
@@ -86,10 +96,24 @@ impl Desktop {
             LaunchKind::ReviewSince => open.reopen() == app.reopen(),
             _ => open.reviews().is_some() && open.reviews() == app.reviews(),
         };
-        let open = self.panes.iter().find_map(|(id, p)| match &p.kind {
-            PaneKind::App(a) if same(a.as_ref()) => Some(*id),
-            _ => None,
-        });
+        // The one with comments, else one that was put aside.
+        let aside: Vec<PaneId> = self
+            .session
+            .workspaces
+            .iter()
+            .flat_map(|w| w.minimized())
+            .collect();
+        let open = self
+            .panes
+            .iter()
+            .filter_map(|(id, p)| match &p.kind {
+                PaneKind::App(a) if same(a.as_ref()) => {
+                    Some((a.unsent().is_some(), aside.contains(id), *id))
+                }
+                _ => None,
+            })
+            .max()
+            .map(|(.., id)| id);
         match open {
             Some(id) => self.show_pane(id),
             None => {
@@ -315,15 +339,20 @@ impl Desktop {
 
     /// Whether the agent in `id` can take a message now, as its hooks or its
     /// window say. Without a word from them it may be asking something, and
-    /// an Enter would say yes; and so it may still be when the user has
-    /// begun to answer.
+    /// an Enter would say yes. So it may in the middle of a turn, where the
+    /// hooks do not tell of every question, or not at once; and when the
+    /// user has begun to answer. Codex asks "Implement this plan?" after the
+    /// turn, and its hooks do not say so. What the user has begun to type
+    /// there is theirs to finish.
     fn takes_messages(&self, id: PaneId) -> bool {
         self.panes.get(&id).is_some_and(|p| match &p.kind {
-            PaneKind::App(_) => true,
+            PaneKind::App(app) => !app.busy() && !app.drafting(),
             PaneKind::Term { pty, .. } => {
-                !p.answering
+                !(p.answering || p.draft || p.working || p.noticed)
                     && p.hooked.as_ref().is_some_and(|h| {
-                        h.running && (h.group.is_none() || h.group == pty.foreground_group())
+                        h.running
+                            && h.cli != "codex"
+                            && (h.group.is_none() || h.group == pty.foreground_group())
                     })
             }
         })
@@ -355,15 +384,22 @@ impl Desktop {
         match self.panes.get_mut(&to).map(|p| &mut p.kind) {
             Some(PaneKind::App(app)) => {
                 // While it works its prompt takes text, but does not send.
-                let free = !app.busy();
                 let pasted = app.handle_paste(text);
-                let entered = if free {
+                let entered = if sure {
                     app.handle_key(KeyEvent::plain(KeyCode::Enter))
                 } else {
-                    says =
-                        format!("the review is in {who}'s prompt: Enter sends it when it is done");
+                    says = if app.busy() {
+                        format!("the review is in {who}'s prompt: Enter sends it when it is done")
+                    } else {
+                        format!(
+                            "the review is in {who}'s prompt, after what you typed: Enter sends both"
+                        )
+                    };
                     termos_core::app::AppEffect::None
                 };
+                if !sure {
+                    self.copy_quietly(text.to_owned(), ClipSource::App("review".into()));
+                }
                 self.app_effect(to, pasted);
                 self.app_effect(to, entered);
             }

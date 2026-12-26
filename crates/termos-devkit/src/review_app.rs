@@ -34,7 +34,7 @@ use crate::changes::{self, Cache, Change, Changes, DiffLine, LineKind, Since};
 use crate::checkout::{self, Checkout, Own};
 use crate::marks::Marks;
 use crate::order::{self, Kind};
-use crate::worktrees::Worktree;
+use crate::worktrees::{Worktree, WorktreeError};
 
 /// How often the window looks for new changes while it is on screen.
 const REFRESH: Duration = Duration::from_secs(3);
@@ -81,6 +81,14 @@ pub trait Source: Send + Sync {
     fn base(&self, branch: Option<&str>) -> Option<String>;
 }
 
+/// Git's own words come first: the command line they are about is long.
+fn said(e: &WorktreeError) -> String {
+    match e {
+        WorktreeError::Git { message, .. } => message.clone(),
+        e => e.to_string(),
+    }
+}
+
 /// The checkout on disk.
 struct Live {
     at: Subject,
@@ -99,11 +107,11 @@ impl Source for Live {
         if let Some(f) = cache.index_file() {
             let _ = self.index.set(f);
         }
-        found.map_err(|e| e.to_string())
+        found.map_err(|e| said(&e))
     }
     fn diff(&self, change: &Change, start: &str) -> Result<Vec<DiffLine>, String> {
         let index = self.index.get().map(PathBuf::as_path);
-        changes::file_diff(self.at.checkout(), change, start, index).map_err(|e| e.to_string())
+        changes::file_diff(self.at.checkout(), change, start, index).map_err(|e| said(&e))
     }
     fn print(&self, change: &Change) -> Option<String> {
         changes::print(self.at.checkout().path(), change)
@@ -203,6 +211,9 @@ pub struct ReviewApp {
     diff: Option<Shown>,
     /// One is being read; the next only after it, for what is selected then.
     loading: bool,
+    /// How often in a row the selected file's diff failed: read again once by
+    /// itself, and with `r`.
+    failed: u8,
     /// A look is under way; `r` pressed meanwhile looks again after it.
     looking: bool,
     again: bool,
@@ -349,6 +360,7 @@ impl ReviewApp {
             unnamed: HashSet::new(),
             diff: None,
             loading: false,
+            failed: 0,
             looking: false,
             again: false,
             cursor: 0,
@@ -628,11 +640,22 @@ impl ReviewApp {
                 let stamp = d.stamp;
                 if here && since == self.since {
                     let changed = self.diff.as_ref().is_none_or(|s| s.path != d.path);
-                    self.diff = Some(d);
                     if changed {
                         self.cursor = 0;
                         self.diff_top = 0;
+                    } else if let Ok(new) = &d.lines {
+                        // An agent wrote above it: the line stays where the
+                        // eye and the cursor are.
+                        let to = same_line(self.diff_lines(), self.cursor, new);
+                        self.diff_top = (self.diff_top + to).saturating_sub(self.cursor);
+                        self.cursor = to;
                     }
+                    self.failed = match &d.lines {
+                        Err(_) if !changed => self.failed.saturating_add(1),
+                        Err(_) => 1,
+                        Ok(_) => 0,
+                    };
+                    self.diff = Some(d);
                     let n = self.diff_lines().len();
                     self.cursor = self.cursor.min(n.saturating_sub(1));
                     if wanted.is_none_or(|(_, s)| s == stamp) {
@@ -693,7 +716,11 @@ impl ReviewApp {
         self.check_names();
         let now = self.file().map(|f| (f.path.clone(), f.stamp));
         let fold = self.rows.get(self.selected) == Some(&Row::Fold);
-        if self.diff.is_none() || now != before || (fold && self.made() != made_before) {
+        let again = match &self.diff {
+            Some(d) => d.lines.is_err() && self.failed < 2,
+            None => true,
+        };
+        if again || now != before || (fold && self.made() != made_before) {
             if now.as_ref().map(|n| &n.0) != before.as_ref().map(|b| &b.0) {
                 self.diff = None;
             }
@@ -930,6 +957,10 @@ impl ReviewApp {
 
     /// The comments as one message for the agent.
     pub fn message_for_agent(&self) -> String {
+        self.message_with(&self.comments)
+    }
+
+    fn message_with(&self, comments: &[Comment]) -> String {
         let branch = match (&self.subject, &self.changes) {
             (Subject::Worktree(w), _) => format!("this worktree (branch {})", w.branch),
             (
@@ -943,7 +974,7 @@ impl ReviewApp {
             _ => "this folder".to_owned(),
         };
         let mut m = format!("Review comments on your changes in {branch}:\n\n");
-        for c in &self.comments {
+        for c in comments {
             let mut place = c.path.clone();
             if !c.at.is_empty() {
                 place.push_str(&format!(", {}", c.at));
@@ -1204,7 +1235,10 @@ impl App for ReviewApp {
     }
 
     fn unsent(&self) -> Option<String> {
-        (!self.comments.is_empty()).then(|| self.message_for_agent())
+        // The one being typed too.
+        let typed = self.typing.iter().filter(|c| !c.text.trim().is_empty());
+        let all: Vec<Comment> = self.comments.iter().chain(typed).cloned().collect();
+        (!all.is_empty()).then(|| self.message_with(&all))
     }
 
     fn agents_said(&mut self, said: Vec<AgentSaid>) {
@@ -1272,6 +1306,10 @@ impl App for ReviewApp {
             }
             return AppEffect::Redraw;
         }
+        // Ctrl-P is no `p`, which opens a pull request.
+        if key.mods.intersects(Mods::CTRL | Mods::ALT) {
+            return AppEffect::None;
+        }
         let closing = std::mem::take(&mut self.closing);
         let had = self.message.take().is_some();
         let page = usize::from(self.body.1.max(2) - 1);
@@ -1331,6 +1369,7 @@ impl App for ReviewApp {
                 }
             }
             KeyCode::Char('r') => {
+                self.failed = 0;
                 if self.looking {
                     self.again = true;
                 } else {
@@ -1595,6 +1634,41 @@ impl App for ReviewApp {
             Style::new().fg(c.muted),
         );
     }
+}
+
+/// Where the line `at` of `old` is in `new`: the same text with the most of
+/// the same around it, the nearest of those; else the line that has its
+/// number now.
+fn same_line(old: &[DiffLine], at: usize, new: &[DiffLine]) -> usize {
+    let Some(line) = old.get(at) else {
+        return 0;
+    };
+    let same = |a: Option<&DiffLine>, b: Option<&DiffLine>| match (a, b) {
+        (Some(a), Some(b)) => a.kind == b.kind && a.text == b.text,
+        _ => false,
+    };
+    let around = |i: usize| {
+        (1..=3)
+            .flat_map(|d| {
+                [
+                    (at.checked_sub(d), i.checked_sub(d)),
+                    (Some(at + d), Some(i + d)),
+                ]
+            })
+            .filter(|(a, b)| same(a.and_then(|a| old.get(a)), b.and_then(|b| new.get(b))))
+            .count()
+    };
+    let found = (0..new.len())
+        .filter(|i| same(Some(line), new.get(*i)))
+        .max_by_key(|i| (around(*i), std::cmp::Reverse(i.abs_diff(at))));
+    let numbered = || {
+        let n = line.new?;
+        new.iter().position(|l| l.new.is_some_and(|m| m >= n))
+    };
+    found
+        .or_else(numbered)
+        .unwrap_or(at)
+        .min(new.len().saturating_sub(1))
 }
 
 /// The line for a comment being typed: its end, where the cursor is, with
@@ -2203,6 +2277,52 @@ mod tests {
         assert_eq!(press(&mut a, "q"), AppEffect::Close);
     }
 
+    /// The agent writes on while the user reads: the cursor stays on its
+    /// line.
+    #[test]
+    fn the_cursor_stays_on_its_line() {
+        let diff = |lines: &[&str]| {
+            changes::parse_diff(&format!("@@ -1,9 +1,9 @@\n{}\n", lines.join("\n")))
+        };
+        let old = diff(&[" a", "-b", "+c", " }", " d", "+e", " }", " f"]);
+        // Two lines came in at the top.
+        let new = diff(&["+x", "+}", " a", "-b", "+c", " }", " d", "+e", " }", " f"]);
+        for i in 1..old.len() {
+            assert_eq!(same_line(&old, i, &new), i + 2, "{:?}", old[i]);
+        }
+        // Gone: the one that has its number now.
+        let without = diff(&[" a", "-b", "+c", " }", " d", " }", " f"]);
+        assert_eq!(without[same_line(&old, 6, &without)].text, "}");
+        assert_eq!(same_line(&old, 3, &[]), 0);
+    }
+
+    #[test]
+    fn a_letter_with_ctrl_is_another_key() {
+        let (_dir, mut a, _) = own(many());
+        press(&mut a, "cone\n");
+        for c in ['u', 's', 'C', 'q', 'v', 'c', 'p'] {
+            for mods in [Mods::CTRL, Mods::ALT] {
+                let key = KeyEvent {
+                    mods,
+                    ..KeyEvent::ch(c)
+                };
+                assert_eq!(a.handle_key(key), AppEffect::None, "{c}");
+            }
+        }
+        assert_eq!(a.comments().len(), 1);
+    }
+
+    /// A diff that failed is read again with the next look.
+    #[test]
+    fn a_failed_diff_is_tried_again() {
+        let (_dir, mut a, _) = own(many());
+        let shown = a.diff.as_mut().expect("a diff");
+        shown.lines = Err("git took too long".into());
+        assert!(render(&mut a, 110, 14).contains("git took too long"));
+        a.look(false);
+        assert!(!render(&mut a, 110, 14).contains("git took too long"));
+    }
+
     /// What was typed is seen where the cursor is, and is sent also when the
     /// button is clicked without an Enter before.
     #[test]
@@ -2235,8 +2355,10 @@ mod tests {
             text.contains("first") && text.contains("the last words"),
             "{text}"
         );
-        // Closed some other way, they are kept.
+        // Closed some other way, they are kept, with the one half written.
         assert_eq!(a.unsent(), Some(text));
+        press(&mut a, "chalf");
+        assert!(a.unsent().is_some_and(|t| t.contains(": half\n")));
     }
 
     /// The diff is the selected file's, also when another one is selected by

@@ -89,6 +89,8 @@ impl std::fmt::Debug for Place<'_> {
 struct Active {
     item: Item,
     slots: BTreeSet<i64>,
+    /// Its account in each, where that changed.
+    accounts: BTreeMap<i64, String>,
 }
 
 fn seconds(date: Date, tz: &TimeZone) -> Option<i64> {
@@ -117,9 +119,17 @@ pub fn read(at: &Place<'_>, first: Date, last: Date) -> Days {
         let list = talks::list(&homes, since, until);
         found.skipped = list.skipped;
         all.extend(list.talks.into_iter().map(|t| Active {
+            accounts: if t.accounts.len() > 1 {
+                t.active
+                    .iter()
+                    .filter_map(|s| Some((*s, t.account_at(*s)?.to_owned())))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
             item: Item {
                 who: t.tool.title().to_owned(),
-                account: t.accounts.into_iter().next().filter(|a| a != DEFAULT),
+                account: t.accounts.first().filter(|a| *a != DEFAULT).cloned(),
                 title: t.title,
                 folder: t.folder,
                 from: 0,
@@ -156,9 +166,15 @@ fn by_day(all: Vec<Active>, since: i64, until: i64, tz: &TimeZone) -> Vec<Day> {
             e.1 = t + SLOT;
         }
         for (date, (from, to)) in on {
+            // The one it ended that day under.
+            let account = match a.accounts.get(&(to / SLOT - 1)) {
+                Some(name) => Some(name.clone()).filter(|n| n != DEFAULT),
+                None => a.item.account.clone(),
+            };
             days.entry(date).or_default().push(Item {
                 from,
                 to,
+                account,
                 ..a.item.clone()
             });
         }
@@ -228,13 +244,15 @@ fn own(paths: &Paths, since: i64) -> Vec<Active> {
             .iter()
             .filter(|e| matches!(e.event, audit::Event::Tool { .. }))
             .map(|e| &e.time);
-        slots.extend(
-            [&s.created, &s.updated]
-                .into_iter()
-                .chain(tools)
-                .filter_map(|t| slot_of(t)),
-        );
+        slots.extend(tools.filter_map(|t| slot_of(t)));
+        if slots.is_empty() {
+            // The best there is. (Saved by an older TermOS, it is when the
+            // window was opened.)
+            slots.extend(slot_of(&s.created));
+        }
+        slots.extend(slot_of(&s.updated));
         out.push(Active {
+            accounts: BTreeMap::new(),
             slots,
             item: Item {
                 who: "TermOS's agent".to_owned(),
@@ -269,6 +287,7 @@ fn plans(state_dir: &Path, since: i64) -> Vec<Active> {
             _ => None,
         });
         out.push(Active {
+            accounts: BTreeMap::new(),
             slots: entries.iter().filter_map(|e| slot_of(&e.time)).collect(),
             item: Item {
                 who: "Harness".to_owned(),
@@ -481,6 +500,49 @@ pub(crate) mod tests {
         assert_eq!(d.days.iter().map(|d| d.items.len()).sum::<usize>(), 2);
         // Nothing was written, and what was asked is in no log.
         assert!(!format!("{d:?}").contains("Explain"));
+    }
+
+    /// Continued under another account today, it was the first one's
+    /// yesterday.
+    #[test]
+    fn a_day_has_the_account_of_that_day() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = logs(dir.path());
+        let id = "0b8f6f0a-1111-4222-8333-444455556666";
+        let first = std::fs::read_to_string(
+            dir.path()
+                .join(format!("home/.claude/projects/-w-api/{id}.jsonl")),
+        )
+        .expect("the log");
+        write(
+            &p.data_dir.join("accounts/accounts.toml"),
+            "[accounts.claude.work]\n",
+        );
+        let more = first
+            .lines()
+            .next()
+            .expect("a row")
+            .replace("24T21:50", "25T09:00");
+        write(
+            &p.data_dir
+                .join(format!("accounts/claude/work/projects/-w-api/{id}.jsonl")),
+            &format!("{first}{more}\n"),
+        );
+        let utc = TimeZone::UTC;
+        let d = look(
+            dir.path(),
+            &p,
+            &Config::default(),
+            utc,
+            "2026-12-24",
+            "2026-12-25",
+        );
+        let got: Vec<_> = d
+            .days
+            .iter()
+            .map(|d| (d.date.day(), d.items[0].account.as_deref()))
+            .collect();
+        assert_eq!(got, [(25, Some("work")), (24, None)]);
     }
 
     /// A day on which TermOS's agent only answered is one it worked on;

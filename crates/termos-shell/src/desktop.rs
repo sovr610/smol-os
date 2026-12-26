@@ -95,6 +95,12 @@ pub struct Pane {
     /// for it alone until it says that it goes on (it can ask for more), or
     /// has ended.
     answering: bool,
+    /// Something was typed or pasted here since the last Enter: a message's
+    /// beginning, which an Enter would send.
+    draft: bool,
+    /// The program sent a notification of its own since its hooks last spoke
+    /// (OSC 9): it may be asking something they do not tell of.
+    noticed: bool,
     pub size: (u16, u16),
     /// Rang the bell while not visible.
     pub bell: bool,
@@ -1427,6 +1433,8 @@ impl Desktop {
                 said: None,
                 working: false,
                 answering: false,
+                draft: false,
+                noticed: false,
                 app_attention: None,
             },
         );
@@ -1590,6 +1598,8 @@ impl Desktop {
                 said: None,
                 working: false,
                 answering: false,
+                draft: false,
+                noticed: false,
                 app_attention: None,
             },
         );
@@ -2131,18 +2141,33 @@ impl Desktop {
     /// Closes a pane; what was written in its window and went nowhere is on
     /// the clipboard then.
     fn close_pane(&mut self, id: PaneId) {
-        let unsent = self.panes.get(&id).and_then(|p| match &p.kind {
-            PaneKind::App(app) => app.unsent(),
-            PaneKind::Term { .. } => None,
-        });
-        if let Some(text) = unsent {
-            self.copy_quietly(text, ClipSource::App("review".into()));
+        self.keep_unsent(&[id]);
+        self.remove_pane(id);
+    }
+
+    /// The same for all windows, before the session ends.
+    pub fn keep_all_unsent(&mut self) {
+        let ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        self.keep_unsent(&ids);
+    }
+
+    /// What was written in these windows and not sent goes to the clipboard,
+    /// all of it together.
+    fn keep_unsent(&mut self, ids: &[PaneId]) {
+        let unsent: Vec<String> = ids
+            .iter()
+            .filter_map(|id| match &self.panes.get(id)?.kind {
+                PaneKind::App(app) => app.unsent(),
+                PaneKind::Term { .. } => None,
+            })
+            .collect();
+        if !unsent.is_empty() {
+            self.copy_quietly(unsent.join("\n\n"), ClipSource::App("review".into()));
             self.notify(
                 Level::Info,
                 "the comments were not sent: they are on the clipboard",
             );
         }
-        self.remove_pane(id);
     }
 
     fn remove_pane(&mut self, id: PaneId) {
@@ -2252,6 +2277,9 @@ impl Desktop {
     fn write_to_pane(&mut self, id: PaneId, bytes: Vec<u8>) {
         if let Some(p) = self.panes.get_mut(&id)
             && {
+                if !ask::only_reports(&bytes) {
+                    p.draft = !ask::ends_line(&bytes);
+                }
                 if p.asked && !ask::only_moves(&bytes) {
                     p.asked = false;
                     p.answering = true;
@@ -2934,11 +2962,13 @@ impl Desktop {
                     .get(idx)
                     .map(Workspace::panes)
                     .unwrap_or_default();
+                self.keep_unsent(&panes);
                 for p in panes {
-                    self.close_pane(p);
+                    self.remove_pane(p);
                 }
             }
             PromptKind::Confirm(Confirmed::Quit) => {
+                self.keep_all_unsent();
                 let ids: Vec<PaneId> = self.panes.keys().copied().collect();
                 for id in ids {
                     if let Some(Pane {
@@ -3614,9 +3644,17 @@ impl Desktop {
                 });
             }
             Command::Quit => {
+                let unsent = self
+                    .panes
+                    .values()
+                    .any(|p| matches!(&p.kind, PaneKind::App(app) if app.unsent().is_some()));
                 self.ui.prompt = Some(Prompt::confirm(
                     Confirmed::Quit,
-                    "close this session and all its panes",
+                    if unsent {
+                        "close this session and all its panes (comments not sent go to the clipboard)"
+                    } else {
+                        "close this session and all its panes"
+                    },
                 ));
             }
         }

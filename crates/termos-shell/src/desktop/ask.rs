@@ -121,6 +121,23 @@ fn question(b: &Block, place: &Place) -> String {
     )
 }
 
+/// Whether what is typed ends with Enter, which sends it (also in the Kitty
+/// keyboard's form); with Shift it is a new line.
+pub(super) fn ends_line(bytes: &[u8]) -> bool {
+    matches!(bytes, [.., b'\r'] | [0x1b, b'[', b'1', b'3', b'u'])
+}
+
+/// Whether it says what the mouse, the focus or a key let go did: nothing is
+/// typed with it.
+pub(super) fn only_reports(bytes: &[u8]) -> bool {
+    match bytes {
+        [0x1b, b'[', b'M', _, _, _] | [0x1b, b'[', b'I' | b'O'] => true,
+        [0x1b, b'[', b'<', .., b'M' | b'm'] => true,
+        [0x1b, b'[', params @ .., b'u'] => params.ends_with(b":3"),
+        _ => false,
+    }
+}
+
 /// Whether what a key or the mouse sends to a program only moves in its
 /// question; anything else can answer or dismiss it. With the Kitty
 /// keyboard Esc and Ctrl-C are sequences too.
@@ -196,25 +213,30 @@ impl Desktop {
         };
         // What an agent's hooks said, where the system does not know.
         let hooked = || p.hooked.as_ref().filter(|h| h.running)?.cwd.clone();
-        // A shell says its folder at its prompt, and PowerShell's is known
-        // from there only. A program it started since can be elsewhere:
-        // `cd ../other && claude`.
-        if pty.foreground_name().is_none_or(|n| is_shell(&n)) {
-            p.cwd
-                .clone()
-                .or_else(|| pty.foreground_cwd())
+        // An agent works where it was started: `cd ../other && claude`.
+        if self.agent_in(id).is_some() {
+            return pty
+                .foreground_cwd()
                 .or_else(hooked)
-        } else {
-            pty.foreground_cwd()
-                .or_else(hooked)
-                .or_else(|| p.cwd.clone())
+                .or_else(|| p.cwd.clone());
         }
+        // Otherwise the user is where the shell is, also while `git log` went
+        // to the top of the project. A shell says it at its prompt; with a
+        // program in front since, the system knows it better.
+        let now = || {
+            (!pty.own_program_in_front())
+                .then(|| pty.own_cwd())
+                .flatten()
+        };
+        now()
+            .or_else(|| p.cwd.clone())
+            .or_else(|| pty.foreground_cwd())
     }
 
     /// The other machine the shell in a pane is on, by its name (empty: not
     /// known), and the folder there: said by that shell, or `ssh` has the
     /// terminal.
-    fn remote_of(&self, id: PaneId) -> Option<(String, Option<PathBuf>)> {
+    pub(super) fn remote_of(&self, id: PaneId) -> Option<(String, Option<PathBuf>)> {
         let p = self.panes.get(&id)?;
         let PaneKind::Term { pty, .. } = &p.kind else {
             return None;
@@ -505,6 +527,28 @@ mod tests {
             state: BlockState::Finished,
             cut: false,
         }
+    }
+
+    #[test]
+    fn what_begins_a_message_is_told_from_reports() {
+        for report in [
+            "\x1b[<0;3;4M",
+            "\x1b[<0;3;4m",
+            "\x1b[M !!",
+            "\x1b[I",
+            "\x1b[13;1:3u",
+        ] {
+            assert!(only_reports(report.as_bytes()), "{report:?}");
+        }
+        // The arrow up brings an old message back.
+        for typed in ["x", "\x1b[A", "\x1b[200~M\x1b[201~", "\x1b[97u", "\x7f"] {
+            assert!(!only_reports(typed.as_bytes()), "{typed:?}");
+            assert!(!ends_line(typed.as_bytes()), "{typed:?}");
+        }
+        for enter in ["\r", "claude\r", "\x1b[13u"] {
+            assert!(ends_line(enter.as_bytes()), "{enter:?}");
+        }
+        assert!(!ends_line(b"\x1b[13;2u"), "a new line");
     }
 
     #[test]

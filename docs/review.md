@@ -73,12 +73,17 @@ the review closes and shows you the agent.
 - **An agent that waits for an answer** gets nothing: TermOS puts the review
   aside and shows you the question. `C-b v` brings it back, with your
   comments.
-- **When TermOS cannot tell** whether it waits (its hooks have said nothing
-  yet, or you have begun to answer), the comments go into its prompt without
-  an Enter, which could say yes to something. Look, then press it yourself.
+- **Otherwise TermOS presses Enter only when that is safe:** the agent's hooks
+  say that its turn is over, and you have typed nothing there since. While it
+  works, before its hooks have spoken, when you have begun a message or an
+  answer, and always for Codex, which can ask about its plan without saying
+  so, the comments go into its prompt without the Enter: it could say yes to
+  something, or send your half sentence. Look, then press it yourself. They
+  are on the clipboard as well.
 
 Comments are not lost: a review with some of them closes only when you press
-`q` twice, and what was not sent is on the clipboard then.
+`q` twice, and what was not sent is on the clipboard then, also when the
+session ends.
 
 ## In your editor
 
@@ -100,9 +105,13 @@ It asks every time.
   are asked again. What it writes after your answer stays out. A file that
   somebody writes to all the time, such as a log, is pointed out once and then
   committed as it is when you answer.
+- **What a hook stages** goes in, as with `git commit` by hand, and so does
+  what an agent stages while your hooks run. TermOS names such files after the
+  commit, and warns when there are credentials in them.
 - **It is your commit:** your hooks, editor, name and signature.
 - **When nothing is committed** (a hook refuses, you close the editor without
-  a message, Ctrl-C), what you had staged is back as it was. While git runs,
+  a message, Ctrl-C, you close the window), what you had staged is back as it
+  was. While git runs,
   everything is staged, as after `git add -A`; if the computer stops just
   then, it stays so.
 - **Credentials** in the changes stop it, as in a
@@ -143,8 +152,9 @@ offset, and what was left out.
   masked (keys, tokens, passwords in addresses and assignments); a password
   in a plain sentence is not recognised.
 - **Sessions nobody typed into** (`claude -p`, `codex exec`, harness tasks)
-  are left out; `a` or `--all` shows them. One you went on with by hand is
-  yours. Gemini CLI does not say which of its sessions those are.
+  are left out; `a` or `--all` shows them. A Claude Code one you went on with
+  by hand is yours; Codex keeps no word of that, and Gemini CLI does not say
+  which of its sessions those are.
 - **It can miss some:** the CLIs delete old logs (Claude Code and Gemini CLI
   after 30 days) and keep none when told so. TermOS's agent is listed on the
   days it answered or used a tool as far back as the command center's history

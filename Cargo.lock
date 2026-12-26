@@ -5927,6 +5927,7 @@ dependencies = [
  "flate2",
  "portable-pty",
  "regex",
+ "rustix",
  "sysinfo",
  "tempfile",
  "termos-core",

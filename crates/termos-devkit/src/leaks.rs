@@ -84,6 +84,19 @@ pub fn staged<C: Checkout + ?Sized>(wt: &C) -> Result<Vec<Leak>, WorktreeError> 
     search(wt, &["diff", "--cached"])
 }
 
+/// In what `to` adds to `from`; empty: to nothing.
+pub fn between<C: Checkout + ?Sized>(
+    at: &C,
+    from: &str,
+    to: &str,
+) -> Result<Vec<Leak>, WorktreeError> {
+    if from.is_empty() {
+        search(at, &["show", "--format=", to])
+    } else {
+        search(at, &["diff", from, to])
+    }
+}
+
 /// In what the branch's commits add to its base, each by itself: a merge
 /// or a push takes the history along.
 pub fn in_branch(wt: &Worktree) -> Result<Vec<Leak>, WorktreeError> {

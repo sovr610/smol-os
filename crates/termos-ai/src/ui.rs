@@ -575,13 +575,22 @@ impl App for AgentWindow {
     }
 
     fn handle_paste(&mut self, text: &str) -> AppEffect {
-        self.input.insert(text);
+        if matches!(self.phase(), Some(Phase::Starting)) {
+            // What the line will be for is not known yet.
+            self.first_message(text);
+        } else {
+            self.input.insert(text);
+        }
         AppEffect::Redraw
+    }
+
+    fn drafting(&self) -> bool {
+        self.first.is_some() || !self.input.text.is_empty()
     }
 
     fn first_message(&mut self, text: &str) {
         // Until it is ready the same line takes a passphrase or a model.
-        self.first = Some(text.to_owned());
+        self.first.get_or_insert_default().push_str(text);
         self.catch_up();
     }
 

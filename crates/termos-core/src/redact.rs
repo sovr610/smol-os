@@ -46,10 +46,34 @@ static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// `name = value` where the name says it is secret: the value goes.
 static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b([A-Za-z0-9_\-]*(?:api[_\-]?key|secret|token|password|passwd|passphrase|[_\-]pass|[_\-]pwd)[A-Za-z0-9_\-]*)(["']?\s*[:=]\s*["']?)([^\s"',;]{6,})"#,
+        r#"(?i)\b([A-Za-z0-9_\-]*(?:api[_\-]?key|secret|token|password|passwd|passphrase)[A-Za-z0-9_\-]*)(["']?\s*[:=]\s*["']?)([^\s"',;]{6,})"#,
     )
     .expect("a valid built-in pattern")
 });
+
+/// The same for `DB_PASS=…`, `db-pwd: …`, `DB_PASS_PROD=…`. `tests_passed`
+/// and `by_pass_cache` are other words, and a render pass is no password
+/// ([`is_code`]).
+static PASS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"\b((?i:[a-z0-9_\-]*[_\-](?:pass|pwd))|[A-Z0-9_]*_(?:PASS|PWD)(?:[0-9]+|_[A-Z0-9_]+))(["']?\s*[:=]\s*["']?)([^\s"',;]{6,})"#,
+    )
+    .expect("a valid built-in pattern")
+});
+
+/// A word, a name or a path of them (`self.shadow_pass`, `&RenderPass`), or
+/// what is called or has a type (`device.begin(…)`). With a digit in it, it
+/// may be a password.
+static CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^:|^[&*]?[A-Za-z_]+(?:(?:::|\.)[A-Za-z_]+)*(?:$|[(<])")
+        .expect("a valid built-in pattern")
+});
+
+/// Whether the value after a name that ends in `_pass` is code or a word:
+/// not in `NAME=value` as a shell has it, nor in quotes.
+fn is_code(sep: &str, value: &str) -> bool {
+    sep != "=" && !sep.ends_with(['"', '\'']) && CODE.is_match(value)
+}
 
 /// `--password VALUE`: the next word goes.
 static FLAG: LazyLock<Regex> = LazyLock::new(|| {
@@ -60,17 +84,40 @@ static FLAG: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A password in a place of its own: in an address
-/// (`postgres://user:PASSWORD@host`), in a header with name and password, in
-/// `curl -u user:PASSWORD`. The part before it stays.
+/// (`postgres://user:PASSWORD@host`, up to the last `@` of it), in a header
+/// with name and password. The part before it stays.
 static IN_PLACE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]{0,64}:)([^\s/@]{3,})(@)",
+        r#"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@"'`<>,;(){}\[\]?#\\]{0,64}:)([^\s/"<>`\\]{3,})(@)"#,
         r#"(?i)\b(authorization["']?\s*[:=]\s*["']?basic\s+)([a-z0-9+/=]{8,})()"#,
-        r#"(?i)(\bcurl\b[^\n]*?\s(?:-u|--user|--proxy-user)[ =]*["']?[^\s:"']+:)([^\s"']{3,})()"#,
     ]
     .iter()
     .map(|p| Regex::new(p).expect("a valid built-in pattern"))
     .collect()
+});
+
+/// `3000,bob` in `http://localhost:3000,bob@example.org`: a port, and what
+/// comes after the address.
+static PORT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9]{1,5}[,;(){}\[\]?#'|]").expect("a valid built-in pattern"));
+
+/// A `curl` command, also over several lines, by `\` at their end or in
+/// quotes.
+static CURL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\bcurl\b(?:"(?:[^"\\]|\\[\s\S])*"|'[^']*'|\\\r?\n|[^\n"'\\]|["'\\])*"#)
+        .expect("a valid built-in pattern")
+});
+
+/// Its `-u user:PASSWORD`, also with other letters (`-su`).
+static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(\s(?:-[a-z]*u|--user|--proxy-user)(?:[ =]|\\\r?\n)*["']?[^\s:"'/\\]+:)([^\s"']{3,})"#)
+        .expect("a valid built-in pattern")
+});
+
+/// A line that goes on with one, where only lines are seen.
+static USER_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^(\s*(?:-u|--user|--proxy-user)[ =]+["']?[^\s:"'/]+:)([^\s"']{3,})"#)
+        .expect("a valid built-in pattern")
 });
 
 /// Whether a value is a word of a sentence: letters in one case, or with a
@@ -246,7 +293,7 @@ impl Redactor {
             if re.is_match(&out) {
                 out = re
                     .replace_all(&out, |c: &regex::Captures<'_>| {
-                        if plain(&c[2]) {
+                        if plain(&c[2]) || PORT.is_match(&c[2]) {
                             c[0].to_owned()
                         } else {
                             format!("{}{MARK}{}", &c[1], &c[3])
@@ -262,10 +309,42 @@ impl Redactor {
                 && !c[2].contains('=')
                 && (is_word(&c[3]) || c[3].contains("://") || c[3].starts_with(':'))
         };
+        // `docker run -u 1000:1000`
+        let number = |v: &str| v.bytes().all(|b| b.is_ascii_digit());
+        let user = |c: &regex::Captures<'_>| {
+            if plain(&c[2]) || number(&c[2]) {
+                c[0].to_owned()
+            } else {
+                format!("{}{MARK}", &c[1])
+            }
+        };
+        if CURL.is_match(&out) {
+            out = CURL
+                .replace_all(&out, |c: &regex::Captures<'_>| {
+                    CURL_USER.replace_all(&c[0], user).into_owned()
+                })
+                .into_owned();
+        }
+        if USER_LINE.is_match(&out) {
+            out = USER_LINE.replace_all(&out, user).into_owned();
+        }
+        if PASS.is_match(&out) {
+            out = PASS
+                .replace_all(&out, |c: &regex::Captures<'_>| {
+                    if plain(&c[3]) || is_code(&c[2], &c[3]) {
+                        c[0].to_owned()
+                    } else {
+                        format!("{}{}{MARK}", &c[1], &c[2])
+                    }
+                })
+                .into_owned();
+        }
         if ASSIGNMENT.is_match(&out) {
             out = ASSIGNMENT
                 .replace_all(&out, |c: &regex::Captures<'_>| {
-                    if plain(&c[3]) || said(c) {
+                    // `token::tests::it_works` is a path.
+                    let path = c[2].ends_with(':') && c[3].starts_with(':');
+                    if plain(&c[3]) || said(c) || path {
                         c[0].to_owned()
                     } else {
                         format!("{}{}{MARK}", &c[1], &c[2])
@@ -327,6 +406,35 @@ mod tests {
             ("export DB_PASS=hunter22x", "export DB_PASS=[redacted]"),
             ("passphrase: hunter22x", "passphrase: [redacted]"),
             (
+                "curl https://x -d '{\n \"a\": 1\n}' -u \\\n admin:hunter22x",
+                "curl https://x -d '{\n \"a\": 1\n}' -u \\\n admin:[redacted]",
+            ),
+            (
+                "postgres://admin:pa(ss,w0rd;1@host and mysql://al:p#ssw?rd99@host",
+                "postgres://admin:[redacted]@host and mysql://al:[redacted]@host",
+            ),
+            ("DB_PASS=hun(ter<22x", "DB_PASS=[redacted]"),
+            ("DB_PASS2=hunter22x", "DB_PASS2=[redacted]"),
+            ("DB_PASS_PROD=hunter", "DB_PASS_PROD=[redacted]"),
+            ("db_pass: hunter22x", "db_pass: [redacted]"),
+            ("db-pwd: \"hunter22x\"", "db-pwd: \"[redacted]\""),
+            (
+                "postgres://admin:P@ssw0rd99@db.example.org/prod",
+                "postgres://admin:[redacted]@db.example.org/prod",
+            ),
+            (
+                "curl -sSu bob:hunter22x --proxy-user al:hunter33x https://x",
+                "curl -sSu bob:[redacted] --proxy-user al:[redacted] https://x",
+            ),
+            (
+                "curl -X POST \\\n  -u \"admin:hunter22x\" \\\n  http://127.0.0.1:9/x",
+                "curl -X POST \\\n  -u \"admin:[redacted]\" \\\n  http://127.0.0.1:9/x",
+            ),
+            (
+                "  --user admin:hunter22x \\",
+                "  --user admin:[redacted] \\",
+            ),
+            (
                 "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
                 "jwt [redacted]",
             ),
@@ -341,6 +449,27 @@ mod tests {
             "uses basic authentication here",
             "bypass=nothing-to-see",
             "12 tests pass: 123456 checks",
+            r#"{"url":"http://localhost:3000","email":"me@example.org","n":1}"#,
+            r#"{"registry":"http://localhost:4873","needs":{"@scope/ui":"1"}}"#,
+            "http://localhost:3000,bob@example.org,active",
+            "http://localhost:3000?next=me@example.org",
+            "<a href=\"http://localhost:3000\">me@example.org</a>",
+            "http://localhost:3000/@fs/x",
+            "http://[::1]:3000/x@y",
+            "test optimizer::inline_pass::tests::it_inlines ... FAILED",
+            "test token::tests::they_are_read ... ok",
+            "checks_passed=1048576",
+            "ssl-passthrough: \"enabled\"",
+            "let render_pass = encoder.begin_render_pass(&desc);",
+            "let last_pass = other_pass;",
+            "let render_pass = self.shadow_pass;",
+            "render_pass: &RenderPass,",
+            "first_pass: shadows are too dark",
+            "by_pass_cache: enabled",
+            r#"{"homepage":"https://example.org","email":"alice@example.org"}"#,
+            "name,https://example.org,mail:alice@example.org",
+            "<a href=\"https://example.org\">mailto:alice@example.org</a>",
+            "docker run \\\n  -u 1000:1000 \\\n  image",
         ] {
             assert_eq!(m.text(plain), plain);
         }

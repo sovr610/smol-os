@@ -524,10 +524,10 @@ fn run_cli(args: impl IntoIterator<Item = String>) -> anyhow::Result<ExitCode> {
             *wait,
             worktree_cmd::worktree_command(action, &paths, &config_path),
         ),
-        Some(Cmd::Commit(args)) => agents::pause(
-            args.wait,
-            review_cmd::commit_command(args, &paths, &config_path),
-        ),
+        Some(Cmd::Commit(args)) => {
+            let done = review_cmd::commit_command(args, &paths, &config_path);
+            agents::pause(args.wait && !review_cmd::closed(), done)
+        }
         Some(Cmd::Trust(args)) => trust_cmd::trust_command(args, &paths),
         Some(Cmd::Audit { action }) => agents::audit_command(action, &paths),
         Some(Cmd::Play {

@@ -332,6 +332,8 @@ impl Workspace {
         };
         f.minimized = !f.minimized;
         if f.minimized {
+            // Zoomed, it would go on hiding the others.
+            self.zoomed = self.zoomed.filter(|z| *z != pane);
             if self.focus == Some(pane) {
                 self.focus = None;
                 self.last_focus = self.last_focus.filter(|p| *p != pane);
@@ -803,6 +805,11 @@ mod tests {
         assert!(ws.placement(AREA).floats.is_empty());
         ws.toggle_minimize(p(2));
         assert_eq!(ws.focus(), Some(p(2)));
+        // A zoomed one does not leave an empty workspace behind.
+        ws.toggle_zoom();
+        ws.toggle_minimize(p(2));
+        assert_eq!(ws.placement(AREA).tiled, vec![(p(1), AREA)]);
+        assert_eq!(ws.focus(), Some(p(1)));
     }
 
     #[test]

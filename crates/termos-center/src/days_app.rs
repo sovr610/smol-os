@@ -385,6 +385,10 @@ impl App for DaysApp {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> AppEffect {
+        use termos_core::input::Mods;
+        if key.mods.intersects(Mods::CTRL | Mods::ALT) {
+            return AppEffect::None;
+        }
         let had = self.message.is_some();
         let effect = match key.code {
             KeyCode::Esc | KeyCode::Char('q') => AppEffect::Close,

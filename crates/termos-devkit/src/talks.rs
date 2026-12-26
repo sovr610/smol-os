@@ -82,8 +82,11 @@ pub struct Talk {
     /// for the caller to sort into the user's days.
     pub active: BTreeSet<i64>,
     /// Not talked to by a person: `claude -p` and the agent SDKs, `codex
-    /// exec`. Gemini CLI does not say.
+    /// exec`, also one that a person went on with (Codex keeps no word of
+    /// it). Gemini CLI does not say.
     pub automatic: bool,
+    /// The part of `active` in each older copy or part, with its account.
+    older: Vec<(String, BTreeSet<i64>)>,
 }
 
 impl fmt::Debug for Talk {
@@ -104,6 +107,10 @@ impl fmt::Debug for Talk {
 impl Talk {
     /// Adds an older part of the same conversation, or an older copy.
     fn add(&mut self, older: Talk) {
+        if let Some(a) = older.accounts.first() {
+            self.older.push((a.clone(), older.active.clone()));
+        }
+        self.older.extend(older.older);
         for a in older.accounts {
             if !self.accounts.contains(&a) {
                 self.accounts.push(a);
@@ -116,6 +123,14 @@ impl Talk {
         self.first = self.first.min(older.first);
         self.last = self.last.max(older.last);
         self.active.extend(older.active);
+    }
+
+    /// The account it was held under in a quarter hour of `active`: a copy
+    /// has what came before it too, so the oldest that has it.
+    pub fn account_at(&self, slot: i64) -> Option<&str> {
+        let held = self.older.iter().rev().find(|(_, a)| a.contains(&slot));
+        held.map(|(a, _)| a.as_str())
+            .or_else(|| self.accounts.first().map(String::as_str))
     }
 }
 
@@ -181,16 +196,23 @@ pub fn homes(
                 }
                 _ => None,
             };
-            out.extend(
-                std::iter::once(dir)
-                    .chain(second)
-                    .filter(|d| d.is_dir())
-                    .map(|dir| Home {
+            for dir in std::iter::once(dir).chain(second).filter(|d| d.is_dir()) {
+                // One of them can be a link to another, or have its logs there.
+                let logs = |d: &Path| match tool {
+                    Tool::Claude => top(d, "projects"),
+                    Tool::Gemini => top(d, "tmp"),
+                    // Its archive is a folder of its own.
+                    Tool::Codex => d.to_owned(),
+                };
+                let same = |d: &Path| same_folder(d, &dir) || logs(d) == logs(&dir);
+                if !out.iter().any(|h| h.tool == tool && same(&h.dir)) {
+                    out.push(Home {
                         tool,
                         account: a.name.clone(),
                         dir,
-                    }),
-            );
+                    });
+                }
+            }
         }
     }
     out
@@ -844,6 +866,7 @@ impl ClaudeLog {
                 first,
                 last,
                 active: self.times.active,
+                older: Vec::new(),
                 automatic: (self.program && !self.person)
                     || self.daemon
                     || self.nested == Some((true, true)),
@@ -1056,6 +1079,7 @@ impl CodexLog {
                 first,
                 last,
                 active: self.times.active,
+                older: Vec::new(),
                 automatic,
             },
             next: None,
@@ -1316,6 +1340,7 @@ impl GeminiLog {
                 first,
                 last,
                 active: self.times.active,
+                older: Vec::new(),
                 automatic: false,
             },
             next: None,
@@ -1842,6 +1867,13 @@ mod tests {
         assert_eq!(ids, [A, B], "the newest first");
         assert_eq!(found.talks[0].accounts, ["home", "work"]);
         assert_eq!(found.talks[0].active.len(), 2);
+        // Each part of it under the account it was held under.
+        let held: Vec<_> = found.talks[0]
+            .active
+            .iter()
+            .map(|s| found.talks[0].account_at(*s))
+            .collect();
+        assert_eq!(held, [Some("work"), Some("home")]);
         assert_eq!(found.talks[1].accounts, ["home"]);
     }
 
@@ -2296,6 +2328,31 @@ mod tests {
                 (Tool::Gemini, "work".to_owned(), gemini),
             ]
         );
+    }
+
+    /// `~/.config/claude` linked to `~/.claude`, or only its logs.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_two_ways_is_read_once() {
+        use std::os::unix::fs::symlink;
+        for whole in [true, false] {
+            let user = tempfile::tempdir().expect("tempdir");
+            let (one, two) = (
+                user.path().join(".claude"),
+                user.path().join(".config/claude"),
+            );
+            std::fs::create_dir_all(one.join("projects")).expect("mkdir");
+            std::fs::create_dir_all(two.parent().expect("a folder")).expect("mkdir");
+            if whole {
+                symlink(&one, &two).expect("link");
+            } else {
+                std::fs::create_dir(&two).expect("mkdir");
+                symlink(one.join("projects"), two.join("projects")).expect("link");
+            }
+            let found = homes(None, &|_| None, Some(user.path()));
+            let dirs: Vec<_> = found.iter().map(|h| h.dir.clone()).collect();
+            assert_eq!(dirs, [one], "whole: {whole}");
+        }
     }
 
     #[test]

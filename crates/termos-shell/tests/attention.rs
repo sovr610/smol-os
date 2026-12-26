@@ -1142,8 +1142,27 @@ async fn a_reviews_comments_go_to_the_agent_that_did_the_work() {
         "{screen}"
     );
     assert_eq!(h.desktop.focused(), Some(shell));
-    // The next turn: sent.
-    h.event(shell, EventKind::Working, "");
+    // In the middle of a turn it may ask something its hooks do not tell of,
+    // and a message begun is the user's to finish.
+    h.key("Enter");
+    all.push('\r');
+    for (kind, typed) in [
+        (EventKind::Working, ""),
+        (EventKind::Done, "now delete the "),
+    ] {
+        h.event(shell, kind, "");
+        h.type_text(typed);
+        review(&mut h);
+        h.type_text("s");
+        all.push_str(typed);
+        all.push_str("\x1b[200~please fix\rthis\x1b[201~");
+        h.wait_for("the comments", |_, _| got() == all).await;
+        assert!(h.screen().contains("then press Enter"));
+        h.key("Enter");
+        all.push('\r');
+        h.wait_for("the Enter", |_, _| got() == all).await;
+    }
+    // It is done and nobody typed: sent.
     let window = review(&mut h);
     h.type_text("s");
     all.push_str("\x1b[200~please fix\rthis\x1b[201~\r");

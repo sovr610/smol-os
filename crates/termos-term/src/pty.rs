@@ -243,8 +243,20 @@ impl PtyPane {
         }
     }
 
-    /// Terminates the child.
+    /// Ends the pane's program, and as when a terminal is closed also the one
+    /// in front: an editor that `git commit` opened would live on unseen.
     pub fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = self
+            .master
+            .lock()
+            .ok()
+            .and_then(|m| m.as_ref()?.process_group_leader())
+            .filter(|g| *g > 1)
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::HUP);
+        }
         let _ = self.killer.kill();
     }
 
@@ -296,6 +308,19 @@ impl PtyPane {
         return self.look_at_foreground()?.cwd;
         #[cfg(not(any(target_os = "macos", windows)))]
         proc_cwd(self.foreground_pid()?)
+    }
+
+    /// Where the pane's own program, its shell, is now, with another one in
+    /// front (Linux). PowerShell does not tell the system.
+    pub fn own_cwd(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let pid = self.pid?;
+            proc_comm(pid).filter(|n| n != "pwsh")?;
+            proc_cwd(pid)
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
     }
 
     /// The command line of the foreground program when it is not the

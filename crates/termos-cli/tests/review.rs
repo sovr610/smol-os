@@ -163,6 +163,10 @@ fn a_repository_inside_stays_out() {
     let env = common::Env::new("");
     let root = project(&env);
     git(env.path(), &["clone", "-q", "api", "api/tool"]);
+    // Git itself stops at one without a commit.
+    std::fs::create_dir(root.join("begun")).expect("mkdir");
+    git(&root.join("begun"), &["init", "-q"]);
+    write(&root.join("begun"), "f", "x\n");
     let (_, said) = termos(&env, &root, &["commit", "-m", "x"]);
     assert!(
         said.contains("? tool/  a repository of its own  not in the commit"),
@@ -170,10 +174,73 @@ fn a_repository_inside_stays_out() {
     );
     let (ok, said) = termos(&env, &root, &["commit", "--all", "-m", "x"]);
     assert!(ok, "{said}");
-    assert_eq!(git(&root, &["status", "--porcelain"]), "?? tool/\n");
+    assert_eq!(
+        git(&root, &["status", "--porcelain"]),
+        "?? begun/\n?? tool/\n"
+    );
     let (ok, said) = termos(&env, &root, &["commit", "--all", "-m", "x"]);
     assert!(ok && said.contains("nothing to commit"), "{said}");
     assert!(root.join("tool/.git").is_dir());
+    // Staged as a link by somebody's `git add -A`.
+    git(&root, &["add", "tool"]);
+    write(&root, "a.txt", "again\n");
+    let (_, said) = termos(&env, &root, &["commit", "-m", "x"]);
+    assert!(said.contains("only a link to it"), "{said}");
+    let (ok, said) = termos(&env, &root, &["commit", "--all", "-m", "x"]);
+    assert!(ok && said.contains("tool stays out"), "{said}");
+}
+
+/// What a hook, or an agent while it runs, stages goes into the commit, as
+/// with git by hand: it is said, credentials above all.
+#[cfg(unix)]
+#[test]
+fn what_is_staged_during_the_hook_is_named() {
+    let env = common::Env::new("");
+    let root = project(&env);
+    let hooks = root.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).expect("mkdir");
+    let key = format!("AKIA{}", "Q3EGTX5M7PLKJW2N");
+    common::write_script(
+        &hooks.join("pre-commit"),
+        &format!("#!/bin/sh\necho 'id = {key}' > theirs.txt\ngit add theirs.txt\n"),
+    );
+    let (ok, said) = termos(&env, &root, &["commit", "--all", "-m", "x"]);
+    assert!(ok, "{said}");
+    assert!(said.contains("staged meanwhile: theirs.txt"), "{said}");
+    assert!(
+        said.contains("credentials: theirs.txt:1 (an AWS access key)"),
+        "{said}"
+    );
+    assert!(!said.contains(&key), "{said}");
+}
+
+/// In a worktree the user made, hooks find what git by hand gives them: with
+/// a folder named for git, one that works in another repository would write
+/// this one's files there.
+#[cfg(unix)]
+#[test]
+fn hooks_in_a_linked_worktree_see_what_git_gives_them() {
+    let env = common::Env::new("");
+    let root = project(&env);
+    git(&root, &["worktree", "add", "-q", "../linked"]);
+    let linked = env.path().join("linked");
+    let hooks = root.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).expect("mkdir");
+    common::write_script(
+        &hooks.join("pre-commit"),
+        &format!(
+            "#!/bin/sh\nenv | grep -E '^GIT_(DIR|WORK_TREE|INDEX_FILE|PREFIX)=' | sed 's/=.*//' | sort > '{}'\n",
+            env.path().join("seen").display()
+        ),
+    );
+    let seen = || std::fs::read_to_string(env.path().join("seen")).expect("the hook ran");
+    write(&linked, "a.txt", "by hand\n");
+    git(&linked, &["commit", "-qam", "by hand"]);
+    let by_hand = seen();
+    write(&linked, "a.txt", "by termos\n");
+    let (ok, said) = termos(&env, &linked, &["commit", "--all", "-m", "x"]);
+    assert!(ok, "{said}");
+    assert_eq!(seen(), by_hand);
 }
 
 /// In a worktree TermOS made, its own command commits.
@@ -195,7 +262,15 @@ fn a_worktree_has_its_own_commit() {
 #[cfg(unix)]
 #[test]
 fn the_question_is_about_what_is_committed() {
-    let env = common::Env::with_vars("", vec![("GIT_EDITOR", "sh -c 'sleep 60'".into())]);
+    let place = tempfile::tempdir().expect("tempdir");
+    let editor = place.path().join("editor");
+    let env = common::Env::with_vars(
+        "",
+        vec![(
+            "GIT_EDITOR",
+            format!("sh -c 'echo $$ > {}; exec sleep 60'", editor.display()).into(),
+        )],
+    );
     let root = project(&env);
     // A program that the folder's own settings name.
     let ran = env.path().join("ran");
@@ -256,27 +331,43 @@ fn the_question_is_about_what_is_committed() {
     write(&root, "b.txt", "new\n");
     let before = git(&root, &["status", "--porcelain"]);
     t.send(format!("clear; {command} --all\r").as_bytes());
-    let end = std::time::Instant::now() + T;
-    while git(&root, &["status", "--porcelain"]) == before {
-        assert!(std::time::Instant::now() < end, "{}", t.screen());
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    t.send(b"\x03");
+    let status = || git(&root, &["status", "--porcelain"]);
+    let until = |what: &str, ok: &dyn Fn() -> bool| {
+        let end = std::time::Instant::now() + T;
+        while !ok() {
+            assert!(
+                std::time::Instant::now() < end,
+                "{what}: {}\n{}",
+                status(),
+                t.screen()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until("the editor", &|| editor.exists());
+    // A held key: the later ones do not stop what puts it back.
+    t.send(b"\x03\x03\x03");
+    std::thread::sleep(Duration::from_millis(30));
+    t.send(b"\x03\x03");
     // (Where a line ends, it goes on in the next one.)
     t.wait_for("the end", T, |s| {
         s.replace(['\n', ' '], "").contains("nothingwascommitted")
     });
     assert_eq!(git(&root, &["status", "--porcelain"]), before);
 
+    // At the question about credentials.
+    write(&root, "b.txt", "-----BEGIN PRIVATE KEY-----\n");
+    t.send(format!("clear; {command} --all\r").as_bytes());
+    t.wait_for("the question", T, |s| s.contains("Commit them anyway?"));
+    t.send(b"\x03");
+    t.wait_for("the end", T, |s| {
+        s.replace(['\n', ' '], "").contains("nothingwascommitted")
+    });
+    assert_eq!(status(), before);
+    write(&root, "b.txt", "new\n");
+    std::fs::remove_file(&editor).expect("remove");
+
     // The window closed with the editor open.
-    let status = || git(&root, &["status", "--porcelain"]);
-    let until = |what: &str, ok: &dyn Fn() -> bool| {
-        let end = std::time::Instant::now() + T;
-        while !ok() {
-            assert!(std::time::Instant::now() < end, "{what}: {}", status());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
     let arg = serde_json::json!({ "arg": root.display().to_string() }).to_string();
     assert!(env.run(&["msg", "review.commit", &arg]).status.success());
     t.wait_for("the question", T, |s| {
@@ -284,10 +375,8 @@ fn the_question_is_about_what_is_committed() {
     });
     t.send(b"a\r");
     until("it is staged", &|| status() != before);
-    // Not the answer's time only: git has its editor open.
-    let editing = root.join(".git/COMMIT_EDITMSG");
     until("the editor", &|| {
-        std::fs::read_to_string(&editing).is_ok_and(|t| t.contains("b.txt"))
+        std::fs::read_to_string(&editor).is_ok_and(|p| p.ends_with('\n'))
     });
     let panes = env.run(&["msg", "pane.list"]);
     let list: serde_json::Value = serde_json::from_slice(&panes.stdout).expect("json");
@@ -300,6 +389,26 @@ fn the_question_is_about_what_is_committed() {
     let window = format!(r#"{{"pane": {window}}}"#);
     assert!(env.run(&["msg", "pane.kill", &window]).status.success());
     until("it is put back", &|| status() == before);
+    let pid = std::fs::read_to_string(&editor).expect("its number");
+    until("the editor is gone", &|| {
+        let alive = Command::new("sh")
+            .args(["-c", &format!("kill -0 {} 2>/dev/null", pid.trim())])
+            .status();
+        !alive.expect("sh").success()
+    });
+    // Nor does TermOS wait there for an Enter.
+    #[cfg(target_os = "linux")]
+    until("nothing is left of it", &|| {
+        let of_it = |p: PathBuf| {
+            let line = std::fs::read(p.join("cmdline")).unwrap_or_default();
+            let line = String::from_utf8_lossy(&line).replace('\0', " ");
+            line.contains("commit --wait") && line.contains(&root.display().to_string())
+        };
+        !std::fs::read_dir("/proc")
+            .expect("/proc")
+            .flatten()
+            .any(|e| of_it(e.path()))
+    });
     assert!(!root.join(".git/index.lock").exists());
 }
 
@@ -342,8 +451,9 @@ fn credentials_conflicts_and_merges_stop_a_commit() {
 }
 
 /// The whole way round in the project's own folder: an agent typed into a
-/// shell, its last words, a comment, the editor, the commit.
-#[cfg(unix)]
+/// shell, its last words, a comment, the editor, the commit. (On macOS a
+/// script goes by the name of its shell, and is no agent.)
+#[cfg(target_os = "linux")]
 #[test]
 fn the_open_project_is_reviewed_with_the_agent_in_its_shell() {
     let bin = tempfile::tempdir().expect("tempdir");

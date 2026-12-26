@@ -87,6 +87,21 @@ pub struct Change {
     /// --assume-unchanged`, `--skip-worktree`): it does not say so itself,
     /// and a commit leaves it out.
     pub hidden: bool,
+    /// It is a link to another repository's commit.
+    pub link: bool,
+}
+
+impl Change {
+    /// A repository somebody made in the checkout: git names it as a folder.
+    /// What is in it is for its own commits.
+    pub fn is_repository(&self) -> bool {
+        self.status == '?' && self.path.ends_with('/')
+    }
+
+    /// Whether a commit of everything has it.
+    pub fn goes_in(&self) -> bool {
+        !self.hidden && !self.is_repository()
+    }
 }
 
 /// What changed in a checkout.
@@ -147,6 +162,12 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// Whether nothing was written while the last look compared: its numbers
+    /// are those of the files as they are.
+    pub fn settled(&self) -> bool {
+        self.last.is_some()
+    }
+
     /// The copy of git's index that looks work on, once there was one.
     pub fn index_file(&self) -> Option<std::path::PathBuf> {
         self.index.as_ref().map(IndexCopy::file)
@@ -306,7 +327,8 @@ fn parse_diff_list(text: &str) -> Vec<Change> {
     let mut parts = text.split('\0').peekable();
     while let Some(head) = parts.next_if(|p| p.starts_with(':')) {
         // `:MODE MODE ID ID STATUS`, then the path, or the old and the new.
-        let mut cols = head.split(' ').skip(2);
+        let mut cols = head.split(' ').skip(1);
+        let link = cols.next() == Some("160000");
         let old = cols.next().unwrap_or_default();
         let status = cols.nth(1).and_then(|s| s.chars().next()).unwrap_or('M');
         let first = parts.next().unwrap_or_default().to_owned();
@@ -327,6 +349,7 @@ fn parse_diff_list(text: &str) -> Vec<Change> {
             path,
             old_path,
             status,
+            link,
             old: if old.bytes().all(|b| b == b'0') {
                 String::new()
             } else {
@@ -710,22 +733,56 @@ pub fn staged<C: Checkout + ?Sized>(at: &C) -> Result<Vec<Change>> {
 
 /// Whether something is `staged` that `shown` did not list.
 pub fn beyond(shown: &Changes, staged: &[Change]) -> bool {
-    let paths = |files: &[Change]| -> BTreeSet<String> {
-        files
-            .iter()
-            .flat_map(|f| [Some(f.path.clone()), f.old_path.clone()])
-            .flatten()
-            .collect()
-    };
-    let known = paths(&shown.files);
-    // Those not listed were only counted.
-    paths(staged).difference(&known).count() > shown.left_out
+    let known: BTreeSet<&str> = shown.files.iter().flat_map(paths).collect();
+    // Those not listed were only counted, a renamed one once.
+    let new = staged
+        .iter()
+        .filter(|f| paths(f).any(|p| !known.contains(p)));
+    new.count() > shown.left_out
 }
 
-/// The files in `shown` that are others now than when it was made.
+/// Where it is, and where it was. (A new repository has a `/` at the end
+/// until it is staged.)
+fn paths(f: &Change) -> impl Iterator<Item = &str> {
+    std::iter::once(f.path.trim_end_matches('/')).chain(f.old_path.as_deref())
+}
+
+/// The files in `shown` that were to go into the commit and are not `staged`.
+pub fn missing(shown: &Changes, staged: &[Change]) -> Vec<String> {
+    let there: BTreeSet<&str> = staged.iter().flat_map(paths).collect();
+    let listed = shown.files.iter().filter(|f| f.goes_in());
+    listed
+        .filter(|f| !there.contains(f.path.as_str()))
+        .map(|f| f.path.clone())
+        .collect()
+}
+
+/// The files in `shown` that go into a commit and are others now than when it
+/// was made, or cannot be looked at (a name that is no text).
 pub fn changed_since(top: &Path, shown: &Changes) -> BTreeSet<String> {
-    let changed = shown.files.iter().filter(|f| f.stamp != stamp(top, f));
-    changed.map(|f| f.path.clone()).collect()
+    let gone = |f: &Change| std::fs::symlink_metadata(top.join(&f.path)).is_err();
+    shown
+        .files
+        .iter()
+        .filter(|f| f.goes_in())
+        .filter(|f| f.stamp != stamp(top, f) || (f.status != 'D' && gone(f)))
+        .map(|f| f.path.clone())
+        .collect()
+}
+
+/// The files a commit has, against what it follows (empty: nothing).
+pub fn committed<C: Checkout + ?Sized>(at: &C, from: &str, to: &str) -> Result<Vec<String>> {
+    let mut args = vec!["diff-tree", "-r", "--name-only", "--no-commit-id", "-z"];
+    if from.is_empty() {
+        args.extend(["--root", to]);
+    } else {
+        args.extend([from, to]);
+    }
+    Ok(look_text(at, &args)?
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// The files Git LFS keeps that did not change, as (path, git's id): git
@@ -1880,6 +1937,32 @@ pub(crate) mod tests {
         assert!(changed_since(&top, &c).is_empty());
         write(&top, "a.txt", "one\nsomething else\n");
         assert_eq!(changed_since(&top, &c), BTreeSet::from(["a.txt".into()]));
+        // One that is not listed is counted, a renamed one once.
+        let moved = Change {
+            path: "to".into(),
+            old_path: Some("from".into()),
+            status: 'R',
+            ..Change::default()
+        };
+        let long = Changes {
+            left_out: 1,
+            ..c.clone()
+        };
+        assert!(!beyond(&long, std::slice::from_ref(&moved)));
+        assert!(beyond(&long, &[moved.clone(), s[1].clone()]));
+        assert!(beyond(&c, &[moved]));
+        assert_eq!(missing(&c, &s[1..]), ["a.txt"]);
+        assert!(missing(&c, &s).is_empty());
+        // What stays out may change.
+        let tool = Changes {
+            files: vec![Change {
+                path: "tool/".into(),
+                status: '?',
+                ..Change::default()
+            }],
+            ..Changes::default()
+        };
+        assert!(changed_since(&top, &tool).is_empty());
     }
 
     #[cfg(unix)]

@@ -75,6 +75,9 @@ impl Desktop {
         }
         .or_else(|| pane.agent.as_ref().map(|a| a.preset.clone()))
         .unwrap_or_else(|| pane.display_name());
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.noticed = true;
+        }
         let message = match (title.is_empty(), body.is_empty()) {
             (false, false) => format!("{title}: {body}"),
             (false, true) => title.to_owned(),
@@ -127,6 +130,10 @@ impl Desktop {
             hooked.group = pty.foreground_group();
         }
         pane.asked = ev.kind == EventKind::NeedsYou;
+        pane.noticed = false;
+        if ev.kind == EventKind::Started {
+            pane.draft = false;
+        }
         pane.answering = false;
         if matches!(ev.kind, EventKind::Failed | EventKind::Done) {
             pane.told = Some((Instant::now(), ev.kind == EventKind::Failed));

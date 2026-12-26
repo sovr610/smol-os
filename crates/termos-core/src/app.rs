@@ -169,6 +169,10 @@ pub trait App: Send {
     fn first_message(&mut self, text: &str) {
         let _ = self.handle_paste(text);
     }
+    /// The user has begun to type a message here: an Enter would send it.
+    fn drafting(&self) -> bool {
+        false
+    }
     /// What was written here for somebody and not sent yet: it is kept when
     /// the window closes.
     fn unsent(&self) -> Option<String> {

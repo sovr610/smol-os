@@ -21,8 +21,8 @@ use anyhow::{Context as _, bail};
 use termos_core::paths::Paths;
 use termos_core::trust::visible;
 use termos_devkit::changes::{self, Cache, Change, Changes, Since};
-use termos_devkit::checkout::{Checkout, Own, Position, Staging};
-use termos_devkit::leaks;
+use termos_devkit::checkout::{Checkout, Made, Own, Position, Staging};
+use termos_devkit::leaks::{self, Leak};
 use termos_devkit::worktrees::{self, Store, Worktree};
 
 /// The most files listed before the question.
@@ -81,7 +81,12 @@ pub(crate) fn commit_command(
     // writes: they are told once, and then it does not stop the commit.
     let mut restless = BTreeSet::new();
     for _ in 0..TRIES {
-        match once(&own, args, &mut restless)? {
+        let outcome = match once(&own, args, &mut restless) {
+            // What a Ctrl-C ended says so in its own way.
+            Err(_) if STOP.load(Ordering::SeqCst) => Outcome::No,
+            other => other?,
+        };
+        match outcome {
             Outcome::Committed => return Ok(ExitCode::SUCCESS),
             Outcome::Nothing => {
                 println!("termos: nothing to commit in {}", own.label());
@@ -91,6 +96,7 @@ pub(crate) fn commit_command(
                 println!("termos: nothing was committed");
                 return Ok(ExitCode::FAILURE);
             }
+            Outcome::Unclear => return Ok(ExitCode::FAILURE),
             Outcome::Moved if args.all || args.staged => {}
             Outcome::Moved => {
                 println!("\ntermos: it is not as it was shown any more; now:");
@@ -108,6 +114,8 @@ enum Outcome {
     Nothing,
     /// The user or git said no.
     No,
+    /// See [`Git::Unclear`]: it is said already.
+    Unclear,
     /// Something else is there than what was shown.
     Moved,
 }
@@ -121,13 +129,21 @@ fn once(own: &Own, args: &CommitArgs, restless: &mut BTreeSet<String>) -> anyhow
             own.label()
         );
     }
-    let c = changes::look(own, &Since::LastCommit, &mut Cache::default())?;
+    let mut cache = Cache::default();
+    let mut c = changes::look(own, &Since::LastCommit, &mut cache)?;
+    // Its numbers may be of before a file was written just now.
+    for _ in 0..3 {
+        if cache.settled() {
+            break;
+        }
+        c = changes::look(own, &Since::LastCommit, &mut cache)?;
+    }
     if let Some(f) = c.files.iter().find(|f| f.status == 'U') {
         bail!("{} has a conflict: resolve it first", visible(&f.path));
     }
     let staged = changes::staged(own)?;
     // What git was told to ignore stays out, and what has a git of its own.
-    let all = c.files.iter().filter(|f| goes_in(f)).count() + c.left_out;
+    let all = c.files.iter().filter(|f| f.goes_in()).count() + c.left_out;
     if !c.uncommitted || (all == 0 && staged.is_empty()) {
         return Ok(Outcome::Nothing);
     }
@@ -155,41 +171,63 @@ fn once(own: &Own, args: &CommitArgs, restless: &mut BTreeSet<String>) -> anyhow
         if !args.staged && Position::of(own)? != here {
             return Ok(Outcome::Moved);
         }
-        crate::worktree_cmd::no_secrets(leaks::staged(own)?, args.allow_secrets, "Commit")?;
+        let found = leaks::staged(own)?;
+        crate::worktree_cmd::no_secrets(found.clone(), args.allow_secrets, "Commit")?;
         if Position::of(own)? != here {
             return Ok(Outcome::Moved);
         }
         let _held = Held::new();
-        return Ok(match commit(own, args, &here)? {
+        return Ok(match commit(own, args, &here, (&staged, &found))? {
             Git::Committed => Outcome::Committed,
-            Git::Refused | Git::Unclear => Outcome::No,
+            Git::Refused => Outcome::No,
+            Git::Unclear => Outcome::Unclear,
         });
     }
+    // From here on a Ctrl-C ends what runs, and TermOS after it has cleaned up.
+    let _held = Held::new();
     let Some(mut staging) = Staging::new(own, &here)? else {
         return Ok(Outcome::Moved);
     };
-    worktrees::stage_known(&staging)?;
+    let inside = worktrees::stage_known(&staging)?;
+    let staged = changes::staged(&staging)?;
     // From here on it is fixed: what is written later stays out.
     if !args.all {
         let changed = changes::changed_since(own.path(), &c);
         let known = changed.is_subset(restless);
         restless.extend(changed);
-        if !known || changes::beyond(&c, &changes::staged(&staging)?) {
+        if !known || changes::beyond(&c, &staged) {
             return Ok(Outcome::Moved);
         }
     }
-    if !worktrees::has_staged(&staging) {
+    if staged.is_empty() {
         return Ok(Outcome::Nothing);
     }
-    crate::worktree_cmd::no_secrets(leaks::staged(&staging)?, args.allow_secrets, "Commit")?;
-    let _held = Held::new();
+    let out = changes::missing(&c, &staged);
+    for path in &out {
+        if inside.iter().any(|i| i == path) {
+            println!(
+                "termos: {} stays out: it is a repository of its own",
+                visible(path)
+            );
+        } else if !c.filters_aside {
+            // (With filters set aside it only looked changed.)
+            println!("termos: git leaves {} out", visible(path));
+        }
+    }
+    let (found, allow) = (leaks::staged(&staging)?, args.allow_secrets);
+    let ask = found.clone();
+    let asked = unless_stopped(move || crate::worktree_cmd::no_secrets(ask, allow, "Commit"));
+    match asked {
+        Some(answer) => answer?,
+        None => return Ok(Outcome::No),
+    }
     if !staging.install()? {
         return Ok(Outcome::Moved);
     }
-    let made = commit(own, args, &here);
+    let made = commit(own, args, &here, (&staged, &found));
     match made {
         Ok(Git::Committed) => return Ok(Outcome::Committed),
-        Ok(Git::Unclear) => return Ok(Outcome::No),
+        Ok(Git::Unclear) => return Ok(Outcome::Unclear),
         Ok(Git::Refused) | Err(_) => {}
     }
     match staging.put_back() {
@@ -211,8 +249,17 @@ enum Git {
     Unclear,
 }
 
-/// Runs git's own commit of what is staged, from `here`.
-fn commit(own: &Own, args: &CommitArgs, here: &Position) -> anyhow::Result<Git> {
+/// Runs git's own commit of what is staged, from `here`; `agreed`: the files
+/// and the credentials in them that the user was told of.
+fn commit(
+    own: &Own,
+    args: &CommitArgs,
+    here: &Position,
+    agreed: (&[Change], &[Leak]),
+) -> anyhow::Result<Git> {
+    if STOP.load(Ordering::SeqCst) {
+        return Ok(Git::Refused);
+    }
     let mut c = own.user_git()?;
     c.arg("commit");
     if let Some(m) = &args.message {
@@ -220,21 +267,66 @@ fn commit(own: &Own, args: &CommitArgs, here: &Position) -> anyhow::Result<Git> 
     }
     let went_well = run_to_its_end(c)?.success();
     // Not simply the last one: a hook or an agent may have made another.
-    let made = here
-        .next_commit(own)
-        .map(|(id, subject)| format!("{id} {}", visible(&subject)));
-    Ok(match made {
-        Some(made) if went_well => {
-            println!("termos: committed {made}");
+    let Some(made) = here.next_commit(own) else {
+        return Ok(if went_well {
             Git::Committed
-        }
-        Some(made) => {
-            println!("termos: git ended early, but there is a new commit: {made}");
-            Git::Unclear
-        }
-        None if went_well => Git::Committed,
-        None => Git::Refused,
-    })
+        } else {
+            Git::Refused
+        });
+    };
+    let name = format!("{} {}", made.short, visible(&made.subject));
+    if !went_well {
+        println!("termos: git ended early, but there is a new commit, yours or an agent's: {name}");
+        return Ok(Git::Unclear);
+    }
+    println!("termos: committed {name}");
+    if let Err(e) = tell_of_more(own, here, &made, agreed) {
+        println!("termos: cannot tell whether it has more than was shown ({e})");
+    }
+    Ok(Git::Committed)
+}
+
+/// Git reads the index again after the hooks. What they, or an agent beside
+/// them, staged in that time is in the commit: said, as nobody was asked.
+fn tell_of_more(
+    own: &Own,
+    here: &Position,
+    made: &Made,
+    (staged, told): (&[Change], &[Leak]),
+) -> anyhow::Result<()> {
+    let known: BTreeSet<&str> = staged
+        .iter()
+        .flat_map(|f| [Some(f.path.as_str()), f.old_path.as_deref()])
+        .flatten()
+        .collect();
+    let mut more = changes::committed(own, here.head(), &made.id)?;
+    more.retain(|p| !known.contains(p.as_str()));
+    if !more.is_empty() {
+        let shown: Vec<String> = more.iter().take(10).map(|p| visible(p)).collect();
+        println!(
+            "termos: it also has what a hook or an agent staged meanwhile: {}{}",
+            shown.join(", "),
+            if more.len() > 10 { ", …" } else { "" }
+        );
+    }
+    // Also in the files that were shown: they can be others by now.
+    let mut found = leaks::between(own, here.head(), &made.id)?;
+    found.retain(|l| !told.iter().any(|t| t.file == l.file && t.what == l.what));
+    let mut what = leaks::list(&found);
+    if found.is_empty() {
+        more.retain(|p| leaks::secret_name(p));
+        what = more
+            .iter()
+            .map(|p| visible(p))
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    if !what.is_empty() {
+        println!(
+            "termos: ! that looks like credentials: {what}. `git reset --soft HEAD~1` takes the commit back"
+        );
+    }
+    Ok(())
 }
 
 /// Waits for git. Ctrl-C reaches it too; when only TermOS is told to end (its
@@ -263,6 +355,14 @@ struct Held;
 /// The window was closed, or somebody ended TermOS.
 static CLOSED: LazyLock<Arc<AtomicBool>> = LazyLock::new(|| Arc::new(AtomicBool::new(false)));
 
+/// Whether the window is gone: then nobody presses Enter in it.
+pub(crate) fn closed() -> bool {
+    CLOSED.load(Ordering::SeqCst)
+}
+
+/// That, or Ctrl-C.
+static STOP: LazyLock<Arc<AtomicBool>> = LazyLock::new(|| Arc::new(AtomicBool::new(false)));
+
 /// Whether those signals do what they usually do.
 static FREE: LazyLock<Arc<AtomicBool>> = LazyLock::new(|| {
     use signal_hook::consts;
@@ -277,10 +377,14 @@ static FREE: LazyLock<Arc<AtomicBool>> = LazyLock::new(|| {
         if let Err(e) = signal_hook::flag::register_conditional_default(signal, free) {
             tracing::warn!("cannot hold signal {signal}: {e}");
         }
-        if signal != consts::SIGINT
-            && let Err(e) = signal_hook::flag::register(signal, Arc::clone(&CLOSED))
-        {
-            tracing::warn!("cannot see signal {signal}: {e}");
+        let mut seen = vec![&*STOP];
+        if signal != consts::SIGINT {
+            seen.push(&*CLOSED);
+        }
+        for flag in seen {
+            if let Err(e) = signal_hook::flag::register(signal, Arc::clone(flag)) {
+                tracing::warn!("cannot see signal {signal}: {e}");
+            }
         }
     }
     free
@@ -289,7 +393,26 @@ static FREE: LazyLock<Arc<AtomicBool>> = LazyLock::new(|| {
 impl Held {
     fn new() -> Self {
         FREE.store(false, Ordering::SeqCst);
+        STOP.store(false, Ordering::SeqCst);
         Self
+    }
+}
+
+/// What `work` gives, a question to the user; `None` when they pressed Ctrl-C
+/// instead, which it does not see while signals are held.
+fn unless_stopped<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(work()));
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(done) => return Some(done),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(_) if STOP.load(Ordering::SeqCst) => {
+                println!();
+                return None;
+            }
+            Err(_) => {}
+        }
     }
 }
 
@@ -299,20 +422,9 @@ impl Drop for Held {
     }
 }
 
-/// A repository somebody made in the checkout: git names it as a folder.
-/// What is in it is for its own commits.
-fn inner(f: &Change) -> bool {
-    f.status == '?' && f.path.ends_with('/')
-}
-
-/// Whether a commit of everything has it.
-fn goes_in(f: &Change) -> bool {
-    !f.hidden && !inner(f)
-}
-
 /// Whether committing it may give a secret away, by its name.
 fn secret(f: &Change) -> bool {
-    f.status != 'D' && goes_in(f) && leaks::secret_name(&f.path)
+    f.status != 'D' && f.goes_in() && leaks::secret_name(&f.path)
 }
 
 /// What the commit could have.
@@ -326,7 +438,7 @@ fn listing(name: &str, c: &Changes, staged: &[Change], restless: &BTreeSet<Strin
         )
     )];
     let lines = |f: &Change| match (f.added, f.removed) {
-        _ if inner(f) => "a repository of its own".to_owned(),
+        _ if f.is_repository() => "a repository of its own".to_owned(),
         (Some(a), Some(r)) => format!("+{a} -{r}"),
         _ => "binary".to_owned(),
     };
@@ -338,7 +450,7 @@ fn listing(name: &str, c: &Changes, staged: &[Change], restless: &BTreeSet<Strin
         let part = staged.iter().find(|s| s.path == f.path);
         let mark = match part {
             _ if f.hidden => "  not in the commit: git was told to ignore it".to_owned(),
-            _ if inner(f) => "  not in the commit".to_owned(),
+            _ if f.is_repository() => "  not in the commit".to_owned(),
             Some(s) if c.unstaged.contains(&f.path) => {
                 format!("  staged as {}, changed since", lines(s))
             }
@@ -347,6 +459,8 @@ fn listing(name: &str, c: &Changes, staged: &[Change], restless: &BTreeSet<Strin
         };
         let warning = if secret(f) {
             "  ! this looks like a file of secrets"
+        } else if f.link && f.status == 'A' {
+            "  a repository: the commit has only a link to it, not its files"
         } else {
             ""
         };
