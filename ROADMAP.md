@@ -52,7 +52,7 @@ questions (DECISIONS.md, "Open questions").
 | M14d | Checks and undo: agents' work checked before it is merged, and taken back (D-129, D-140, D-141) | ✅ |
 | M14e | Status and waiting: programs' own status on tabs, waiting for a command, one list of all agents, Allow and Deny in it (D-129, D-142) | ✅ |
 | M14f | First use and local models: a start page, a fitting context size, conversations that survive a full context, `AGENTS.md` (D-129, D-148–D-154) | 🔍 |
-| M14g | Longer unattended work: a pull request's checks and comments followed, summaries, the harness's Claude Code in the sandbox (D-129) | ⏳ |
+| M14g | Longer unattended work: a pull request's checks and comments followed, summaries, the harness's Claude Code in the sandbox (D-129) | 🚧 |
 | M9b | Platform gaps: the Windows agent sandbox and input, snapshots and sensors on macOS and Windows, Kitty keyboard flags, app windows in sessions, the KMS console's clipboard, bell and images (D-077, D-101–D-108) | 🔍 |
 
 Unfinished work in code is always a `TODO(M<n>)` marker (D-018). The
@@ -1355,7 +1355,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14g — Longer unattended work
-**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14g--longer-unattended-work)) · Owner answers (D-143): all three trials; the owner reads Google's terms before the second.
+**Status:** 🚧 in progress (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14g--longer-unattended-work)) · Owner answers (D-143): all three trials; the owner reads Google's terms before the second.
 
 **Deliverables**
 - [ ] Following a pull request's checks and comments, sent to the agent on request.
