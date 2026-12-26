@@ -3383,10 +3383,16 @@ mod tests {
         let back = t.undo(&plan, &all).expect("undone");
         assert!(back.kept.is_empty(), "{:?}", back.kept);
         assert_eq!(disk(top)["a.txt"], was);
-        // What was edited is kept (git still has the new name).
+        // What was edited is kept. Git still has the new name; the disk has
+        // it where a file is replaced by a rename (Windows).
         let plan = t.plan(&back.turn, None).expect("a plan");
         t.undo(&plan, &all).expect("undone");
-        assert_eq!(disk(top)["a.txt"], "edited\n");
+        let there = disk(top);
+        let its = there
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("a.txt"));
+        let its: Vec<_> = its.map(|(_, text)| text.as_str()).collect();
+        assert_eq!(its, ["edited\n"], "{there:?}");
     }
 
     /// Git keeps no empty folders, so it is noted which were there.
