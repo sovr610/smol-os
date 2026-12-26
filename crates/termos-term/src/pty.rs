@@ -105,11 +105,11 @@ pub struct PtyPane {
     input: Option<std_mpsc::Sender<Vec<u8>>>,
     killer: Killer,
     pid: Option<u32>,
-    /// The last look at the foreground program, reused for a second: tabs
-    /// ask on every frame, and asking the OS costs more here than reading
-    /// Linux's /proc.
+    /// The last look at the foreground program and until when it is used
+    /// again: tabs ask on every frame, and asking the OS costs more here than
+    /// reading Linux's /proc.
     #[cfg(any(target_os = "macos", windows))]
-    foreground: std::sync::Mutex<Option<(std::time::Instant, Option<os::Foreground>)>>,
+    foreground: std::sync::Mutex<Option<(std::time::Instant, os::Foreground)>>,
 }
 
 impl std::fmt::Debug for PtyPane {
@@ -463,21 +463,28 @@ impl PtyPane {
     }
 
     /// The foreground program as the OS reports it, looked at most once a
-    /// second (no timer: a stale look is replaced when asked for).
+    /// second (no timer: a stale look is replaced when asked for). One that
+    /// has just come is looked at again soon: at first it is still a copy of
+    /// the shell, with its name.
     #[cfg(any(target_os = "macos", windows))]
     fn foreground_info(&self) -> Option<os::Foreground> {
-        let now = std::time::Instant::now();
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
         let mut cache = self.foreground.lock().ok()?;
-        if let Some((at, fg)) = cache.as_ref()
-            && now.duration_since(*at) < std::time::Duration::from_secs(1)
+        if let Some((until, fg)) = cache.as_ref()
+            && now < *until
             // macOS says at once when another one has the terminal.
-            && (cfg!(windows) || fg.as_ref().map(|f| f.pid) == self.foreground_pid())
+            && (cfg!(windows) || Some(fg.pid) == self.foreground_pid())
         {
-            return fg.clone();
+            return Some(fg.clone());
         }
         let fg = self.look_at_foreground();
         // Nothing known yet: looked at again when asked again.
-        *cache = fg.clone().map(|f| (now, Some(f)));
+        *cache = fg.clone().map(|f| {
+            let known = cache.as_ref().is_some_and(|(_, old)| old.pid == f.pid);
+            let good_for = Duration::from_millis(if known { 1000 } else { 100 });
+            (now + good_for, f)
+        });
         fg
     }
 }

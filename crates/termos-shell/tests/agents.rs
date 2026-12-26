@@ -379,7 +379,7 @@ async fn an_agent_that_ends_without_a_word_is_gone() {
     assert!(h.rows().is_empty());
 
     // One that asks ends by itself: its question goes with it.
-    h.type_text("sleep 1\n");
+    h.type_text("sleep 3\n");
     h.wait_for("the next one", |_, d| runs(d)).await;
     h.event(pane, EventKind::NeedsYou, "wants to use Bash");
     assert_eq!(h.desktop.waiting().len(), 1);
