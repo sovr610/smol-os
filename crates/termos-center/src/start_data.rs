@@ -124,7 +124,7 @@ pub const SERVICES: [Service; 4] = [
         title: "OpenRouter",
         kind: ProviderKind::OpenaiCompatible,
         base_url: Some("https://openrouter.ai/api/v1"),
-        keys_at: "https://openrouter.ai/settings/keys",
+        keys_at: "https://openrouter.ai/keys",
         opened_by_key: Some("https://openrouter.ai/api/v1/key"),
     },
 ];
