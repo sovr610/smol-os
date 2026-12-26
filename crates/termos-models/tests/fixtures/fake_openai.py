@@ -25,6 +25,7 @@ import mmap
 import os
 import signal
 import socket
+import socketserver
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -128,4 +129,12 @@ class H(BaseHTTPRequestHandler):
         self.send(200, json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": said}, "finish_reason": "stop"}]}))
 
 
-ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # Python's own asks for the name of the address, for which a Mac can
+        # need half a minute.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "localhost", PORT
+
+
+Server(("127.0.0.1", PORT), H).serve_forever()
