@@ -36,6 +36,14 @@ fn said(message: &str) -> String {
     attention::short(&mask.notice(message), MESSAGE_CHARS)
 }
 
+fn unix_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or_default()
+}
+
 /// Whether a command line is `tos notify --when-done` alone.
 fn is_arming(command: &str) -> bool {
     let words: Vec<&str> = command.split_whitespace().collect();
@@ -128,6 +136,14 @@ impl Desktop {
                 || pty.foreground_name().is_some_and(|n| !ask::is_shell(&n)))
         {
             hooked.group = pty.foreground_group();
+            // One agent can start another in its pane: they share the group.
+            // Windows has none, so there it is a new conversation's start.
+            let known = pane.agent_since.is_some_and(|(group, _)| {
+                group == hooked.group && (group.is_some() || ev.kind != EventKind::Started)
+            });
+            if !known {
+                pane.agent_since = Some((hooked.group, unix_millis()));
+            }
         }
         pane.asked = ev.kind == EventKind::NeedsYou;
         pane.noticed = false;
@@ -162,6 +178,23 @@ impl Desktop {
         }
         self.tell_reviews();
         Ok(())
+    }
+
+    /// The panes in which an agent runs whose hooks were heard, each with the
+    /// time since when it is that one (Unix milliseconds).
+    pub fn agents_running(&self) -> Vec<(PaneId, i64)> {
+        let running = |id: PaneId, p: &super::Pane, group: Option<u32>| match &p.kind {
+            // Also when another that it had started has said goodbye.
+            PaneKind::Term { pty, .. } if group.is_some() => pty.foreground_group() == group,
+            _ => self.agent_in(id).is_some(),
+        };
+        self.panes
+            .iter()
+            .filter_map(|(id, p)| {
+                let (group, since) = p.agent_since?;
+                running(*id, p, group).then_some((*id, since))
+            })
+            .collect()
     }
 
     /// The user did something in the app window `id`: they have seen what it

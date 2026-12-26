@@ -80,7 +80,7 @@ sysinfo = { version = "0.40.1", default-features = false, features = ["system", 
 nvml-wrapper = "0.13.0"
 # Batteries on macOS and Windows (D-124).
 starship-battery = { version = "0.12.0", default-features = false }
-rustix = { version = "1.1.6", features = ["event", "net", "process", "stdio", "termios"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "stdio", "termios"] }
 libc = "0.2.191"
 signal-hook = { version = "0.4.6", default-features = false }
 getrandom = "0.4.3"

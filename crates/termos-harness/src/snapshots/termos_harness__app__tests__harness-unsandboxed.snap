@@ -1,0 +1,28 @@
+---
+source: crates/termos-harness/src/app.rs
+expression: screen
+---
+ Goal › add retries to the client                                                          [Plan ⏎]
+ There is no sandbox here for some commands. May they run without one?
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ • none for the project's checks (bubblewrap is not installed)
+ • none for what Claude Code runs (`socat` is not installed)
+ cargo clippy
+ cargo test
+
+ They run this project's code, also what an agent has just written, as you: with your files, keys
+ and network.
+ Yes: they run, in this plan and in later ones here.
+ No: they do not run, and the work is merged unchecked. `termos trust --forget` makes TermOS ask
+ again.
+
+
+
+
+
+
+
+
+
+
+ [Yes, without a sandbox y] [No n] [Do not run Esc]

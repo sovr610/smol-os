@@ -16,15 +16,15 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::SystemTime;
 
-use crate::checkout::{Checkout, IndexCopy, feed, look_text, run_look};
+use crate::checkout::{Checkout, IndexCopy, IndexId, feed, look_text, run_look};
 use crate::worktrees::{NO_INNER, Result, Worktree, WorktreeError};
 
 /// The most files listed.
 const MAX_FILES: usize = 3000;
 /// The most of a file's diff shown.
-const MAX_DIFF: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_DIFF: u64 = 2 * 1024 * 1024;
 /// The most of a new file read to show or count it.
-const MAX_NEW: u64 = 512 * 1024;
+pub(crate) const MAX_NEW: u64 = 512 * 1024;
 /// The most read of new files, to count their lines, in one look.
 const MAX_COUNTED: u64 = 32 * 1024 * 1024;
 /// Larger files are not compared line by line: git needs several times
@@ -65,6 +65,8 @@ pub enum Since {
     /// The same for a worktree's base, with the commit it started from in
     /// case that branch is gone.
     Base { branch: String, commit: String },
+    /// How the files were when the last agent's turn began (D-141).
+    LastTurn,
 }
 
 /// A changed file.
@@ -89,6 +91,9 @@ pub struct Change {
     pub hidden: bool,
     /// It is a link to another repository's commit.
     pub link: bool,
+    /// Git's id of what it is now, where that is in git; empty for a file
+    /// that is only on disk.
+    pub new: String,
 }
 
 impl Change {
@@ -129,6 +134,12 @@ pub struct Changes {
     pub submodules: bool,
     /// Why the lines are not counted, when git could not.
     pub uncounted: Option<String>,
+    /// Compared with where an agent's turn began: whose, and when (Unix
+    /// milliseconds).
+    pub turn: Option<(String, i64)>,
+    /// What a turn's snapshots leave out and what is another one now, each
+    /// with the reason.
+    pub not_compared: Vec<String>,
 }
 
 impl Changes {
@@ -154,6 +165,13 @@ pub struct Cache {
     hidden: std::collections::HashSet<String>,
     /// The last look, and what it was made of.
     last: Option<(Seen, Changes)>,
+    /// The files that git's status names and that look did not list, each
+    /// with its [`on_disk_stamp`]: they were what they are where it starts.
+    /// The status is the same when one is edited once more.
+    unlisted: Vec<(String, Option<u64>)>,
+    /// See [`Self::state`]; and the copy of the index then.
+    moved: u64,
+    index_was: Option<IndexId>,
     start: Option<Start>,
     /// The lines of new files, by path, each with its [`Change::stamp`].
     lines: HashMap<String, (u64, Option<u32>)>,
@@ -166,6 +184,19 @@ impl Cache {
     /// are those of the files as they are.
     pub fn settled(&self) -> bool {
         self.last.is_some()
+    }
+
+    /// The same number as after an earlier look when nothing in the checkout
+    /// was written between the two, as far as git and the files' times say.
+    /// `None` when something was just being written.
+    pub fn state(&self) -> Option<u64> {
+        self.settled().then_some(self.moved)
+    }
+
+    /// Whether git has written its index anew since this was asked last.
+    fn index_moved(&mut self) -> bool {
+        let id = self.index.as_ref().and_then(IndexCopy::id);
+        std::mem::replace(&mut self.index_was, id) != id
     }
 
     /// The copy of git's index that looks work on, once there was one.
@@ -320,42 +351,42 @@ fn parse_status(text: &str) -> Status {
     s
 }
 
-/// `git diff --raw --no-abbrev --numstat -z`: the files, then their lines.
-fn parse_diff_list(text: &str) -> Vec<Change> {
-    let mut files: Vec<Change> = Vec::new();
-    let mut at: HashMap<String, usize> = HashMap::new();
+/// A file in git's `--raw` list; of a new or deleted one, the mode and the
+/// id on the side where it is not are zeros.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Raw<'a> {
+    pub(crate) modes: [&'a str; 2],
+    pub(crate) ids: [&'a str; 2],
+    pub(crate) status: char,
+    pub(crate) old_path: Option<&'a str>,
+    pub(crate) path: &'a str,
+}
+
+/// A file's lines added and removed (`None`: binary).
+pub(crate) type Lines<'a> = (&'a str, Option<u32>, Option<u32>);
+
+/// `--raw --no-abbrev --numstat -z`: the files, then their lines.
+pub(crate) fn parse_raw(text: &str) -> (Vec<Raw<'_>>, Vec<Lines<'_>>) {
+    let (mut files, mut lines) = (Vec::new(), Vec::new());
     let mut parts = text.split('\0').peekable();
     while let Some(head) = parts.next_if(|p| p.starts_with(':')) {
         // `:MODE MODE ID ID STATUS`, then the path, or the old and the new.
-        let mut cols = head.split(' ').skip(1);
-        let link = cols.next() == Some("160000");
-        let old = cols.next().unwrap_or_default();
-        let status = cols.nth(1).and_then(|s| s.chars().next()).unwrap_or('M');
-        let first = parts.next().unwrap_or_default().to_owned();
+        let mut cols = head[1..].split(' ');
+        let mut col = || cols.next().unwrap_or_default();
+        let (modes, ids) = ([col(), col()], [col(), col()]);
+        let status = col().chars().next().unwrap_or('M');
+        let first = parts.next().unwrap_or_default();
         let (old_path, path) = if matches!(status, 'R' | 'C') {
-            (Some(first), parts.next().unwrap_or_default().to_owned())
+            (Some(first), parts.next().unwrap_or_default())
         } else {
             (None, first)
         };
-        // An unmerged file comes twice, once without its content.
-        if let Some(i) = at.get(&path) {
-            if status != 'U' {
-                files[*i].old = old.to_owned();
-            }
-            continue;
-        }
-        at.insert(path.clone(), files.len());
-        files.push(Change {
-            path,
-            old_path,
+        files.push(Raw {
+            modes,
+            ids,
             status,
-            link,
-            old: if old.bytes().all(|b| b == b'0') {
-                String::new()
-            } else {
-                old.to_owned()
-            },
-            ..Change::default()
+            old_path,
+            path,
         });
     }
     // `ADDED\tREMOVED\tPATH`, or for a rename `A\tR\t`, the old, the new.
@@ -370,9 +401,46 @@ fn parse_diff_list(text: &str) -> Vec<Change> {
         } else {
             p
         };
+        lines.push((path, a.parse().ok(), r.parse().ok()));
+    }
+    (files, lines)
+}
+
+/// Whether it is the id git writes where there is no file.
+pub(crate) fn no_file(id: &str) -> bool {
+    id.bytes().all(|b| b == b'0')
+}
+
+/// [`parse_raw`] as a list of changes.
+pub(crate) fn parse_diff_list(text: &str) -> Vec<Change> {
+    let mut files: Vec<Change> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    let (raw, lines) = parse_raw(text);
+    for r in raw {
+        let [old, new] = r.ids.map(|id| if no_file(id) { "" } else { id });
+        // An unmerged file comes twice, once without its content.
+        if let Some(i) = at.get(r.path) {
+            if r.status != 'U' {
+                files[*i].old = old.to_owned();
+                files[*i].new = new.to_owned();
+            }
+            continue;
+        }
+        at.insert(r.path, files.len());
+        files.push(Change {
+            path: r.path.to_owned(),
+            old_path: r.old_path.map(str::to_owned),
+            status: r.status,
+            link: r.modes[1] == "160000",
+            old: old.to_owned(),
+            new: new.to_owned(),
+            ..Change::default()
+        });
+    }
+    for (path, added, removed) in lines {
         if let Some(f) = at.get(path).and_then(|i| files.get_mut(*i)) {
-            f.added = a.parse().ok();
-            f.removed = r.parse().ok();
+            f.added = added;
+            f.removed = removed;
         }
     }
     files
@@ -443,21 +511,34 @@ fn written_since(file: &Path, begun: SystemTime) -> bool {
 }
 
 /// See [`Change::stamp`].
-fn stamp(top: &Path, c: &Change) -> u64 {
+pub(crate) fn stamp(top: &Path, c: &Change) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     (&c.old, c.status).hash(&mut h);
     if let Ok(m) = std::fs::symlink_metadata(top.join(&c.path)) {
-        (m.len(), m.modified().ok(), runs(&m)).hash(&mut h);
+        (size_and_times(&m), runs(&m)).hash(&mut h);
     }
     h.finish()
 }
 
-/// The same of a file's size and time alone.
+/// The same of a file's size and times alone.
 fn on_disk_stamp(file: &Path) -> Option<u64> {
     let meta = std::fs::symlink_metadata(file).ok()?;
     let mut h = std::hash::DefaultHasher::new();
-    (meta.len(), meta.modified().ok()).hash(&mut h);
+    size_and_times(&meta).hash(&mut h);
     Some(h.finish())
+}
+
+/// A copy can keep the time its original was written (`cp -p`). When the file
+/// itself last changed in any way nobody can choose.
+fn size_and_times(m: &std::fs::Metadata) -> impl std::hash::Hash {
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt as _;
+        (m.ctime(), m.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let changed = ();
+    (m.len(), m.modified().ok(), changed)
 }
 
 /// Whether a file is a program: git keeps that too.
@@ -508,6 +589,10 @@ fn start_of<C: Checkout + ?Sized>(
     };
     let (tip, fallback) = match since {
         Since::LastCommit => return Ok((head.to_owned(), 0, 0)),
+        // Its files are in no commit: [`crate::turns`] compares them.
+        Since::LastTurn => {
+            return Err(WorktreeError::Invalid("a turn is no commit".into()));
+        }
         Since::Branch(name) => (
             tip_of(name).ok_or_else(|| {
                 WorktreeError::Invalid(format!("there is no branch or commit named {name}"))
@@ -614,14 +699,22 @@ pub fn look<C: Checkout + ?Sized>(at: &C, since: &Since, cache: &mut Cache) -> R
     if let Some((before, changes)) = &cache.last
         && *before == seen
         && changes.left_out == 0
-        && changes.files.iter().all(|f| f.stamp == stamp(top, f))
-        && cache
-            .hashes
+        && changes
+            .files
             .iter()
-            .all(|(path, (was, _))| on_disk_stamp(&top.join(path)) == Some(*was))
+            .all(|f| f.stamp == stamp(top, f) && f.hidden == cache.hidden.contains(&f.path))
+        && cache
+            .unlisted
+            .iter()
+            .all(|(path, was)| on_disk_stamp(&top.join(path)) == *was)
     {
-        return Ok(changes.clone());
+        let changes = changes.clone();
+        if cache.index_moved() {
+            cache.moved += 1;
+        }
+        return Ok(changes);
     }
+    cache.moved += 1;
     let diff = |how: &[&str]| -> Result<Vec<Change>> {
         let (mut git, _) = at.look()?;
         git.args(LIMITS).env("GIT_INDEX_FILE", &file);
@@ -661,6 +754,11 @@ pub fn look<C: Checkout + ?Sized>(at: &C, since: &Since, cache: &mut Cache) -> R
                 ..Change::default()
             }),
         }
+    }
+    let mut unlisted: BTreeSet<String> = tracked.iter().map(|t| t.path.clone()).collect();
+    unlisted.extend(kept.into_iter().map(|(path, _)| path));
+    for f in &files {
+        unlisted.remove(&f.path);
     }
     let uncommitted = tracked.iter().any(|t| t.staged || t.edited)
         || !status.unmerged.is_empty()
@@ -707,14 +805,25 @@ pub fn look<C: Checkout + ?Sized>(at: &C, since: &Since, cache: &mut Cache) -> R
         filters_aside,
         submodules: top.join(".gitmodules").is_file(),
         uncounted,
+        turn: None,
+        not_compared: Vec::new(),
     };
     // One written meanwhile may have been counted before that: the next
     // look counts again.
-    let changing = changes
-        .files
-        .iter()
-        .any(|f| written_since(&top.join(&f.path), begun));
+    let listed = changes.files.iter().map(|f| &f.path);
+    let changing = listed
+        .chain(&unlisted)
+        .any(|path| written_since(&top.join(path), begun));
+    cache.unlisted = unlisted
+        .into_iter()
+        .map(|path| {
+            let stamp = on_disk_stamp(&top.join(&path));
+            (path, stamp)
+        })
+        .collect();
     cache.last = (!changing).then(|| (seen, changes.clone()));
+    // By the diff too.
+    cache.index_moved();
     Ok(changes)
 }
 
@@ -1015,7 +1124,7 @@ pub struct DiffLine {
 }
 
 impl DiffLine {
-    fn plain(kind: LineKind, text: impl Into<String>) -> Self {
+    pub(crate) fn plain(kind: LineKind, text: impl Into<String>) -> Self {
         Self {
             kind,
             text: text.into(),
@@ -1544,6 +1653,10 @@ pub(crate) mod tests {
         write(&top, "a.txt", "one\nmore\nand more\n");
         let second = again();
         assert_eq!(row(&second, "a.txt"), ('M', Some(2), Some(2)));
+        // Told not to look at it, git leaves it out of a commit.
+        run(&top, &["update-index", "--assume-unchanged", "a.txt"]);
+        assert!(again().files[0].hidden);
+        run(&top, &["update-index", "--no-assume-unchanged", "a.txt"]);
         write(&top, "new", "1\n");
         assert_eq!(again().files.len(), 2);
         // Staged by someone, and changed right after, within the same tick
@@ -1553,6 +1666,41 @@ pub(crate) mod tests {
         assert_eq!(again().files.len(), 3);
         run(&top, &["commit", "-qam", "all"]);
         assert_eq!(again().files, []);
+    }
+
+    /// A file that is again what it was where the comparison starts is not in
+    /// the list, but in git's status: also after the next edit.
+    #[test]
+    fn a_file_that_is_back_at_its_start_can_change_again() {
+        let (_dir, own) = repo();
+        let top = own.path().to_owned();
+        let first = std::fs::read_to_string(top.join("a.txt")).expect("read");
+        run(&top, &["checkout", "-q", "-b", "work"]);
+        write(&top, "a.txt", "two\n");
+        run(&top, &["commit", "-qam", "two"]);
+        let mut cache = Cache::default();
+        let mut names = |since: &Since| -> Vec<String> {
+            let c = look(&own, since, &mut cache).expect("a look");
+            c.files.into_iter().map(|f| f.path).collect()
+        };
+        let edit = |text: &str| {
+            write(&top, "a.txt", text);
+            // Not just now: that is looked at again in any case.
+            let early = SystemTime::now() - std::time::Duration::from_secs(60);
+            let f = std::fs::File::options().write(true).open(top.join("a.txt"));
+            f.expect("open").set_modified(early).expect("a time");
+        };
+        let main = Since::Branch("main".into());
+        edit(&first);
+        assert!(names(&main).is_empty() && names(&main).is_empty());
+        edit("three\n");
+        assert_eq!(names(&main), ["a.txt"]);
+        run(&top, &["add", "-A"]);
+        edit("two\n");
+        let last = Since::LastCommit;
+        assert!(names(&last).is_empty() && names(&last).is_empty());
+        edit("four\n");
+        assert_eq!(names(&last), ["a.txt"]);
     }
 
     /// Git can be told not to look at a file: an agent, or whoever made the

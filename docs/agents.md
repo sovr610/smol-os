@@ -249,12 +249,26 @@ On Linux, `run_command` runs under **bubblewrap**:
   programs, and you and TermOS run git outside the sandbox. A git command
   that changes the repository (`git commit`) asks, and then runs with
   `.git` writable, when it is not chained with other programs;
-- `~/.ssh`, `~/.gnupg`, `~/.aws`, keyrings and similar folders hidden, and the
-  runtime folder (D-Bus, ssh-agent and TermOS's own sockets) hidden;
+- `~/.ssh`, `~/.gnupg`, `~/.aws`, keyrings and similar folders hidden;
+- the sign-ins of the coding agents (`~/.claude`, `~/.codex`, `~/.gemini`) and
+  of package registries (`~/.cargo/credentials.toml`, `~/.npmrc`, `~/.pypirc`)
+  hidden, also where a variable such as `CLAUDE_CONFIG_DIR` puts them. An agent
+  CLI in the sandbox sees its own; `write-paths` shows a folder again;
+- git's, GitHub's, GitLab's and Gradle's own hidden too (`~/.git-credentials`,
+  `~/.config/git/credentials`, `~/.config/gh`, `~/.config/glab-cli`,
+  `~/.gradle/gradle.properties`). `~/.m2/settings.xml` is not: Maven needs it;
+- the runtime folder (D-Bus, ssh-agent and TermOS's own sockets) hidden, and
+  every other Unix socket a program listens on when the command starts. The
+  network does not matter for these. (An MCP server you set up still finds a
+  database's.) Docker's and Podman's are always hidden: who may use one can
+  start a container that has all of the computer's files;
 - what TermOS keeps about you hidden: conversations, audit logs, pane
   recordings, its log, the outputs of other runs, the accounts' sign-ins (an
   agent CLI in the sandbox sees its own account's);
-- no network unless the call asked for it and you agreed.
+- no network unless the call asked for it and you agreed. The
+  [checks](checks.md) of a project have one of their own instead, with only
+  themselves in it;
+- none of root's rights, also when TermOS runs as root (in a container, say).
 
 Inside it, TermOS adds a **Landlock** ruleset: writes only beneath the
 writable folders, no TCP without the network, no signals to or abstract
@@ -267,10 +281,21 @@ termos sandbox run --net -- cargo fetch
 termos sandbox run --git -- git commit -am x   # .git writable for this one
 ```
 
-Install bubblewrap (`apt install bubblewrap`, `dnf install bubblewrap`). On
-Ubuntu 24.04 and later, unprivileged user namespaces are restricted by
-AppArmor; the `bubblewrap` package normally allows it, otherwise see
-`sysctl kernel.apparmor_restrict_unprivileged_userns`.
+Install bubblewrap (`apt install bubblewrap`, `dnf install bubblewrap`). Before
+version 0.5.0 it cannot hide sockets; `termos sandbox status` says so. A `bwrap`
+in a git checkout, below the folder TermOS was started in, or in a folder that is
+on your `PATH` without its full path, is not used: an agent could have put it
+there.
+
+**Ubuntu 24.04** does not let bubblewrap start, also when its package is
+installed: AppArmor keeps programs from making user namespaces. Later releases
+come with a profile for it. `termos sandbox status` shows what bubblewrap says
+(`setting up uid map: Permission denied`, for example). To allow it, add an
+AppArmor profile for `bwrap`, or lift the rule for every program:
+
+```sh
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+```
 
 Without bubblewrap, Landlock alone still confines writes and blocks TCP, but
 reads are not hidden and UDP is not blocked, so every command asks. Without

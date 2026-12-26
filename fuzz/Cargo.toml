@@ -215,3 +215,17 @@ path = "fuzz_targets/git_changes.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "snapshots"
+path = "fuzz_targets/snapshots.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "check_failures"
+path = "fuzz_targets/check_failures.rs"
+test = false
+doc = false
+bench = false

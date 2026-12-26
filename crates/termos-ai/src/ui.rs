@@ -39,6 +39,7 @@ pub struct AgentLauncher {
     /// The command center's history and live sessions (D-093).
     journal: Option<Arc<termos_core::journal::Journal>>,
     registry: Option<Arc<crate::registry::Registry>>,
+    turns: Option<termos_core::turns::TurnHook>,
 }
 
 impl AgentLauncher {
@@ -54,7 +55,16 @@ impl AgentLauncher {
             secrets: std::sync::OnceLock::new(),
             journal: None,
             registry: None,
+            turns: None,
         }
+    }
+
+    /// Told where each turn begins and ends (D-141), also with `[agents] undo`
+    /// off: a window stays open while that changes.
+    #[must_use]
+    pub fn with_turns(mut self, turns: termos_core::turns::TurnHook) -> Self {
+        self.turns = Some(turns);
+        self
     }
 
     /// Sessions record their usage and decisions in `journal` and list
@@ -134,6 +144,8 @@ impl AgentLauncher {
             provider: None,
             model: None,
             headless: crate::tools::Headless::Off,
+            // It knows the settings of the moment.
+            turns: self.turns.clone(),
         }
     }
 }
@@ -187,9 +199,11 @@ impl Launcher for AgentLauncher {
             LaunchKind::AgentDays => {
                 Err("the list of what the agents did is not part of this build".into())
             }
-            LaunchKind::WorktreeReview | LaunchKind::Review | LaunchKind::ReviewSince => {
-                Err("reviews are not part of this build".into())
-            }
+            LaunchKind::WorktreeReview
+            | LaunchKind::Review
+            | LaunchKind::ReviewSince
+            | LaunchKind::ReviewTurn => Err("reviews are not part of this build".into()),
+            LaunchKind::Undo => Err("undo is not part of this build".into()),
             LaunchKind::HarnessBest => Err("the harness is not part of this build".into()),
         }
     }

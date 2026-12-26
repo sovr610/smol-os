@@ -42,6 +42,12 @@ pub struct AgentsConfig {
     /// Give Claude Code windows the language servers TermOS installed
     /// (D-134). Off: they can need gigabytes, one set for each window.
     pub claude_lsp: bool,
+    /// Keep the project's files as they were before and after each turn of
+    /// an agent, so that a turn can be taken back (D-141). In the
+    /// repository's own `.git` folder. Off, nothing new is kept.
+    pub undo: bool,
+    /// Days a turn can be taken back; then it goes, whatever `undo` says.
+    pub undo_days: u16,
 }
 
 /// `[agents.hooks]`: TermOS's hooks in Claude Code, Codex and Gemini CLI,
@@ -90,6 +96,8 @@ impl Default for AgentsConfig {
             hooks: HooksConfig::default(),
             codex_daemon: false,
             claude_lsp: false,
+            undo: true,
+            undo_days: 7,
         }
     }
 }

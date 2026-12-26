@@ -4,13 +4,18 @@
 //! - **Claude Code:** `claude -p --output-format stream-json --verbose`,
 //!   the prompt on standard input. A task that changes files gets
 //!   `--permission-mode acceptEdits` and `--allowedTools` with the allowed
-//!   commands; a read-only one has editing and shell tools taken away.
-//!   Headless, anything else it would ask for is refused (and reported).
+//!   commands, which run in its own sandbox where there is one
+//!   ([`crate::claude_sandbox`]); a read-only one has editing and shell
+//!   tools taken away. Headless, anything else it would ask for is refused
+//!   (and reported).
 //! - **Codex CLI:** `codex exec --json`, the prompt on standard input, in
 //!   its own sandbox: `workspace-write` (no network) for tasks that change
 //!   files, `read-only` otherwise.
 //! - **API:** TermOS's own agent ([`termos_ai::agent::ask`]), unattended:
 //!   edits in the project and the allowed commands, or read-only.
+//!
+//! An attempt can go on in the session of an earlier one ([`Resume`]): as
+//! the same account, and with every flag again, as none is kept.
 //!
 //! The CLIs run as the backend's account (their folder variable, through
 //! [`Programs`]), in the project folder, and are stopped (with what they
@@ -23,18 +28,19 @@ use std::time::Duration;
 
 use termos_ai::agent::{SecretSlot, View};
 use termos_ai::tools::Headless;
-use termos_core::config::agents::AgentsConfig;
+use termos_core::config::agents::{AgentsConfig, SandboxMode};
 use termos_core::config::harness::BackendKind;
 use termos_core::journal::Journal;
 use termos_core::paths::Paths;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::watch;
 
+use crate::claude_sandbox::{self, How};
 use crate::events::{self, Event, Failure, Tokens};
 use crate::route::Choice;
 
 /// How to start a CLI as an account.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Program {
     pub path: PathBuf,
     pub env: Vec<(String, String)>,
@@ -43,8 +49,17 @@ pub struct Program {
     pub unset: Vec<String>,
     /// The account's API key, when it uses one.
     pub secrets: termos_core::secret_env::SecretEnv,
-    /// The account it runs as, for showing (`work`; `None`: the default).
+    /// The name of the account it runs as (`default`, `work`), to run as
+    /// it again. `None`: the user's own variable names the folder.
     pub account: Option<String>,
+    /// Its version, where TermOS knows it without asking (its own install).
+    pub version: Option<String>,
+    /// Claude Code: the account's folder, for what its `settings.json` does
+    /// to the sandbox. Without it, that is not known.
+    pub config_dir: Option<PathBuf>,
+    /// Claude Code: folders with other sign-ins, to be hidden from its
+    /// commands ([`claude_sandbox::other_sign_ins`]).
+    pub hide: Vec<PathBuf>,
 }
 
 /// Where the CLIs are: the `termos` binary finds them through its shims'
@@ -77,6 +92,33 @@ impl std::fmt::Debug for ApiContext {
     }
 }
 
+/// The session an attempt goes on in, from the outcome of an earlier one
+/// ([`Outcome::resume`]).
+#[derive(Clone, PartialEq)]
+pub struct Resume {
+    pub session: String,
+    /// The account it belongs to: another one does not find it.
+    pub account: Option<String>,
+    /// What the session has used so far, as its backend counts. Codex and
+    /// API totals run on over a session, so this is taken off.
+    pub tokens: Tokens,
+    /// US dollars so far: charged (API), or Claude Code's estimate.
+    pub cost: Option<f64>,
+    /// The prompt for a new session, when this one cannot be continued: the
+    /// whole task, as the new one knows nothing of it.
+    pub instead: String,
+}
+
+/// Without the prompt.
+impl std::fmt::Debug for Resume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resume")
+            .field("session", &self.session)
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One try of a task on one backend.
 #[derive(Debug, Clone)]
 pub struct Attempt {
@@ -85,12 +127,24 @@ pub struct Attempt {
     /// The task may change files.
     pub writes: bool,
     pub project: PathBuf,
-    /// Commands it may run (patterns), for tasks that change files.
+    /// Commands the user lets it run (`[harness] allow-commands`,
+    /// patterns), for tasks that change files.
     pub commands: Vec<String>,
+    /// The project's own test, lint and build commands. They run what an
+    /// agent wrote, so without a sandbox only with
+    /// [`Attempt::unsandboxed_commands`].
+    pub project_commands: Vec<String>,
+    /// The user said yes to running this project's checks without a
+    /// sandbox. Nothing with `claude-sandbox = "required"`.
+    pub unsandboxed_commands: bool,
+    /// Claude Code's sandbox, as the settings want it.
+    pub claude_sandbox: claude_sandbox::Wanted,
     /// The project may run its own hooks and MCP servers (D-131). Claude
     /// Code runs them in `-p` without asking; Codex does not in a project
     /// it does not trust.
     pub trusted: bool,
+    /// Go on in an earlier session.
+    pub resume: Option<Resume>,
     pub timeout: Duration,
 }
 
@@ -106,14 +160,23 @@ pub struct Outcome {
     /// A plan's usage or rate limit was reached.
     pub limit: bool,
     pub stopped: bool,
+    /// Used by this attempt alone.
     pub tokens: Tokens,
-    /// US dollars charged (API backends, where prices are known).
+    /// US dollars charged for this attempt alone (API backends, where
+    /// prices are known).
     pub cost: Option<f64>,
-    /// The CLI's own estimate (not charged under a plan).
+    /// Claude Code's own estimate (not charged under a plan). It runs on
+    /// over a session: a later one replaces it, and is never added.
     pub estimate: Option<f64>,
     /// Its session, to continue it (`claude --resume`, `codex resume`, an
     /// agent window).
     pub session: Option<String>,
+    /// What that session has used in all its attempts, as its backend
+    /// counts: for [`Outcome::resume`].
+    pub session_tokens: Tokens,
+    pub session_cost: Option<f64>,
+    /// The name of the account it ran as (CLIs), also when that is
+    /// `default`. `None`: the user's own variable names the folder.
     pub account: Option<String>,
     /// What it was not allowed to do.
     pub denied: Vec<String>,
@@ -123,6 +186,48 @@ pub struct Outcome {
     pub conflict: bool,
 }
 
+impl Outcome {
+    /// To go on in its session, with `instead` as the whole prompt should
+    /// that not be possible. `None` when it has no session.
+    pub fn resume(&self, instead: String) -> Option<Resume> {
+        Some(Resume {
+            session: self.session.clone()?,
+            account: self.account.clone(),
+            tokens: self.session_tokens,
+            cost: self.session_cost,
+            instead,
+        })
+    }
+
+    /// Counts what `next` used as this one's too, whose work it went on
+    /// with. What they said is for the caller.
+    pub fn add(&mut self, next: &Self) {
+        self.tokens.add(next.tokens);
+        self.cost = sum(self.cost, next.cost);
+        self.estimate = sum(self.estimate, next.estimate);
+        self.denied.extend(next.denied.iter().cloned());
+    }
+
+    /// Its conversation is the one `next` went on in from now on, with all
+    /// that one has used so far.
+    pub fn take_session(&mut self, next: &Self) {
+        if next.session.is_some() {
+            self.session.clone_from(&next.session);
+            self.session_tokens = next.session_tokens;
+            self.session_cost = next.session_cost;
+            self.account.clone_from(&next.account);
+        }
+    }
+}
+
+/// Two costs, either of them unknown.
+pub fn sum(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a + b),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Something to show while a task runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
@@ -130,6 +235,8 @@ pub enum Progress {
     Tool { name: String, detail: String },
     /// Text from the model (its latest message).
     Text(String),
+    /// Something TermOS says about the run: a sandbox, a new session.
+    Note(String),
 }
 
 /// Reads one line a CLI printed.
@@ -201,12 +308,15 @@ pub fn claude_rule(pattern: &str) -> Option<String> {
 /// `claude`'s arguments for an attempt (the prompt goes on stdin).
 /// Without `trusted`, only the user's own settings count: the project's
 /// hooks, variables and MCP servers stay out (TermOS's hooks and server
-/// are in the user's).
+/// are in the user's). `settings` are for this run alone; `resume` is the
+/// session to go on in, which keeps none of the other flags.
 pub fn claude_args(
     model: Option<&str>,
     writes: bool,
     commands: &[String],
     trusted: bool,
+    settings: Option<&str>,
+    resume: Option<&str>,
 ) -> Vec<String> {
     let mut a: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
         .map(String::from)
@@ -216,6 +326,13 @@ pub fn claude_args(
     }
     if !trusted {
         a.extend(["--setting-sources".into(), "user".into()]);
+    }
+    // Before the lists of tools, which take every word after them.
+    if let Some(s) = settings {
+        a.extend(["--settings".into(), s.to_owned()]);
+    }
+    if let Some(id) = resume {
+        a.extend(["--resume".into(), id.to_owned()]);
     }
     if writes {
         a.extend(["--permission-mode".into(), "acceptEdits".into()]);
@@ -232,8 +349,15 @@ pub fn claude_args(
     a
 }
 
-/// `codex`'s arguments for an attempt (the prompt goes on stdin).
-pub fn codex_args(model: Option<&str>, writes: bool, project: &Path) -> Vec<String> {
+/// `codex`'s arguments for an attempt (the prompt goes on stdin). `resume`
+/// is the session to go on in: `--cd` and `--sandbox` have to stand before
+/// it, and what is left out would come from the session.
+pub fn codex_args(
+    model: Option<&str>,
+    writes: bool,
+    project: &Path,
+    resume: Option<&str>,
+) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "exec".into(),
         "--json".into(),
@@ -251,58 +375,326 @@ pub fn codex_args(model: Option<&str>, writes: bool, project: &Path) -> Vec<Stri
     if let Some(m) = model {
         a.extend(["--model".into(), m.to_owned()]);
     }
+    if let Some(id) = resume {
+        a.extend(["resume".into(), id.to_owned()]);
+    }
     // The prompt, from standard input.
     a.push("-".into());
     a
 }
+
+/// Whether the commands of an attempt run in a sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sandboxed {
+    /// They do, or it may run none.
+    Yes,
+    /// The project's own commands, or some of them, would run without one:
+    /// why. They are left out without [`Attempt::unsandboxed_commands`].
+    No(String),
+    /// The backend cannot take the attempt at all: why.
+    Unusable(String),
+}
+
+/// Whether `a`'s commands will run in a sandbox, and why not: for asking the
+/// user before it starts. What [`run`] does. Starts programs to find out, so
+/// not on a thread that must not wait.
+pub fn sandboxed(a: &Attempt, programs: &dyn Programs, api: Option<&ApiContext>) -> Sandboxed {
+    if !a.writes {
+        return Sandboxed::Yes;
+    }
+    match (a.choice.backend.kind, api) {
+        (kind @ BackendKind::Claude, _) => match programs
+            .cli(kind, account(a))
+            .and_then(|p| claude_sandbox::how(a, &p))
+        {
+            Ok(How { open: None, .. }) => Sandboxed::Yes,
+            Ok(How {
+                open: Some(why), ..
+            }) => Sandboxed::No(why),
+            Err(why) => Sandboxed::Unusable(why),
+        },
+        // Its own, which `--sandbox` asks for.
+        (BackendKind::Codex, _) => Sandboxed::Yes,
+        (BackendKind::Api, Some(api)) => {
+            api_sandbox(api).map_or_else(Sandboxed::No, |()| Sandboxed::Yes)
+        }
+        (BackendKind::Api, None) => Sandboxed::Unusable(NO_API.into()),
+    }
+}
+
+const NO_API: &str = "API backends are not available here";
+
+/// Whether TermOS's agent runs commands in a whole sandbox here.
+fn api_sandbox(api: &ApiContext) -> Result<(), String> {
+    use termos_ai::policy::Confinement;
+    let mode = api
+        .agents
+        .profiles
+        .get(API_PROFILE)
+        .map(|p| p.sandbox)
+        .unwrap_or_default();
+    match termos_ai::sandbox::probe(api.helper.as_deref()).confinement(mode) {
+        Confinement::Full => Ok(()),
+        _ if mode == SandboxMode::Off => {
+            Err(format!("[agents.profiles.{API_PROFILE}] sandbox is off"))
+        }
+        Confinement::Partial => {
+            Err("bubblewrap does not work here, and Landlock alone hides nothing".into())
+        }
+        Confinement::None => Err("TermOS has no sandbox on this system".into()),
+    }
+}
+
+/// The account an attempt runs as: a session's own, which is the only one
+/// that has it.
+fn account(a: &Attempt) -> Option<&str> {
+    a.resume
+        .as_ref()
+        .and_then(|r| r.account.as_deref())
+        .or(a.choice.backend.account.as_deref())
+}
+
+/// Whether `id` can go on a command line as a session's id.
+fn is_session(id: &str) -> bool {
+    id.len() <= 128
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+type Show = Arc<dyn Fn(Progress) + Send + Sync>;
 
 /// Runs an attempt. `stop` turning true stops it.
 pub async fn run(
     a: &Attempt,
     programs: &dyn Programs,
     api: Option<&ApiContext>,
-    progress: Arc<dyn Fn(Progress) + Send + Sync>,
+    progress: Show,
     stop: watch::Receiver<bool>,
 ) -> Outcome {
-    let b = &a.choice.backend;
-    let model = a.choice.model.as_deref();
-    match b.kind {
-        BackendKind::Claude | BackendKind::Codex => {
-            let program = match programs.cli(b.kind, b.account.as_deref()) {
-                Ok(p) => p,
-                Err(e) => {
-                    return Outcome {
-                        text: e,
-                        ..Outcome::default()
-                    };
+    match a.choice.backend.kind {
+        kind @ (BackendKind::Claude | BackendKind::Codex) => match programs.cli(kind, account(a)) {
+            Ok(p) => {
+                let out = with_cli(a, &p, &progress, stop).await;
+                Outcome {
+                    account: p.account,
+                    ..out
                 }
-            };
-            let (args, parse): (Vec<String>, LineReader) = if b.kind == BackendKind::Claude {
-                (
-                    claude_args(model, a.writes, &a.commands, a.trusted),
-                    events::claude_line,
-                )
-            } else {
-                (codex_args(model, a.writes, &a.project), events::codex_line)
-            };
-            let mut prompt = a.prompt.clone();
-            if b.kind == BackendKind::Claude
-                && !a.trusted
-                && let Some(rules) = project_rules(&a.project)
-            {
-                prompt.push_str(&rules);
             }
-            let mut out = run_cli(&program, &args, a, prompt, parse, &progress, stop).await;
-            out.account = program.account;
-            out
-        }
+            Err(e) => failed(e),
+        },
         BackendKind::Api => match api {
             Some(api) => run_api(a, api, progress, stop).await,
-            None => Outcome {
-                text: "API backends are not available here".into(),
-                ..Outcome::default()
-            },
+            None => failed(NO_API.into()),
         },
+    }
+}
+
+fn failed(text: String) -> Outcome {
+    Outcome {
+        text,
+        ..Outcome::default()
+    }
+}
+
+/// Runs `f`, which starts programs or reads many files, off this thread.
+async fn aside<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("a check stopped: {e}"))
+}
+
+/// What the prompt says about the sandbox: an agent that does not know tries
+/// to commit, and looks for what is wrong with git.
+fn sandbox_note(a: &Attempt) -> String {
+    let hosts = &a.claude_sandbox.hosts;
+    let network = if hosts.is_empty() {
+        "have no network".to_owned()
+    } else {
+        format!("reach only these hosts: {}", hosts.join(", "))
+    };
+    format!(
+        "\n\nYour shell commands run in a sandbox: they cannot change files outside the project folder, and {network}. \
+         `.git` is read-only for them: do not commit, leave the changes as they are.\n"
+    )
+}
+
+/// The prompt of a session that begins.
+fn whole_prompt(a: &Attempt, trusted: bool, sandbox: bool) -> String {
+    let mut p = match &a.resume {
+        Some(r) => r.instead.clone(),
+        None => a.prompt.clone(),
+    };
+    if a.choice.backend.kind == BackendKind::Claude {
+        if !trusted && let Some(rules) = project_rules(&a.project) {
+            p.push_str(&rules);
+        }
+        if sandbox {
+            p.push_str(&sandbox_note(a));
+        }
+    }
+    p
+}
+
+/// Runs an attempt on Claude Code or Codex. Once more in a new session when
+/// the one to go on in is not there, and once more without Claude Code's
+/// sandbox when that did not start and does not have to.
+async fn with_cli(
+    a: &Attempt,
+    program: &Program,
+    progress: &Show,
+    stop: watch::Receiver<bool>,
+) -> Outcome {
+    let claude = a.choice.backend.kind == BackendKind::Claude;
+    let model = a.choice.model.as_deref();
+    let note = |text: String| progress(Progress::Note(text));
+    let mut how = None;
+    // What the sandbox may leave when it is killed is told by what was
+    // there before.
+    let mut before = None;
+    if claude && a.writes {
+        let (a2, p2) = (a.clone(), program.clone());
+        match aside(move || claude_sandbox::how(&a2, &p2)).await {
+            Ok(Ok(h)) => {
+                note(h.note.clone());
+                how = Some(h);
+            }
+            Ok(Err(why)) | Err(why) => return failed(why),
+        }
+        let project = a.project.clone();
+        before = aside(move || {
+            claude_sandbox::in_worktree(&project)
+                .then(|| claude_sandbox::untracked(&project))
+                .flatten()
+        })
+        .await
+        .ok()
+        .flatten();
+    }
+    let mut resume = a.resume.as_ref();
+    if let Some(r) = resume.filter(|r| !is_session(&r.session)) {
+        note(new_session(&format!("{:?} is no session's id", r.session)));
+        resume = None;
+    }
+    let mut ran = loop {
+        let id = resume.map(|r| r.session.as_str());
+        let settings = how.as_ref().and_then(|h| h.settings.as_deref());
+        let trusted = a.trusted && how.as_ref().is_none_or(|h| h.project_settings);
+        let prompt = if resume.is_some() {
+            a.prompt.clone()
+        } else {
+            whole_prompt(a, trusted, settings.is_some())
+        };
+        let args = if claude {
+            let commands = how.as_ref().map_or(&[][..], |h| &h.commands);
+            claude_args(model, a.writes, commands, trusted, settings, id)
+        } else {
+            codex_args(model, a.writes, &a.project, id)
+        };
+        let mut ran = run_cli(program, &args, a, prompt, id, progress, stop.clone()).await;
+        if settings.is_some()
+            && let Some(why) = ran.no_sandbox.take()
+        {
+            if a.claude_sandbox.mode == SandboxMode::Required {
+                ran.out.ok = false;
+                ran.out.limit = false;
+                ran.out.answers.clear();
+                ran.out.text = claude_sandbox::required(&why);
+                break ran;
+            }
+            if ran.nothing_done() {
+                let h = claude_sandbox::without(a, &why);
+                note(h.note.clone());
+                how = Some(h);
+                continue;
+            }
+            // It worked on, and its commands were refused: none ran outside.
+            note(format!("Claude Code ran no commands: {why}"));
+        }
+        // It is not there: another one began, or it ended before it did
+        // anything, and not for a reason that a new session has too.
+        let lost = ran.other_session
+            || (ran.nothing_done()
+                && (!ran.found || ran.out.text.starts_with("No conversation found"))
+                && !ran.out.limit
+                && !ran.named
+                && ran.no_sandbox.is_none());
+        if resume.is_some() && lost {
+            note(new_session(if ran.other_session {
+                "it began another one"
+            } else {
+                &ran.out.text
+            }));
+            resume = None;
+            continue;
+        }
+        break ran;
+    };
+    let earlier = resume.map(|r| (r.tokens, r.cost)).unwrap_or_default();
+    if claude {
+        // Tokens are of this run, the estimate is of the whole session.
+        ran.out.session_tokens = earlier.0;
+        ran.out.session_tokens.add(ran.out.tokens);
+        ran.out.session_cost = ran.out.estimate.or(earlier.1);
+    } else {
+        let total = ran.total.unwrap_or(earlier.0);
+        ran.out.tokens = total.since(earlier.0);
+        ran.out.session_tokens = total;
+    }
+    if ran.out.session.is_none() {
+        ran.out.session = resume.map(|r| r.session.clone());
+    }
+    if let Some(before) = before {
+        let project = a.project.clone();
+        let gone = aside(move || claude_sandbox::remove_placeholders(&project, &before)).await;
+        if let Some(n) = gone.ok().map(|g| g.len()).filter(|n| *n > 0) {
+            note(format!(
+                "removed {n} empty files that Claude Code's sandbox left"
+            ));
+        }
+    }
+    ran.out
+}
+
+fn new_session(why: &str) -> String {
+    format!(
+        "its earlier session cannot be continued ({}): a new one",
+        events::one_line(why, 200)
+    )
+}
+
+/// What a run of a CLI came to.
+#[derive(Default)]
+struct Ran {
+    out: Outcome,
+    /// Codex: the tokens of its session, earlier runs included.
+    total: Option<Tokens>,
+    /// Why Claude Code's sandbox did not start.
+    no_sandbox: Option<String>,
+    /// It said something or used a tool.
+    worked: bool,
+    /// It was stopped, or its time ran out.
+    cut: bool,
+    /// It named its problem: a limit, signed out, billing, too many requests.
+    named: bool,
+    /// It went on in the session it was given.
+    found: bool,
+    /// Codex: it began another session than that, and was stopped.
+    other_session: bool,
+}
+
+impl Ran {
+    /// It ended by itself before it did anything.
+    fn nothing_done(&self) -> bool {
+        !self.out.ok && !self.worked && !self.cut
+    }
+
+    fn failed(text: String) -> Self {
+        Self {
+            out: failed(text),
+            ..Self::default()
+        }
     }
 }
 
@@ -312,15 +704,22 @@ fn tail(lines: &[String]) -> String {
     lines[start..].join(" / ")
 }
 
+/// Runs a CLI once. `resume`: the session it is to go on in.
 async fn run_cli(
     program: &Program,
     args: &[String],
     a: &Attempt,
     prompt: String,
-    parse: LineReader,
-    progress: &Arc<dyn Fn(Progress) + Send + Sync>,
-    mut stop: watch::Receiver<bool>,
-) -> Outcome {
+    resume: Option<&str>,
+    progress: &Show,
+    stop: watch::Receiver<bool>,
+) -> Ran {
+    let claude = a.choice.backend.kind == BackendKind::Claude;
+    let parse: LineReader = if claude {
+        events::claude_line
+    } else {
+        events::codex_line
+    };
     let mut cmd = tokio::process::Command::new(&program.path);
     cmd.args(args)
         .current_dir(&a.project)
@@ -332,7 +731,9 @@ async fn run_cli(
         .kill_on_drop(true)
         // Their hooks would report to the pane the harness was started
         // in, as if its own agent waited (D-116).
-        .env_remove("TERMOS_PANE");
+        .env_remove("TERMOS_PANE")
+        // It opens Claude Code's sandbox.
+        .env_remove(claude_sandbox::SCRUB);
     for v in termos_core::outer_terminal::inherited()
         .iter()
         .chain(&program.unset)
@@ -347,12 +748,7 @@ async fn run_cli(
     cmd.creation_flags(termos_devkit::job::CREATE_SUSPENDED);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => {
-            return Outcome {
-                text: format!("cannot start {}: {e}", program.path.display()),
-                ..Outcome::default()
-            };
-        }
+        Err(e) => return Ran::failed(format!("cannot start {}: {e}", program.path.display())),
     };
     #[cfg(windows)]
     let job = match child
@@ -364,10 +760,7 @@ async fn run_cli(
         Ok(job) => job,
         Err(e) => {
             let _ = child.start_kill();
-            return Outcome {
-                text: format!("cannot start {}: {e}", program.path.display()),
-                ..Outcome::default()
-            };
+            return Ran::failed(format!("cannot start {}: {e}", program.path.display()));
         }
     };
     #[cfg(not(windows))]
@@ -393,6 +786,7 @@ async fn run_cli(
             }
         });
     }
+    let mut ran = Ran::default();
     let mut out = Outcome::default();
     let mut last_text = String::new();
     // Claude Code's results, one for each turn, and whether it failed.
@@ -400,8 +794,13 @@ async fn run_cli(
     let mut completed = false;
     let mut problem: Option<Failure> = None;
     let mut failures: Vec<String> = Vec::new();
-    let deadline = tokio::time::sleep(a.timeout);
-    tokio::pin!(deadline);
+    let cut = async {
+        tokio::select! {
+            () = stopped(stop) => "stopped",
+            () = tokio::time::sleep(a.timeout) => "timed out",
+        }
+    };
+    tokio::pin!(cut);
     let mut lines = child.stdout.take().map(|s| BufReader::new(s).lines());
     let mut ended_early: Option<&str> = None;
     if let Some(lines) = lines.as_mut() {
@@ -411,13 +810,27 @@ async fn run_cli(
                     let Ok(Some(line)) = line else { break };
                     for e in parse(&line) {
                         match e {
-                            Event::Started { session, .. } => out.session = session.or(out.session.take()),
+                            Event::Started { session, .. } => {
+                                // Codex begins a new session when it does
+                                // not find the one it is given. Claude Code
+                                // says that it did not.
+                                if let (Some(want), Some(is)) = (resume, &session) {
+                                    ran.found = want.eq_ignore_ascii_case(is);
+                                    ran.other_session = !claude && !ran.found;
+                                }
+                                out.session = session.or(out.session.take());
+                            }
                             Event::Text(t) => {
+                                ran.worked = true;
                                 progress(Progress::Text(events::one_line(&t, 200)));
                                 last_text = t;
                             }
-                            Event::Tool { name, detail } => progress(Progress::Tool { name, detail }),
-                            Event::Usage(t) => out.tokens.add(t),
+                            Event::Tool { name, detail } => {
+                                ran.worked |= name != "warning";
+                                progress(Progress::Tool { name, detail });
+                            }
+                            // The last one has the others in it.
+                            Event::Usage(t) => ran.total = Some(t),
                             Event::Result { text, error, cost, tokens, denied } => {
                                 out.tokens.add(tokens);
                                 // Its estimate runs on; the rest is per turn.
@@ -427,6 +840,10 @@ async fn run_cli(
                             }
                             Event::Failed(m) => failures.push(m),
                             Event::Completed => completed = true,
+                            Event::Problem(Failure::Sandbox) => {
+                                let why = failures.last().cloned().unwrap_or_default();
+                                ran.no_sandbox.get_or_insert(why);
+                            }
                             Event::Problem(p) => {
                                 // A plan's limit explains the errors after it.
                                 if problem != Some(Failure::Limit) {
@@ -435,18 +852,28 @@ async fn run_cli(
                             }
                         }
                     }
-                }
-                _ = stop.changed() => {
-                    if *stop.borrow() {
-                        ended_early = Some("stopped");
+                    if ran.other_session {
                         break;
                     }
                 }
-                () = &mut deadline => {
-                    ended_early = Some("timed out");
+                why = &mut cut => {
+                    ended_early = Some(why);
                     break;
                 }
             }
+        }
+    }
+    if ran.other_session {
+        // Its prompt is not the whole task: it would work on nothing.
+        stop_child(&mut child, &job).await;
+        return ran;
+    }
+    // It can close its output and go on.
+    let mut status = None;
+    if ended_early.is_none() {
+        tokio::select! {
+            s = child.wait() => status = Some(s),
+            why = &mut cut => ended_early = Some(why),
         }
     }
     // How its last turn ended decides; what it said before counts too.
@@ -458,6 +885,7 @@ async fn run_cli(
     }
     if let Some(why) = ended_early {
         stop_child(&mut child, &job).await;
+        ran.cut = true;
         // It answered, and only something it left running (a dev server)
         // kept it open.
         if why == "timed out" && !out.answers.is_empty() {
@@ -466,7 +894,8 @@ async fn run_cli(
             ));
             out.ok = true;
             out.text = out.answers.join("\n\n");
-            return out;
+            ran.out = out;
+            return ran;
         }
         out.answers.clear();
         out.stopped = why == "stopped";
@@ -478,11 +907,11 @@ async fn run_cli(
                 a.timeout.as_secs() / 60
             )
         };
-        return out;
+        ran.out = out;
+        return ran;
     }
-    let status = child.wait().await;
     let errors = errors.lock().map(|e| e.clone()).unwrap_or_default();
-    let exit_ok = status.as_ref().is_ok_and(std::process::ExitStatus::success);
+    let exit_ok = matches!(&status, Some(Ok(s)) if s.success());
     match result {
         // Claude Code: its last line says it all.
         Some((text, error)) => {
@@ -508,9 +937,9 @@ async fn run_cli(
                 tail(&errors)
             } else {
                 match status {
-                    Ok(s) if s.success() => "it gave no answer".into(),
-                    Ok(s) => format!("it exited with {s}"),
-                    Err(e) => e.to_string(),
+                    Some(Ok(s)) if !s.success() => format!("it exited with {s}"),
+                    Some(Err(e)) => e.to_string(),
+                    _ => "it gave no answer".into(),
                 }
             };
         }
@@ -527,7 +956,19 @@ async fn run_cli(
                 .push_str(" (signed out: `termos account status` shows how to sign in)");
         }
     }
-    out
+    ran.named = problem.is_some_and(|p| p != Failure::Task);
+    ran.out = out;
+    ran
+}
+
+/// Ends when the task is stopped.
+async fn stopped(mut stop: watch::Receiver<bool>) {
+    while stop.changed().await.is_ok() {
+        if *stop.borrow() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// Stops a CLI and everything it started: its process group on Unix, its
@@ -551,7 +992,14 @@ async fn stop_child(child: &mut tokio::process::Child, _job: &()) {
         .and_then(rustix::process::Pid::from_raw)
     {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
-        if tokio::time::timeout(Duration::from_secs(3), child.wait())
+        // The CLI, and what it started, which can take longer.
+        let gone = async {
+            let _ = child.wait().await;
+            while rustix::process::test_kill_process_group(pid).is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(3), gone)
             .await
             .is_ok()
         {
@@ -562,20 +1010,57 @@ async fn stop_child(child: &mut tokio::process::Child, _job: &()) {
     let _ = child.kill().await;
 }
 
+/// The profile that API tasks use.
+const API_PROFILE: &str = "default";
+
 async fn run_api(
     a: &Attempt,
     api: &ApiContext,
-    progress: Arc<dyn Fn(Progress) + Send + Sync>,
-    mut stop: watch::Receiver<bool>,
+    progress: Show,
+    stop: watch::Receiver<bool>,
 ) -> Outcome {
     let b = &a.choice.backend;
+    // Only a conversation that can be read is gone on with.
+    let resume = a.resume.as_ref().filter(|r| {
+        let why = if api.agents.history {
+            let dir = termos_ai::history::dir(&api.paths.state_dir);
+            termos_ai::history::Saved::load(&dir, &r.session)
+                .err()
+                .map(|e| e.to_string())
+        } else {
+            Some("[agents] history is off".into())
+        };
+        if let Some(why) = &why {
+            progress(Progress::Note(new_session(why)));
+        }
+        why.is_none()
+    });
+    let prompt = match (resume, &a.resume) {
+        (None, Some(r)) => r.instead.clone(),
+        _ => a.prompt.clone(),
+    };
+    let mut commands = a.commands.clone();
+    if a.writes && !a.project_commands.is_empty() {
+        match api_sandbox(api) {
+            Err(why) if !a.unsandboxed_commands => progress(Progress::Note(format!(
+                "the project's own test, lint and build commands are left out, as you have not said yes to running them without a sandbox: {why}"
+            ))),
+            _ => {
+                commands.extend(a.project_commands.iter().cloned());
+                commands.sort();
+                commands.dedup();
+            }
+        }
+    }
     let launch = termos_ai::agent::Launch {
+        // Its work is in a worktree, and goes with that.
+        turns: None,
         agents: api.agents.clone(),
         secrets: Arc::clone(&api.secrets),
         paths: api.paths.clone(),
-        profile: "default".into(),
+        profile: API_PROFILE.into(),
         workspace: a.project.clone(),
-        resume: None,
+        resume: resume.map(|r| r.session.clone()),
         helper: api.helper.clone(),
         config_file: api.config_file.clone(),
         home: api.home.clone(),
@@ -585,9 +1070,7 @@ async fn run_api(
         provider: b.provider.clone(),
         model: a.choice.model.clone(),
         headless: if a.writes {
-            Headless::Edits {
-                commands: a.commands.clone(),
-            }
+            Headless::Edits { commands }
         } else {
             Headless::ReadOnly
         },
@@ -610,45 +1093,52 @@ async fn run_api(
             }
         }
     };
-    let asked = termos_ai::agent::ask(launch, a.prompt.clone(), watcher);
+    let earlier = resume.map(|r| (r.tokens, r.cost)).unwrap_or_default();
+    // What stays true when it is stopped: it can be gone on with.
+    let unfinished = Outcome {
+        session: resume.map(|r| r.session.clone()),
+        session_tokens: earlier.0,
+        session_cost: earlier.1,
+        ..Outcome::default()
+    };
+    let asked = termos_ai::agent::ask(launch, prompt, watcher);
     let answer = tokio::select! {
         r = asked => r,
-        () = async {
-            while stop.changed().await.is_ok() {
-                if *stop.borrow() {
-                    return;
-                }
-            }
-            std::future::pending::<()>().await;
-        } => {
-            return Outcome { stopped: true, text: "stopped".into(), ..Outcome::default() };
+        () = stopped(stop) => {
+            return Outcome { stopped: true, text: "stopped".into(), ..unfinished };
         }
         () = tokio::time::sleep(a.timeout) => {
             return Outcome {
                 text: format!("stopped after {} minutes ([harness] task-minutes)", a.timeout.as_secs() / 60),
-                ..Outcome::default()
+                ..unfinished
             };
         }
     };
     match answer {
-        Ok(ans) => Outcome {
-            ok: true,
-            text: ans.text,
-            tokens: Tokens {
+        Ok(ans) => {
+            // Its counts are of the whole conversation.
+            let total = Tokens {
                 input: ans.usage.input,
                 output: ans.usage.output,
                 cache_read: ans.usage.cache_read,
                 cache_write: ans.usage.cache_write,
-            },
-            cost: ans.cost,
-            session: Some(ans.session),
-            denied: ans.notes,
-            ..Outcome::default()
-        },
+            };
+            Outcome {
+                ok: true,
+                text: ans.text,
+                tokens: total.since(earlier.0),
+                cost: ans.cost.map(|c| (c - earlier.1.unwrap_or(0.0)).max(0.0)),
+                session: Some(ans.session),
+                session_tokens: total,
+                session_cost: ans.cost,
+                denied: ans.notes,
+                ..Outcome::default()
+            }
+        }
         Err(e) => Outcome {
             limit: events::is_limit(&e),
             text: e,
-            ..Outcome::default()
+            ..unfinished
         },
     }
 }
@@ -680,6 +1170,8 @@ mod tests {
             true,
             &["cargo test*".into(), "go * x".into()],
             true,
+            None,
+            None,
         );
         assert_eq!(
             w,
@@ -696,17 +1188,79 @@ mod tests {
                 "Bash(cargo test:*)"
             ]
         );
-        let r = claude_args(None, false, &["cargo test*".into()], false);
+        let r = claude_args(None, false, &["cargo test*".into()], false, None, None);
         assert!(r.windows(2).any(|w| w == ["--setting-sources", "user"]));
         assert!(r.contains(&"mcp__*".to_owned()));
         assert!(r.windows(2).any(|w| w == ["--permission-mode", "default"]));
         assert!(r.contains(&"--disallowedTools".to_owned()) && r.contains(&"Bash".to_owned()));
         assert!(!r.contains(&"--model".to_owned()));
-        let c = codex_args(None, true, Path::new("/p"));
+        let c = codex_args(None, true, Path::new("/p"), None);
         assert!(c.windows(2).any(|w| w == ["--sandbox", "workspace-write"]));
         assert_eq!(c.last().map(String::as_str), Some("-"));
-        let c = codex_args(Some("m"), false, Path::new("/p"));
+        let c = codex_args(Some("m"), false, Path::new("/p"), None);
         assert!(c.windows(2).any(|w| w == ["--sandbox", "read-only"]));
         assert!(c.windows(2).any(|w| w == ["--model", "m"]));
+    }
+
+    /// A session keeps none of the flags, and the lists of tools take every
+    /// word after them.
+    #[test]
+    fn a_session_gone_on_with_gets_every_flag_again() {
+        let new = claude_args(Some("m"), true, &["make".into()], false, Some("{}"), None);
+        let again = claude_args(
+            Some("m"),
+            true,
+            &["make".into()],
+            false,
+            Some("{}"),
+            Some("s-1"),
+        );
+        let without: Vec<&String> = again
+            .iter()
+            .filter(|a| *a != "--resume" && *a != "s-1")
+            .collect();
+        assert_eq!(without, new.iter().collect::<Vec<_>>());
+        assert!(again.windows(2).any(|w| w == ["--resume", "s-1"]));
+        assert!(again.windows(2).any(|w| w == ["--settings", "{}"]));
+        for (writes, list) in [(true, "--allowedTools"), (false, "--disallowedTools")] {
+            let args = claude_args(
+                None,
+                writes,
+                &["make".into()],
+                false,
+                Some("{}"),
+                Some("s-1"),
+            );
+            let at = |f: &str| args.iter().position(|a| a == f).expect("a flag");
+            assert!(at("--resume") < at(list) && at("--settings") < at(list));
+        }
+
+        assert_eq!(
+            codex_args(Some("m"), true, Path::new("/p"), Some("th-1")),
+            [
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--cd",
+                "/p",
+                "--sandbox",
+                "workspace-write",
+                "--model",
+                "m",
+                "resume",
+                "th-1",
+                "-"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_id_is_not_an_option() {
+        for ok in ["th-1", "0199a213-81c0-7800-8aa1-bbab2a035a53", "s_1"] {
+            assert!(is_session(ok), "{ok}");
+        }
+        for not in ["", "--last", "-c", "a b", "../x", &"a".repeat(200)] {
+            assert!(!is_session(not), "{not}");
+        }
     }
 }

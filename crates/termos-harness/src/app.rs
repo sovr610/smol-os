@@ -20,7 +20,7 @@ use termos_render::icons::Icon;
 use termos_render::theme::Theme;
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
-use crate::runner::{CheckResult, Harness, Phase, RunView, TaskState};
+use crate::runner::{Answer, CheckResult, Checked, Harness, Phase, Question, RunView, TaskState};
 
 /// A one-line text field.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -222,6 +222,26 @@ fn tokens(n: u64) -> String {
     }
 }
 
+/// What the checks said, line by line, and whether the line is about a
+/// failure.
+fn checks_text(ch: &Checked, mut line: impl FnMut(&str, bool)) {
+    line(&ch.words(), !ch.failing.is_empty());
+    for f in &ch.failing {
+        if !f.new.is_empty() {
+            line(&format!("fails since: {}", f.new.join(", ")), true);
+        }
+        if !f.before.is_empty() {
+            line(&format!("failed before: {}", f.before.join(", ")), false);
+        }
+        if let Some(run) = &f.done.log {
+            line(&format!("whole output: run {run}"), false);
+        }
+        for l in f.done.tail.iter().rev().take(15).rev() {
+            line(l, false);
+        }
+    }
+}
+
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
 impl HarnessApp {
@@ -290,6 +310,11 @@ impl HarnessApp {
         self.start(then);
     }
 
+    /// A question is open: only its keys do anything.
+    fn asking(&self) -> bool {
+        self.ask.is_some() || self.view.question.is_some()
+    }
+
     fn reviewing(&self) -> bool {
         self.view.phase == Phase::Review
     }
@@ -354,12 +379,21 @@ impl HarnessApp {
                 });
                 self.edited(r);
             }
-            Button::Trust => self.answer(true),
-            Button::Without => self.answer(false),
+            Button::Trust if self.ask.is_some() => self.answer(true),
+            Button::Without if self.ask.is_some() => self.answer(false),
             Button::Cancel if self.ask.is_some() => {
                 self.ask = None;
                 self.focus = Focus::Goal;
             }
+            Button::Trust | Button::Without | Button::Cancel if self.view.question.is_some() => {
+                self.view.question = None;
+                self.h.answer(match b {
+                    Button::Trust => Answer::Yes,
+                    Button::Without => Answer::No,
+                    _ => Answer::Cancel,
+                });
+            }
+            Button::Trust | Button::Without => {}
             Button::Cancel => self.focus = Focus::Tasks,
             Button::Kind if self.reviewing() => {
                 let r = self.h.edit(|p| {
@@ -534,6 +568,10 @@ impl HarnessApp {
                 "This project brings commands of its own. May they run?".to_owned(),
                 c.warn,
             ),
+            _ if self.view.question.is_some() => (
+                "There is no sandbox here for some commands. May they run without one?".to_owned(),
+                c.warn,
+            ),
             Phase::Idle => (
                 "Say what should be done; a model plans it, you approve the plan.".to_owned(),
                 c.muted,
@@ -552,6 +590,14 @@ impl HarnessApp {
                 ),
                 c.fg,
             ),
+            Phase::Running if let Some(command) = &self.view.setting_up => (
+                format!("{spin} Setting up the plan's worktree: {command}"),
+                c.accent,
+            ),
+            Phase::Running if self.view.checking => (
+                format!("{spin} Checking the result: the project's checks on all of it"),
+                c.accent,
+            ),
             Phase::Running => {
                 let done = self
                     .view
@@ -567,18 +613,28 @@ impl HarnessApp {
                     c.accent,
                 )
             }
+            Phase::Finished { failed: 0 } if self.view.failing() => (
+                format!(
+                    "! All {} tasks finished, but the checks fail{}",
+                    self.view.tasks.len(),
+                    self.result_on()
+                ),
+                c.warn,
+            ),
             Phase::Finished { failed: 0 } => (
                 format!(
-                    "✓ Done: all {} tasks finished{}",
+                    "✓ Done: all {} tasks finished{}{}",
                     self.view.tasks.len(),
+                    self.not_checked(),
                     self.result_on()
                 ),
                 c.accent,
             ),
             Phase::Finished { failed } => (
                 format!(
-                    "Finished: {failed} of {} tasks did not finish{}",
+                    "Finished: {failed} of {} tasks did not finish{}{}",
                     self.view.tasks.len(),
+                    self.not_checked(),
                     self.result_on()
                 ),
                 c.warn,
@@ -635,7 +691,7 @@ impl HarnessApp {
                 body.height.min(self.view.tasks.len() as u16 + 1)
             },
         );
-        if self.ask.is_some() {
+        if self.asking() {
             self.draw_question(buf, body, theme);
             self.draw_footer(
                 buf,
@@ -731,24 +787,48 @@ impl HarnessApp {
     /// What the project would run, and what each answer means.
     fn draw_question(&mut self, buf: &mut Buffer, r: TuiRect, theme: &Theme) {
         let c = &theme.colors;
-        let Some((check, _)) = &self.ask else { return };
         let (text, muted) = (Style::new().fg(c.fg), Style::new().fg(c.muted));
         let w = r.width.saturating_sub(2);
+        let shown = termos_devkit::trust::shown;
+        let (what, means) = if let Some((check, _)) = &self.ask {
+            (
+                check
+                    .open()
+                    .iter()
+                    .map(|i| format!("• {}: {}", i.file, shown(&i.what)))
+                    .collect::<Vec<_>>(),
+                [
+                    "Yes: agents work here as they do when you start them, with all of this.",
+                    "No: they work without it. A CLAUDE.md is still passed on, as text.",
+                    "Programs these start in turn are not listed. TermOS asks again when any of it changes.",
+                ]
+                .map(str::to_owned),
+            )
+        } else if let Some(q) = &self.view.question {
+            let missing = q.missing.iter().map(|m| format!("• none for {}", shown(m)));
+            let commands = q.commands.iter().map(|m| format!("  {}", shown(m)));
+            (
+                missing.chain(commands).collect(),
+                [
+                    Question::MEANS.to_owned(),
+                    "Yes: they run, in this plan and in later ones here.".to_owned(),
+                    format!(
+                        "No: {}. `termos trust --forget` makes TermOS ask again.",
+                        q.without()
+                    ),
+                ],
+            )
+        } else {
+            return;
+        };
         let mut lines: Vec<(String, Style)> = Vec::new();
-        for i in check.open() {
-            for l in wrap(
-                &format!("• {}: {}", i.file, termos_devkit::trust::shown(&i.what)),
-                w,
-            ) {
+        for s in &what {
+            for l in wrap(s, w) {
                 lines.push((l, text));
             }
         }
         lines.push((String::new(), muted));
-        for s in [
-            "Yes: agents work here as they do when you start them, with all of this.",
-            "No: they work without it. A CLAUDE.md is still passed on, as text.",
-            "Programs these start in turn are not listed. TermOS asks again when any of it changes.",
-        ] {
+        for s in &means {
             for l in wrap(s, w) {
                 lines.push((l, muted));
             }
@@ -800,6 +880,7 @@ impl HarnessApp {
             let (glyph, colour) = match &t.state {
                 TaskState::Waiting => ("○", c.muted),
                 TaskState::Running => (spin, c.accent),
+                TaskState::Done if t.failing() => ("!", c.warn),
                 TaskState::Done => ("✓", c.accent),
                 TaskState::Failed(_) => ("✗", c.error),
                 TaskState::Skipped(_) => ("–", c.muted),
@@ -833,6 +914,13 @@ impl HarnessApp {
                 tui_style(if sel { base } else { Style::new().fg(colour) }),
             );
             let mut tail = format!("{}  {}", fit(&who, 26), time);
+            if t.failing() {
+                let how = match t.state {
+                    TaskState::Done => "checks fail".to_owned(),
+                    _ => format!("checks ✗ {}", t.checked.as_ref().map_or(0, |c| c.rounds)),
+                };
+                tail = format!("{how}  {tail}");
+            }
             if self.view.best {
                 // What each attempt did, side by side (D-114).
                 let mut parts = Vec::new();
@@ -887,11 +975,23 @@ impl HarnessApp {
                 lines.push((l, style));
             }
         };
+        // About the run as a whole, above the task selected.
+        for n in &self.view.notes {
+            push_wrapped(&mut lines, &format!("note: {n}"), Style::new().fg(c.warn));
+        }
+        if !self.view.notes.is_empty() {
+            lines.push((String::new(), text));
+        }
+        if let Some(ch) = self.view.checked.as_ref().filter(|c| !c.failing.is_empty()) {
+            lines.push(head("The checks fail on the result"));
+            checks_text(ch, |l, loud| {
+                let style = if loud { Style::new().fg(c.warn) } else { muted };
+                push_wrapped(&mut lines, l, style);
+            });
+            lines.push((String::new(), text));
+        }
         match self.view.tasks.get(self.selected) {
             None => {
-                for n in &self.view.notes {
-                    push_wrapped(&mut lines, &format!("note: {n}"), Style::new().fg(c.warn));
-                }
                 if let Some(raw) = &self.view.raw_plan {
                     lines.push(head("The planner answered"));
                     push_wrapped(&mut lines, raw, muted);
@@ -972,6 +1072,19 @@ impl HarnessApp {
                 push_wrapped(&mut lines, &who, text);
                 for tried in &t.tried {
                     push_wrapped(&mut lines, &format!("✗ {tried}"), Style::new().fg(c.warn));
+                }
+                if let Some(ch) = &t.checked {
+                    lines.push((String::new(), text));
+                    lines.push(head(&match (&t.state, t.failing()) {
+                        (TaskState::Done, true) => {
+                            format!("Merged, though its checks fail after {} runs", ch.rounds)
+                        }
+                        _ => "Checks".to_owned(),
+                    }));
+                    checks_text(ch, |l, loud| {
+                        let style = if loud { Style::new().fg(c.warn) } else { muted };
+                        push_wrapped(&mut lines, l, style);
+                    });
                 }
                 if let Some((a, r, f)) = t.changes {
                     lines.push((String::new(), text));
@@ -1058,6 +1171,11 @@ impl HarnessApp {
                 ("No, without n", Button::Without),
                 ("Cancel Esc", Button::Cancel),
             ],
+            _ if self.view.question.is_some() => &[
+                ("Yes, without a sandbox y", Button::Trust),
+                ("No n", Button::Without),
+                ("Do not run Esc", Button::Cancel),
+            ],
             (_, Focus::Prompt) => &[("Save ⏎", Button::Save), ("Cancel Esc", Button::Cancel)],
             (Phase::Review, _) => &[
                 ("Run r", Button::Run),
@@ -1101,7 +1219,7 @@ impl HarnessApp {
             x = self.button(buf, x, y, &text, *b, theme);
         }
         let hint = match self.focus {
-            _ if self.ask.is_some() => "",
+            _ if self.asking() => "",
             Focus::Goal => "Tab: tasks · q: close",
             _ => "Tab: goal · q: close",
         };
@@ -1113,6 +1231,14 @@ impl HarnessApp {
 }
 
 impl HarnessApp {
+    /// What of the checks is missing, for the status line: " · unchecked".
+    fn not_checked(&self) -> String {
+        self.view
+            .not_checked()
+            .map(|n| format!(" · {n}"))
+            .unwrap_or_default()
+    }
+
     /// Where the result is, for the status line: " · on termos/plan-…".
     fn result_on(&self) -> String {
         if self.view.best {
@@ -1153,14 +1279,25 @@ impl App for HarnessApp {
         }
         let v = self.h.view.lock().ok()?;
         match &v.phase {
+            _ if v.question.is_some() => {
+                you("asks whether this project's commands may run without a sandbox".into())
+            }
             Phase::Review => you(format!("a plan of {} tasks waits for you", v.tasks.len())),
             Phase::Finished { failed: 0 } if v.best && v.kept.is_none() => {
                 you("the attempts are ready to compare".into())
             }
-            Phase::Finished { failed: 0 } => Some(AppAttention::Done(format!(
-                "all {} tasks finished",
+            Phase::Finished { failed: 0 } if v.failing() => you(format!(
+                "all {} tasks finished, but the checks fail",
                 v.tasks.len()
-            ))),
+            )),
+            Phase::Finished { failed: 0 } => {
+                let but = v.not_checked().map(|n| format!(", {n}"));
+                Some(AppAttention::Done(format!(
+                    "all {} tasks finished{}",
+                    v.tasks.len(),
+                    but.unwrap_or_default()
+                )))
+            }
             Phase::Finished { failed } => you(format!(
                 "{failed} of {} tasks did not finish",
                 v.tasks.len()
@@ -1194,7 +1331,7 @@ impl App for HarnessApp {
     }
 
     fn handle_paste(&mut self, text: &str) -> AppEffect {
-        if self.ask.is_some() {
+        if self.asking() {
             return AppEffect::None;
         }
         let one_line = text.replace(['\r', '\n'], " ");
@@ -1211,7 +1348,7 @@ impl App for HarnessApp {
 
     fn handle_key(&mut self, k: KeyEvent) -> AppEffect {
         self.message = None;
-        if self.ask.is_some() {
+        if self.asking() {
             return match k.code {
                 KeyCode::Char('y') if k.mods.is_empty() => self.act(Button::Trust),
                 KeyCode::Char('n') if k.mods.is_empty() => self.act(Button::Without),
@@ -1373,10 +1510,7 @@ mod tests {
             match kind {
                 BackendKind::Claude => Ok(Program {
                     path: "/opt/claude".into(),
-                    env: Vec::new(),
-                    unset: Vec::new(),
-                    secrets: Default::default(),
-                    account: None,
+                    ..Program::default()
                 }),
                 _ => Err("not installed".into()),
             }
@@ -1395,6 +1529,7 @@ mod tests {
             api: None,
             state_dir: dir.join("state"),
             data_dir: None,
+            sandbox: None,
             journal: None,
             project: dir.to_owned(),
         })
@@ -1452,6 +1587,7 @@ mod tests {
                 api: None,
                 state_dir: dir.path().join("state"),
                 data_dir: Some(dir.path().join("data")),
+                sandbox: None,
                 journal: None,
                 project: project.clone(),
             })
@@ -1477,6 +1613,49 @@ mod tests {
         assert!(a.h.trust().allowed());
         // Not asked again.
         assert!(open().ask.is_none());
+    }
+
+    /// The run's question takes the window over, as the one before it.
+    #[test]
+    fn code_without_a_sandbox_is_asked_about() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut a = app(dir.path());
+        let ask = |a: &mut HarnessApp| {
+            a.view.question = Some(Question {
+                missing: vec![
+                    "the project's checks (bubblewrap is not installed)".into(),
+                    "what Claude Code runs (`socat` is not installed)".into(),
+                ],
+                commands: vec!["cargo clippy".into(), "cargo test".into()],
+                checks: true,
+            });
+        };
+        ask(&mut a);
+        let screen = render(&mut a);
+        insta::assert_snapshot!("harness-unsandboxed", screen);
+        assert!(screen.contains("merged unchecked"));
+        // The checks have a sandbox: then the work is checked all the same.
+        if let Some(q) = &mut a.view.question {
+            q.checks = false;
+            q.missing.remove(0);
+        }
+        let screen = render(&mut a);
+        assert!(!screen.contains("unchecked"), "{screen}");
+        ask(&mut a);
+        // Only the answer's keys do anything.
+        a.handle_key(KeyEvent::ch('r'));
+        a.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert!(a.view.question.is_some());
+        for key in [
+            KeyEvent::ch('y'),
+            KeyEvent::ch('n'),
+            KeyEvent::plain(KeyCode::Esc),
+        ] {
+            ask(&mut a);
+            a.handle_key(key);
+            assert!(a.view.question.is_none());
+        }
+        assert_eq!(a.view.phase, Phase::Review);
     }
 
     #[test]
@@ -1571,6 +1750,32 @@ mod tests {
         });
         assert_eq!(a.selected, 0);
         assert!(render(&mut a).contains("The client sends requests in src/net.rs."));
+    }
+
+    /// What was not checked, or not set up, is there without selecting
+    /// anything.
+    #[test]
+    fn a_plan_that_was_not_checked_says_so() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut a = app(dir.path());
+        a.view.phase = Phase::Running;
+        a.view.setting_up = Some("npm ci".into());
+        let screen = render(&mut a);
+        assert!(
+            screen.contains("Setting up the plan's worktree: npm ci"),
+            "{screen}"
+        );
+        a.view.setting_up = None;
+        a.view.phase = Phase::Finished { failed: 0 };
+        for t in &mut a.view.tasks {
+            t.state = TaskState::Done;
+        }
+        a.view.unchecked = true;
+        a.view.notes = vec![
+            "Setup in the plan's worktree: `npm ci` failed (exit status 1): cannot reach the registry".into(),
+            "The work is merged unchecked: no sandbox here (bubblewrap is not installed), and you have not said yes to running without one".into(),
+        ];
+        insta::assert_snapshot!("harness-unchecked", render(&mut a));
     }
 
     #[test]

@@ -79,7 +79,14 @@ impl Desktop {
             }
             // By its name: from the repository of the pane in front.
             LaunchKind::WorktreeReview if !arg.is_empty() => arg.to_owned(),
-            _ => match self.folder_named(arg, "review.open") {
+            _ => match self.folder_named(
+                arg,
+                match kind {
+                    LaunchKind::ReviewTurn => "review.turn",
+                    LaunchKind::Undo => "undo.open",
+                    _ => "review.open",
+                },
+            ) {
                 Some(dir) => named(dir),
                 None => return,
             },
@@ -92,8 +99,10 @@ impl Desktop {
             }
         };
         let same = |open: &dyn App| match kind {
-            // With this very branch.
-            LaunchKind::ReviewSince => open.reopen() == app.reopen(),
+            // With this very branch, or this very window.
+            LaunchKind::ReviewSince | LaunchKind::ReviewTurn | LaunchKind::Undo => {
+                open.reopen() == app.reopen()
+            }
             _ => open.reviews().is_some() && open.reviews() == app.reviews(),
         };
         // The one with comments, else one that was put aside.
@@ -120,6 +129,45 @@ impl Desktop {
                 self.open_launched(app);
                 self.tell_reviews();
             }
+        }
+    }
+
+    /// `termos check` for the checkout of `dir`, in a window. While it runs
+    /// there, that one is shown. When somebody else has them run, a window
+    /// would only say so.
+    pub(super) fn open_check(&mut self, dir: &str, area: termos_render::grid::Rect) {
+        let Some(dir) = self.folder_named(dir, "review.check") else {
+            return;
+        };
+        if let Some(old) = self.check_panes.remove(&dir)
+            && let Some(p) = self.panes.get(&old)
+        {
+            let runs =
+                matches!(&p.kind, PaneKind::Term { vt, .. } if vt.command_running() != Some(false));
+            if runs {
+                self.check_panes.insert(dir, old);
+                self.show_pane(old);
+                return;
+            }
+            self.close_pane(old);
+        }
+        let running = self.launch_context().and_then(|(launcher, cwd)| {
+            let ctx = termos_core::app::LaunchContext {
+                config: &self.config,
+                paths: &self.opts.paths,
+                cwd: cwd.as_deref(),
+                socket: self.opts.server_socket.as_deref(),
+                session: &self.session.name,
+            };
+            launcher.checks_running(&dir, &ctx)
+        });
+        if let Some(says) = running {
+            self.notify(Level::Info, says);
+            return;
+        }
+        let named = dir.display().to_string();
+        if let Some(id) = self.open_termos_window(&["check", "--wait", &named], "check", area) {
+            self.check_panes.insert(dir, id);
         }
     }
 

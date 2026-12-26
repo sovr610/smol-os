@@ -174,7 +174,9 @@ async fn spawn_stdio(cfg: &McpServerConfig, launch: &Launch<'_>) -> Result<Clien
         writable: cfg.write_paths.clone(),
         readable: Vec::new(),
         hidden: launch.hidden.to_vec(),
-        network: cfg.network,
+        // A database's may be what the user set this server up for.
+        hide_sockets: false,
+        network: sandbox::Network::full(cfg.network),
         cwd: launch.workspace.to_owned(),
         keep_env: false,
         git_writable: false,

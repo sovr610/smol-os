@@ -67,6 +67,11 @@ adds `termos agent event` to each account's settings:
   account by hand; `termos agent hooks --remove` takes them out.
   `[agents.hooks] register = false` stops TermOS adding them.
 - **Your own hooks** and other settings stay as they are.
+- **They take a moment** when a prompt is sent and when the agent is done:
+  TermOS keeps the project's files then, for [taking the turn back](undo.md).
+  Mostly it is a few hundredths of a second, and never more than about two
+  seconds: in a folder that takes longer it is not tried again for an hour.
+  `[agents] undo = false` leaves it out.
 - **Codex** asks you, once, whether to trust new hooks: say yes, or
   Codex will not run them.
 - **Outside TermOS** the command does nothing. It prints nothing and

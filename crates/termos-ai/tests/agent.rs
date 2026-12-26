@@ -177,6 +177,7 @@ fn a_session_fixes_a_bug_with_approvals() {
         provider: None,
         model: None,
         headless: termos_ai::tools::Headless::Off,
+        turns: None,
     })
     .expect("start");
     let live = registry.list();
@@ -485,6 +486,68 @@ fn headless_launch(
         provider: None,
         model: model.map(str::to_owned),
         headless: termos_ai::tools::Headless::Off,
+        turns: None,
+    }
+}
+
+/// So that they can be taken back: each before the agent changes anything, and
+/// when it is done, also because its window was closed.
+#[test]
+fn where_its_turns_begin_and_end_is_told() {
+    use termos_core::turns::{Moment, Turn};
+    let server = MockServer::start_on_thread(script);
+    for closed in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("project");
+        std::fs::create_dir_all(ws.join("src")).expect("ws");
+        let file = ws.join("src/lib.rs");
+        std::fs::write(&file, "a - b\n").expect("file");
+        // Which it was, and what the file was then.
+        type Told = (Turn, Moment, String);
+        let told: Arc<std::sync::Mutex<Vec<Told>>> = Arc::default();
+        let all = || told.lock().expect("told").clone();
+        let mut launch = headless_launch(dir.path(), &server.base, None, Some("fixture-coder"));
+        let (to, from) = (Arc::clone(&told), file.clone());
+        launch.turns = Some(Arc::new(move |t: &Turn, m| {
+            let is = std::fs::read_to_string(&from).expect("read");
+            to.lock().expect("told").push((t.clone(), m, is));
+        }));
+        let handle = agent::start(launch).expect("start");
+        wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+        assert!(all().is_empty());
+        handle.send(Input::Send("fix it".into()));
+        wait_until(
+            &handle,
+            "the edit to ask",
+            |v| matches!(&v.phase, Phase::Confirm(p) if p.tool == "edit_file"),
+        );
+        let first = all();
+        assert_eq!(first.len(), 1);
+        let (turn, moment, was) = &first[0];
+        assert_eq!((*moment, was.as_str()), (Moment::Begins, "a - b\n"));
+        assert_eq!((turn.who.as_str(), &turn.folder), ("termos", &ws));
+        assert!(turn.conversation.is_some());
+        if closed {
+            handle.send(Input::Close);
+        } else {
+            handle.send(Input::Approve { remember: false });
+            wait_until(
+                &handle,
+                "the command to ask",
+                |v| matches!(&v.phase, Phase::Confirm(p) if p.tool == "run_command"),
+            );
+            assert_eq!(all().len(), 1, "a turn has many calls");
+            handle.send(Input::Approve { remember: false });
+        }
+        let start = Instant::now();
+        while all().len() < 2 {
+            assert!(start.elapsed() < Duration::from_secs(30), "no end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (its, moment, is) = all().remove(1);
+        assert_eq!((&its, moment), (turn, Moment::Ends));
+        assert_eq!(is, if closed { "a - b\n" } else { "a + b\n" });
+        handle.send(Input::Close);
     }
 }
 

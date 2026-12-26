@@ -10,18 +10,26 @@
 //! (`$TERMOS_PANE`) and returns at once; outside TermOS it does nothing.
 //! It prints nothing and always succeeds, so it can never block or
 //! change the agent's work.
+//!
+//! Where a turn begins and ends it also keeps the project's files, so that
+//! the turn can be taken back (D-141): the agent waits for that, at most as
+//! long as its hooks may take.
 
 use std::io::{IsTerminal as _, Read as _};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
 use termos_core::paths::Paths;
+use termos_core::turns::{Moment, Turn};
 use termos_devkit::accounts::Account;
 use termos_devkit::cli_agents::{self as ca, Tool};
+use termos_devkit::turns::Agents;
 
 use crate::coding_agents::{accounts, describe, env, home, say};
+use crate::undo_cmd;
 
 /// The most of a hook's JSON read.
 const MAX_INPUT: u64 = 1024 * 1024;
@@ -39,6 +47,33 @@ pub(crate) struct Reported {
     /// All it said at the end of a turn, for the review of its work
     /// (D-139). Not when it is too long: half of it would mislead.
     pub said: Option<String>,
+    /// Where a turn begins or ends, and the CLI's own id for it.
+    pub moment: Option<Moment>,
+    pub turn: Option<String>,
+}
+
+/// Where a turn begins or ends, for the undo. What a sub-agent does belongs
+/// to the turn it works for.
+fn moment(v: &Value, kind: &str) -> Option<Moment> {
+    if text(v, "agent_id").is_some() {
+        return None;
+    }
+    match text(v, "hook_event_name").as_deref()? {
+        // Claude Code sends the report of what ran in the background as a
+        // prompt. That can be long after it said that it was done.
+        "UserPromptSubmit"
+            if text(v, "prompt").is_some_and(|p| p.starts_with("<task-notification>")) =>
+        {
+            Some(Moment::GoesOn)
+        }
+        "UserPromptSubmit" | "BeforeAgent" => Some(Moment::Begins),
+        // Not while agents work on in the background.
+        "Stop" | "AfterAgent" => (kind == "done").then_some(Moment::Ends),
+        "StopFailure" | "Interrupt" => Some(Moment::Ends),
+        "SessionEnd" => Some(Moment::Closes),
+        // A notification comes in the middle of a turn as well.
+        _ => None,
+    }
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -165,6 +200,8 @@ pub(crate) fn translate(cli: &str, v: &Value) -> Option<Reported> {
         .flatten()
         .filter(|s| s.len() <= MAX_SAID);
     Some(Reported {
+        moment: moment(v, kind),
+        turn: text(v, "prompt_id").or_else(|| text(v, "turn_id")),
         kind,
         message: message.chars().take(500).collect(),
         conversation,
@@ -183,6 +220,7 @@ pub(crate) fn event(cli: &str, json_arg: Option<&str>) -> ExitCode {
 }
 
 fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
+    let until = Instant::now() + undo_cmd::hook_time();
     let inside = crate::inside_termos().zip(crate::tos::pane_id());
     // `TERMOS_HOOK_LOG`: also write what the hook reported to that file
     // (to see a CLI's hooks reach TermOS, as CI does).
@@ -221,9 +259,25 @@ fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
     let Some(((socket, session), pane)) = inside else {
         return Ok(());
     };
-    let account = Tool::from_name(cli)
+    let tool = Tool::from_name(cli);
+    let account = tool
         .and_then(|t| std::env::var(crate::shim::pin_variable(t)).ok())
         .filter(|a| !a.is_empty());
+    // Claude Code runs a hook where its shell is by then.
+    let folder = std::env::var("CLAUDE_PROJECT_DIR")
+        .ok()
+        .filter(|_| cli == "claude")
+        .or_else(|| r.cwd.clone());
+    // An agent can run this too: whatever it calls itself is no name for the
+    // list of turns.
+    let turn = tool.and(folder).map(|f| Turn {
+        who: cli.to_owned(),
+        account: account.clone(),
+        conversation: r.conversation.clone(),
+        turn: r.turn,
+        pane: Some(pane),
+        folder: f.into(),
+    });
     let mut params = json!({
         "pane": pane,
         "cli": cli,
@@ -248,8 +302,53 @@ fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
         name: String::new(),
         session: None,
     };
-    crate::call(&t, "agent.event", Some(params))?;
-    Ok(())
+    let answer = match (crate::call(&t, "agent.event", Some(params)), r.moment) {
+        (Ok(a), _) => a,
+        // Its window is gone already. What it began ends all the same.
+        (Err(e), Some(Moment::Ends | Moment::Closes)) => {
+            tracing::debug!("agent event from {cli}: {e:#}");
+            Value::Null
+        }
+        (Err(e), _) => return Err(e),
+    };
+    let Some(turn) = turn else {
+        return Ok(());
+    };
+    // The server knows the settings.
+    let undo = answer["undo"].as_bool().unwrap_or(false);
+    let days = answer["undo_days"]
+        .as_u64()
+        .and_then(|d| u16::try_from(d).ok());
+    let state = Paths::detect().state_dir;
+    let Some(moment) = r.moment else {
+        if undo && r.kind == "started" {
+            undo_cmd::warm_up(&state, &turn.folder, until)?;
+        }
+        return Ok(());
+    };
+    let server = t.socket.display().to_string();
+    let here = undo_cmd::Here {
+        undo,
+        server: server.clone(),
+        // Of another server nothing is known, and there is no time to ask.
+        ask: std::sync::Arc::new(move |s| {
+            if s == server {
+                undo_cmd::agents_in(&answer)
+            } else {
+                Agents::Unknown
+            }
+        }),
+    };
+    let done = undo_cmd::note(&state, &turn, moment, &here, until);
+    if let Err(e) = &done {
+        let why = json!({ "cli": cli, "pane": pane, "why": format!("{e:#}") });
+        // The server's log is where the user looks.
+        let _ = crate::call(&t, "agent.not-kept", Some(why));
+    }
+    if let (Some(days), Moment::Ends | Moment::Closes) = (days, moment) {
+        undo_cmd::clean_soon(&state, days);
+    }
+    done
 }
 
 /// The hooks file of `account`. An account's settings may be a link to
@@ -465,6 +564,63 @@ mod tests {
             ),
             Some(("idle", String::new(), Some("s1".into())))
         );
+    }
+
+    /// Which reports begin and end a turn that can be taken back.
+    #[test]
+    fn where_a_turn_begins_and_ends() {
+        let at = |cli: &str, j: Value| translate(cli, &j).and_then(|r| r.moment);
+        let of = |name: &str| {
+            at(
+                "claude",
+                json!({ "hook_event_name": name, "session_id": "s" }),
+            )
+        };
+        for (name, m) in [
+            ("UserPromptSubmit", Some(Moment::Begins)),
+            ("BeforeAgent", Some(Moment::Begins)),
+            ("Stop", Some(Moment::Ends)),
+            ("AfterAgent", Some(Moment::Ends)),
+            ("StopFailure", Some(Moment::Ends)),
+            ("Interrupt", Some(Moment::Ends)),
+            ("SessionEnd", Some(Moment::Closes)),
+            ("SessionStart", None),
+            ("PermissionRequest", None),
+            ("PreToolUse", None),
+        ] {
+            assert_eq!(of(name), m, "{name}");
+        }
+        // A sub-agent's belong to the turn it works for.
+        for name in ["UserPromptSubmit", "Stop", "StopFailure", "Interrupt"] {
+            let j = json!({ "hook_event_name": name, "agent_id": "a1" });
+            assert_eq!(at("claude", j), None, "{name}");
+        }
+        let prompt = |p: &str| {
+            at(
+                "claude",
+                json!({ "hook_event_name": "UserPromptSubmit", "prompt": p }),
+            )
+        };
+        assert_eq!(
+            prompt("<task-notification>\n<task-id>b1</task-id>"),
+            Some(Moment::GoesOn)
+        );
+        assert_eq!(prompt("what is <task-notification>?"), Some(Moment::Begins));
+        let stop = |kind: &str| {
+            let tasks = json!([{ "id": "1", "type": kind, "status": "running" }]);
+            at(
+                "claude",
+                json!({ "hook_event_name": "Stop", "background_tasks": tasks }),
+            )
+        };
+        assert_eq!(stop("subagent"), None, "it goes on when that one is done");
+        assert_eq!(stop("shell"), Some(Moment::Ends));
+        // Another conversation's, or in the middle of a turn.
+        let done =
+            json!({ "hook_event_name": "Notification", "notification_type": "agent_completed" });
+        assert_eq!(translate("claude", &done).map(|r| r.kind), Some("done"));
+        assert_eq!(at("claude", done), None);
+        assert_eq!(at("codex", json!({ "type": "agent-turn-complete" })), None);
     }
 
     #[test]

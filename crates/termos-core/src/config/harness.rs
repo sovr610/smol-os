@@ -7,8 +7,11 @@
 //! tier. No model is named here: the user fills the tiers.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use super::agents::SandboxMode;
 
 /// The kinds of task a plan is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
@@ -237,6 +240,28 @@ pub struct HarnessConfig {
     pub allow_commands: Vec<String>,
     /// Allow the project's own build, test and lint tasks (`termos task`).
     pub allow_project_tasks: bool,
+    /// Run the project's checks (lint, tests) on what a task changed before
+    /// it is merged, and give what fails back to the agent (M14d).
+    pub checks: bool,
+    /// How often the checks may run on one task. After the last failure its
+    /// work is merged into the plan's branch and marked.
+    #[serde(deserialize_with = "de_rounds")]
+    pub check_rounds: u32,
+    /// Minutes the checks of one task may run before they are stopped.
+    #[serde(deserialize_with = "de_minutes")]
+    pub check_minutes: u64,
+    /// Claude Code's own sandbox for the commands of tasks that change
+    /// files. `auto`: where it works; elsewhere the project's own commands
+    /// need the user's yes. `required`: Claude Code gets no such task
+    /// without it.
+    pub claude_sandbox: SandboxMode,
+    /// Hosts its commands may reach (none without this).
+    #[serde(deserialize_with = "de_hosts")]
+    pub claude_hosts: Vec<String>,
+    /// Folders its commands may write to besides the project (build
+    /// caches). They have to exist.
+    #[serde(deserialize_with = "de_folders")]
+    pub claude_writable: Vec<PathBuf>,
     pub backends: BTreeMap<String, BackendConfig>,
     pub routes: BTreeMap<TaskKind, RouteConfig>,
 }
@@ -256,6 +281,12 @@ impl Default for HarnessConfig {
             task_minutes: 30,
             allow_commands: Vec::new(),
             allow_project_tasks: true,
+            checks: true,
+            check_rounds: 3,
+            check_minutes: 15,
+            claude_sandbox: SandboxMode::Auto,
+            claude_hosts: Vec::new(),
+            claude_writable: Vec::new(),
             backends: BTreeMap::new(),
             routes: BTreeMap::new(),
         }
@@ -268,6 +299,60 @@ impl HarnessConfig {
         self.routes
             .get(&kind)
             .map_or_else(|| kind.default_tier(), RouteConfig::tier)
+    }
+}
+
+fn de_rounds<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    match u32::deserialize(d)? {
+        0 => Err(serde::de::Error::custom(
+            "check-rounds is at least 1 (`checks = false` turns the checks off)",
+        )),
+        n => Ok(n),
+    }
+}
+
+fn de_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    match u64::deserialize(d)? {
+        0 => Err(serde::de::Error::custom("check-minutes is at least 1")),
+        n => Ok(n),
+    }
+}
+
+/// Claude Code does not start with a value in its settings that it cannot
+/// read, so what is no host is refused here, where the message has a line.
+fn de_hosts<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let hosts = Vec::<String>::deserialize(d)?;
+    match hosts.iter().find(|h| !is_host(h)) {
+        Some(h) => Err(serde::de::Error::custom(format!(
+            "{h:?} is not a host's name (`example.com` or `*.example.com`, without `https://`)"
+        ))),
+        None => Ok(hosts),
+    }
+}
+
+/// `example.com`, `*.example.com`, `127.0.0.1`.
+fn is_host(h: &str) -> bool {
+    let name = h.strip_prefix("*.").unwrap_or(h);
+    name.split('.').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    })
+}
+
+fn de_folders<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
+    let folders = Vec::<PathBuf>::deserialize(d)?;
+    match folders
+        .iter()
+        .find(|f| !f.is_absolute() && !f.starts_with("~"))
+    {
+        Some(f) => Err(serde::de::Error::custom(format!(
+            "{} is not a whole path (`/…` or `~/…`)",
+            f.display()
+        ))),
+        None => Ok(folders),
     }
 }
 
@@ -311,6 +396,51 @@ review = { tier = "frontier", backends = ["codex"] }
         assert!(h.fallback && h.allow_project_tasks);
         assert!(toml::from_str::<Wrap>("[harness.routes]\nplaning = \"fast\"").is_err());
         assert!(toml::from_str::<Wrap>("[harness.routes]\ncoding = \"huge\"").is_err());
+    }
+
+    #[test]
+    fn checks_and_claude_codes_sandbox() {
+        let parse = |body: &str| toml::from_str::<Wrap>(&format!("[harness]\n{body}\n"));
+        let h = parse("").expect("parses").harness;
+        assert_eq!(h, HarnessConfig::default());
+        assert!(h.checks);
+        assert_eq!((h.check_rounds, h.check_minutes), (3, 15));
+        assert_eq!(h.claude_sandbox, SandboxMode::Auto);
+        assert!(h.claude_hosts.is_empty() && h.claude_writable.is_empty());
+
+        let h = parse(
+            r#"checks = false
+check-rounds = 1
+check-minutes = 5
+claude-sandbox = "required"
+claude-hosts = ["registry.example.com", "*.example.org", "127.0.0.1"]
+claude-writable = ["~/.cache/fixture"]"#,
+        )
+        .expect("parses")
+        .harness;
+        assert!(!h.checks);
+        assert_eq!((h.check_rounds, h.check_minutes), (1, 5));
+        assert_eq!(h.claude_sandbox, SandboxMode::Required);
+        assert_eq!(h.claude_hosts.len(), 3);
+        assert_eq!(h.claude_writable, [PathBuf::from("~/.cache/fixture")]);
+
+        let refused = |body: &str| parse(body).err().map(|e| e.message().to_owned());
+        for (body, why) in [
+            ("check-rounds = 0", "checks = false"),
+            ("check-minutes = 0", "at least 1"),
+            ("claude-sandbox = \"on\"", "unknown variant"),
+            (
+                "claude-hosts = [\"https://example.com\"]",
+                "without `https://`",
+            ),
+            ("claude-hosts = [\"*\"]", "not a host"),
+            ("claude-hosts = [\"example.com/x\"]", "not a host"),
+            ("claude-hosts = [\"\"]", "not a host"),
+            ("claude-writable = [\"target\"]", "not a whole path"),
+        ] {
+            let said = refused(body).unwrap_or_else(|| panic!("{body} was taken"));
+            assert!(said.contains(why), "{body}: {said}");
+        }
     }
 
     #[test]

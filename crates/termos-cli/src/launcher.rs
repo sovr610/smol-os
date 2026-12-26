@@ -19,6 +19,7 @@ use termos_devkit::changes::Since;
 use termos_devkit::checkout::Own;
 use termos_devkit::cli_agents::Tool;
 use termos_devkit::review_app::ReviewApp;
+use termos_devkit::turns_app::TurnsApp;
 use termos_devkit::worktrees::{ProjectSettings, Repo, Store, Worktree};
 
 /// The checkout `dir` is in. The desktop waits for this, so not long: a
@@ -102,6 +103,7 @@ impl Windows {
             }),
             state_dir: ctx.paths.state_dir.clone(),
             data_dir: Some(ctx.paths.data_dir.clone()),
+            sandbox: None,
             journal: Some(Arc::clone(&self.journal)),
             project,
         };
@@ -176,9 +178,24 @@ impl Launcher for Windows {
                 let wt = find_worktree(arg, ctx)?;
                 Ok(Box::new(ReviewApp::open(wt, None, &ctx.paths.state_dir)))
             }
-            LaunchKind::Review | LaunchKind::ReviewSince => {
+            LaunchKind::Undo => {
+                let dir = if arg.is_empty() {
+                    ctx.cwd.ok_or("which folder? `undo.open FOLDER`")?
+                } else {
+                    std::path::Path::new(arg)
+                };
+                let own = find_soon(dir)?;
+                Ok(Box::new(TurnsApp::open(
+                    &own,
+                    &ctx.paths.state_dir,
+                    ctx.config.agents.undo_days,
+                    crate::undo_cmd::titles(ctx.paths, ctx.config),
+                    Some(crate::undo_cmd::ask_servers()),
+                )))
+            }
+            LaunchKind::Review | LaunchKind::ReviewSince | LaunchKind::ReviewTurn => {
                 let (base, dir) = match kind {
-                    LaunchKind::Review => (None, arg),
+                    LaunchKind::Review | LaunchKind::ReviewTurn => (None, arg),
                     _ => match arg.split_once(char::is_whitespace) {
                         Some((b, d)) => (Some(b), d.trim()),
                         None => (Some(arg), ""),
@@ -189,7 +206,10 @@ impl Launcher for Windows {
                 } else {
                     std::path::Path::new(dir)
                 };
-                let since = base.map(|b| Since::Branch(b.to_owned()));
+                let since = match kind {
+                    LaunchKind::ReviewTurn => Some(Since::LastTurn),
+                    _ => base.map(|b| Since::Branch(b.to_owned())),
+                };
                 let state = &ctx.paths.state_dir;
                 let store = Store::new(&ctx.paths.data_dir, &ctx.config.worktrees);
                 if let Some(wt) = store.containing(dir).filter(Worktree::active) {
@@ -246,6 +266,10 @@ impl Launcher for Windows {
             // It changed since it was found: nothing to say yes to.
             None => Some(false),
         }
+    }
+
+    fn checks_running(&self, dir: &std::path::Path, ctx: &LaunchContext<'_>) -> Option<String> {
+        crate::check_cmd::running(ctx.paths, dir)
     }
 
     fn worktree_env(

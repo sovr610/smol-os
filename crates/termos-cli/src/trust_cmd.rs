@@ -47,11 +47,11 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
             println!("No repository has been asked about yet.");
         }
         for e in all {
-            let (yes, no, servers) = trust::tally(&e);
+            let t = trust::tally(&e);
             let now = trust::check(Some(&paths.data_dir), &e.repo);
             let what = if now.items.is_empty() || now.repo != e.repo {
                 // Nothing there to run now: what was answered before.
-                match (yes, no) {
+                match (t.yes, t.no) {
                     (0, 0) => "not asked",
                     (0, _) => "not trusted",
                     (_, 0) => "trusted",
@@ -64,12 +64,15 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
             } else {
                 "not trusted"
             };
-            let servers = match servers {
-                Some(true) => "  (language servers: yes)",
-                Some(false) => "  (language servers: no)",
-                None => "",
-            };
-            println!("{what:<12} {}{servers}", e.repo.display());
+            let more: String = [
+                ("language servers", t.servers),
+                ("checks without a sandbox", t.checks),
+            ]
+            .iter()
+            .filter_map(|(name, a)| Some((name, if (*a)? { "yes" } else { "no" })))
+            .map(|(name, a)| format!("  ({name}: {a})"))
+            .collect();
+            println!("{what:<12} {}{more}", e.repo.display());
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -144,6 +147,23 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
             }
         );
     }
+    let checks = trust::unsandboxed_checks(Some(&paths.data_dir), &dir);
+    if !checks.unanswered() {
+        if a.no {
+            checks
+                .save(&paths.data_dir, false)
+                .context("cannot keep the answer")?;
+        }
+        // `--yes` is about its commands, and no yes to this.
+        println!(
+            "Its checks where there is no sandbox (`termos check`, the harness): {}.",
+            if checks.allowed() && !a.no {
+                "they run as you, also on code an agent wrote (`--no` or `--forget` changes that)"
+            } else {
+                "they do not run (after `--forget`, `termos check` asks again)"
+            }
+        );
+    }
     if check.items.is_empty() {
         println!(
             "{} brings no commands of its own: nothing to ask about.",
@@ -189,7 +209,7 @@ fn save(check: &Check, paths: &Paths, trusted: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn ask(question: &str) -> anyhow::Result<bool> {
+pub(crate) fn ask(question: &str) -> anyhow::Result<bool> {
     print!("{question} [y/N] ");
     std::io::stdout().flush().ok();
     let mut line = String::new();

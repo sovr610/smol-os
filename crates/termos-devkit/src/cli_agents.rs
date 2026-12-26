@@ -17,7 +17,9 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -990,6 +992,86 @@ pub fn has_interrupt_hook(version: &str) -> bool {
     at_least(version, CLAUDE_INTERRUPT)
 }
 
+/// The first Claude Code whose command sandbox TermOS counts on: it has the
+/// fixes that protect a worktree's repository.
+pub const CLAUDE_SANDBOX: (u32, u32, u32) = (2, 1, 325);
+
+/// Whether Claude Code `version` has a command sandbox that holds in a
+/// worktree.
+pub fn has_command_sandbox(version: &str) -> bool {
+    at_least(version, CLAUDE_SANDBOX)
+}
+
+/// The version in what a CLI's `--version` prints: `2.1.352 (Claude Code)`,
+/// `codex-cli 0.180.0`.
+pub fn version_said(text: &str) -> Option<&str> {
+    text.split_whitespace().find(|w| {
+        let mut parts = w.split('.');
+        let number = |p: Option<&str>| p.is_some_and(|p| p.parse::<u32>().is_ok());
+        number(parts.next()) && number(parts.next())
+    })
+}
+
+/// Runs `cmd` without input, for at most `limit`, and gives what it printed.
+/// A CLI that waits for something (a prompt it cannot show) does not hold
+/// TermOS up, nor does what it starts and leaves running with its output
+/// open (an updater).
+pub fn output_within(mut cmd: Command, limit: Duration) -> io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (stdout, stderr) = (reader(child.stdout.take()), reader(child.stderr.take()));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("it did not finish within {} seconds", limit.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    Ok(Output {
+        status,
+        stdout: stdout(),
+        stderr: stderr(),
+    })
+}
+
+/// Reads `from` on a thread of its own. What is returned gives what there
+/// was, once the program has ended: all of it, unless another one still has
+/// it open.
+fn reader(from: Option<impl io::Read + Send + 'static>) -> impl FnOnce() -> Vec<u8> {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let into = Arc::downgrade(&kept);
+    let (open, ended) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let _open = open;
+        let Some(mut from) = from else { return };
+        let mut part = [0; 8192];
+        while let Ok(n @ 1..) = from.read(&mut part) {
+            // Nobody waits for it any more.
+            let Some(into) = into.upgrade() else { return };
+            if let Ok(mut all) = into.lock() {
+                all.extend_from_slice(&part[..n]);
+            }
+        }
+    });
+    move || {
+        let _ = ended.recv_timeout(Duration::from_millis(500));
+        kept.lock()
+            .map(|mut all| std::mem::take(&mut *all))
+            .unwrap_or_default()
+    }
+}
+
 /// Whether `version` (`1.2.3`, or `1.2.3-x`) is `least` or newer.
 pub fn at_least(version: &str, least: (u32, u32, u32)) -> bool {
     let mut parts = version
@@ -1196,7 +1278,28 @@ pub fn hooks_registered(tool: Tool, existing: &str, termos: &Path, interrupt: bo
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use std::sync::Mutex;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_that_hangs_or_leaves_something_running_is_not_waited_for() {
+        let run = |line: &str, millis: u64| {
+            let mut c = Command::new("sh");
+            c.args(["-c", line]);
+            output_within(c, Duration::from_millis(millis))
+        };
+        let start = Instant::now();
+        let err = run("exec sleep 30", 200).expect_err("gave up");
+        assert!(err.to_string().contains("did not finish"), "{err}");
+        // More than a pipe holds.
+        let out = run("head -c 300000 /dev/zero; echo no >&2; exit 3", 10_000).expect("ran");
+        assert_eq!((out.stdout.len(), out.status.code()), (300_000, Some(3)));
+        assert_eq!(out.stderr, b"no\n");
+        let out = run("echo done; sleep 20 & echo $! >&2", 10_000).expect("ran");
+        let pid = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let _ = Command::new("kill").arg(pid).status();
+        assert_eq!(out.stdout, b"done\n");
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 
     /// Recorded release data and downloads.
     struct Fixture {
@@ -1750,6 +1853,10 @@ mod tests {
         assert!(!hooks_registered(Tool::Claude, &newer, termos, false));
         assert!(has_interrupt_hook("2.1.352") && !has_interrupt_hook("2.1.334"));
         assert!(at_least("0.156.0-alpha.2", (0, 156, 0)) && !at_least("0.99", (0, 156, 0)));
+        assert!(has_command_sandbox("2.1.325") && !has_command_sandbox("2.1.324"));
+        assert_eq!(version_said("2.1.358 (Claude Code)\n"), Some("2.1.358"));
+        assert_eq!(version_said("codex-cli 0.180.0"), Some("0.180.0"));
+        assert_eq!(version_said("command not found"), None);
         // Again (TermOS moved): replaced, not doubled.
         let moved =
             with_hooks(Tool::Claude, &after, Path::new("/new place/termos"), false).expect("adds");

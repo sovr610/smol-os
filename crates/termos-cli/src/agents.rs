@@ -333,6 +333,7 @@ fn ask_command(
         provider: ask.provider.clone(),
         model: ask.model.clone(),
         headless: termos_ai::tools::Headless::ReadOnly,
+        turns: None,
     };
     let shown = std::sync::Mutex::new(std::collections::HashSet::<String>::new());
     let verbose = ask.verbose;
@@ -1164,30 +1165,19 @@ pub(crate) fn sandbox_command(
             let workspace = workspace.clone().unwrap_or_else(|| here.clone());
             let home = home();
             let config = Config::load(config_path).unwrap_or_default();
-            let mut hidden: Vec<PathBuf> = home
-                .iter()
-                .flat_map(|h| {
-                    termos_ai::policy::SENSITIVE_IN_HOME
-                        .iter()
-                        .map(move |s| h.join(s))
-                })
-                .collect();
-            if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-                hidden.push(PathBuf::from(run));
-            }
-            hidden.push(paths.runtime_dir.clone());
-            hidden.extend(sandbox::private_folders(
+            let mut hidden = sandbox::hidden(
                 paths,
+                home.as_deref(),
                 config.record.folder(config_path).as_deref(),
-            ));
-            hidden.push(termos_ai::secrets::file_path(&paths.data_dir));
+            );
             hidden.extend(hide.iter().cloned());
             let spec = sandbox::Spec {
                 workspace,
                 writable: write.clone(),
                 readable: read.clone(),
                 hidden,
-                network: *net,
+                hide_sockets: true,
+                network: sandbox::Network::full(*net),
                 cwd: here,
                 keep_env: *keep_env,
                 git_writable: *git,

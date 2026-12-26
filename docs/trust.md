@@ -9,7 +9,7 @@ start yourself: see [the end](#what-it-does-not-cover).)
 
 | File | What it can run |
 | --- | --- |
-| `.claude/settings.json` and `settings.local.json` | hooks, variables, helper commands such as `apiKeyHelper` |
+| `.claude/settings.json` and `settings.local.json` | hooks, variables, helper commands such as `apiKeyHelper`. In a worktree also the main checkout's `settings.local.json`, which Claude Code reads there |
 | `.claude/skills`, `commands`, `agents`, also in folders below | hooks and MCP servers they declare |
 | `.mcp.json` | MCP servers, and the commands that make their headers |
 | `termos.toml` | `[worktree] setup` and `servers`, and `[tasks]`, which agents may run unattended |
@@ -53,6 +53,12 @@ While a plan runs nobody is there to ask. Each task checks the folder it
 starts in: when an earlier task added a hook, the next one runs without the
 repository's commands, and its log says so.
 
+A script that git ignores changes nothing about an answer where it is missing,
+or where the project's own setup made it: `.venv/bin/pytest` is the same
+command in a worktree without a virtual environment. One that an agent wrote or
+changed does. (Answers given before this version do not know the difference;
+`termos trust --yes` renews them.)
+
 A repository and its worktrees share one answer.
 
 **Layouts and saved commands** in a `termos.toml` run only when you open one
@@ -85,6 +91,13 @@ termos trust --open layout:dev     # only this layout (or snippet:NAME); --yes, 
 of their own, since they run a project's build scripts even where a repository
 brings nothing else. Once you have given it, `termos trust` shows it, and
 `--yes`, `--no` and `--forget` change it with the rest.
+
+**Checks without a sandbox** ([checks.md](checks.md#without-a-sandbox)) have one
+too, on a system where TermOS has no sandbox for them. It is about running the
+project's code as you, not about its commands: trusting those, also with
+`--yes`, is no yes to this. A `bwrap` that lies in a project is no sandbox:
+TermOS passes it over. `--no` and `--forget` take a yes back; after
+`--forget`, `termos check` and the harness ask again.
 
 In scripts there is nobody to ask, so `termos harness` and `termos worktree
 new` go on without the repository's commands. `--trust` says yes.

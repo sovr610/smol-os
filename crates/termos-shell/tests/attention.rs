@@ -1247,6 +1247,63 @@ async fn a_reviews_comments_go_to_the_agent_that_did_the_work() {
     run(&mut h, "pane.kill");
 }
 
+/// An agent that is gone says nothing: what it began is over with it. One
+/// that it started in its own pane is not another one there.
+#[cfg(unix)]
+#[tokio::test]
+async fn it_is_known_which_agents_still_run() {
+    let mut h = Harness::new(None, "", |_| {});
+    let dir = h.dir.path().to_owned();
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
+    let pane = h.pane();
+    let say = |h: &mut Harness, cli: &str, kind| {
+        h.desktop
+            .agent_event(AgentEvent {
+                pane: pane.0,
+                cli: cli.into(),
+                kind,
+                message: String::new(),
+                conversation: Some(cli.into()),
+                account: None,
+                cwd: None,
+                said: None,
+            })
+            .expect("a pane");
+    };
+    let start = |h: &mut Harness, name: &str| {
+        let file = dir.join(name);
+        h.type_text(&format!("cat > {}\n", file.display()));
+        file
+    };
+    assert_eq!(h.desktop.agents_running(), []);
+    let file = start(&mut h, "one");
+    h.wait_for("an agent", |s, _| file.exists() && s.contains(":cat*"))
+        .await;
+    assert_eq!(h.desktop.agents_running(), [], "nobody has said a word");
+    say(&mut h, "claude", EventKind::Started);
+    let first = h.desktop.agents_running();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, pane);
+    std::thread::sleep(Duration::from_millis(5));
+    for kind in [EventKind::Started, EventKind::Working, EventKind::Ended] {
+        say(&mut h, "codex", kind);
+        assert_eq!(h.desktop.agents_running(), first);
+    }
+    say(&mut h, "claude", EventKind::Working);
+    assert_eq!(h.desktop.agents_running(), first);
+    // It ends without a word, and then there is another one.
+    h.key("C-d");
+    h.wait_for("the shell", |s, _| !s.contains(":cat*")).await;
+    assert_eq!(h.desktop.agents_running(), []);
+    let file = start(&mut h, "two");
+    h.wait_for("the next", |s, _| file.exists() && s.contains(":cat*"))
+        .await;
+    say(&mut h, "claude", EventKind::Working);
+    let second = h.desktop.agents_running();
+    assert_eq!(second.len(), 1);
+    assert!(second[0].1 > first[0].1, "{second:?} {first:?}");
+}
+
 /// The review of a folder is there again after a restart.
 #[cfg(unix)]
 #[tokio::test]

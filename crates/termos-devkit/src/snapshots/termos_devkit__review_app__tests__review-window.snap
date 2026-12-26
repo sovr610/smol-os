@@ -3,7 +3,7 @@ source: crates/termos-devkit/src/review_app.rs
 expression: "render(&mut a, 110, 14)"
 ---
  fix-login  termos/fix-login → main  ports 20010-20019   1 commit, changes not committed, +3 -1
- [Send to agent] [Commit] [Merge] [Pull request] [Archive] [Discard] [Open] [Since the last commit]
+ [Send to agent] [Check] [Commit] [Merge] [Pull request] [Archive] [Discard] [Open] [Since the last commit]
  M src/login.rs               +1 -1 │ diff --git a/src/login.rs b/src/login.rs
  ? notes.md                   +2 -0 │ --- a/src/login.rs
                                     │ +++ b/src/login.rs
@@ -13,6 +13,6 @@ expression: "render(&mut a, 110, 14)"
                                     │         2 +     check(user, password)
                                     │    3    3   }
                                     │
-                                    │
+ ○ checks: never run here (x runs them)
 
- ↑↓ move · Tab files/diff · v read · c comment · s send · e editor · C commit · b compare · t order · r refre
+ ↑↓ move · Tab files/diff · v read · c comment · s send · x check · e editor · C commit · b compare · U undo

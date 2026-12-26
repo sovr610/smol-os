@@ -14,11 +14,14 @@ use anyhow::{Context as _, bail};
 use clap::Subcommand;
 use termos_core::config::Config;
 use termos_core::paths::Paths;
+use termos_core::trust::visible;
 use termos_devkit::changes;
+use termos_devkit::check_words::{self, Known, Standing};
 use termos_devkit::checkout::Checkout as _;
 use termos_devkit::leaks;
 use termos_devkit::worktrees::{
-    self, Forge, Merged, NewWorktree, ProjectSettings, Repo, State, Store, Worktree, WorktreeError,
+    self, Forge, Hooks, Merged, NewWorktree, ProjectSettings, Repo, State, Store, Worktree,
+    WorktreeError,
 };
 
 #[derive(Debug, Subcommand)]
@@ -181,6 +184,7 @@ pub(crate) fn worktree_command(
                         title: title.clone().unwrap_or_default(),
                         origin: String::new(),
                         ports: !no_ports,
+                        hooks: Hooks::On,
                     },
                 )?;
                 println!(
@@ -217,6 +221,18 @@ pub(crate) fn worktree_command(
         WorktreeCmd::Status { name } => {
             let wt = resolve(&store, &cwd, name.as_deref())?;
             status(&wt)?;
+            if let Some(k) = known_checks(paths, &wt) {
+                let when = if k.current {
+                    ""
+                } else {
+                    " (before the last changes)"
+                };
+                let says: Vec<String> = std::iter::once(&k.text)
+                    .chain(&k.remarks)
+                    .map(|t| visible(t))
+                    .collect();
+                println!("  checks: {}{when}", says.join(" · "));
+            }
             Ok(ExitCode::SUCCESS)
         }
         WorktreeCmd::Diff { name } => {
@@ -251,7 +267,12 @@ pub(crate) fn worktree_command(
         } => {
             let wt = active(&store, &cwd, name.as_deref())?;
             no_secrets(leaks::in_branch(&wt)?, *allow_secrets, "Merge")?;
+            // Merging archives the worktree.
+            let failed = failed_checks(paths, &wt);
             merge(&store, &config, &wt, *keep)?;
+            if let Some(how) = failed {
+                println!("termos: ! its checks fail: {how}");
+            }
             Ok(ExitCode::SUCCESS)
         }
         WorktreeCmd::Pr {
@@ -262,7 +283,8 @@ pub(crate) fn worktree_command(
         } => {
             let wt = active(&store, &cwd, name.as_deref())?;
             no_secrets(leaks::in_branch(&wt)?, *allow_secrets, "Push")?;
-            pull_request(&store, &wt, title.as_deref(), *draft)?;
+            let failed = failed_checks(paths, &wt);
+            pull_request(&store, &wt, title.as_deref(), *draft, failed.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
         WorktreeCmd::Archive { name, force } => {
@@ -501,6 +523,20 @@ fn list(store: &Store, cwd: &Path, all: bool, everywhere: bool) -> anyhow::Resul
     Ok(())
 }
 
+/// What TermOS knows of the project's checks on the worktree's work.
+fn known_checks(paths: &Paths, wt: &Worktree) -> Option<Known> {
+    wt.active()
+        .then(|| check_words::known(&paths.state_dir, &wt.path))
+        .flatten()
+}
+
+/// How they failed, on exactly the code that is there.
+fn failed_checks(paths: &Paths, wt: &Worktree) -> Option<String> {
+    known_checks(paths, wt)
+        .filter(|k| k.current && k.standing == Standing::Failed)
+        .map(|k| visible(&k.text))
+}
+
 fn status(wt: &Worktree) -> anyhow::Result<()> {
     println!("{}  {} → {}", wt.name, wt.branch, short(&wt.base));
     if !wt.title.is_empty() {
@@ -614,16 +650,12 @@ fn merge(store: &Store, config: &Config, wt: &Worktree, keep: bool) -> anyhow::R
     Ok(())
 }
 
-/// Where a program is on `PATH`.
-fn on_path(name: &str) -> Option<PathBuf> {
-    termos_devkit::mise::which(name, std::env::var_os("PATH").as_ref())
-}
-
 fn pull_request(
     store: &Store,
     wt: &Worktree,
     title: Option<&str>,
     draft: bool,
+    failed: Option<&str>,
 ) -> anyhow::Result<()> {
     let c = changes::of(wt)?;
     if c.uncommitted {
@@ -668,11 +700,16 @@ fn pull_request(
         .map(str::to_owned)
         .or_else(|| (!wt.title.is_empty()).then(|| wt.title.clone()))
         .unwrap_or_else(subject);
-    let body = worktrees::pr_body(wt);
+    let mut body = worktrees::pr_body(wt);
+    if let Some(how) = failed {
+        // Whoever reads it has to know, not only who opens it.
+        println!("termos: ! its checks fail, which the pull request says: {how}");
+        body.push_str(&format!("\n\nThe project's checks fail on this: {how}."));
+    }
     let forge = worktrees::forge_of(&url);
     let tool = match &forge {
-        Forge::GitHub { .. } => on_path("gh").map(|p| (p, "gh")),
-        Forge::GitLab { .. } => on_path("glab").map(|p| (p, "glab")),
+        Forge::GitHub { .. } => termos_core::programs::find("gh").map(|p| (p, "gh")),
+        Forge::GitLab { .. } => termos_core::programs::find("glab").map(|p| (p, "glab")),
         Forge::Other => None,
     };
     if let Some((program, kind)) = tool {
@@ -741,7 +778,7 @@ fn pull_request(
     Ok(())
 }
 
-fn confirm(question: &str) -> anyhow::Result<bool> {
+pub(crate) fn confirm(question: &str) -> anyhow::Result<bool> {
     use std::io::{BufRead as _, Write as _};
     if !std::io::stdin().is_terminal() {
         bail!("{question} Pass --yes to answer from a script.");

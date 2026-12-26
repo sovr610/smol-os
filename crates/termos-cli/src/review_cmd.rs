@@ -81,7 +81,8 @@ pub(crate) fn commit_command(
     // writes: they are told once, and then it does not stop the commit.
     let mut restless = BTreeSet::new();
     for _ in 0..TRIES {
-        let outcome = match once(&own, args, &mut restless) {
+        let mut held = None;
+        let outcome = match once(&own, args, &mut restless, &mut held) {
             // What a Ctrl-C ended says so in its own way.
             Err(_) if STOP.load(Ordering::SeqCst) => Outcome::No,
             other => other?,
@@ -120,8 +121,14 @@ enum Outcome {
     Moved,
 }
 
-/// Shows, asks and commits.
-fn once(own: &Own, args: &CommitArgs, restless: &mut BTreeSet<String>) -> anyhow::Result<Outcome> {
+/// Shows, asks and commits. From the moment that there is something to put
+/// back, signals are `held`, until the user has been told what came of it.
+fn once(
+    own: &Own,
+    args: &CommitArgs,
+    restless: &mut BTreeSet<String>,
+    held: &mut Option<Held>,
+) -> anyhow::Result<Outcome> {
     let here = Position::of(own)?;
     if let Some(what) = here.during() {
         bail!(
@@ -176,7 +183,7 @@ fn once(own: &Own, args: &CommitArgs, restless: &mut BTreeSet<String>) -> anyhow
         if Position::of(own)? != here {
             return Ok(Outcome::Moved);
         }
-        let _held = Held::new();
+        *held = Some(Held::new());
         return Ok(match commit(own, args, &here, (&staged, &found))? {
             Git::Committed => Outcome::Committed,
             Git::Refused => Outcome::No,
@@ -184,7 +191,7 @@ fn once(own: &Own, args: &CommitArgs, restless: &mut BTreeSet<String>) -> anyhow
         });
     }
     // From here on a Ctrl-C ends what runs, and TermOS after it has cleaned up.
-    let _held = Held::new();
+    *held = Some(Held::new());
     let Some(mut staging) = Staging::new(own, &here)? else {
         return Ok(Outcome::Moved);
     };

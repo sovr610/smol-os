@@ -92,7 +92,8 @@ pub(crate) fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> WorktreeErro
 // - `core.fsmonitor` is off: a repository's settings can name a program
 //   that `status`, `diff` and `add` run;
 // - the hooks are off for TermOS's own housekeeping (a hooks folder may be
-//   in the working tree); a merge into the user's checkout keeps them;
+//   in the working tree, and a hook of the user's can run what is there); a
+//   worktree the user makes and a merge into their checkout keep them;
 // - a repository inside the worktree is never looked into
 //   (`--ignore-submodules=dirty`, [`stage_all`]): git would run its
 //   filters. The setting is not enough, `.gitmodules` overrides it;
@@ -102,15 +103,16 @@ pub(crate) fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> WorktreeErro
 // git's index (`GIT_OPTIONAL_LOCKS`, D-139): its own `git add` would fail.
 
 /// Whether the repository's hooks run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Hooks {
+    #[default]
     Off,
     On,
 }
 
 /// `git -C dir`, never asking on the terminal.
 pub(crate) fn git_cmd(dir: &Path, hooks: Hooks) -> Command {
-    let mut c = Command::new("git");
+    let mut c = Command::new(termos_core::programs::git());
     c.arg("-C")
         .arg(dir)
         .args(["-c", "core.fsmonitor=false"])
@@ -134,7 +136,7 @@ pub(crate) fn git_cmd(dir: &Path, hooks: Hooks) -> Command {
 }
 
 /// A hooks folder that has none.
-const NO_HOOKS: &str = if cfg!(windows) {
+pub(crate) const NO_HOOKS: &str = if cfg!(windows) {
     "core.hooksPath=NUL"
 } else {
     "core.hooksPath=/dev/null"
@@ -175,12 +177,6 @@ pub(crate) fn git_failed(args: &[&str], out: &std::process::Output) -> WorktreeE
             message
         },
     }
-}
-
-/// [`git`] with the repository's hooks: making a checkout runs its
-/// `post-checkout` (Git LFS), as it does for the user.
-fn git_with_hooks(dir: &Path, args: &[&str]) -> Result<String> {
-    output(git_cmd(dir, Hooks::On), args, &[])
 }
 
 /// Whether git exits successfully (a question, not an action).
@@ -302,7 +298,7 @@ pub(crate) fn read_small(file: &Path) -> Option<String> {
 }
 
 /// The folder a `gitdir: …` file names.
-fn read_git_file(file: &Path) -> Option<PathBuf> {
+pub(crate) fn read_git_file(file: &Path) -> Option<PathBuf> {
     let text = read_small(file)?;
     let to = text.strip_prefix("gitdir:")?.trim();
     Some(file.parent()?.join(to))
@@ -664,6 +660,10 @@ pub struct NewWorktree {
     pub origin: String,
     /// Reserve a block of ports.
     pub ports: bool,
+    /// Making a checkout runs the repository's `post-checkout`, as it does
+    /// for the user. It is off where an agent's work may be in what is
+    /// checked out: such a hook runs what the project has (husky, lefthook).
+    pub hooks: Hooks,
 }
 
 /// The worktrees TermOS made, and making and removing them.
@@ -873,12 +873,13 @@ impl Store {
             };
             std::fs::create_dir_all(&folder).map_err(io_err(&folder))?;
             let path_s = path.to_string_lossy().into_owned();
+            let add = |args: &[&str]| output(git_cmd(&repo.root, req.hooks), args, &[]);
             let branch = match &req.branch {
                 Some(b) => {
                     if !repo.branch_exists(b) {
                         return Err(WorktreeError::Invalid(format!("there is no branch {b:?}")));
                     }
-                    git_with_hooks(&repo.root, &["worktree", "add", &path_s, b])?;
+                    add(&["worktree", "add", &path_s, b])?;
                     b.clone()
                 }
                 None => {
@@ -888,10 +889,7 @@ impl Store {
                             "branch {b:?} already exists (`--branch {b}` checks it out)"
                         )));
                     }
-                    git_with_hooks(
-                        &repo.root,
-                        &["worktree", "add", "-b", &b, &path_s, &base_commit],
-                    )?;
+                    add(&["worktree", "add", "-b", &b, &path_s, &base_commit])?;
                     b
                 }
             };
@@ -1034,14 +1032,18 @@ impl Store {
             root: wt.repo.clone(),
         };
         let path_s = wt.path.to_string_lossy().into_owned();
+        // As when it was made ([`NewWorktree::hooks`]).
+        let hooks = if wt.origin.is_empty() {
+            Hooks::On
+        } else {
+            Hooks::Off
+        };
+        let add = |args: &[&str]| output(git_cmd(&repo.root, hooks), args, &[]);
         if repo.branch_exists(&wt.branch) {
-            git_with_hooks(&repo.root, &["worktree", "add", &path_s, &wt.branch])?;
+            add(&["worktree", "add", &path_s, &wt.branch])?;
         } else {
             let from = format!("{ARCHIVE_REFS}{}", wt.name);
-            git_with_hooks(
-                &repo.root,
-                &["worktree", "add", "-b", &wt.branch, &path_s, &from],
-            )?;
+            add(&["worktree", "add", "-b", &wt.branch, &path_s, &from])?;
         }
         let config = self.config.clone();
         self.edit(|list| {
@@ -1233,14 +1235,14 @@ fn does_not_fit(wt: &Worktree, why: &str) -> WorktreeError {
 
 /// A path git printed.
 #[cfg(unix)]
-fn file_name(name: &[u8]) -> PathBuf {
+pub(crate) fn file_name(name: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt as _;
     PathBuf::from(std::ffi::OsStr::from_bytes(name))
 }
 
 /// A path git printed.
 #[cfg(not(unix))]
-fn file_name(name: &[u8]) -> PathBuf {
+pub(crate) fn file_name(name: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(name).into_owned())
 }
 
@@ -1414,7 +1416,281 @@ pub fn copy_ignored(wt: &Worktree, patterns: &[String]) -> Result<Vec<String>> {
     Ok(copied)
 }
 
-/// Copies a file, a link or a folder (its contents).
+/// The files in `wt` that git ignores, from its top; a folder as one when
+/// all of it is ignored.
+pub fn ignored(wt: &Worktree) -> Result<Vec<String>> {
+    let listed = wt.git(&[
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+    ])?;
+    Ok(listed
+        .split('\0')
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Copies what a setup made in `from` to `to`, a worktree made after it; how
+/// many files and folders. `made` is what was [`ignored`] once the setup had
+/// run: what somebody has put there since is not part of it. Their times
+/// stay: they are older than the sources in `to`, so a build looks at those
+/// again instead of taking what was built from others.
+///
+/// What says which folder it is in says `to` afterwards ([`Moved`]): a
+/// virtual environment with the project installed in it would go on using
+/// the code in `from`, and tests in `to` would pass on that. A build folder
+/// of CMake stays behind, as CMake refuses it anywhere else.
+pub fn copy_setup(from: &Worktree, to: &Worktree, made: &[String]) -> Result<usize> {
+    let moved = Moved::new(&from.path, &to.path);
+    let mut copied = 0;
+    // One that cannot be copied keeps none of the others back.
+    let mut failed = None;
+    for entry in ignored(from)? {
+        let rel = Path::new(entry.trim_end_matches('/'));
+        let of_setup = made.iter().any(|m| rel.starts_with(m));
+        if !of_setup || place_taken(&to.path, rel) || in_cmake_build(&from.path, rel) {
+            continue;
+        }
+        // One by itself is often what `./configure` writes, for this folder.
+        let alone = !entry.ends_with('/');
+        match copy_made(&from.path.join(rel), &to.path.join(rel), &moved, alone) {
+            Ok(()) => copied += 1,
+            Err(e) => failed = failed.or(Some(e)),
+        }
+    }
+    failed.map_or(Ok(copied), Err)
+}
+
+/// What CMake keeps in a build folder: with it, the folder's own path.
+const CMAKE_CACHE: &str = "CMakeCache.txt";
+
+/// Whether `rel` is part of a build folder of CMake in `top`. The top itself
+/// can be one, with much else in it.
+fn in_cmake_build(top: &Path, rel: &Path) -> bool {
+    let mut folders = rel.ancestors().filter(|d| !d.as_os_str().is_empty());
+    [CMAKE_CACHE, "CMakeFiles"]
+        .iter()
+        .any(|n| rel == Path::new(n))
+        || folders.any(|d| top.join(d).join(CMAKE_CACHE).exists())
+}
+
+/// A folder's name in the text of what was made there, and what it is in a
+/// copy elsewhere.
+struct Moved {
+    from: PathBuf,
+    to: PathBuf,
+    names: Vec<(String, String)>,
+}
+
+impl Moved {
+    fn new(from: &Path, to: &Path) -> Self {
+        // As it is, in a string of JSON or Python, and in a URL.
+        let spellings: [fn(&str) -> String; 4] = [
+            str::to_owned,
+            |p| p.replace('\\', "\\\\"),
+            |p| p.replace('\\', "/"),
+            |p| p.replace('\\', "/").replace(' ', "%20"),
+        ];
+        let mut names: Vec<(String, String)> = Vec::new();
+        // A program may have asked for its folder with links resolved.
+        for (from, to) in [
+            (from.to_owned(), to.to_owned()),
+            (canonical(from), canonical(to)),
+        ] {
+            let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+            for spelled in spellings {
+                let (from, to) = (spelled(&from), spelled(&to));
+                if !names.iter().any(|(f, _)| *f == from) {
+                    names.push((from, to));
+                }
+            }
+        }
+        Self {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            names,
+        }
+    }
+
+    /// `text` with the other folder; `None` when it does not name this one.
+    fn text(&self, text: &str) -> Option<String> {
+        let mut out: Option<String> = None;
+        for (from, to) in &self.names {
+            let now = out.as_deref().unwrap_or(text);
+            let mut new = String::with_capacity(now.len());
+            let mut rest = now;
+            let mut found = false;
+            while let Some(at) = rest.find(from.as_str()) {
+                let (before, after) = (&rest[..at], &rest[at + from.len()..]);
+                new.push_str(before);
+                // Not of `plan-1-t1`, when this is `plan-1`.
+                let whole = !after.starts_with(|c: char| c.is_alphanumeric() || "-_".contains(c));
+                new.push_str(if whole { to } else { from });
+                found |= whole;
+                rest = after;
+            }
+            if found {
+                new.push_str(rest);
+                out = Some(new);
+            }
+        }
+        out
+    }
+
+    /// Where a link leads in the copy.
+    fn target(&self, target: PathBuf) -> PathBuf {
+        for from in [&self.from, &canonical(&self.from)] {
+            if let Ok(below) = target.strip_prefix(from) {
+                return self.to.join(below);
+            }
+        }
+        target
+    }
+}
+
+/// The largest file looked into for the folder it is in.
+const MAX_MOVED: u64 = 1024 * 1024;
+
+/// Whether this kind of file can say which folder it is in: a virtual
+/// environment, the programs in it, and a project installed in it to be
+/// worked on. (An interpreter's path that is too long for a script's first
+/// line is in its second, and `activate` sets it as a variable.)
+fn names_its_folder(file: &Path) -> bool {
+    let name = |p: &Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+    let (of, folder) = (name(file), file.parent().map(name).unwrap_or_default());
+    ["bin", "scripts"].contains(&folder.as_str())
+        || ["pyvenv.cfg", "direct_url.json"].contains(&of.as_str())
+        || [".pth", ".egg-link"].iter().any(|e| of.ends_with(e))
+        // `__editable___app_finder.py`, `_editable_impl_app.py`
+        || (of.contains("editable") && of.ends_with(".py"))
+}
+
+/// [`copy_tree`] for what a setup made; `look`: whether `from` is looked into
+/// for the folder it is in, whatever it is called.
+fn copy_made(from: &Path, to: &Path, moved: &Moved, look: bool) -> Result<()> {
+    let meta = std::fs::symlink_metadata(from).map_err(io_err(from))?;
+    if meta.is_symlink() {
+        make_parent(to)?;
+        let target = moved.target(std::fs::read_link(from).map_err(io_err(from))?);
+        return copy_link(from, &target, to).map_err(io_err(to));
+    }
+    if meta.is_dir() {
+        if from.join(CMAKE_CACHE).exists() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(to).map_err(io_err(to))?;
+        for e in std::fs::read_dir(from).map_err(io_err(from))? {
+            let e = e.map_err(io_err(from))?;
+            copy_made(&e.path(), &to.join(e.file_name()), moved, false)?;
+        }
+        return Ok(());
+    }
+    if (look || names_its_folder(from)) && copy_moved(from, to, moved)? {
+        return Ok(());
+    }
+    copy_tree(from, to)
+}
+
+/// Copies the file `from` with the other folder in its text; `false` when it
+/// names none, or is no text.
+fn copy_moved(from: &Path, to: &Path, moved: &Moved) -> Result<bool> {
+    let meta = std::fs::symlink_metadata(from).map_err(io_err(from))?;
+    if !meta.is_file() || meta.len() > MAX_MOVED {
+        return Ok(false);
+    }
+    let bytes = std::fs::read(from).map_err(io_err(from))?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        // TODO(M9b): on Windows, write the small programs that start a
+        // virtual environment's tools anew for the copy. They name its
+        // Python, which would run the other folder's code, so the copy has
+        // none of them until then.
+        let program = from
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        let left_out = program && moved.text(&String::from_utf8_lossy(&bytes)).is_some();
+        if left_out {
+            tracing::warn!("{} is left out: it is for that folder", from.display());
+        }
+        return Ok(left_out);
+    };
+    let Some(text) = moved.text(text) else {
+        return Ok(false);
+    };
+    make_parent(to)?;
+    std::fs::write(to, text).map_err(io_err(to))?;
+    keep_time(&meta, to);
+    std::fs::set_permissions(to, meta.permissions()).map_err(io_err(to))?;
+    Ok(true)
+}
+
+fn make_parent(of: &Path) -> Result<()> {
+    match of.parent() {
+        Some(p) => std::fs::create_dir_all(p).map_err(io_err(p)),
+        None => Ok(()),
+    }
+}
+
+/// Makes the link `from` again in `to`, leading to `target`.
+#[cfg(unix)]
+fn copy_link(_from: &Path, target: &Path, to: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, to)
+}
+
+/// Makes the link `from` again in `to`, leading to `target`. Windows does
+/// not let everyone make one. A file is copied then; a folder is left out,
+/// as a copy of it would be old code beside the new.
+#[cfg(windows)]
+fn copy_link(from: &Path, target: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let made = if from.is_dir() {
+        symlink_dir(target, to)
+    } else {
+        symlink_file(target, to).or_else(|_| std::fs::copy(from, to).map(drop))
+    };
+    if let Err(e) = made {
+        tracing::warn!("the link {} is left out: {e}", from.display());
+    }
+    Ok(())
+}
+
+/// What was written in `wt` since its last commit: changed files, and new
+/// ones that git does not ignore (a whole new folder as one).
+pub fn written(wt: &Worktree) -> Result<Vec<String>> {
+    let changed = wt.git(&["diff", NO_INNER, "--name-only", "-z", "HEAD"])?;
+    let new = wt.git(&[
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+        "--directory",
+        "--no-empty-directory",
+    ])?;
+    Ok([changed, new]
+        .iter()
+        .flat_map(|l| l.split('\0'))
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Takes away what was written in `wt` since its last commit: changed files
+/// are as committed, new ones go, ignored ones stay. Only for a worktree
+/// that nobody works in, and whose work has just been committed.
+pub fn back_to_commit(wt: &Worktree) -> Result<()> {
+    wt.git(&["reset", "--hard", "--quiet"])?;
+    wt.git(&["clean", "-d", "--force", "--quiet"])?;
+    Ok(())
+}
+
+/// Copies a file, a link or a folder (its contents), with the files' times.
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(from).map_err(io_err(from))?;
     if let Some(parent) = to.parent() {
@@ -1438,8 +1714,22 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         }
     } else if meta.is_file() {
         std::fs::copy(from, to).map_err(io_err(to))?;
+        keep_time(&meta, to);
     }
     Ok(())
+}
+
+/// Gives `to` the time of the file it is a copy of.
+fn keep_time(of: &std::fs::Metadata, to: &Path) {
+    if let Ok(time) = of.modified() {
+        // Unix lets the owner set it on any file they can open; Windows
+        // only on one opened for writing.
+        let _ = std::fs::File::options()
+            .read(true)
+            .write(cfg!(windows))
+            .open(to)
+            .and_then(|f| f.set_modified(time));
+    }
 }
 
 /// Where `wt`'s changes start: the merge base of its base and `HEAD`.
@@ -2468,8 +2758,184 @@ mod tests {
         commit_all(&wt, "work").expect("commit").expect("a commit");
         merge_unattended(&wt).expect("merge");
         assert!(!ran.exists());
-        git_with_hooks(&wt.path, &["commit", "-q", "--allow-empty", "-m", "x"]).expect("git");
+        let with = git_cmd(&wt.path, Hooks::On);
+        output(with, &["commit", "-q", "--allow-empty", "-m", "x"], &[]).expect("git");
         assert!(ran.exists(), "with hooks on, they do run");
+    }
+
+    /// A `post-checkout` that runs what the project has, as husky's and
+    /// lefthook's do, runs what an agent wrote in the worktrees made after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_runs_the_users_hooks_only_when_asked_to() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, repo) = repo();
+        let ran = dir.path().join("ran");
+        let hook = repo.root.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).expect("write");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let s = store(dir.path());
+        let unattended = NewWorktree {
+            origin: "harness:1".into(),
+            ..NewWorktree::default()
+        };
+        let wt = s.create(&repo, &unattended).expect("create");
+        let gone = s.discard(&wt).expect("discard");
+        s.restore(&gone).expect("restore");
+        assert!(!ran.exists());
+        let own = NewWorktree {
+            hooks: Hooks::On,
+            ..NewWorktree::default()
+        };
+        s.create(&repo, &own).expect("create");
+        assert!(ran.exists());
+    }
+
+    /// What a setup made in one worktree works in another, on the code there.
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_setup_is_about_the_folder_it_is_in() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, repo) = repo();
+        let g = |args: &[&str]| git(&repo.root, args).expect("git");
+        std::fs::write(
+            repo.root.join(".gitignore"),
+            ".venv/\nnode_modules/\nbuild/\nconfig.mk\nlocal/\n",
+        )
+        .expect("write");
+        g(&["commit", "-qam", "ignore"]);
+        let s = store(dir.path());
+        let named = |name: &str| NewWorktree {
+            name: Some(name.into()),
+            ..NewWorktree::default()
+        };
+        let plan = s.create(&repo, &named("plan-1")).expect("plan");
+        let task = s.create(&repo, &named("plan-1-t1")).expect("task");
+        let (from, to) = (plan.path.display(), task.path.display());
+        let put = |name: &str, text: &str| {
+            let file = plan.path.join(name);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            std::fs::write(file, text).expect("write");
+        };
+        let lib = ".venv/lib/python3/site-packages";
+        let changed: &[(&str, &str)] = &[
+            (
+                ".venv/pyvenv.cfg",
+                "home = /usr/bin\ncommand = python3 -m venv @/.venv\n",
+            ),
+            (".venv/bin/pytest", "#!@/.venv/bin/python\nimport pytest\n"),
+            // Too long a path for the first line.
+            (
+                ".venv/bin/pip",
+                "#!/bin/sh\n'''exec' \"@/.venv/bin/python\" \"$0\" \"$@\"\n' '''\n",
+            ),
+            (
+                ".venv/bin/activate",
+                "VIRTUAL_ENV='@/.venv'\nexport VIRTUAL_ENV\n",
+            ),
+            (&format!("{lib}/app.pth"), "@/src\n"),
+            (&format!("{lib}/app.egg-link"), "@/src\n.\n"),
+            (
+                &format!("{lib}/__editable___app_finder.py"),
+                "MAPPING = {'app': '@/app'}\n",
+            ),
+            (
+                &format!("{lib}/app.dist-info/direct_url.json"),
+                "{\"url\": \"file://@\"}",
+            ),
+            // As `./configure` writes it.
+            ("config.mk", "abs_top_srcdir = @\n"),
+        ];
+        for (name, text) in changed {
+            put(name, &text.replace('@', &from.to_string()));
+        }
+        // Another folder that only begins alike, and a file of data.
+        let other = format!("{from}-t2/src\n");
+        put(&format!("{lib}/other.pth"), &other);
+        put("node_modules/x/log.txt", &from.to_string());
+        put("node_modules/x/bin/tool", "\u{0}binary");
+        put("build/CMakeCache.txt", "x");
+        put("build/app.o", "x");
+        put("node_modules/y/build/CMakeCache.txt", "x");
+        put("node_modules/y/index.js", "x");
+        let link = |target: &Path, name: &str| {
+            std::os::unix::fs::symlink(target, plan.path.join(name)).expect("link");
+        };
+        link(Path::new("/usr/bin/env"), ".venv/bin/python");
+        link(Path::new("python"), ".venv/bin/python3");
+        link(&plan.path.join("packages/app"), "node_modules/app");
+        let tool = plan.path.join(".venv/bin/pytest");
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::open(&tool)
+            .expect("open")
+            .set_modified(old)
+            .expect("time");
+
+        let made = ignored(&plan).expect("made");
+        // Not the setup's.
+        put("local/key", "mine");
+        copy_setup(&plan, &task, &made).expect("copy");
+        assert!(!task.path.join("local").exists());
+        let there = |name: &str| std::fs::read_to_string(task.path.join(name)).expect(name);
+        for (name, text) in changed {
+            assert_eq!(there(name), text.replace('@', &to.to_string()), "{name}");
+        }
+        assert_eq!(there(&format!("{lib}/other.pth")), other);
+        assert_eq!(there("node_modules/x/log.txt"), from.to_string());
+        assert_eq!(there("node_modules/x/bin/tool"), "\u{0}binary");
+        let leads = |name: &str| std::fs::read_link(task.path.join(name)).expect(name);
+        assert_eq!(leads(".venv/bin/python"), Path::new("/usr/bin/env"));
+        assert_eq!(leads(".venv/bin/python3"), Path::new("python"));
+        assert_eq!(leads("node_modules/app"), task.path.join("packages/app"));
+        assert!(!task.path.join("build").exists());
+        assert!(!task.path.join("node_modules/y/build").exists());
+        assert!(task.path.join("node_modules/y/index.js").exists());
+        let copy = std::fs::metadata(task.path.join(".venv/bin/pytest")).expect("copy");
+        assert_eq!(copy.permissions().mode() & 0o777, 0o755);
+        assert!(copy.modified().expect("time") < old + std::time::Duration::from_secs(2));
+        // Again changes nothing that is there.
+        assert_eq!(copy_setup(&plan, &task, &made).expect("again"), 0);
+    }
+
+    /// A path in the spellings of Windows, of JSON and of a URL.
+    #[test]
+    fn a_folder_is_found_however_it_is_spelled() {
+        let moved = Moved::new(Path::new("C:\\my work\\p"), Path::new("C:\\my work\\p-t1"));
+        for (text, want) in [
+            ("C:\\my work\\p\\src", "C:\\my work\\p-t1\\src"),
+            (
+                "'C:\\\\my work\\\\p\\\\src'",
+                "'C:\\\\my work\\\\p-t1\\\\src'",
+            ),
+            ("file:///C:/my%20work/p", "file:///C:/my%20work/p-t1"),
+            (
+                "C:/my work/p;C:/my work/p",
+                "C:/my work/p-t1;C:/my work/p-t1",
+            ),
+        ] {
+            assert_eq!(moved.text(text).as_deref(), Some(want));
+        }
+        for text in ["C:\\my work\\p-t2\\src", "C:\\my work\\p2", "nothing"] {
+            assert_eq!(moved.text(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_a_setup_wrote_is_named_and_goes_but_for_what_git_ignores() {
+        let (dir, repo) = repo();
+        let s = store(dir.path());
+        let wt = s.create(&repo, &NewWorktree::default()).expect("create");
+        assert_eq!(written(&wt).expect("written"), Vec::<String>::new());
+        std::fs::write(wt.path.join("a.txt"), "other\n").expect("write");
+        std::fs::create_dir_all(wt.path.join("made")).expect("mkdir");
+        std::fs::write(wt.path.join("made/x"), "x").expect("write");
+        std::fs::create_dir_all(wt.path.join("node_modules")).expect("mkdir");
+        std::fs::write(wt.path.join("node_modules/x"), "x").expect("write");
+        assert_eq!(written(&wt).expect("written"), ["a.txt", "made/"]);
+        back_to_commit(&wt).expect("back");
+        assert_eq!(written(&wt).expect("written"), Vec::<String>::new());
+        assert!(wt.path.join("node_modules/x").exists());
     }
 
     /// A repository with one commit in `wt`'s folder `name`.

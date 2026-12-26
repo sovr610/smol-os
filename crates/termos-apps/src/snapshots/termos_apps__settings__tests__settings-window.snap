@@ -2,7 +2,6 @@
 source: crates/termos-apps/src/settings.rs
 expression: snap
 ---
-   Animations                  on
    Reduced motion              off
    Images                      auto
 
@@ -22,6 +21,7 @@ expression: snap
  Developer
    Editor                      auto
    Servers in Claude Code      off
+   Undo for agents' turns      on
 
  Clipboard
    History entries           ‹ 0 ›  kept in memory only; 0 keeps none

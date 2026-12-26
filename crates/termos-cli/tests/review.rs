@@ -349,11 +349,18 @@ fn the_question_is_about_what_is_committed() {
     t.send(b"\x03\x03\x03");
     std::thread::sleep(Duration::from_millis(30));
     t.send(b"\x03\x03");
-    // (Where a line ends, it goes on in the next one.)
-    t.wait_for("the end", T, |s| {
-        s.replace(['\n', ' '], "").contains("nothingwascommitted")
-    });
-    assert_eq!(git(&root, &["status", "--porcelain"]), before);
+    // (Not what it says: a Ctrl-C also drops what is on its way to the
+    // screen.)
+    until("what was staged before", &|| status() == before);
+    // The shell can still have one of them before it, and then it drops
+    // what is typed.
+    let end = std::time::Instant::now() + T;
+    while !t.screen().contains("listens again") {
+        assert!(std::time::Instant::now() < end, "{}", t.screen());
+        t.send(b"echo listens' 'again\r");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(status(), before);
 
     // At the question about credentials.
     write(&root, "b.txt", "-----BEGIN PRIVATE KEY-----\n");

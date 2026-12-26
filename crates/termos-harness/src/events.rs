@@ -32,6 +32,18 @@ impl Tokens {
     pub fn total(&self) -> u64 {
         self.input + self.output + self.cache_read + self.cache_write
     }
+
+    /// What was used since `earlier`, of a count that runs on. Never less
+    /// than nothing: Codex can begin to count again when it shortens a
+    /// conversation.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(earlier.input),
+            output: self.output.saturating_sub(earlier.output),
+            cache_read: self.cache_read.saturating_sub(earlier.cache_read),
+            cache_write: self.cache_write.saturating_sub(earlier.cache_write),
+        }
+    }
 }
 
 /// Something a CLI reported.
@@ -45,10 +57,9 @@ pub enum Event {
     /// Text from the model.
     Text(String),
     /// A tool it used: its name and what on (a file, a command).
-    Tool {
-        name: String,
-        detail: String,
-    },
+    Tool { name: String, detail: String },
+    /// Codex: the tokens of its session so far, earlier runs of it
+    /// included.
     Usage(Tokens),
     /// Claude Code's last line: the answer, or the error.
     Result {
@@ -61,7 +72,7 @@ pub enum Event {
         denied: Vec<String>,
     },
     /// Codex reported an error. Not always the end: it says so too when it
-    /// connects again.
+    /// connects again. Of Claude Code: why its sandbox did not start.
     Failed(String),
     /// Codex's turn ended as it should.
     Completed,
@@ -78,6 +89,9 @@ pub enum Failure {
     Busy,
     SignedOut,
     Billing,
+    /// Its command sandbox was asked for and cannot start: it stopped, or
+    /// it went on and refused every command.
+    Sandbox,
     /// The task itself, or something the CLI does not name.
     Task,
 }
@@ -93,6 +107,48 @@ impl Failure {
             "billing_error" | "account_on_hold" => Self::Billing,
             _ => Self::Task,
         }
+    }
+}
+
+/// What Claude Code says when its command sandbox does not start, at the
+/// start of a line: the first when it does not start at all, the others in
+/// place of a command's output or as a notice, and the run goes on.
+const NO_SANDBOX: &[&str] = &[
+    "Sandbox required but unavailable",
+    "Sandbox is required",
+    "The sandbox couldn't start",
+    "Sandboxed commands can't run",
+];
+
+/// The line of `text` that says the sandbox did not start. Only at the
+/// start of a line: a command can print a file that has these words.
+fn sandbox_line(text: &str) -> Option<String> {
+    text.lines().map(str::trim_end).find_map(|l| {
+        let plain = l.replace('\u{2019}', "'");
+        NO_SANDBOX
+            .iter()
+            .any(|w| plain.starts_with(w))
+            .then(|| one_line(l, 300))
+    })
+}
+
+/// [`sandbox_line`] as events.
+fn no_sandbox(text: &str) -> Vec<Event> {
+    sandbox_line(text).map_or_else(Vec::new, |l| {
+        vec![Event::Failed(l), Event::Problem(Failure::Sandbox)]
+    })
+}
+
+/// The text of a tool's result: a string, or blocks of text.
+fn result_text(block: &Value) -> String {
+    match block.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
     }
 }
 
@@ -147,6 +203,24 @@ pub fn claude_line(line: &str) -> Vec<Event> {
                 model: text(&v, "model"),
             }]
         }
+        // A notice: one can say that the sandbox does not start.
+        Some("system") => v
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.values())
+            .filter_map(Value::as_str)
+            .map(no_sandbox)
+            .find(|e| !e.is_empty())
+            .unwrap_or_default(),
+        Some("user") => v
+            .pointer("/message/content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+            .map(|b| no_sandbox(&result_text(b)))
+            .find(|e| !e.is_empty())
+            .unwrap_or_default(),
         Some("rate_limit_event") => {
             let rejected =
                 v.pointer("/rate_limit_info/status").and_then(Value::as_str) == Some("rejected");
@@ -211,15 +285,34 @@ pub fn claude_line(line: &str) -> Vec<Event> {
                 .unwrap_or_default();
             let mut answer = text(&v, "result").unwrap_or_default();
             if answer.is_empty() && error {
-                answer = text(&v, "subtype").unwrap_or_else(|| "the task failed".into());
+                // Without an answer the reason is in a list of its own.
+                let errors: Vec<&str> = v
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|e| !e.trim().is_empty())
+                    .collect();
+                answer = if errors.is_empty() {
+                    text(&v, "subtype").unwrap_or_else(|| "the task failed".into())
+                } else {
+                    errors.join("\n")
+                };
             }
-            vec![Event::Result {
+            let mut out = if error {
+                no_sandbox(&answer)
+            } else {
+                Vec::new()
+            };
+            out.push(Event::Result {
                 text: answer,
                 error,
                 cost: v.get("total_cost_usd").and_then(Value::as_f64),
                 tokens,
                 denied,
-            }]
+            });
+            out
         }
         _ => Vec::new(),
     }
@@ -407,6 +500,61 @@ mod tests {
         ] {
             assert!(!is_plan_limit(m), "{m}");
         }
+    }
+
+    #[test]
+    fn why_claude_code_failed_and_that_its_sandbox_did_not_start() {
+        // A run that never began has no answer, only errors.
+        let e = claude_line(
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":null,"errors":["No conversation found with session ID: s-9"]}"#,
+        );
+        assert!(
+            matches!(&e[..], [Event::Result { text, error: true, .. }] if text == "No conversation found with session ID: s-9"),
+            "{e:?}"
+        );
+        let none = claude_line(
+            r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":null,"errors":[]}"#,
+        );
+        assert!(
+            matches!(&none[..], [Event::Result { text, .. }] if text == "error_max_turns"),
+            "{none:?}"
+        );
+
+        let sandbox = |line: &str| claude_line(line).contains(&Event::Problem(Failure::Sandbox));
+        let result = |content: serde_json::Value| {
+            serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "u1", "content": content}]}})
+            .to_string()
+        };
+        for line in [
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":null,"errors":["Sandbox required but unavailable: socat not installed"]}"#.to_owned(),
+            r#"{"type":"system","subtype":"informational","content":"Sandboxed commands can't run: bwrap failed"}"#.to_owned(),
+            result("Sandbox is required but failed to initialize".into()),
+            result("The sandbox couldn\u{2019}t start, so this command didn't run".into()),
+            result(serde_json::json!([{"type": "text", "text": "The sandbox couldn't start, so this command didn't run"}])),
+        ] {
+            assert!(sandbox(&line), "{line}");
+        }
+        for line in [
+            // A file that a command printed.
+            result("src/events.rs:9:    \"Sandbox is required\",".into()),
+            result("ok".into()),
+            r#"{"type":"system","subtype":"informational","content":"Update available"}"#.to_owned(),
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Sandbox is required now, as you asked."}"#.to_owned(),
+        ] {
+            assert!(!sandbox(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_count_that_runs_on_is_taken_apart() {
+        let t = |input, output| Tokens {
+            input,
+            output,
+            ..Tokens::default()
+        };
+        assert_eq!(t(150, 30).since(t(100, 20)), t(50, 10));
+        assert_eq!(t(10, 30).since(t(100, 20)), t(0, 10), "it began again");
     }
 
     // Lines as the CLIs print them, rebuilt from their documented formats.

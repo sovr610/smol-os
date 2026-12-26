@@ -209,7 +209,7 @@ fn codex_version(data_dir: &Path, program: &Path) -> Option<String> {
     }
     let mut cmd = std::process::Command::new(program);
     cmd.arg("--version");
-    let out = crate::coding_agents::output_within(cmd, std::time::Duration::from_secs(5)).ok()?;
+    let out = ca::output_within(cmd, std::time::Duration::from_secs(5)).ok()?;
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .last()

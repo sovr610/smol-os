@@ -12,7 +12,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use termos_core::paths::plain;
 
@@ -82,13 +82,18 @@ pub trait Checkout: Send + Sync {
 
 /// Runs a git command that only looks; what it printed, at most `most`
 /// bytes, and whether that is cut.
-pub(crate) fn run_look(
+pub(crate) fn run_look(c: Command, args: &[&str], most: Option<u64>) -> Result<(Vec<u8>, bool)> {
+    run_look_until(c, args, most, None)
+}
+
+fn run_look_until(
     mut c: Command,
     args: &[&str],
     most: Option<u64>,
+    until: Option<Instant>,
 ) -> Result<(Vec<u8>, bool)> {
     c.args(args);
-    let said = termos_core::git::run(c, most).map_err(|e| match e.kind() {
+    let said = termos_core::git::run_until(c, most, until).map_err(|e| match e.kind() {
         std::io::ErrorKind::TimedOut => WorktreeError::Invalid(e.to_string()),
         _ => WorktreeError::NoGit(e),
     })?;
@@ -120,19 +125,51 @@ pub struct IndexCopy {
 }
 
 /// Which index it is: its size, time and (Unix) number.
-type IndexId = (u64, Option<SystemTime>, u64);
+pub(crate) type IndexId = (u64, Option<SystemTime>, u64);
+
+fn id_of(meta: &std::fs::Metadata) -> IndexId {
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(meta);
+    #[cfg(not(unix))]
+    let number = 0;
+    (meta.len(), meta.modified().ok(), number)
+}
+
+/// Makes `to` a copy of the index in `git_dir`, unless it is one of that
+/// (`was`); which index that is. All zeros, and no copy, when nothing was
+/// staged yet.
+pub(crate) fn take_index(git_dir: &Path, was: Option<IndexId>, to: &Path) -> Result<IndexId> {
+    let real = git_dir.join("index");
+    let mut from = match std::fs::File::open(&real) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = std::fs::remove_file(to);
+            return Ok((0, None, 0));
+        }
+        Err(e) => return Err(io_err(&real)(e)),
+    };
+    let id = id_of(&from.metadata().map_err(io_err(&real))?);
+    if was != Some(id) {
+        copy_index(&mut from, id.1, to)?;
+    }
+    Ok(id)
+}
+
+/// A folder for passing files that only the user can look into: the names
+/// of a project's files are for nobody else on the computer.
+pub(crate) fn private_temp(prefix: &str) -> Result<tempfile::TempDir> {
+    let mut new = tempfile::Builder::new();
+    new.prefix(prefix);
+    #[cfg(unix)]
+    new.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    new.tempdir().map_err(|e| io_err(&std::env::temp_dir())(e))
+}
 
 impl IndexCopy {
     /// An empty one, in a folder of its own that goes with it.
     pub fn new() -> Result<Self> {
-        let mut new = tempfile::Builder::new();
-        new.prefix("termos-index-");
-        // The names of a project's files are for nobody else on the computer.
-        #[cfg(unix)]
-        new.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        let dir = new.tempdir();
         Ok(Self {
-            dir: dir.map_err(|e| io_err(&std::env::temp_dir())(e))?,
+            dir: private_temp("termos-index-")?,
             of: None,
         })
     }
@@ -145,35 +182,27 @@ impl IndexCopy {
     /// Copies the index in `git_dir`, unless that is done and it is still
     /// the same (`false`).
     pub fn take(&mut self, git_dir: &Path) -> Result<bool> {
-        let real = git_dir.join("index");
-        let mut from = match std::fs::File::open(&real) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Nothing was staged yet.
-                let _ = std::fs::remove_file(self.file());
-                self.of = None;
-                return Ok(true);
-            }
-            Err(e) => return Err(io_err(&real)(e)),
-        };
-        let meta = from.metadata().map_err(io_err(&real))?;
-        #[cfg(unix)]
-        let number = std::os::unix::fs::MetadataExt::ino(&meta);
-        #[cfg(not(unix))]
-        let number = 0;
-        let id = (meta.len(), meta.modified().ok(), number);
-        if self.of == Some(id) {
-            return Ok(false);
-        }
-        copy_index(&mut from, id.1, &self.file())?;
+        let id = take_index(git_dir, self.of, &self.file())?;
+        // None was staged yet: whatever this knew is of another one.
+        let new = self.of != Some(id) || id.1.is_none();
         self.of = Some(id);
-        Ok(true)
+        Ok(new)
+    }
+
+    /// Which file the copy is by now. Git writes it anew when it has looked
+    /// into a file again, also when that is what it was.
+    pub(crate) fn id(&self) -> Option<IndexId> {
+        std::fs::metadata(self.file()).ok().map(|m| id_of(&m))
     }
 }
 
 /// Writes a copy of the index `from`, whole or not at all: git may be
 /// reading the last one.
-fn copy_index(from: &mut std::fs::File, time: Option<SystemTime>, to: &Path) -> Result<()> {
+pub(crate) fn copy_index(
+    from: &mut std::fs::File,
+    time: Option<SystemTime>,
+    to: &Path,
+) -> Result<()> {
     let new = to.with_extension("new");
     let copied = std::fs::File::create(&new).and_then(|mut f| {
         std::io::copy(from, &mut f)?;
@@ -252,6 +281,11 @@ pub struct Own {
 impl Own {
     /// The checkout `dir` is in.
     pub fn find(dir: &Path) -> Result<Self> {
+        Self::find_until(dir, None)
+    }
+
+    /// [`Self::find`] for somebody who waits no longer than that.
+    pub fn find_until(dir: &Path, until: Option<Instant>) -> Result<Self> {
         let not = |why: &str| {
             WorktreeError::NotARepo(format!("{} is not in a git checkout{why}", dir.display()))
         };
@@ -261,8 +295,11 @@ impl Own {
                 dir.display()
             )));
         }
-        let git = termos_core::git::look(dir)
+        let git = termos_core::git::look_until(dir, until)
             .ok_or_else(|| match termos_core::git::version() {
+                _ if until.is_some_and(|u| Instant::now() >= u) => {
+                    WorktreeError::Invalid("git did not answer in time".into())
+                }
                 None => not(": git is missing"),
                 Some(v) if v < (2, 26) => not(": this needs git 2.26 or newer"),
                 Some(_) => not(&match termos_core::git::complaint(dir) {
@@ -272,7 +309,7 @@ impl Own {
             })?
             .git;
         let args = ["rev-parse", "--show-toplevel", "--absolute-git-dir"];
-        let (said, _) = run_look(git, &args, None).map_err(|e| match e {
+        let (said, _) = run_look_until(git, &args, None, until).map_err(|e| match e {
             WorktreeError::Git { message, .. } => not(&format!(" ({message})")),
             other => other,
         })?;
@@ -294,6 +331,16 @@ impl Own {
             top: plain(top),
             git_dir,
         })
+    }
+
+    /// The git folder that all worktrees of its repository share, as git
+    /// finds it.
+    pub(crate) fn common_dir(&self) -> PathBuf {
+        let shared = worktrees::read_small(&self.git_dir.join("commondir"));
+        plain(worktrees::canonical(&match shared {
+            Some(c) => self.git_dir.join(c.trim()),
+            None => self.git_dir.clone(),
+        }))
     }
 }
 
@@ -507,7 +554,17 @@ impl<'a> Staging<'a> {
     /// something else happened there meanwhile: then it all stays staged.
     pub fn put_back(self) -> Result<bool> {
         let lock = IndexLock::take(&self.at.git_dir)?;
-        let now = Position::of(self.at)?;
+        // A Ctrl-C held down can end the git that is asked, as it starts:
+        // before it is in a group of its own ([`apart`]).
+        let mut now = Position::of(self.at);
+        for _ in 0..20 {
+            if now.is_ok() {
+                break;
+            }
+            std::thread::sleep(IndexLock::AGAIN);
+            now = Position::of(self.at);
+        }
+        let now = now?;
         if now.elsewhere(&self.before) || now.staged != self.installed {
             return Ok(false);
         }

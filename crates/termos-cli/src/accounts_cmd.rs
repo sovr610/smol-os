@@ -522,7 +522,7 @@ fn auth_status(program: &std::path::Path, a: &Account) -> accounts::AuthStatus {
             return accounts::gemini_status(a.home(&env, home().as_deref()).as_deref());
         }
     };
-    let Ok(out) = crate::coding_agents::output_within(cmd, std::time::Duration::from_secs(30))
+    let Ok(out) = termos_devkit::cli_agents::output_within(cmd, std::time::Duration::from_secs(30))
     else {
         return accounts::AuthStatus {
             method: "no answer".into(),

@@ -1,0 +1,20 @@
+---
+source: crates/termos-devkit/src/turns_app.rs
+expression: render(&mut a)
+---
+ project   2 turns, kept for 7 days
+ [Yes, 3 files] [No]
+ 14:32 claude  1 file +1 -0  Write notes    │ Take back claude's turn of 14:32?
+ 14:32 claude  3 files +2 -2  Fix the login │   login.rs  as it was before
+                                            │   new.rs  is deleted: the turn made it
+                                            │   old.rs  is brought back
+                                            │
+                                            │ The files as they are now are kept: the undo can be taken back.
+                                            │
+                                            │
+                                            │
+                                            │
+                                            │
+
+ Not kept: files git ignores, files outside this folder, databases, what a command did elsewhere
+ y takes it back · n leaves everything as it is

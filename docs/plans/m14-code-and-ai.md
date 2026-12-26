@@ -518,9 +518,9 @@ This amends D-116, which says the hook returns at once.
   window shows passed, failed, out of date, or never run, beside the
   agent's own summary, which is labelled as its claim.
 - **A failure goes back to the same agent** with the real output, at most
-  three times (`[harness] check-rounds`). Then the plan stops for the
-  user. This replaces the part of D-113 and D-114 that merges a task as
-  soon as it ends.
+  three times (`[harness] check-rounds`). Then the task is merged and
+  marked as failing (D-140; this draft had the plan stop). This replaces
+  the part of D-113 and D-114 that merges a task as soon as it ends.
 - **An independent review, once:** the harness already asks another
   vendor to review. Its findings go back to the author, and the checks
   run again. It never approves a merge.
@@ -552,11 +552,13 @@ unchanged; two agents in one folder.
 
 **Ask first:**
 1. **After the third failure:** stop, or merge and mark? Recommended:
-   stop.
+   stop. **Answer (D-140): merge and mark.**
 2. **Snapshots in the repository** (small, lost with `.git`) or in
    TermOS's folder (safer, a full copy)? Recommended: the repository.
+   **Answer: the repository.**
 3. **Checks without a sandbox** where there is none (macOS)?
    Recommended: ask once per repository, with M14a's question.
+   **Answer: ask once per project.**
 
 ---
 

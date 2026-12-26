@@ -199,7 +199,8 @@ impl Termos {
         self.env.run(args)
     }
 
-    fn spawn(env: Arc<Env>, args: &[&str]) -> Self {
+    /// `termos ARGS` on a terminal in an environment made beforehand.
+    pub fn spawn(env: Arc<Env>, args: &[&str]) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: ROWS,

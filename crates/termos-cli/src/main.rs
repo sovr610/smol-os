@@ -12,6 +12,7 @@
 mod accounts_cmd;
 mod agent_hooks;
 mod agents;
+mod check_cmd;
 mod client;
 mod coding_agents;
 mod devroot_cmd;
@@ -38,6 +39,7 @@ mod term_input;
 mod tos;
 mod trust_cmd;
 mod tryboot;
+mod undo_cmd;
 mod update;
 mod wifi;
 mod worktree_cmd;
@@ -245,6 +247,15 @@ enum Cmd {
     /// Commit in your own checkout: shows what changed and asks, then runs
     /// git's commit with your hooks and editor.
     Commit(review_cmd::CommitArgs),
+    /// Take back an agent's turn, or one of its files: shows what would
+    /// change and asks.
+    Undo(undo_cmd::UndoArgs),
+    /// Run the project's checks (its tests, linter and type check) in the
+    /// sandbox, also on code an agent has just written.
+    ///
+    /// Exits with 0 when they passed, 1 when one failed, and 3 when nothing
+    /// or not all of it could be checked.
+    Check(check_cmd::CheckArgs),
     /// Whether a repository may run its own hooks, MCP servers, setup
     /// commands and tasks when agents work there.
     Trust(trust_cmd::TrustArgs),
@@ -528,6 +539,14 @@ fn run_cli(args: impl IntoIterator<Item = String>) -> anyhow::Result<ExitCode> {
             let done = review_cmd::commit_command(args, &paths, &config_path);
             agents::pause(args.wait && !review_cmd::closed(), done)
         }
+        Some(Cmd::Undo(args)) => {
+            let config = Config::load(&config_path).unwrap_or_default();
+            undo_cmd::undo_command(args, &paths, &config)
+        }
+        Some(Cmd::Check(args)) => {
+            let done = check_cmd::check_command(args, &paths, &config_path);
+            agents::pause(args.wait, done)
+        }
         Some(Cmd::Trust(args)) => trust_cmd::trust_command(args, &paths),
         Some(Cmd::Audit { action }) => agents::audit_command(action, &paths),
         Some(Cmd::Play {
@@ -700,6 +719,8 @@ fn run(cli: &Cli, paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Resu
             | Cmd::Account { .. }
             | Cmd::Worktree { .. }
             | Cmd::Commit(_)
+            | Cmd::Undo(_)
+            | Cmd::Check(_)
             | Cmd::Trust(_)
             | Cmd::Audit { .. }
             | Cmd::Sandbox { .. }
@@ -1375,8 +1396,8 @@ fn ensure_server(paths: &Paths, t: &Target, config_path: &Path) -> anyhow::Resul
     }
 }
 
-/// Starts the server so it outlives this terminal. On Unix the server
-/// calls `setsid` itself.
+/// Starts a program so it outlives this one and its terminal. On Unix the
+/// server calls `setsid` itself.
 #[cfg(not(windows))]
 fn spawn_daemon(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
     cmd.spawn()
@@ -1662,10 +1683,21 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
         .with_center(
             std::sync::Arc::clone(&journal),
             std::sync::Arc::clone(&registry),
-        ),
+        )
+        .with_turns(undo_cmd::hook(
+            paths.state_dir.clone(),
+            config_path.to_owned(),
+            &config,
+            &t.socket,
+        )),
         journal,
         registry,
     }));
+    // Where no agent works any more, nobody else does it. Not with settings
+    // that cannot be read: they may say longer.
+    if config_error.is_none() {
+        undo_cmd::clean_soon(&paths.state_dir, config.agents.undo_days);
+    }
     // Plugins run in the same sandbox, through `termos sandbox run` (D-064).
     // Only Linux has one; elsewhere a wrapper would add nothing (and on
     // Windows it could not replace itself with the plugin).

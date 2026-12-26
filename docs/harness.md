@@ -70,6 +70,11 @@ The project is the folder of the pane you open it from.
 
 Every key has a button at the bottom.
 
+What concerns the plan as a whole stands above the selected task's details: a
+setup that failed, why nothing was checked. A finished plan says **unchecked**
+beside "Done" when TermOS ran no check on its work, and **no check ran on the
+result** when you stopped it before the last ones.
+
 ## How a plan runs
 
 **Kinds and tiers.** Each task has a kind, and each kind has a tier: how
@@ -97,6 +102,8 @@ A backend is passed over when:
 - it is not installed;
 - it has no model for any tier;
 - the plan's API budget is spent;
+- `claude-sandbox = "required"` is set, the task changes files, and Claude
+  Code's sandbox cannot be used here;
 - its plan's limit was reached earlier in this run.
 
 **Fallback.** When a task fails on a backend, it goes to the next one. When
@@ -139,6 +146,7 @@ In a git repository, a plan gets a worktree and a branch of its own,
   changes of the tasks it depends on. When it finishes, its changes are
   committed there (as `<task>: <title>`) and merged into the plan's branch,
   one merge at a time. Its worktree then goes.
+- **Before it is merged** the project's checks run on it ([below](#checks)).
 - **Read-only tasks** look at the plan's worktree, with everything merged
   so far.
 - **A conflict.** When a task's changes conflict with what other tasks merged
@@ -150,8 +158,95 @@ In a git repository, a plan gets a worktree and a branch of its own,
   can answer, merge it, open a pull request, or discard it. `termos harness
   run` prints where it is.
 
+**Setup.** When the project's `termos.toml` has a `[worktree] setup` (such as
+`npm ci`) and you trust it, it runs once, in the plan's worktree, before any
+task starts. It does not run again: by then it could run what an agent wrote. A
+task that adds a package fails the checks that need it, and is marked.
+
+- It runs whenever a task of the plan changes files, also when the project has
+  no checks. `S` stops it, and the plan with it. Each command may take
+  `check-minutes`.
+- **The tasks' worktrees get a copy** of the files it made that git ignores
+  (`node_modules`, `.venv`), but not of what you put there later. Paths to the
+  plan's worktree become paths to the task's in virtual environments and their
+  programs, in links, and in single files such as a `config.mk` that
+  `./configure` wrote. So a project installed with `pip install -e .` is the
+  task's own. Build folders of CMake are not copied, as CMake refuses them in
+  another place.
+- **Another file may still name the plan's worktree,** one inside a build folder
+  for example. In the sandbox that worktree cannot be seen, so a check that
+  needs it fails, before the task too. Without a sandbox it would test the code
+  there: let your setup write relative paths.
+- **What git does not ignore is taken back:** a lock file that `npm install`
+  writes anew, for example. The run names these files; commit them yourself if
+  they belong to the project.
+- When it fails, or you do not trust the project, the plan goes on without it and
+  says so.
+- On Windows the small programs in a virtual environment's `Scripts` (such as
+  `pytest.exe`) are left out of the copies, as they would start the plan's
+  Python: write `python -m pytest` in your tasks. Links to folders are left out
+  where Windows does not let you make them (developer mode does).
+
 Your project folder is not touched. Changes you have not committed there
 are not in the plan's worktree: the window notes this when it happens.
+
+## Checks
+
+An agent's "all tests pass" is a claim. In a git repository TermOS runs the
+project's own checks after each task that changes files, before the task is
+merged ([checks.md](checks.md) says which they are and how they run).
+
+- **What fails goes back to the agent that did the work,** in the same
+  conversation, with the output. The checks run at most three times on a task
+  (`check-rounds`), so it gets two chances to repair it.
+- **Then the task is merged all the same, and marked:** `!` in the list, with
+  what fails, and in the plan's review. The plan goes on. Nothing reaches your
+  branch before you merge it. The same goes for an agent that cannot go on: its
+  plan's limit is reached, or the API budget is spent.
+- **Nobody gets the blame for what was broken before.** A check that fails is
+  run on the code the task started from as well. When it failed there too, the
+  task is merged without a mark. When more tests fail than before, only those
+  go back. Later tasks are told what is broken already.
+- **At the end** every check runs once on the whole result, since two tasks
+  that pass can fail together. They run in a worktree of their own, made from
+  the plan's branch, so a file that git ignores and only one task had does not
+  help. What fails here is not sent back to anyone: `R` opens the review, and
+  `f` there gives it to an agent. When you stop these checks, the marks of the
+  tasks stay.
+- **You can work in the plan's worktree meanwhile.** The review then says that
+  the checks were for other code. Commit a file you have changed there before
+  the next task ends: TermOS does not merge into changes that are not committed.
+- **A project with a `check` task** gets that and lint after each task, and the
+  full tests only at the end. Use this when your tests are slow.
+- **A task that changed the checks themselves** (a `Makefile`, the scripts in
+  `package.json`) says so beside the result.
+- **A check that passed before the task and gives no result now** counts as
+  failed: its tests are gone or hang, or it needs the network or a tool that is
+  not there.
+
+When a check could not run before the task either, for lack of the network or a
+tool, it counts as neither: the task is merged and the log says why.
+
+**Where there is no sandbox,** the run asks before the first task that changes
+files, once for each project: checks, and the project's commands that agents
+run, would run as you, with code an agent has just written. It asks only for
+what has no sandbox and would run in this plan. Without your yes:
+
+- the project's checks do not run, and the work is merged unchecked;
+- the project's commands are left out for an agent that has no sandbox of its
+  own. TermOS still checks the work where its own sandbox works.
+
+`termos trust --forget` makes TermOS ask again. In a terminal, Ctrl-C at the
+question ends the command.
+
+**A review's findings** go back to the agent whose work it is, once. It fixes
+those it thinks are right and says why not for the others; the checks run
+again. The findings of several reviews go back one after another. A review never
+approves a merge. TermOS goes by the review's last line, `Findings: N`; without
+one nothing goes back, and the log says so.
+
+Without git, or with `worktrees = false`, nothing is checked: run `termos
+check` yourself.
 
 ## Best of N
 
@@ -168,8 +263,8 @@ One prompt to several backends at once, to pick the best answer:
 - **Each attempt** works in a worktree of its own (with its own ports), from
   the branch your project is on, as a coding task on that backend.
 - **When it finishes**, its changes are committed there and your project's
-  test task runs on them (`termos task test`,
-  [languages.md](languages.md#build-run-and-test)).
+  tests run on them, in the sandbox and without the internet. Where there is no
+  sandbox they run only after a yes from you ([checks.md](checks.md)).
 - **The window** lists the attempts side by side: lines changed, tests
   passed, failed or not found, time and tokens. Each one's details show the
   last 200 lines of its tests; agents can read all of it
@@ -192,7 +287,7 @@ each backend a fixed set of permissions:
 
 | Backend | Tasks that change files | Read-only tasks |
 | --- | --- | --- |
-| Claude Code (`claude -p`) | `--permission-mode acceptEdits`, and `--allowedTools` for the allowed commands | editing, shell and MCP tools taken away (`--disallowedTools`) |
+| Claude Code (`claude -p`) | `--permission-mode acceptEdits`, and `--allowedTools` for the allowed commands, in [its own sandbox](#claude-codes-sandbox) | editing, shell and MCP tools taken away (`--disallowedTools`) |
 | Codex CLI (`codex exec`) | its `workspace-write` sandbox: the project writable, no network | its `read-only` sandbox |
 | API (TermOS's agent) | read and change files in the project; run only the allowed commands, in TermOS's sandbox | read, list and search files |
 
@@ -210,10 +305,57 @@ plus any in `[harness] allow-commands`.
 - **TermOS's agent** runs them in its sandbox, and is refused dangerous
   commands and ones that need the network even when they match. Codex has its
   own sandbox, without network.
-- **Claude Code** gets the list as its permission rules and runs the commands
-  as you, without a sandbox. So do not put `git push *` in `allow-commands`.
+- **Claude Code** gets the list as its permission rules, and runs the commands
+  in its own sandbox where there is one. Where there is none it runs them as
+  you, so do not put `git push *` in `allow-commands`.
 - This list keeps an agent to its task; it is no wall. An agent that may change
-  files and run the tests can have the tests run any program.
+  files and run the tests can have the tests run any program. The sandbox is
+  what holds that program.
+
+### Claude Code's sandbox
+
+Claude Code can run its commands in a sandbox. For tasks that change files,
+the harness turns it on for that run, whatever the project's settings say:
+
+- commands write only in the project folder and in `claude-writable`;
+- they reach only the hosts in `claude-hosts`, so without any they have no
+  network;
+- `.git` is read-only for them: TermOS makes the commits;
+- they cannot read the sign-ins of your other accounts, Codex and Gemini, nor
+  the variables with keys for these CLIs.
+
+It needs Claude Code 2.1.325 or newer. On Linux it also needs `bubblewrap` and
+`socat`, and a system that lets programs make namespaces. On macOS there is
+nothing to install; on Windows there is none. A project in a folder with `*`,
+`?`, `[` or `]` in its name runs without it. `termos harness status` says
+whether it can be used, and why not. A task's log says how its commands ran.
+
+| `claude-sandbox` | The sandbox works | It does not |
+| --- | --- | --- |
+| `"auto"` | used | the project's own test, lint and build commands need your yes; those in `allow-commands` run |
+| `"required"` | used | Claude Code gets no task that changes files; the next backend does |
+| `"off"` | not used | as with `"auto"` |
+
+- **Without your yes** the project's own commands are left out, and so are its
+  Claude Code settings (hooks, servers and permission rules), even in a project
+  you trust: a rule such as "always allow `npm test`" would let the command run
+  all the same. A rule in your account's own settings still counts.
+- **Your own Claude Code settings count too.** Commands in
+  `sandbox.excludedCommands` run outside the sandbox, and the harness cannot
+  change that. The task's log names them, and the project's own commands among
+  them need your yes; with `"required"` they never run.
+  `sandbox.filesystem.allowWrite` and permission rules of yours for other
+  folders or hosts also open it.
+- **`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`** makes the sandbox hold nothing. The
+  harness does not pass it on; when your Claude Code settings or those of a
+  project you trust set it, it is as if there were no sandbox.
+- **Some files cannot be made by a command** in it, such as `.gitmodules` and
+  `.claude/settings.json`. A task about them may fail.
+- It holds commands only. Hooks, local MCP servers and plugins of yours run as
+  you.
+- When a run has to be killed, the sandbox can leave empty read-only files
+  behind (`.bashrc`, `.mcp.json`). TermOS removes them from the task's
+  worktree before it commits.
 
 ## Settings
 
@@ -235,6 +377,12 @@ budget-usd = 2.0             # what API backends may spend on one plan (0: no li
 auto-run = 0                 # plans of up to this many tasks start without asking
 allow-commands = ["make check", "npm run lint *"]
 allow-project-tasks = true
+checks = true                # run the project's lint and tests on a task before it is merged
+check-rounds = 3             # how often on one task; after the last it is merged and marked
+check-minutes = 15           # checks running longer are stopped
+claude-sandbox = "auto"      # Claude Code's sandbox for commands: auto, required or off
+claude-hosts = ["registry.npmjs.org"]    # hosts its commands may reach (default: none)
+claude-writable = ["~/.cache/sccache"]   # folders they may write to besides the project
 
 # The model behind each tier, per backend. These are examples from
 # docs/model-guide.md (November 2026); check what your plan and provider
@@ -265,6 +413,12 @@ search = { tier = "fast", backends = ["anthropic"] }
 ```
 
 - `disabled = true` on a backend keeps it out.
+- `claude-hosts` takes the names of hosts, not URLs: `example.com`, or
+  `*.example.com` for all below it. A test that an agent wrote can send what
+  it can read to a host you allow.
+- `claude-writable` takes whole paths (`/…` or `~/…`) of folders that exist;
+  others are left out, and the task's log says so. Give it no folder that your
+  shell or other programs load code from.
 - A route's `backends` list replaces the order for that kind.
 - A task you gave a backend in the window goes only there.
 
@@ -281,7 +435,8 @@ termos harness best --with claude:2,codex "add retries"  # best-of-N
 
 `--project DIR` works on another folder. `termos harness run` prints each
 hand-off and step as it happens, and each task's answer at the end. It
-exits with an error when a task did not finish, and Ctrl-C stops the run.
+exits with an error when a task did not finish, or when the merged work fails
+its checks. Ctrl-C stops the run.
 
 ## What is recorded
 
@@ -314,6 +469,14 @@ token.
   open a pull request from the result. TermOS looks for credentials in them
   itself ([worktrees.md](worktrees.md#credentials)): when it finds one the
   plan stops.
+- **Your git hooks do not run when TermOS makes a worktree** for a plan or a
+  best-of-N: a `post-checkout` that runs something of the project would run what
+  an agent wrote. In `termos worktree new` they do.
+- **Your git filters do run.** When your own git settings name a filter
+  (`filter.NAME.clean`, `smudge`, `process`) whose program lies in the project,
+  git starts it when TermOS commits a task's work or checks it out, as with
+  every `git add` of yours. An agent can change that program, and it runs as you,
+  without a sandbox. Keep such programs outside the project.
 - **Work is not thrown away.** When a task's changes cannot be merged
   (credentials, a repository inside, a second conflict), the plan stops, its
   worktree stays, and the end of the run says where it is and how to go on.

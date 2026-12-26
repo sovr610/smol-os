@@ -1978,6 +1978,57 @@ rewrite history.
 
 ---
 
+## D-140: M14d owner answers: failing work is merged and marked, snapshots in the repository, checks without a sandbox asked once per project
+- **Status:** Accepted (owner, 2026-12-26) · 2026-12-26
+- **Context:** M14d ([plan](docs/plans/m14-code-and-ai.md#m14d--checks-and-undo)): TermOS runs a project's checks on each task of the harness before its branch is merged, a failure goes back to the same agent at most three times, and any agent's turn can be taken back. The owner was asked three questions.
+- **Decision:**
+  - **After the third failure the task is merged and marked as failing,** and the plan goes on. The plan had recommended to stop there. It is merged into the plan's own branch, as every task (D-113): nothing reaches the project's branch without the user's review, which shows the mark.
+  - **Snapshots live in the repository's `.git`:** small and quick, without a copy of the files elsewhere. Who deletes `.git` deletes them.
+  - **Where no sandbox can be used, TermOS asks once per project** before it first runs that project's checks without one, and keeps the answer beside the one about trusting its commands (D-131).
+- **What follows from the first answer:** later tasks start from code that fails its checks. They must not be blamed for, or spend their rounds on, failures that were there before them. M14d's design has to tell the two apart.
+- **Alternatives:** stopping the plan after the third failure (recommended; safer, but a plan left alone overnight ends at its first hard task); snapshots in TermOS's folder (they survive a deleted `.git`, but need a full copy of each project); never running checks without a sandbox (then none on macOS), or always (an agent's new code with the user's full rights, unasked).
+
+---
+
+## D-141: M14d: how checks and undo work
+- **Status:** Accepted · 2026-12-26 · carries out D-140; amends D-099 and D-100 (what headless CLIs may do), D-108 (the sandbox's network), D-113 and D-114 (when a task is merged), D-116 (the hook returns at once)
+- **Context:** D-140's answers. The design rests on Claude Code's documentation and package, Codex's and git's sources, and measurements here. Two reviews, by engineers who had not built the part they read, changed it in many places.
+- **One rule above all others:** code an agent wrote never runs outside a sandbox without the project's yes, and an undo never destroys content that is not kept. "Passed" is never said of code that was not checked.
+- **Snapshots (`termos_devkit::snapshots`):**
+  - A checkout's files as a git tree, made with a private index in TermOS's state folder. The user's index, branch and hooks are not touched, and no filter or program of the project runs.
+  - The objects are in a folder of their own, `<git folder>/termos/objects`, not behind refs: `git push --mirror` would send refs along, and `git gc` would keep them for ever.
+  - `Shot::id` (the tree, and what was left out) says which exact code a result is about. Windows and checks use a glance, which leaves nothing in the repository.
+  - Left out, and said so: files over 8 MiB, new files beyond 5,000 or 128 MiB, files git keeps in another form (LFS, filters) beyond 128 MiB, what cannot be read, repositories inside. Files git ignores are never in it.
+- **Turns (`termos_devkit::turns`):**
+  - A turn begins with the prompt. Only Stop, AfterAgent, StopFailure, Interrupt and SessionEnd end it, never a notification. Work after such an end without a new prompt extends the turn; a background task's message begins one. Another conversation in the same pane (an agent that starts another CLI) closes nothing: both are marked as beside each other. Sub-agents belong to the turn they work for.
+  - A turn whose agent is gone is over: `agent.event` and `agent.running` say which panes still run one. Its end is then the next prompt's snapshot, and the window says that the user's own edits may be in it.
+  - The CLIs' hook (`termos agent event`) takes the snapshot itself, before it returns, in at most 2.3 seconds for everything git does: Codex ends hooks after 3. The registered hooks stay as they are, so Codex asks for no new trust. A folder too large for it is left alone for an hour. What could not be kept is written down, and the window and the list say it.
+  - TermOS's own agent tells through `termos_core::turns::TurnHook`, with the settings of the moment.
+  - An undo looks at what is there now first. A file changed since then keeps the later lines when both can be told apart, else it stays, unless the user names it. The present state is kept before anything is written, so an undo is a turn like any other. Files are exchanged, not replaced, where the system can: what came in the last moment is not lost.
+  - Kept for 7 days, 100 turns for each checkout, 1 GiB for each repository (`[agents] undo`, `undo-days`). A program of its own cleans every repository, started by a hook at most once an hour and by the server at its start: no timer. Switching it off keeps nothing new; what is there goes with time.
+- **Checks (`termos_devkit::checks`, `termos_harness::checks`):**
+  - Which: a task `check` and the linter after each task and the tests once at the end; without a `check`: type check, linter and tests each time. CMake builds first, and Maven speaks: else an old program or silence would pass.
+  - In TermOS's sandbox (D-108): they write in the checkout, but not in its `.git`, and in a cache folder that goes afterwards. Their network has only the machine itself in it (`Network::Local`): tests that start a server work, and nothing leaves the computer. Landlock alone is no such sandbox, as it hides nothing. bubblewrap runs with `--cap-drop ALL`.
+  - Build tools' target folders are never shared between checkouts: cargo took another checkout's test program for this one's, and a broken test passed.
+  - The runner's own words are read for the names of failed tests, so that new failures are told from old ones. A list that ended early counts as not whole.
+  - A check passed only when it ran and found something. No tests, a missing program and a missing network are named. `judge` holds them against a change when the same check passed before it.
+  - Results are kept by the code they are about, combined by folder and check: a smaller or stopped run hides no failure. Checks that are others than where the work began, or gone, are said.
+- **Programs TermOS starts by itself** (`termos_core::programs`: git, bubblewrap, `gh`, `glab`) are never taken from a git checkout or from below the present folder. With a virtual environment first on the `PATH`, an agent could put its own there. Homebrew's folder and a home folder in git do not count as checkouts.
+- **In the harness:**
+  - `[worktree] setup` runs once, before any task starts, also in a project without checks. What it changed of git's files is taken back, and only what it made is copied, with the paths in it turned to the copy's: a virtual environment would else import the plan's code, and a broken task pass. The plan's worktree is hidden in the checks' sandbox for the same reason.
+  - After each task that changes files, its work is committed and checked. A failure goes back to the same conversation of the same account, until the checks have run `[harness] check-rounds` times (3). Then it is merged and marked (D-140).
+  - A check that does not pass is compared with the same check on the commit the task started from, in a worktree no agent worked in, only then and once for each state. Later tasks are told what is broken already; names of tests stand there as data.
+  - At the end all checks run on the plan's result, always anew and in a worktree of their own: the plan's may hold the user's edits, and a task's own ignored files would make them pass. A failure there is marked and kept for the review window, and goes to nobody.
+  - A review that names findings (`Findings: N` as its last line) goes back to the author once, one review after another; then the checks run again. It approves nothing.
+  - Worktrees for agents are made without the user's hooks: a hook that uses the project's files would run an agent's code.
+- **Without a sandbox:** the run waits for one answer per project (window or command line) before the first task that changes files, when something of this plan would run without one. Where nobody can answer, that is left out and the plan is marked "unchecked". `termos trust --forget` asks again.
+- **Claude Code's own command sandbox** (`[harness] claude-sandbox`: `auto`, `required`, `off`; `claude-hosts`, `claude-writable`) is on in the harness where it can be: macOS, Linux and WSL2 with bubblewrap and socat. It covers commands, not hooks and MCP servers, and is no security boundary, as Anthropic says. Where the account's or the project's settings open it, the project's commands need the same yes as the checks.
+- **Known limits:** a git filter of the user's whose program lies in the project runs on an agent's work, as with any `git add`; without a sandbox, a file deep in a build folder can still name the plan's worktree; Windows cannot exchange files; Gradle, Maven and .NET need `--no-sandbox` on Windows.
+- **Not done:** an undo of single hunks (M14e's reliable "working" state comes first); checks without git or worktrees; `termos harness run --json`.
+- **Alternatives:** refs or stashes for the snapshots (pushed, listed, collected by others); a copy of the folder; blocking hooks with a longer limit (Codex asks for trust again); a baseline run before each task (twice the time, for something that is seldom needed); one shared cache (code from a check could then run outside the sandbox); remembering a task's results for the plan's (ignored files decided them too).
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |

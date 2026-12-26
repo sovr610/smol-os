@@ -95,6 +95,8 @@ servers = ["npm run dev", "npm run worker"] # each in a pane of its own
   --ignored` lists them. The default copies `.env` files at any depth.
   Tracked files are already there.
 - `servers` start when the worktree opens as a workspace.
+- In a plan of the [harness](harness.md#worktrees), `setup` runs once and the
+  tasks get a copy of what it made.
 
 `setup` and `servers` are the repository's own commands: TermOS asks once
 before it runs them ([trust.md](trust.md)).
@@ -176,7 +178,7 @@ settings name, and an agent may have written those.
 | --- | --- |
 | `termos worktree new [NAME] [--title T] [--from REF] [--branch B] [--with-changes\|--no-changes] [--no-setup] [--trust] [--no-ports] [--open]` | Make one. `--trust` answers yes to running this repository's commands ([trust.md](trust.md)) |
 | `termos worktree list [--all] [--everywhere]` | This repository's (all of them with `--everywhere`; archived too with `--all`) |
-| `termos worktree status [NAME]` | Branch, ports, commits, and each changed file |
+| `termos worktree status [NAME]` | Branch, ports, commits, each changed file, and what the [checks](checks.md) said: also whether tests did not run, or the checks themselves were changed |
 | `termos worktree diff [NAME]` | The whole diff against its base, new files included |
 | `termos worktree env [NAME]` | Its environment, as `NAME=value` lines |
 | `termos worktree setup [NAME]` | Copy the ignored files and run the setup again |

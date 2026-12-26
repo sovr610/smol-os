@@ -11,6 +11,8 @@
 //!   and debuggers;
 //! - [`templates`]: `termos create <template> [dir]`;
 //! - [`tasks`]: build, run and test for a project;
+//! - [`checks`]: which of those are its checks, what came of them, and what
+//!   is remembered of them (D-140);
 //! - [`accounts`], [`cli_agents`], [`conversations`]: Claude Code and
 //!   Codex CLI, their accounts and conversations (D-095, D-097);
 //! - [`talks`]: what those conversations were about, by title and folder,
@@ -26,12 +28,18 @@
 //!   (D-114);
 //! - [`checkout`], [`changes`], [`order`], [`marks`], [`review_app`]: what
 //!   changed in a worktree or any git folder, the order files are read in,
-//!   which are read, and the window that shows them (D-114, D-139).
+//!   which are read, and the window that shows them (D-114, D-139);
+//! - [`snapshots`], [`turns`]: a checkout's files as they are at a moment,
+//!   and an agent's turns between two of them, which can be undone (D-140);
+//! - [`turns_app`]: the window that undoes them;
+//! - [`check_words`]: what is said of a project's [`checks`] (D-141).
 
 pub mod accounts;
 pub mod changes;
 pub mod check;
+pub mod check_words;
 pub mod checkout;
+pub mod checks;
 pub mod claude_lsp;
 pub mod cli_agents;
 pub mod conversations;
@@ -47,11 +55,15 @@ pub mod mise;
 pub mod order;
 pub mod packages;
 pub mod packages_app;
+mod place;
 pub mod review_app;
 pub mod run;
 pub mod skills;
+pub mod snapshots;
 pub mod talks;
 pub mod tasks;
 pub mod templates;
 pub mod trust;
+pub mod turns;
+pub mod turns_app;
 pub mod worktrees;

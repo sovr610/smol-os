@@ -13,7 +13,7 @@
 use std::io::{Error, ErrorKind, Read as _, Result};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The longest a git command that only looks may take: a named pipe where
 /// git expects a file, or a network folder that is gone, never ends.
@@ -32,7 +32,16 @@ pub struct Said {
 
 /// Runs a git command that only looks, within [`LIMIT`]; at most `most`
 /// bytes of its output.
-pub fn run(mut c: Command, most: Option<u64>) -> Result<Said> {
+pub fn run(c: Command, most: Option<u64>) -> Result<Said> {
+    run_until(c, most, None)
+}
+
+/// [`run`] that ends the command at `until`, when that is sooner: somebody
+/// waits for the answer.
+pub fn run_until(mut c: Command, most: Option<u64>, until: Option<Instant>) -> Result<Said> {
+    let limit = until.map_or(LIMIT, |u| {
+        LIMIT.min(u.saturating_duration_since(Instant::now()))
+    });
     let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (out, err) = (child.stdout.take(), child.stderr.take());
     let complaint = std::thread::spawn(move || {
@@ -53,13 +62,16 @@ pub fn run(mut c: Command, most: Option<u64>) -> Result<Said> {
         }
         let _ = tx.send(bytes);
     });
-    let Ok(mut out) = rx.recv_timeout(LIMIT) else {
+    let Ok(mut out) = rx.recv_timeout(limit) else {
         let _ = child.kill();
         let _ = child.wait();
-        let minutes = LIMIT.as_secs() / 60;
         return Err(Error::new(
             ErrorKind::TimedOut,
-            format!("git took longer than {minutes} minutes"),
+            if limit < LIMIT {
+                "git did not answer in time".to_owned()
+            } else {
+                format!("git took longer than {} minutes", LIMIT.as_secs() / 60)
+            },
         ));
     };
     let cut = most.is_some_and(|m| out.len() as u64 > m);
@@ -89,7 +101,10 @@ pub fn complaint(dir: &Path) -> Option<String> {
 
 /// Which git there is: its first two numbers.
 pub fn version() -> Option<(u32, u32)> {
-    let out = Command::new("git").arg("--version").output().ok()?;
+    let out = Command::new(crate::programs::git())
+        .arg("--version")
+        .output()
+        .ok()?;
     parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -118,10 +133,15 @@ pub struct Look {
 ///
 /// `None` without git, or when the repository's programs cannot be told.
 pub fn look(dir: &Path) -> Option<Look> {
+    look_until(dir, None)
+}
+
+/// [`look`], which gives up at `until`.
+pub fn look_until(dir: &Path, until: Option<Instant>) -> Option<Look> {
     let mut ask = base(dir);
     ask.args(["config", "--show-scope", "-z", "--name-only"])
         .args(["--get-regexp", r"^(filter|hook|lfs\.extension)\."]);
-    let out = run(ask, None).ok()?;
+    let out = run_until(ask, None, until).ok()?;
     let mut git = base(dir);
     let mut filters: Vec<&str> = Vec::new();
     let mut hooks: Vec<&str> = Vec::new();
@@ -188,7 +208,7 @@ pub const ENVIRONMENT: [&str; 6] = [
 pub const NO_SUBMODULES: &str = "--ignore-submodules=dirty";
 
 fn base(dir: &Path) -> Command {
-    let mut c = Command::new("git");
+    let mut c = Command::new(crate::programs::git());
     c.arg("-C")
         .arg(dir)
         .args(["-c", "core.fsmonitor=false"])
@@ -337,6 +357,13 @@ mod tests {
         assert!(said.status.success() && !said.cut && said.out.len() > 5);
         let said = run(git(&["no-such-command"]), None).expect("git");
         assert!(!said.status.success() && !said.err.is_empty());
+        // It waits for its standard input, and somebody for the answer.
+        let mut c = git(&["hash-object", "--stdin"]);
+        c.stdin(Stdio::piped());
+        let (begun, soon) = (Instant::now(), Duration::from_millis(100));
+        let e = run_until(c, None, Some(begun + soon)).expect_err("too slow");
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
+        assert!(begun.elapsed() < Duration::from_secs(20));
     }
 
     /// Git LFS is the user's own filter; a repository can name a program

@@ -27,13 +27,17 @@ use termos_core::app::{AgentSaid, App, AppEffect, AppWaker, tui_style};
 use termos_core::input::{KeyCode, KeyEvent, Mods, MouseButton, MouseEvent, MouseKind};
 use termos_render::cell::{Attrs, Style};
 use termos_render::color::Color;
-use termos_render::theme::Theme;
+use termos_render::theme::{Theme, ThemeColors};
 use unicode_width::UnicodeWidthStr;
 
 use crate::changes::{self, Cache, Change, Changes, DiffLine, LineKind, Since};
+use crate::check_words::{self, Failure, Standing};
 use crate::checkout::{self, Checkout, Own};
+use crate::checks::{Outcome, Record, Records};
 use crate::marks::Marks;
 use crate::order::{self, Kind};
+use crate::snapshots::{Glance, LeftOut, Shot, Shots, Why};
+use crate::turns::{Turn, Turns};
 use crate::worktrees::{Worktree, WorktreeError};
 
 /// How often the window looks for new changes while it is on screen.
@@ -79,6 +83,24 @@ pub trait Source: Send + Sync {
     fn generated(&self, paths: &[&str]) -> Vec<String>;
     /// [`checkout::base_of`]
     fn base(&self, branch: Option<&str>) -> Option<String>;
+    /// What the project's checks said last.
+    fn checks(&self) -> Checked {
+        Checked::default()
+    }
+    /// Whether an agent's turn is kept here, to compare with.
+    fn has_turn(&self) -> bool {
+        false
+    }
+}
+
+/// How the project's checks stand on the code that is reviewed (D-141).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Checked {
+    /// The last time they ran on this very code, else on other code.
+    pub record: Option<Record>,
+    pub current: bool,
+    /// They run now, since when (Unix milliseconds).
+    pub running: Option<i64>,
 }
 
 /// Git's own words come first: the command line they are about is long.
@@ -95,10 +117,92 @@ struct Live {
     cache: Mutex<Cache>,
     /// [`Cache::index_file`], for diffs while a look is under way.
     index: std::sync::OnceLock<PathBuf>,
+    state_dir: PathBuf,
+    /// A worktree's checkout as snapshots need it, once it was found.
+    own: std::sync::OnceLock<Own>,
+    /// What tells which code is there, once it is needed.
+    glance: Mutex<Option<Glance>>,
+    kept: Mutex<Kept>,
+    /// The files the last turn began with: they are in no commit, and git
+    /// alone does not find them.
+    turn: Mutex<Option<String>>,
 }
 
-impl Source for Live {
-    fn changes(&self, since: &Since) -> Result<Changes, String> {
+/// What the last snapshot said. One takes many times the work of git's
+/// status, so it counts until that says that something moved.
+#[derive(Debug, Default)]
+struct Kept {
+    /// [`Cache::state`] at the last look, and whether that is still to be
+    /// used.
+    state: Option<u64>,
+    new: bool,
+    /// The id of the code.
+    code: Option<String>,
+    /// What changed since a turn, with its id.
+    turn: Option<(String, Changes)>,
+    /// The look says too little to go by ([`blind`]).
+    blind: bool,
+}
+
+/// Whether something in it can change without git's status saying so.
+fn blind(now: &Shot) -> bool {
+    now.left_out.iter().any(|l| l.why == Why::Repository)
+}
+
+/// What two snapshots leave out and is not the same in both, by its size and
+/// time. Of new files that git is not to look at nobody knows.
+fn not_compared(before: &[LeftOut], now: &[LeftOut]) -> Vec<String> {
+    let new = now
+        .iter()
+        .filter(|n| n.why == Why::New || !before.contains(n));
+    let gone = before
+        .iter()
+        .filter(|b| now.iter().all(|n| n.path != b.path));
+    new.chain(gone)
+        .map(|l| match l.why {
+            Why::New => format!("new files ({})", l.why.text()),
+            _ => format!("{} ({})", l.path, l.why.text()),
+        })
+        .collect()
+}
+
+impl Live {
+    fn new(at: Subject, state_dir: &Path) -> Self {
+        Self {
+            at,
+            cache: Mutex::new(Cache::default()),
+            index: std::sync::OnceLock::new(),
+            state_dir: state_dir.to_owned(),
+            own: std::sync::OnceLock::new(),
+            glance: Mutex::new(None),
+            kept: Mutex::default(),
+            turn: Mutex::new(None),
+        }
+    }
+
+    fn own(&self) -> Result<Own, String> {
+        if let Subject::Own(o) = &self.at {
+            return Ok(o.clone());
+        }
+        if let Some(o) = self.own.get() {
+            return Ok(o.clone());
+        }
+        let found = Own::find(self.at.checkout().path()).map_err(|e| said(&e))?;
+        Ok(self.own.get_or_init(|| found).clone())
+    }
+
+    fn shots(&self) -> Result<Shots, String> {
+        Shots::open(&self.state_dir, &self.own()?).map_err(|e| e.to_string())
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
+        self.kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Git's own look, which also says whether anything moved.
+    fn status(&self, since: &Since) -> Result<Changes, String> {
         let mut cache = self
             .cache
             .lock()
@@ -107,9 +211,121 @@ impl Source for Live {
         if let Some(f) = cache.index_file() {
             let _ = self.index.set(f);
         }
+        // Of the repositories inside git's status says nothing here.
+        let state = cache
+            .state()
+            .filter(|_| found.as_ref().is_ok_and(|c| !c.submodules));
+        let mut kept = self.kept();
+        if state.is_none() || state != kept.state || kept.blind {
+            *kept = Kept::default();
+        }
+        (kept.state, kept.new) = (state, true);
         found.map_err(|e| said(&e))
     }
+
+    /// `f` with the files as they are now, which leaves nothing in the
+    /// repository.
+    fn now<T>(
+        &self,
+        f: impl FnOnce(&Shots, &Shot, &Glance) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let shots = self.shots()?;
+        let mut slot = self
+            .glance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let glance = match slot.as_mut() {
+            Some(g) => g,
+            None => slot.insert(Glance::new()),
+        };
+        let shot = shots.glance(glance).map_err(|e| e.to_string())?;
+        f(&shots, &shot, glance)
+    }
+
+    /// The id of the code as it is.
+    fn code(&self) -> Option<String> {
+        // By the look at the changes just before this.
+        if !std::mem::take(&mut self.kept().new) {
+            let _ = self.status(&Since::LastCommit);
+            self.kept().new = false;
+        }
+        if let Some(id) = &self.kept().code {
+            return Some(id.clone());
+        }
+        let found = self.now(|_, now, _| Ok((now.id(), blind(now))));
+        let (id, blind) = found.ok()?;
+        let mut kept = self.kept();
+        (kept.code, kept.blind) = (Some(id.clone()), blind);
+        Some(id)
+    }
+
+    fn last_turn(&self) -> Option<Turn> {
+        Turns::open(&self.state_dir, &self.own().ok()?).ok()?.last()
+    }
+
+    /// The files since the last agent's turn began.
+    fn turn_changes(&self) -> Result<Changes, String> {
+        let turn = self
+            .last_turn()
+            .ok_or("No agent's turn is kept here (any more)")?;
+        // Only to know whether anything moved; when it cannot say so, the
+        // snapshot is a new one.
+        let _ = self.status(&Since::LastCommit);
+        if let Some((id, changes)) = &self.kept().turn
+            && *id == turn.id
+        {
+            return Ok(changes.clone());
+        }
+        let at = self.at.checkout();
+        let (mut files, left_out, code, blind) = self.now(|shots, now, g| {
+            let files = shots
+                .changes(&turn.before.tree, &now.tree, Some(g))
+                .map_err(|e| e.to_string())?;
+            let left_out = not_compared(&turn.before.left_out, &now.left_out);
+            Ok((files, left_out, now.id(), blind(now)))
+        })?;
+        for f in &mut files {
+            f.stamp = changes::stamp(at.path(), f);
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        if let Ok(mut t) = self.turn.lock() {
+            *t = Some(turn.before.tree.clone());
+        }
+        let changes = Changes {
+            branch: crate::worktrees::current_branch_at(at.path()),
+            merge_base: turn.before.tree.clone(),
+            turn: Some((turn.who, turn.before.at)),
+            not_compared: left_out,
+            files,
+            ..Changes::default()
+        };
+        let mut kept = self.kept();
+        (kept.code, kept.blind) = (Some(code), blind);
+        kept.turn = Some((turn.id, changes.clone()));
+        Ok(changes)
+    }
+}
+
+impl Source for Live {
+    fn changes(&self, since: &Since) -> Result<Changes, String> {
+        if *since == Since::LastTurn {
+            return self.turn_changes();
+        }
+        self.status(since)
+    }
     fn diff(&self, change: &Change, start: &str) -> Result<Vec<DiffLine>, String> {
+        if self.turn.lock().is_ok_and(|t| t.as_deref() == Some(start)) {
+            let id = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+            return self.now(|shots, _, g| {
+                shots
+                    .diff(
+                        id(&change.old).as_deref(),
+                        id(&change.new).as_deref(),
+                        Some(g),
+                    )
+                    .map_err(|e| e.to_string())
+            });
+        }
         let index = self.index.get().map(PathBuf::as_path);
         changes::file_diff(self.at.checkout(), change, start, index).map_err(|e| said(&e))
     }
@@ -121,6 +337,26 @@ impl Source for Live {
     }
     fn base(&self, branch: Option<&str>) -> Option<String> {
         checkout::base_of(self.at.checkout(), branch)
+    }
+    fn checks(&self) -> Checked {
+        let records = Records::new(&self.state_dir, self.at.checkout().path());
+        let running = records.running();
+        let Some(latest) = records.latest() else {
+            return Checked {
+                running,
+                ..Checked::default()
+            };
+        };
+        // Only now is it worth knowing which code this is.
+        let here = self.code().and_then(|c| records.for_code(&c));
+        Checked {
+            current: here.is_some(),
+            record: Some(here.unwrap_or(latest)),
+            running,
+        }
+    }
+    fn has_turn(&self) -> bool {
+        self.last_turn().is_some()
     }
 }
 
@@ -144,6 +380,8 @@ struct Look {
     generated: Vec<String>,
     /// The files marked read that may have changed: their stamp and print.
     prints: Vec<(String, u64, Option<String>)>,
+    checks: Checked,
+    has_turn: bool,
     took: Duration,
 }
 
@@ -204,6 +442,12 @@ pub struct ReviewApp {
     marks: Marks,
     /// What the files marked read are now.
     prints: HashMap<String, (u64, Option<String>)>,
+    /// What the project's checks said.
+    checks: Checked,
+    /// The end of what they printed is shown in place of a diff.
+    output: bool,
+    /// An agent's turn is kept here.
+    has_turn: bool,
     /// What the agents here said last, and the files that does not name.
     said: Vec<AgentSaid>,
     unnamed: HashSet<String>,
@@ -247,12 +491,12 @@ impl std::fmt::Debug for ReviewApp {
     }
 }
 
-fn width(text: &str) -> u16 {
+pub(crate) fn width(text: &str) -> u16 {
     u16::try_from(UnicodeWidthStr::width(text)).unwrap_or(u16::MAX)
 }
 
 /// `text` cut to `max` columns.
-fn fit(text: &str, max: usize) -> String {
+pub(crate) fn fit(text: &str, max: usize) -> String {
     let mut out = String::new();
     let mut w = 0;
     for c in text.chars() {
@@ -269,7 +513,7 @@ fn fit(text: &str, max: usize) -> String {
 /// Text from a file or its name as it is shown: characters that have no
 /// width or turn the writing around are written out. With them, code can
 /// read otherwise than it runs.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -295,8 +539,24 @@ fn plain(text: &str) -> String {
     out
 }
 
-fn plural(n: usize, one: &str) -> String {
+pub(crate) fn plural(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+/// A diff's line as it is drawn, with its numbers.
+pub(crate) fn diff_row(l: &DiffLine, c: &ThemeColors) -> (String, Style) {
+    let num = |n: Option<u32>| n.map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+    let numbered = |mark: char| {
+        let text = plain(&l.text);
+        format!("{} {} {mark} {text}", num(l.old), num(l.new))
+    };
+    match l.kind {
+        LineKind::Header | LineKind::Note => (l.text.clone(), Style::new().fg(c.muted)),
+        LineKind::Hunk => (l.text.clone(), Style::new().fg(c.accent)),
+        LineKind::Add => (numbered('+'), Style::new().fg(Color::Indexed(2))),
+        LineKind::Del => (numbered('-'), Style::new().fg(c.error)),
+        LineKind::Context => (numbered(' '), Style::new().fg(c.fg)),
+    }
 }
 
 /// How long after a look that took `took` the next one is.
@@ -320,11 +580,7 @@ impl ReviewApp {
 
     fn live(subject: Subject, since: Since, state_dir: &Path) -> Self {
         let marks = Marks::load(state_dir, subject.checkout().path());
-        let source = Arc::new(Live {
-            at: subject.clone(),
-            cache: Mutex::new(Cache::default()),
-            index: std::sync::OnceLock::new(),
-        });
+        let source = Arc::new(Live::new(subject.clone(), state_dir));
         Self::with(subject, since, marks, source, false)
     }
 
@@ -338,7 +594,7 @@ impl ReviewApp {
     ) -> Self {
         // Back to what it was opened with; a worktree's own base else.
         let other = match &since {
-            Since::LastCommit => subject.worktree().map(Worktree::since),
+            Since::LastCommit | Since::LastTurn => subject.worktree().map(Worktree::since),
             s => Some(s.clone()),
         };
         let mut app = Self {
@@ -356,6 +612,9 @@ impl ReviewApp {
             ranks: HashMap::new(),
             marks,
             prints: HashMap::new(),
+            checks: Checked::default(),
+            output: false,
+            has_turn: false,
             said: Vec::new(),
             unnamed: HashSet::new(),
             diff: None,
@@ -408,6 +667,11 @@ impl ReviewApp {
         match &self.since {
             Since::LastCommit => "",
             Since::Branch(b) | Since::Base { branch: b, .. } => b,
+            // The next turn begins somewhere else.
+            Since::LastTurn => match &self.changes {
+                Some(Ok(c)) => &c.merge_base,
+                _ => "turn",
+            },
         }
     }
 
@@ -432,6 +696,11 @@ impl ReviewApp {
         self.run(move || {
             let start = Instant::now();
             let changes = source.changes(&since);
+            // Only now is it known where the last turn began.
+            let against = match (&since, &changes) {
+                (Since::LastTurn, Ok(c)) => c.merge_base.clone(),
+                _ => against,
+            };
             let files: &[Change] = changes.as_ref().map_or(&[], |c| &c.files);
             let asked: Vec<&str> = files
                 .iter()
@@ -454,11 +723,15 @@ impl ReviewApp {
                 .map(|f| (f.path.clone(), f.stamp, source.print(f)))
                 .collect();
             let asked = asked.into_iter().map(str::to_owned).collect();
+            let checks = source.checks();
+            let has_turn = source.has_turn();
             let look = Look {
                 asked,
                 generated,
                 prints,
                 changes,
+                checks,
+                has_turn,
                 took: start.elapsed(),
             };
             Done::Look(since, Box::new(look))
@@ -563,6 +836,9 @@ impl ReviewApp {
     }
 
     fn load_diff(&mut self) {
+        if self.output {
+            return;
+        }
         if self.rows.get(self.selected) == Some(&Row::Fold) {
             self.diff = Some(self.folded());
             self.cursor = 0;
@@ -636,6 +912,11 @@ impl ReviewApp {
             Done::Diff(since, d) => {
                 self.loading = false;
                 let wanted = self.file().map(|f| (f.path.clone(), f.stamp));
+                // What the checks printed stands in its place: it is read
+                // when that goes.
+                if self.output {
+                    return;
+                }
                 let here = wanted.as_ref().is_some_and(|(p, _)| *p == d.path);
                 let stamp = d.stamp;
                 if here && since == self.since {
@@ -674,6 +955,7 @@ impl ReviewApp {
                 self.other = Some(since.clone());
                 self.compare_with(since);
             }
+            Done::Base(None) if self.has_turn => self.compare_with(Since::LastTurn),
             Done::Base(None) => {
                 self.message = Some(
                     "There is no other branch to compare with; `review.since BRANCH` names one"
@@ -685,9 +967,20 @@ impl ReviewApp {
 
     fn apply_look(&mut self, look: Look) {
         self.next_look = Some(Instant::now() + pace(look.took));
+        self.take_look(look);
+        // It may be another output, and the file whose diff it stands for be
+        // gone.
+        if self.output {
+            self.show_output();
+        }
+    }
+
+    fn take_look(&mut self, look: Look) {
         let was = self.rows.get(self.selected).copied();
         let before = self.file().map(|f| (f.path.clone(), f.stamp));
         let made_before = self.made();
+        self.checks = look.checks;
+        self.has_turn = look.has_turn;
         // A file that an agent is just writing can fail a look: what is
         // shown stays, with the reason.
         if let (Err(e), Some(Ok(_))) = (&look.changes, &self.changes) {
@@ -756,12 +1049,180 @@ impl ReviewApp {
         self.look(false);
     }
 
-    /// `b`: the last commit, or the base.
+    /// The checks' line, and whether it is about a failure. `None` when they
+    /// never ran here, and nobody asked for them.
+    fn checks_line(&self) -> Option<(String, bool)> {
+        let when = |ms: i64| crate::turns_app::when(ms);
+        let r = match (&self.checks.record, self.checks.running) {
+            (_, Some(since)) => {
+                return Some((format!("◐ checks run here since {}", when(since)), false));
+            }
+            (None, _) => return Some(("○ checks: never run here (x runs them)".into(), false)),
+            (Some(r), _) => r,
+        };
+        let mut says = check_words::summary(&r.steps);
+        for m in check_words::remarks(r) {
+            says.push_str(&format!(" · {m}"));
+        }
+        let says = plain(&says);
+        let standing = check_words::stands(r);
+        let failed = standing == Standing::Failed;
+        Some(if self.checks.current {
+            let mark = match standing {
+                Standing::Passed => "✓",
+                Standing::Failed => "✗",
+                Standing::Unknown => "○",
+            };
+            let how = if failed {
+                " · l output · f to the agent"
+            } else {
+                ""
+            };
+            (
+                format!("{mark} checks: {says} · {}{how}", when(r.at)),
+                failed,
+            )
+        } else {
+            (
+                format!(
+                    "○ checks: out of date, the code changed since {} (then: {says}) · x runs them",
+                    when(r.at)
+                ),
+                false,
+            )
+        })
+    }
+
+    /// The failures of the code that is here, without those a comparison
+    /// found in the code before the work.
+    fn failures(&self) -> Vec<Failure<'_>> {
+        let Some(r) = self.checks.record.as_ref().filter(|_| self.checks.current) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for done in r.steps.iter().filter(|d| d.outcome != Outcome::Passed) {
+            let (new, before, compared) = match r.compared(done) {
+                Some(c) if c.old => continue,
+                Some(c) => (c.new.as_slice(), c.before.as_slice(), true),
+                None if done.outcome == Outcome::Failed => {
+                    (done.failing.as_slice(), &[][..], false)
+                }
+                None => continue,
+            };
+            out.push(Failure {
+                done,
+                new,
+                before,
+                compared,
+            });
+        }
+        out
+    }
+
+    /// The end of what the checks printed, in place of a diff.
+    fn show_output(&mut self) {
+        let Some(r) = &self.checks.record else {
+            self.output = false;
+            self.load_diff();
+            return;
+        };
+        let line = |kind: LineKind, text: String| DiffLine {
+            kind,
+            text,
+            old: None,
+            new: None,
+        };
+        let mut lines = Vec::new();
+        for d in &r.steps {
+            lines.push(line(
+                LineKind::Hunk,
+                format!(
+                    "{}: `{}` {}",
+                    plain(&d.label()),
+                    plain(&d.command),
+                    plain(&check_words::how(d))
+                ),
+            ));
+            if d.outcome != Outcome::Passed {
+                lines.extend(d.tail.iter().map(|l| line(LineKind::Note, plain(l))));
+                if let Some(run) = &d.log {
+                    lines.push(line(LineKind::Note, format!("(whole output: run {run})")));
+                }
+            }
+        }
+        self.diff = Some(Shown {
+            path: String::new(),
+            lines: Ok(lines),
+            print: None,
+            stamp: 0,
+        });
+        self.cursor = self.cursor.min(self.diff_lines().len().saturating_sub(1));
+    }
+
+    fn toggle_output(&mut self) -> AppEffect {
+        if self.checks.record.is_none() {
+            self.message = Some("The checks have not run here: x runs them".into());
+            return AppEffect::Redraw;
+        }
+        self.output = !self.output;
+        self.cursor = 0;
+        self.diff_top = 0;
+        if self.output {
+            self.focus = Focus::Diff;
+            self.show_output();
+        } else {
+            self.diff = None;
+            self.load_diff();
+        }
+        AppEffect::Redraw
+    }
+
+    /// `f`: what failed goes to the agent, with the comments.
+    fn send_failures(&mut self) -> AppEffect {
+        if self.failures().is_empty() {
+            self.message = Some(
+                match (&self.checks.record, self.checks.current) {
+                    (None, _) => "The checks have not run here: x runs them",
+                    (Some(_), false) => "The checks ran on other code: x runs them again",
+                    (Some(r), true) if check_words::stands(r) == Standing::Failed => {
+                        "What fails here failed before this work too"
+                    }
+                    (Some(_), true) => "No check failed",
+                }
+                .into(),
+            );
+            return AppEffect::Redraw;
+        }
+        let mut text = check_words::for_agent(&self.failures());
+        if !self.comments.is_empty() {
+            text = format!("{}\n\n{text}", self.message_for_agent());
+        }
+        self.tell_agent(text)
+    }
+
+    /// They stay here until they are on their way.
+    fn tell_agent(&self, text: String) -> AppEffect {
+        AppEffect::TellAgent {
+            worktree: self.subject.worktree().map(|w| w.name.clone()),
+            dir: self.subject.checkout().path().to_owned(),
+            text,
+        }
+    }
+
+    /// What `b` compares with next: the last commit, the base or a branch,
+    /// where the last turn began.
+    fn next_since(&self) -> Option<Since> {
+        match &self.since {
+            Since::LastCommit => self.other.clone(),
+            Since::Branch(_) | Since::Base { .. } if self.has_turn => Some(Since::LastTurn),
+            _ => Some(Since::LastCommit),
+        }
+    }
+
+    /// `b`: another start to compare with.
     fn switch_base(&mut self) -> AppEffect {
-        if self.since != Since::LastCommit {
-            self.compare_with(Since::LastCommit);
-        } else if let Some(other) = self.other.clone() {
-            self.compare_with(other);
+        if let Some(next) = self.next_since() {
+            self.compare_with(next);
         } else {
             let source = Arc::clone(&self.source);
             let branch = match &self.changes {
@@ -805,7 +1266,8 @@ impl ReviewApp {
             return AppEffect::None;
         }
         let i = i.min(n - 1);
-        if i != self.selected || self.diff.is_none() {
+        if i != self.selected || self.diff.is_none() || self.output {
+            self.output = false;
             self.selected = i;
             self.diff = None;
             self.load_diff();
@@ -998,7 +1460,11 @@ impl ReviewApp {
             0 => "Send to agent".to_owned(),
             n => format!("Send to agent ({n})"),
         };
-        let mut v = vec![(send, 's'), ("Commit".to_owned(), 'C')];
+        let mut v = vec![
+            (send, 's'),
+            ("Check".to_owned(), 'x'),
+            ("Commit".to_owned(), 'C'),
+        ];
         if self.subject.worktree().is_some() {
             v.extend(
                 [
@@ -1011,14 +1477,12 @@ impl ReviewApp {
                 .map(|(l, k)| (l.to_owned(), k)),
             );
         }
-        let base = match &self.other {
-            Some(Since::Branch(b) | Since::Base { branch: b, .. }) => b,
-            _ => "a branch",
-        };
         v.push((
-            match self.since {
-                Since::LastCommit => format!("Since {base}"),
-                _ => "Since the last commit".to_owned(),
+            match self.next_since() {
+                Some(Since::Branch(b) | Since::Base { branch: b, .. }) => format!("Since {b}"),
+                Some(Since::LastTurn) => "Since the last turn".to_owned(),
+                Some(Since::LastCommit) => "Since the last commit".to_owned(),
+                None => "Since a branch".to_owned(),
             },
             'b',
         ));
@@ -1032,12 +1496,17 @@ impl ReviewApp {
                     self.message = Some("No comments yet: c on a line adds one".into());
                     return AppEffect::Redraw;
                 }
-                // They stay here until they are on their way.
-                return AppEffect::TellAgent {
-                    worktree: self.subject.worktree().map(|w| w.name.clone()),
-                    dir: self.subject.checkout().path().to_owned(),
-                    text: self.message_for_agent(),
-                };
+                return self.tell_agent(self.message_for_agent());
+            }
+            'f' => return self.send_failures(),
+            'l' => return self.toggle_output(),
+            'x' => {
+                let top = self.subject.checkout().path().display();
+                return AppEffect::Command(format!("review.check {top}"));
+            }
+            'U' => {
+                let top = self.subject.checkout().path().display();
+                return AppEffect::Command(format!("undo.open {top}"));
             }
             'b' => return self.switch_base(),
             'e' => return self.edit(),
@@ -1064,6 +1533,17 @@ impl ReviewApp {
         })
     }
 
+    /// `claude's turn of 14:32`.
+    fn turn_words(&self) -> String {
+        match &self.changes {
+            Some(Ok(Changes {
+                turn: Some((who, at)),
+                ..
+            })) => format!("{who}'s turn of {}", crate::turns_app::when(*at)),
+            _ => "the last turn".to_owned(),
+        }
+    }
+
     /// The checkout and what it is compared with.
     fn head(&self) -> String {
         match &self.subject {
@@ -1073,6 +1553,7 @@ impl ReviewApp {
                     Since::LastCommit => head.push_str(", since the last commit"),
                     Since::Branch(b) => head.push_str(&format!(", since {b}")),
                     Since::Base { branch, .. } => head.push_str(&format!(" → {branch}")),
+                    Since::LastTurn => head.push_str(&format!(", since {}", self.turn_words())),
                 }
                 if w.ports.is_some() {
                     head.push_str(&format!("  ports {}", w.ports_text()));
@@ -1088,8 +1569,9 @@ impl ReviewApp {
                     _ => String::new(),
                 };
                 let since = match &self.since {
-                    Since::LastCommit => "the last commit",
-                    Since::Branch(b) | Since::Base { branch: b, .. } => b,
+                    Since::LastCommit => "the last commit".to_owned(),
+                    Since::Branch(b) | Since::Base { branch: b, .. } => b.clone(),
+                    Since::LastTurn => self.turn_words(),
                 };
                 format!("{}{on}, since {since}", o.label())
             }
@@ -1103,7 +1585,7 @@ impl ReviewApp {
             Some(Ok(c)) => c,
         };
         let mut parts = Vec::new();
-        if self.since != Since::LastCommit {
+        if !matches!(self.since, Since::LastCommit | Since::LastTurn) {
             parts.push(plural(c.ahead as usize, "commit"));
             if c.uncommitted {
                 parts.push("changes not committed".into());
@@ -1129,6 +1611,17 @@ impl ReviewApp {
         }
         if c.left_out > 0 {
             parts.push(format!("{} more files not listed", c.left_out));
+        }
+        match c.not_compared.as_slice() {
+            [] => {}
+            [one] => parts.push(format!("not compared: {}", plain(one))),
+            [one, more @ ..] => {
+                parts.push(format!(
+                    "not compared: {} and {} more",
+                    plain(one),
+                    more.len()
+                ));
+            }
         }
         if c.submodules {
             parts.push("not in its submodules".into());
@@ -1224,6 +1717,9 @@ impl App for ReviewApp {
         Some(match (&self.subject, &self.since) {
             (s, Since::Branch(b)) => {
                 format!("review.since {b} {}", s.checkout().path().display())
+            }
+            (s, Since::LastTurn) => {
+                format!("review.turn {}", s.checkout().path().display())
             }
             // A worktree's folder opens as that.
             (s, _) => format!("review.open {}", s.checkout().path().display()),
@@ -1494,7 +1990,12 @@ impl App for ReviewApp {
         }
         // Files on the left, the diff on the right.
         let top = area.y + 2;
-        let height = area.height - 4;
+        let checks = self.checks_line();
+        let height = area.height - 4 - u16::from(checks.is_some());
+        if let Some((line, failed)) = checks {
+            let style = Style::new().fg(if failed { c.error } else { c.muted });
+            put(buf, area.x + 1, top + height, &line, w, style);
+        }
         self.body = (top - area.y, height);
         let files_w = (area.width / 3).clamp(16, 40);
         self.files_width = files_w;
@@ -1507,6 +2008,8 @@ impl App for ReviewApp {
         if self.rows.is_empty() {
             let text = match &self.changes {
                 Some(Ok(_)) if self.since == Since::LastCommit => "Nothing since the last commit",
+                Some(Ok(c)) if !c.not_compared.is_empty() => "Nothing else changed",
+                Some(Ok(_)) if self.since == Since::LastTurn => "Nothing since the last turn began",
                 Some(Ok(_)) => "No changes yet",
                 Some(Err(_)) => "Cannot read it",
                 None => "Looking…",
@@ -1562,24 +2065,7 @@ impl App for ReviewApp {
             .enumerate()
         {
             let y = top + u16::try_from(row).unwrap_or(0);
-            let num = |n: Option<u32>| n.map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
-            let (text, style) = match l.kind {
-                LineKind::Header => (l.text.clone(), Style::new().fg(c.muted)),
-                LineKind::Hunk => (l.text.clone(), Style::new().fg(c.accent)),
-                LineKind::Note => (l.text.clone(), Style::new().fg(c.muted)),
-                LineKind::Add => (
-                    format!("{} {} + {}", num(l.old), num(l.new), plain(&l.text)),
-                    Style::new().fg(Color::Indexed(2)),
-                ),
-                LineKind::Del => (
-                    format!("{} {} - {}", num(l.old), num(l.new), plain(&l.text)),
-                    Style::new().fg(c.error),
-                ),
-                LineKind::Context => (
-                    format!("{} {}   {}", num(l.old), num(l.new), plain(&l.text)),
-                    Style::new().fg(c.fg),
-                ),
-            };
+            let (text, style) = diff_row(l, c);
             let style = if i == self.cursor && self.focus == Focus::Diff {
                 style.bg(c.selection_bg)
             } else {
@@ -1623,7 +2109,7 @@ impl App for ReviewApp {
         let keys = if self.typing.is_some() {
             "Enter adds it · Esc cancels"
         } else {
-            "↑↓ move · Tab files/diff · v read · c comment · s send · e editor · C commit · b compare · t order · r refresh · q close"
+            "↑↓ move · Tab files/diff · v read · c comment · s send · x check · e editor · C commit · b compare · U undo · t order · r refresh · q close"
         };
         put(
             buf,
@@ -1714,6 +2200,8 @@ mod tests {
         generated: Vec<&'static str>,
         /// What it was compared with, each time.
         asked: Mutex<Vec<Since>>,
+        checks: Mutex<Checked>,
+        turn: bool,
     }
 
     fn change(path: &str, status: char, added: u32, removed: u32) -> Change {
@@ -1741,6 +2229,8 @@ mod tests {
                 base: Some("main"),
                 generated: Vec::new(),
                 asked: Mutex::new(Vec::new()),
+                checks: Mutex::default(),
+                turn: false,
             }
         }
 
@@ -1775,6 +2265,12 @@ mod tests {
         }
         fn base(&self, _branch: Option<&str>) -> Option<String> {
             self.base.map(str::to_owned)
+        }
+        fn checks(&self) -> Checked {
+            self.checks.lock().expect("checks").clone()
+        }
+        fn has_turn(&self) -> bool {
+            self.turn
         }
     }
 
@@ -1949,7 +2445,8 @@ mod tests {
         }
         // The buttons too.
         render(&mut a, 110, 14);
-        let (x, _, _) = a.button_spans[2];
+        let merge = a.button_spans.iter().find(|(_, _, key)| *key == 'm');
+        let (x, _, _) = *merge.expect("a button");
         let click = MouseEvent {
             kind: MouseKind::Down(MouseButton::Left),
             x: x + 1,
@@ -2389,6 +2886,8 @@ mod tests {
             asked: Vec::new(),
             generated: Vec::new(),
             prints: Vec::new(),
+            checks: Checked::default(),
+            has_turn: false,
             took: Duration::from_secs(took),
         };
         a.apply_look(look(5));
@@ -2403,6 +2902,470 @@ mod tests {
         a.apply(Done::Look(a.since.clone(), Box::new(look(0))));
         assert!(!a.looking && !a.again);
         assert!(!a.files().is_empty(), "looked again");
+    }
+
+    fn failed_check() -> crate::checks::Done {
+        let step = crate::checks::Step {
+            name: "test".into(),
+            command: "make test".into(),
+            dir: PathBuf::new(),
+            from: "Makefile".into(),
+        };
+        crate::checks::Done {
+            outcome: Outcome::Failed,
+            exit: Some(1),
+            failing: vec!["adds".into()],
+            tail: vec!["ok 1 - first".into(), "not ok 2 - adds".into()],
+            ..crate::checks::Done::not_run(&step, "")
+        }
+    }
+
+    /// What the checks said counts only for the code on screen.
+    #[test]
+    fn the_checks_stand_beside_the_changes() {
+        let (_dir, mut a, source) = own(many());
+        let record = Record {
+            code: "c".into(),
+            commit: "abc".into(),
+            at: 0,
+            by: "you".into(),
+            changed_check: true,
+            steps: vec![failed_check()],
+            later: vec!["build".into()],
+            ..Record::default()
+        };
+        let say = |a: &mut ReviewApp, checked: Checked| {
+            *source.checks.lock().expect("checks") = checked;
+            press(a, "r");
+            render(a, 110, 14)
+        };
+        let failed = Checked {
+            record: Some(record.clone()),
+            current: true,
+            running: None,
+        };
+        let screen = say(&mut a, failed.clone());
+        assert!(
+            screen.contains(
+                "✗ checks: test failed (exit status 1) · build not run · the checks themselves were changed"
+            ),
+            "{screen}"
+        );
+        // Its output in place of the diff, and to the agent.
+        press(&mut a, "l");
+        assert!(render(&mut a, 110, 14).contains("not ok 2 - adds"));
+        press(&mut a, "l");
+        assert!(!render(&mut a, 110, 14).contains("not ok 2 - adds"));
+        let AppEffect::TellAgent { text, worktree, .. } = press(&mut a, "f") else {
+            panic!("nothing was sent");
+        };
+        assert!(
+            worktree.is_none() && text.contains("`make test` failed") && text.contains("not ok 2"),
+            "{text}"
+        );
+        // Nobody has looked whether it failed before.
+        assert!(
+            text.contains("\nFailing (names") && !text.contains("since your change"),
+            "{text}"
+        );
+        // The harness has: what failed before is not the agent's to repair.
+        let compared = |c: crate::checks::Compared| Checked {
+            record: Some(Record {
+                compared: vec![c],
+                ..record.clone()
+            }),
+            ..failed.clone()
+        };
+        let one = crate::checks::Compared {
+            step: "test".into(),
+            new: vec!["adds".into()],
+            before: vec!["old one".into()],
+            old: false,
+        };
+        say(&mut a, compared(one.clone()));
+        let AppEffect::TellAgent { text, .. } = press(&mut a, "f") else {
+            panic!("nothing was sent");
+        };
+        assert!(
+            text.contains("Failing since your change") && text.contains("not yours to fix"),
+            "{text}"
+        );
+        let screen = say(
+            &mut a,
+            compared(crate::checks::Compared {
+                new: Vec::new(),
+                old: true,
+                ..one
+            }),
+        );
+        assert!(
+            screen.contains("test failed before this work too"),
+            "{screen}"
+        );
+        assert!(!matches!(press(&mut a, "f"), AppEffect::TellAgent { .. }));
+        // Of other code it is no failure any more, and nothing to send.
+        let screen = say(
+            &mut a,
+            Checked {
+                current: false,
+                ..failed.clone()
+            },
+        );
+        assert!(
+            screen.contains("○ checks: out of date") && !screen.contains('✗'),
+            "{screen}"
+        );
+        assert!(!matches!(press(&mut a, "f"), AppEffect::TellAgent { .. }));
+        let screen = say(
+            &mut a,
+            Checked {
+                running: Some(jiff::Timestamp::now().as_millisecond()),
+                ..failed
+            },
+        );
+        // Whoever has them run: there need not be a window.
+        assert!(
+            screen.contains("◐ checks run here since ") && !screen.contains("window"),
+            "{screen}"
+        );
+        let top = a.subject.checkout().path().display().to_string();
+        for (key, command) in [("x", "review.check"), ("U", "undo.open")] {
+            assert_eq!(
+                press(&mut a, key),
+                AppEffect::Command(format!("{command} {top}"))
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_turn_is_one_of_the_things_to_compare_with() {
+        let (_dir, mut a, source) = own(Fixture {
+            turn: true,
+            ..many()
+        });
+        press(&mut a, "bbb");
+        let asked = source.asked.lock().expect("asked").clone();
+        assert_eq!(
+            asked[asked.len() - 3..],
+            [
+                Since::Branch("main".into()),
+                Since::LastTurn,
+                Since::LastCommit
+            ]
+        );
+        // Also where there is no branch to compare with.
+        let (_dir, mut a, source) = own(Fixture {
+            turn: true,
+            base: None,
+            ..many()
+        });
+        press(&mut a, "b");
+        let asked = source.asked.lock().expect("asked").clone();
+        assert_eq!(asked.last(), Some(&Since::LastTurn));
+    }
+
+    /// The real thing: a result is about this code until a file changes,
+    /// and again once that is taken back.
+    #[test]
+    fn a_result_goes_with_the_code_and_a_turn_with_its_files() {
+        let (dir, at) = repo();
+        let state = dir.path().join("state");
+        let live = Live::new(Subject::Own(at.clone()), &state);
+        assert_eq!(live.checks(), Checked::default());
+        assert!(!live.has_turn());
+        write(at.path(), "a.rs", "fn a() {}\n");
+        let (code, _) = crate::checks::code_of(&state, at.path()).expect("an id");
+        let record = Record {
+            code,
+            commit: String::new(),
+            at: 1,
+            by: "you".into(),
+            steps: vec![failed_check()],
+            ..Record::default()
+        };
+        Records::new(&state, at.path()).put(record).expect("kept");
+        assert!(live.checks().current);
+        write(at.path(), "a.rs", "fn b() {}\n");
+        let other = live.checks();
+        assert!(!other.current && other.record.is_some());
+        write(at.path(), "a.rs", "fn a() {}\n");
+        assert!(live.checks().current);
+
+        let turns = Turns::open(&state, &at).expect("opened");
+        let who = crate::turns::Who {
+            who: "codex".into(),
+            conversation: Some("c".into()),
+            folder: at.path().to_owned(),
+            ..Default::default()
+        };
+        let l = crate::snapshots::Limits::default();
+        turns.begin(&who, &l).expect("begun");
+        write(at.path(), "a.rs", "fn a() {}\nfn c() {}\n");
+        assert!(live.has_turn());
+        let c = live.changes(&Since::LastTurn).expect("changes");
+        assert_eq!(c.files.len(), 1, "not what was there before the turn");
+        assert_eq!((c.files[0].added, c.files[0].removed), (Some(1), Some(0)));
+        assert_eq!(c.turn.as_ref().map(|(w, _)| w.as_str()), Some("codex"));
+        let diff = live.diff(&c.files[0], &c.merge_base).expect("diff");
+        assert!(diff.iter().any(|l| l.text.contains("fn c()")));
+        // In this comparison too, a result is only for its code.
+        assert!(!live.checks().current);
+        write(at.path(), "a.rs", "fn a() {}\n");
+        let c = live.changes(&Since::LastTurn).expect("changes");
+        assert!(c.files.is_empty() && live.checks().current, "{c:?}");
+    }
+
+    /// A look asks git for its status, and nothing more while that says that
+    /// nothing moved: the id of the code and a turn's changes are kept.
+    #[test]
+    fn nothing_is_worked_out_twice_while_nothing_moves() {
+        let (dir, at) = repo();
+        let state = dir.path().join("state");
+        let live = Live::new(Subject::Own(at.clone()), &state);
+        let turns = Turns::open(&state, &at).expect("opened");
+        let who = crate::turns::Who {
+            who: "codex".into(),
+            folder: at.path().to_owned(),
+            ..Default::default()
+        };
+        turns
+            .begin(&who, &crate::snapshots::Limits::default())
+            .expect("begun");
+        write(at.path(), "new.txt", "new\n");
+        let mark = "made up, to be found again";
+        for since in [Since::LastCommit, Since::LastTurn] {
+            let look = || {
+                live.changes(&since).expect("changes");
+                live.code().expect("an id")
+            };
+            // Of what was written in the same second as its index git is not
+            // sure, and looks again.
+            let settled = || {
+                let end = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let id = look();
+                    live.kept().code = Some(mark.into());
+                    if look() == mark {
+                        return id;
+                    }
+                    assert!(Instant::now() < end, "it does not settle");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            };
+            let id = settled();
+            // A tracked file that is written and is what it was: git's status
+            // is the same, and only the snapshot can tell.
+            let file = at.path().join("a.txt");
+            let text = std::fs::read_to_string(&file).expect("read");
+            std::fs::remove_file(&file).expect("remove");
+            write(at.path(), "a.txt", &text);
+            assert_eq!(look(), id, "{since:?}");
+            // A new file with as many bytes.
+            settled();
+            write(at.path(), "new.txt", "NEW\n");
+            assert!(![id.as_str(), mark].contains(&look().as_str()));
+            write(at.path(), "new.txt", "new\n");
+            assert_eq!(look(), id);
+        }
+    }
+
+    /// A result is for exactly the code that was checked, also when git's
+    /// status and the list of changes are the same for another one.
+    #[test]
+    fn a_change_that_git_does_not_tell_is_other_code() {
+        let (dir, at) = repo();
+        let live = Live::new(Subject::Own(at.clone()), &dir.path().join("state"));
+        let first = std::fs::read_to_string(at.path().join("a.txt")).expect("read");
+        write(at.path(), "a.txt", "staged\n");
+        run(at.path(), &["add", "a.txt"]);
+        write(at.path(), "a.txt", &first);
+        write(at.path(), "new.txt", "new\n");
+        // What was just written is looked at again in any case.
+        let early = std::time::SystemTime::now() - Duration::from_secs(60);
+        let date = |name: &str| {
+            let file = at.path().join(name);
+            let f = std::fs::File::options().write(true).open(file);
+            f.expect("open").set_modified(early).expect("a time");
+        };
+        date("a.txt");
+        date("new.txt");
+        let look = || {
+            live.changes(&Since::LastCommit).expect("changes");
+            live.code().expect("an id")
+        };
+        look();
+        let id = look();
+        write(at.path(), "a.txt", "edited\n");
+        date("a.txt");
+        let edited = look();
+        assert_ne!(edited, id);
+        // By a copy that keeps the time. (Git compares by the second.)
+        #[cfg(unix)]
+        {
+            assert_eq!(look(), edited);
+            std::thread::sleep(Duration::from_millis(1100));
+            write(at.path(), "new.txt", "NEW\n");
+            date("new.txt");
+            assert_ne!(look(), edited);
+        }
+    }
+
+    /// Git's status does not say what changes in a repository inside.
+    #[test]
+    fn a_repository_inside_is_looked_at_each_time() {
+        let (dir, at) = repo();
+        let state = dir.path().join("state");
+        let live = Live::new(Subject::Own(at.clone()), &state);
+        let inner = at.path().join("tool");
+        std::fs::create_dir(&inner).expect("mkdir");
+        run(&inner, &["init", "-q"]);
+        write(&inner, "x", "one\n");
+        let look = || {
+            live.changes(&Since::LastCommit).expect("changes");
+            live.code().expect("an id")
+        };
+        look();
+        let id = look();
+        write(&inner, "x", "another\n");
+        assert_ne!(look(), id);
+        // A submodule is there once somebody asks git for it.
+        std::fs::remove_dir_all(&inner).expect("remove");
+        let link = format!(
+            "160000,{},lib",
+            run(at.path(), &["rev-parse", "HEAD"]).trim()
+        );
+        run(at.path(), &["update-index", "--add", "--cacheinfo", &link]);
+        write(
+            at.path(),
+            ".gitmodules",
+            "[submodule \"lib\"]\n\tpath = lib\n",
+        );
+        std::fs::create_dir(at.path().join("lib")).expect("mkdir");
+        look();
+        let id = look();
+        write(&at.path().join("lib"), "x", "one\n");
+        assert_ne!(look(), id);
+    }
+
+    /// Files a snapshot leaves out are said, not silently missing.
+    #[test]
+    fn what_a_turns_snapshots_leave_out_is_named() {
+        let (dir, at) = repo();
+        let state = dir.path().join("state");
+        let large = |name: &str, bytes: u64| {
+            let f = std::fs::File::create(at.path().join(name)).expect("create");
+            f.set_len(bytes).expect("set");
+        };
+        large("there.bin", 9 << 20);
+        let turns = Turns::open(&state, &at).expect("opened");
+        let who = crate::turns::Who {
+            who: "claude".into(),
+            folder: at.path().to_owned(),
+            ..Default::default()
+        };
+        turns
+            .begin(&who, &crate::snapshots::Limits::default())
+            .expect("begun");
+        let live = Arc::new(Live::new(Subject::Own(at.clone()), &state));
+        let mut a = ReviewApp::with(
+            Subject::Own(at.clone()),
+            Since::LastTurn,
+            Marks::default(),
+            live,
+            true,
+        );
+        let screen = render(&mut a, 110, 14);
+        assert!(
+            screen.contains("Nothing since the last turn") && !screen.contains("there.bin"),
+            "{screen}"
+        );
+        large("model.bin", 9 << 20);
+        press(&mut a, "r");
+        let screen = render(&mut a, 110, 14);
+        assert!(
+            screen.contains("not compared: model.bin (too large)")
+                && screen.contains("Nothing else changed"),
+            "{screen}"
+        );
+        large("other.bin", 9 << 20);
+        press(&mut a, "r");
+        assert!(render(&mut a, 110, 14).contains("model.bin (too large) and 1 more"));
+        // Whoever has git look at tracked files only.
+        for name in ["model.bin", "other.bin", "there.bin"] {
+            std::fs::remove_file(at.path().join(name)).expect("remove");
+        }
+        run(at.path(), &["config", "status.showUntrackedFiles", "no"]);
+        turns
+            .begin(&who, &crate::snapshots::Limits::default())
+            .expect("begun");
+        write(at.path(), "test_new.py", "assert False\n");
+        press(&mut a, "r");
+        let screen = render(&mut a, 110, 14);
+        assert!(
+            screen.contains("not compared: new files (git is set"),
+            "{screen}"
+        );
+        let (_, unseen) = crate::checks::code_of(&state, at.path()).expect("an id");
+        assert_eq!(unseen, ["new files"]);
+    }
+
+    /// The name marks are kept under is only known after the look.
+    #[test]
+    fn files_read_stay_so_when_the_last_turn_is_opened_again() {
+        let mut fixture = many();
+        fixture.turn = true;
+        let source = Arc::new(fixture);
+        let (dir, at) = repo();
+        let open = || {
+            ReviewApp::with(
+                Subject::Own(at.clone()),
+                Since::LastTurn,
+                Marks::load(&dir.path().join("state"), at.path()),
+                Arc::clone(&source) as Arc<dyn Source>,
+                true,
+            )
+        };
+        let mut a = open();
+        press(&mut a, "v");
+        assert!(render(&mut a, 110, 14).contains("1 of 6 read"));
+        assert!(render(&mut open(), 110, 14).contains("1 of 6 read"));
+    }
+
+    /// `l` shows the output until it is pressed again.
+    #[test]
+    fn the_output_stays_where_it_is() {
+        let (_dir, mut a, source) = own(many());
+        *source.checks.lock().expect("checks") = Checked {
+            record: Some(Record {
+                steps: vec![failed_check()],
+                ..Record::default()
+            }),
+            current: true,
+            running: None,
+        };
+        press(&mut a, "rl");
+        let shown = |a: &mut ReviewApp| render(a, 110, 14).contains("not ok 2 - adds");
+        assert!(shown(&mut a));
+        // A diff that was being read comes now.
+        let f = a.file().expect("a file").clone();
+        let late = Shown {
+            lines: source.diff(&f, ""),
+            path: f.path,
+            print: None,
+            stamp: f.stamp,
+        };
+        a.pending += 1;
+        a.apply(Done::Diff(a.since.clone(), late));
+        assert!(shown(&mut a));
+        // The agent commits the selected file.
+        source.edit(|f| f.clear());
+        a.look(false);
+        assert!(shown(&mut a));
+        source.edit(|f| f.push(change("notes.md", '?', 2, 0)));
+        a.look(false);
+        press(&mut a, "l");
+        assert!(!shown(&mut a));
+        assert!(a.diff_lines().iter().any(|l| l.text == "# Notes"));
     }
 
     /// One diff at a time, and what is marked read is what was on screen.

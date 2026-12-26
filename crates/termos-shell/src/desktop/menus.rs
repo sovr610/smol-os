@@ -69,6 +69,7 @@ impl Desktop {
                 Command::WorktreeNew(String::new()),
             ),
             Entry::item("Review changes here", Command::ReviewOpen(String::new())),
+            Entry::item("Take back a turn", Command::UndoOpen(String::new())),
             Entry::item("New conversation", Command::AgentOpen(String::new())),
             Entry::item("Resume a conversation", Command::AgentResume(String::new())),
             Entry::item("What they did each day", Command::AgentDays),

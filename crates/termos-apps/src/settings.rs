@@ -227,6 +227,14 @@ const SETTINGS: &[Setting] = &[
         Kind::Bool,
     ),
     s(
+        "Developer",
+        "agents",
+        "undo",
+        "Undo for agents' turns",
+        "keeps the files of each turn in the repository's .git",
+        Kind::Bool,
+    ),
+    s(
         "Clipboard",
         "clipboard",
         "history",

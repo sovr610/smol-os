@@ -1,0 +1,28 @@
+---
+source: crates/termos-harness/src/app.rs
+expression: render(&mut a)
+---
+ Goal › add retries to the client                                                          [Plan ⏎]
+ ✓ Done: all 3 tasks finished · unchecked
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ✓ t1  search      Find the HTTP calls  │ note: Setup in the plan's worktree: `npm ci` failed (exit
+ ✓ t2  coding      Add retries          │ status 1): cannot reach the registry
+ ✓ t3  review      Review the change    │ note: The work is merged unchecked: no sandbox here
+                                        │ (bubblewrap is not installed), and you have not said yes
+                                        │ to running without one
+                                        │
+                                        │ t1 · search · Find the HTTP calls
+                                        │ read-only
+                                        │
+                                        │ Done by
+                                        │ search → fast: Claude Code · fixture-small; not Codex
+                                        │ CLI: not installed
+                                        │
+                                        │ Prompt
+                                        │ Find every place the client sends a request.
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+ [New n] [Copy answer c]                                                       Tab: goal · q: close

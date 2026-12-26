@@ -468,7 +468,7 @@ fn the_sandbox_keeps_the_repository_read_only() {
     let env = Env::new("");
     let status = env.run(&["sandbox", "status"]);
     let line = String::from_utf8_lossy(&status.stdout).trim().to_owned();
-    if !line.contains("bubblewrap") {
+    if !line.starts_with("sandbox: bubblewrap") {
         assert!(
             std::env::var("TERMOS_REQUIRE_SANDBOX").is_err(),
             "the sandbox is required here but: {line}"

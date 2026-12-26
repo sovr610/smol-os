@@ -174,9 +174,10 @@ fn worktrees_are_made_merged_archived_and_restored() {
     assert!(fails(&env, env.path(), &["worktree", "status"]).contains("not in a worktree"));
 }
 
+/// A stand-in for `gh`, first on the `PATH`, and where it notes what it was
+/// called with.
 #[cfg(unix)]
-#[test]
-fn pull_requests_go_through_gh_or_the_forge_page() {
+fn with_gh() -> (tempfile::TempDir, PathBuf, std::sync::Arc<common::Env>) {
     let bin = tempfile::tempdir().expect("tempdir");
     let calls = bin.path().join("calls");
     let gh = bin.path().join("gh");
@@ -192,8 +193,13 @@ fn pull_requests_go_through_gh_or_the_forge_page() {
     ))
     .expect("PATH");
     let env = common::Env::with_vars(CONFIG, vec![("PATH", path.into())]);
-    let root = project(&env);
-    // A GitHub remote whose pushes land in a local bare repository.
+    (bin, calls, env)
+}
+
+/// Gives the project a GitHub remote whose pushes land in a bare repository
+/// here: that one.
+#[cfg(unix)]
+fn on_github(env: &common::Env, root: &Path) -> PathBuf {
     let bare = env.path().join("remote.git");
     git(
         env.path(),
@@ -207,37 +213,129 @@ fn pull_requests_go_through_gh_or_the_forge_page() {
         ],
     );
     let url = "https://github.com/owner/repo.git";
-    git(&root, &["remote", "add", "origin", url]);
+    git(root, &["remote", "add", "origin", url]);
     git(
-        &root,
+        root,
         &[
             "config",
             &format!("url.{}.pushInsteadOf", bare.display()),
             url,
         ],
     );
-    git(&root, &["push", "-q", "origin", "main"]);
+    git(root, &["push", "-q", "origin", "main"]);
+    bare
+}
 
-    run(
-        &env,
-        &root,
-        &[
-            "worktree",
-            "new",
-            "fix",
-            "--title",
-            "Fix the bug",
-            "--no-setup",
-        ],
+/// The worktree `fix`, "Fix the bug".
+#[cfg(unix)]
+fn fix(env: &common::Env, root: &Path) -> PathBuf {
+    let new = ["worktree", "new", "fix", "--title", "Fix the bug"];
+    run(env, root, &[&new[..], &["--no-setup"]].concat());
+    let status = run(env, root, &["worktree", "status", "fix"]);
+    PathBuf::from(status.lines().nth(2).expect("its folder").trim())
+}
+
+/// A failure is said wherever the work goes on: by its status, to whoever
+/// merges it, and to whoever reads the pull request. A run of a part of the
+/// checks takes nothing of that back.
+#[cfg(unix)]
+#[test]
+fn checks_that_fail_are_told_wherever_the_work_goes() {
+    let (_bin, calls, env) = with_gh();
+    let root = project(&env);
+    let make = "check:\n\t@true\ntest:\n\t@printf 'not ok 1 - adds\\n1..1\\n'; exit 1\n";
+    std::fs::write(root.join("Makefile"), make).expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "checks"]);
+    on_github(&env, &root);
+    let wt = fix(&env, &root);
+    let status = || run(&env, &root, &["worktree", "status", "fix"]);
+    assert!(!status().contains("checks:"), "they never ran");
+    let commit = |file: &str, text: &str| {
+        std::fs::write(wt.join(file), text).expect("write");
+        run(&env, &wt, &["worktree", "commit", "-m", "Fix it"]);
+    };
+    commit("fix.txt", "fixed\n");
+    // Without a sandbox, as not every system has one.
+    let check = |more: &[&str]| {
+        let args = [&["check", "--no-sandbox"], more].concat();
+        env.run_in(&wt, &args).status.code()
+    };
+    assert_eq!(check(&[]), Some(0));
+    assert!(
+        status().contains("  checks: check passed · test not run · run without a sandbox\n"),
+        "{}",
+        status()
     );
+    assert_eq!(check(&["--all"]), Some(1));
+    let failed = "test failed (exit status 2); check passed";
+    assert!(
+        status().contains(&format!("  checks: {failed} · run")),
+        "{}",
+        status()
+    );
+    assert_eq!(check(&[]), Some(0), "only a part of them");
+    assert!(
+        status().contains(&format!("  checks: {failed} · run")),
+        "{}",
+        status()
+    );
+
+    let out = run(&env, &root, &["worktree", "pr", "fix"]);
+    assert!(
+        out.contains(&format!(
+            "! its checks fail, which the pull request says: {failed}"
+        )),
+        "{out}"
+    );
+    let args = std::fs::read_to_string(&calls).expect("gh ran");
+    assert!(
+        args.contains(&format!("The project's checks fail on this: {failed}.")),
+        "{args}"
+    );
+
+    // An agent that changes the check has it pass, also with a commit of its
+    // own.
+    commit(
+        "Makefile",
+        &make.replace("exit 1", "true").replace("not ok", "ok"),
+    );
+    assert!(
+        status().contains(&format!(
+            "{failed} · run without a sandbox (before the last changes)"
+        )),
+        "{}",
+        status()
+    );
+    let out = run(&env, &wt, &["check", "--no-sandbox", "--all"]);
+    assert!(
+        out.contains("not what it was when this worktree was made: check, test"),
+        "{out}"
+    );
+    assert!(
+        status().contains("checks: check, test passed · the checks themselves were changed"),
+        "{}",
+        status()
+    );
+    let out = run(&env, &root, &["worktree", "pr", "fix"]);
+    assert!(!out.contains("checks fail"), "{out}");
+    // The very code from before has its result again.
+    commit("Makefile", make);
+    let out = run(&env, &root, &["worktree", "merge", "fix"]);
+    assert!(
+        out.contains("main moved forward") && out.contains(&format!("! its checks fail: {failed}")),
+        "{out}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pull_requests_go_through_gh_or_the_forge_page() {
+    let (_bin, calls, env) = with_gh();
+    let root = project(&env);
+    let bare = on_github(&env, &root);
+    let wt = fix(&env, &root);
     assert!(fails(&env, &root, &["worktree", "pr", "fix"]).contains("no commits"));
-    let wt = run(&env, &root, &["worktree", "status", "fix"])
-        .lines()
-        .nth(2)
-        .expect("its folder")
-        .trim()
-        .to_owned();
-    let wt = PathBuf::from(wt);
     std::fs::write(wt.join("fix.txt"), "fixed\n").expect("write");
     run(&env, &wt, &["worktree", "commit", "-m", "Fix it"]);
     let out = run(&env, &root, &["worktree", "pr", "fix", "--draft"]);

@@ -153,7 +153,10 @@ fn command_icon(c: &Command) -> Option<Icon> {
         | Command::WorktreeAt(_)
         | Command::ReviewOpen(_)
         | Command::ReviewSince(_)
-        | Command::ReviewCommit(_) => Icon::Git,
+        | Command::ReviewTurn(_)
+        | Command::ReviewCommit(_)
+        | Command::UndoOpen(_) => Icon::Git,
+        Command::ReviewCheck(_) => Icon::Test,
         Command::ClipboardOpen => Icon::Clipboard,
         Command::AgentOpen(_)
         | Command::AgentResume(_)

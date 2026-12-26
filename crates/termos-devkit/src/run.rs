@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Runs a project's command for TermOS itself (D-134): best-of-N's tests,
-//! and later the checks after a plan.
+//! Runs a project's command for TermOS itself (D-134): its checks
+//! ([`crate::checks`]).
 //!
 //! - It has a session (Unix) or a job (Windows) of its own, so a time
 //!   limit, or the user, stops everything it started. (On Unix not what
@@ -24,11 +24,16 @@ use termos_core::secret_env::secret_env_names;
 
 use crate::{leaks, tasks, worktrees};
 
+/// Gets a run's output line by line, as it comes and masked.
+pub type Live<'a> = &'a dyn Fn(Stream, &[u8]);
+
 /// What to run.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Run<'a> {
-    /// For a shell.
+    /// For a shell; the log names it.
     pub command: &'a str,
+    /// What is started instead of the shell: the sandbox around it.
+    pub argv: Option<&'a [String]>,
     pub dir: &'a Path,
     /// Set besides what it inherits (a worktree's ports).
     pub env: &'a [(String, String)],
@@ -39,6 +44,7 @@ pub struct Run<'a> {
     pub logs: &'a RunLogs,
     /// How many of its last lines to give back.
     pub tail: usize,
+    pub live: Option<Live<'a>>,
 }
 
 /// How it ended.
@@ -62,15 +68,6 @@ pub struct Ran {
 impl Ran {
     pub fn passed(&self) -> bool {
         self.end == End::Exited(Some(0))
-    }
-
-    /// Whether `command` says that it found no tests: pytest and unittest
-    /// (Python 3.12 and newer) exit with 5 then, and nothing has failed.
-    pub fn no_tests(&self, command: &str) -> bool {
-        self.end == End::Exited(Some(5))
-            && command
-                .split_whitespace()
-                .any(|w| w == "pytest" || w == "unittest")
     }
 }
 
@@ -136,13 +133,25 @@ impl Runner {
             mask.add(&value);
         }
         let mut log = r.logs.start(r.command, r.dir, mask);
+        let mut show = |stream: Stream, line: &str| {
+            if let Some(live) = r.live {
+                live(stream, format!("{line}\n").as_bytes());
+            }
+        };
+        if self.stop.load(Ordering::Acquire) {
+            return Ran {
+                end: End::Stopped,
+                output: log.finish("stopped before it began", r.tail),
+            };
+        }
         let mut group = match Group::spawn(r) {
             Ok(g) => g,
             Err(e) => {
-                log.write(format!("cannot run it: {e}\n").as_bytes());
+                let why = format!("cannot run it: {e}\n");
+                log.write_shown(Stream::Err, why.as_bytes(), &mut show);
                 return Ran {
                     end: End::NotStarted,
-                    output: log.finish("it was not started", r.tail),
+                    output: log.finish_shown("it was not started", r.tail, &mut show),
                 };
             }
         };
@@ -187,7 +196,7 @@ impl Runner {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {
-                Ok(Event::Output(stream, bytes)) => log.write_from(stream, &bytes),
+                Ok(Event::Output(stream, bytes)) => log.write_shown(stream, &bytes, &mut show),
                 Ok(Event::Closed) => open -= 1,
                 Ok(Event::Exited(status)) => {
                     exited = true;
@@ -211,7 +220,7 @@ impl Runner {
         };
         Ran {
             end,
-            output: log.finish(&how, r.tail),
+            output: log.finish_shown(&how, r.tail, &mut show),
         }
     }
 }
@@ -244,7 +253,10 @@ struct Killer {
 
 impl Group {
     fn spawn(r: &Run<'_>) -> std::io::Result<Self> {
-        let (program, args) = tasks::shell(r.command);
+        let (program, args) = match r.argv.and_then(<[String]>::split_first) {
+            Some((program, args)) => (program.clone(), args.to_vec()),
+            None => tasks::shell(r.command),
+        };
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(r.dir)
@@ -416,6 +428,8 @@ mod tests {
         let logs = RunLogs::new(&dir.join("state"));
         Runner::new().run(&Run {
             command,
+            argv: None,
+            live: None,
             dir,
             env: &[("PORT".to_owned(), "20010".to_owned())],
             limit,
@@ -441,9 +455,72 @@ mod tests {
         assert_eq!(tail, ["20010", "a", "b"]);
         assert!(r.output.id.is_some());
         assert!(run(dir.path(), "true", LONG).passed());
-        let r = run(dir.path(), "exit 5", LONG);
-        assert!(r.no_tests("uv run pytest") && !r.no_tests("make test"));
-        assert!(!run(dir.path(), "exit 1", LONG).no_tests("python3 -m pytest"));
+    }
+
+    #[test]
+    fn a_run_that_is_stopped_before_it_begins_starts_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = Runner::new();
+        runner.stopper().stop();
+        let ran = dir.path().join("ran");
+        let r = runner.run(&Run {
+            command: "echo x > ran",
+            argv: None,
+            live: None,
+            dir: dir.path(),
+            env: &[],
+            limit: LONG,
+            data_dir: None,
+            logs: &RunLogs::new(&dir.path().join("state")),
+            tail: 1,
+        });
+        assert!(r.end == End::Stopped && !ran.exists(), "{r:?}");
+    }
+
+    /// The sandbox around it runs; the log says what the user knows. Its
+    /// output is seen as it comes.
+    #[test]
+    fn something_around_the_command_runs_and_its_output_is_seen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs = RunLogs::new(&dir.path().join("state"));
+        let argv = [
+            "/bin/sh",
+            "-c",
+            "echo around: $0; sleep 0.2; echo e >&2",
+            "x",
+        ];
+        let seen = std::cell::RefCell::new(Vec::new());
+        let r = Runner::new().run(&Run {
+            command: "make test",
+            argv: Some(&argv.map(str::to_owned)),
+            dir: dir.path(),
+            env: &[],
+            limit: LONG,
+            data_dir: None,
+            logs: &logs,
+            tail: 3,
+            live: Some(&|stream, bytes| {
+                seen.borrow_mut()
+                    .push((stream, String::from_utf8_lossy(bytes).into_owned()));
+            }),
+        });
+        assert!(r.passed(), "{r:?}");
+        assert_eq!(
+            seen.into_inner(),
+            [
+                (Stream::Out, "around: x\n".to_owned()),
+                (Stream::Err, "e\n".to_owned())
+            ]
+        );
+        let log = logs.read(
+            r.output.id.as_deref().expect("kept"),
+            &termos_core::runs::Query {
+                from: Some(1),
+                lines: 1,
+                search: None,
+            },
+        );
+        assert!(log.expect("read").contains("$ make test   (in "));
     }
 
     #[test]
@@ -531,6 +608,8 @@ mod tests {
         let logs = RunLogs::new(&dir.path().join("state"));
         let r = Runner::new().run(&Run {
             command: "echo $PATH",
+            argv: None,
+            live: None,
             dir: dir.path(),
             env: &[],
             limit: LONG,
@@ -557,6 +636,8 @@ mod tests {
         let logs = RunLogs::new(&dir.path().join("state"));
         let r = runner.run(&Run {
             command: "echo on; sleep 60",
+            argv: None,
+            live: None,
             dir: dir.path(),
             env: &[],
             limit: LONG,

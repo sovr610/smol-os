@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
@@ -17,11 +18,16 @@ use termos_ai::secrets::SecretStore;
 use termos_core::config::Config;
 use termos_core::config::harness::{BackendKind, TaskKind};
 use termos_core::paths::Paths;
+use termos_core::trust::visible;
+use termos_devkit::accounts::{self, Account};
 use termos_devkit::cli_agents::Tool;
 use termos_harness::backends::{ApiContext, Program, Programs};
+use termos_harness::claude_sandbox;
 use termos_harness::plan::Plan;
 use termos_harness::route;
-use termos_harness::runner::{CheckResult, Context, Harness, Phase, RunView, TaskState};
+use termos_harness::runner::{
+    Answer, CheckResult, Context, Harness, Phase, Question, RunView, TaskState, best,
+};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum HarnessCmd {
@@ -96,13 +102,45 @@ impl Programs for ShimPrograms {
             BackendKind::Api => return Err("not a CLI".into()),
         };
         let l = crate::shim::plan(&self.paths, tool, account).map_err(|e| format!("{e:#}"))?;
+        // Another one on `PATH` is asked when it matters.
+        let version = termos_devkit::cli_agents::installed(&self.paths.data_dir, tool)
+            .filter(|i| i.path == l.program)
+            .map(|i| i.version);
+        let (config_dir, hide) = if tool == Tool::Claude {
+            self.claude_folders(l.account.as_ref())
+                .map_err(|e| format!("{e:#}"))?
+        } else {
+            (None, Vec::new())
+        };
         Ok(Program {
             path: l.program,
             env: l.env,
             unset: l.unset,
             secrets: l.secrets,
-            account: l.account.filter(|a| !a.is_default()).map(|a| a.title()),
+            account: l.account.map(|a| a.name),
+            version,
+            config_dir,
+            hide,
         })
+    }
+}
+
+impl ShimPrograms {
+    /// The folder of the Claude Code account in use, and those with other
+    /// sign-ins, which a task's commands must not read.
+    fn claude_folders(
+        &self,
+        account: Option<&Account>,
+    ) -> anyhow::Result<(Option<PathBuf>, Vec<PathBuf>)> {
+        let (get, home) = (&crate::coding_agents::env, crate::coding_agents::home());
+        let home = home.as_deref();
+        let dir = match account {
+            Some(a) => a.home(get, home),
+            None => accounts::default_home(Tool::Claude, get, home),
+        };
+        let all = crate::coding_agents::accounts(&self.paths)?;
+        let hide = claude_sandbox::other_sign_ins(&all, dir.as_deref(), get, home);
+        Ok((dir, hide))
     }
 }
 
@@ -161,6 +199,7 @@ fn context(
             paths: paths.clone(),
         }),
         data_dir: Some(paths.data_dir.clone()),
+        sandbox: None,
         state_dir: paths.state_dir.clone(),
         journal: Some(journal),
         project,
@@ -168,9 +207,75 @@ fn context(
     })
 }
 
-/// Waits for the view to change (or a second to pass) until `done`.
+/// Asks a question that a line answers; `None` when the user stopped the
+/// command instead: then nobody waits for a line any more.
+fn ask_line(question: &str) -> Option<String> {
+    eprint!("{question} ");
+    let _ = std::io::stderr().flush();
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Ok(mut asking) = ASKING.lock() {
+        *asking = Some(tx.clone());
+    }
+    // It may have come before.
+    if STOPPED.load(Ordering::SeqCst) {
+        return None;
+    }
+    // Reading cannot be given up: this thread goes with the command.
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let _ = tx.send(Some(line));
+    });
+    let line = rx.recv().ok().flatten();
+    if let Ok(mut asking) = ASKING.lock() {
+        *asking = None;
+    }
+    line.filter(|_| !STOPPED.load(Ordering::SeqCst))
+}
+
+/// Whether code of the project may run without a sandbox: asked in a
+/// terminal; elsewhere it does not, and TermOS asks the next time.
+fn ask_unsandboxed(q: &Question) -> Answer {
+    eprintln!("There is no sandbox here for:");
+    for m in &q.missing {
+        eprintln!("  {}", visible(m));
+    }
+    let commands: Vec<String> = q
+        .commands
+        .iter()
+        .map(|c| format!("`{}`", visible(c)))
+        .collect();
+    eprintln!("It is about {}.", commands.join(", "));
+    eprintln!("{}", Question::MEANS);
+    if !std::io::stdin().is_terminal() {
+        eprintln!(
+            "termos: nobody can answer here (in a terminal, TermOS asks): {}",
+            q.without()
+        );
+        return Answer::NotNow;
+    }
+    eprintln!("Without a yes {}.", q.without());
+    match ask_line("Run them without a sandbox, here and from now on? [y/N]") {
+        None => Answer::Cancel,
+        // The terminal is gone.
+        Some(line) if line.is_empty() => Answer::NotNow,
+        Some(line) => match line.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => Answer::Yes,
+            _ => Answer::No,
+        },
+    }
+}
+
+/// Waits for the view to change (or a second to pass) until `done`; a
+/// question of the run is asked meanwhile.
 fn follow(h: &Harness, rx: &std::sync::mpsc::Receiver<()>, mut on: impl FnMut(&RunView) -> bool) {
+    let mut asked = None;
     loop {
+        let question = h.view.lock().ok().and_then(|v| v.question.clone());
+        if question.is_some() && question != asked && !was_stopped() {
+            h.answer(question.as_ref().map_or(Answer::NotNow, ask_unsandboxed));
+        }
+        asked = question;
         let finished = h.view.lock().map(|v| on(&v)).unwrap_or(true);
         if finished {
             return;
@@ -215,7 +320,7 @@ fn print_plan(v: &RunView) {
         );
     }
     for n in &v.notes {
-        println!("  note: {n}");
+        println!("  note: {}", visible(n));
     }
 }
 
@@ -223,12 +328,14 @@ fn ask_yes() -> bool {
     if !std::io::stdin().is_terminal() {
         return false;
     }
-    print!("Run it? [Y/n] ");
-    let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
-    let a = answer.trim().to_ascii_lowercase();
-    a.is_empty() || a == "y" || a == "yes"
+    // Without a line at all the terminal is gone, which is no yes.
+    let answer = ask_line("Run it? [Y/n]").filter(|a| !a.is_empty());
+    answer.is_some_and(|a| ["", "y", "yes"].contains(&a.trim().to_ascii_lowercase().as_str()))
+}
+
+/// Whether the user stopped the command.
+fn was_stopped() -> bool {
+    STOPPED.load(Ordering::SeqCst)
 }
 
 fn seconds(d: Duration) -> String {
@@ -288,14 +395,16 @@ pub(crate) fn harness_command(
                 .map_err(anyhow::Error::msg)?;
             h.best(&prompt.join(" "), spec);
             // Under way before the printer looks for its end.
-            follow(&h, &rx, |v| v.phase != Phase::Idle);
-            let code = run_to_end(&h, &rx)?;
+            follow(&h, &rx, |v| v.phase != Phase::Idle || was_stopped());
+            let code = run_to_end(&h, &rx, 0)?;
             let v = h
                 .view
                 .lock()
                 .map(|v| v.clone())
                 .map_err(|_| anyhow::anyhow!("the run is gone"))?;
-            print_attempts(&v);
+            if !v.tasks.is_empty() {
+                print_attempts(&v);
+            }
             Ok(code)
         }
         HarnessCmd::Plan {
@@ -350,12 +459,15 @@ pub(crate) fn harness_command(
             print_plan(&v);
             if v.phase == Phase::Review {
                 if !*yes && !ask_yes() {
+                    if was_stopped() {
+                        return Ok(ExitCode::FAILURE);
+                    }
                     println!("Not run (`--yes` runs without asking).");
                     return Ok(ExitCode::SUCCESS);
                 }
                 h.run();
             }
-            run_to_end(&h, &rx)
+            run_to_end(&h, &rx, v.notes.len())
         }
     }
 }
@@ -392,9 +504,14 @@ fn start(
             {
                 rt.block_on(async {
                     if asked_to_stop().await {
-                        STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+                        STOPPED.store(true, Ordering::SeqCst);
                         eprintln!("\ntermos: stopping…");
                         stopper.stop(None);
+                        if let Ok(asking) = ASKING.lock()
+                            && let Some(answer) = asking.as_ref()
+                        {
+                            let _ = answer.send(None);
+                        }
                     }
                 });
             }
@@ -403,7 +520,10 @@ fn start(
 }
 
 /// The user stopped the run, so it did not succeed.
-static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Who waits for an answer now ([`ask_line`]): stopping is one too.
+static ASKING: Mutex<Option<std::sync::mpsc::Sender<Option<String>>>> = Mutex::new(None);
 
 /// Whether a closed terminal is to be ignored, as `nohup` asks.
 #[cfg(unix)]
@@ -420,7 +540,7 @@ fn ignores_hang_up() -> bool {
 
 /// Waits for Ctrl-C, for the terminal to close, or for a request to end.
 /// What the run started has sessions of its own, so it would go on.
-async fn asked_to_stop() -> bool {
+pub(crate) async fn asked_to_stop() -> bool {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -476,6 +596,7 @@ fn print_attempts(v: &RunView) {
                 CheckResult::Failed => "tests failed",
                 CheckResult::NoTests => "no tests",
             },
+            None if t.log.iter().any(|l| l.starts_with(best::NOT_RUN)) => "tests not run",
             None => "no test task",
         };
         println!(
@@ -503,13 +624,34 @@ fn print_attempts(v: &RunView) {
     );
 }
 
-/// Prints the run as it goes; exits non-zero when a task did not finish.
-fn run_to_end(h: &Harness, rx: &std::sync::mpsc::Receiver<()>) -> anyhow::Result<ExitCode> {
+/// Prints the run as it goes, `notes` of its notes being printed already;
+/// exits non-zero when a task did not finish, or the merged work fails its
+/// checks.
+fn run_to_end(
+    h: &Harness,
+    rx: &std::sync::mpsc::Receiver<()>,
+    mut notes: usize,
+) -> anyhow::Result<ExitCode> {
     // What was printed of each task: log lines and its state.
     let mut printed: HashMap<String, (usize, String)> = HashMap::new();
     let mut end = None;
+    let mut checking = false;
+    let mut setting_up = None;
     follow(h, rx, |v| {
         let now = Instant::now();
+        if v.setting_up != setting_up {
+            setting_up.clone_from(&v.setting_up);
+            if let Some(command) = &setting_up {
+                println!("Setting up the plan's worktree: {}", visible(command));
+            }
+        }
+        for n in v.notes.iter().skip(notes) {
+            println!("note: {}", visible(n));
+        }
+        notes = notes.max(v.notes.len());
+        if v.checking && !std::mem::replace(&mut checking, true) {
+            println!("Checking the result…");
+        }
         for t in &v.tasks {
             let entry = printed.entry(t.task.id.clone()).or_default();
             for line in t.log.iter().skip(entry.0) {
@@ -521,6 +663,12 @@ fn run_to_end(h: &Harness, rx: &std::sync::mpsc::Receiver<()>) -> anyhow::Result
                 entry.1 = state;
                 let took = t.elapsed(now).map(seconds).unwrap_or_default();
                 match &t.state {
+                    TaskState::Done if t.failing() => {
+                        println!(
+                            "[{}] merged after {took}, though its checks fail",
+                            t.task.id
+                        );
+                    }
                     TaskState::Done => println!(
                         "[{}] done in {took}: {}",
                         t.task.id,
@@ -544,12 +692,21 @@ fn run_to_end(h: &Harness, rx: &std::sync::mpsc::Receiver<()>) -> anyhow::Result
                 end = Some((usize::MAX, v.clone()));
                 true
             }
+            // Stopped before it began.
+            Phase::Review if was_stopped() => {
+                end = Some((usize::MAX, v.clone()));
+                true
+            }
             _ => false,
         }
     });
     let Some((failed, v)) = end else {
         bail!("the harness stopped");
     };
+    if matches!(v.phase, Phase::Review | Phase::Idle) {
+        println!("Not run.");
+        return Ok(ExitCode::FAILURE);
+    }
     let tokens = v.tokens();
     let estimate: f64 = v.tasks.iter().filter_map(|t| t.estimate).sum();
     println!();
@@ -566,6 +723,18 @@ fn run_to_end(h: &Harness, rx: &std::sync::mpsc::Receiver<()>) -> anyhow::Result
         }
     );
     println!("Hand-offs: `termos audit show harness-{}`", v.id);
+    match &v.checked {
+        Some(c) => println!("Checks on the result: {}", c.words()),
+        None if v.unchecked => println!("The work is unchecked: TermOS ran no check on it."),
+        None if v.not_checked().is_some() => println!("Checks on the result: not run"),
+        None => {}
+    }
+    if v.failing() {
+        for t in v.tasks.iter().filter(|t| t.failing()) {
+            let how = t.checked.as_ref().map(|c| c.words()).unwrap_or_default();
+            println!("! {} {}: {how}", t.task.id, t.task.title);
+        }
+    }
     if let Some(w) = &v.worktree {
         println!(
             "{} on branch {} in {}: `termos worktree status {}`, then merge, pr or discard it.",
@@ -592,8 +761,7 @@ fn run_to_end(h: &Harness, rx: &std::sync::mpsc::Receiver<()>) -> anyhow::Result
             println!("{}", r.trim());
         }
     }
-    let stopped = STOPPED.load(std::sync::atomic::Ordering::Relaxed);
-    Ok(if failed == 0 && !stopped {
+    Ok(if failed == 0 && !was_stopped() && !v.failing() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -657,6 +825,13 @@ fn status(
         println!("Commands tasks may run: none (add some with [harness] allow-commands)");
     } else {
         println!("Commands tasks may run: {}", commands.join(", "));
+    }
+    for b in all.iter().filter(|b| b.kind == BackendKind::Claude) {
+        let Ok(p) = ctx.programs.cli(b.kind, b.account.as_deref()) else {
+            continue;
+        };
+        let how = claude_sandbox::describe(ctx.config.harness.claude_sandbox, &p);
+        println!("{} runs them {how}", b.title());
     }
     for n in route::unknown_names(&ctx.config) {
         println!("note: [harness] names `{n}`, which is not a backend");

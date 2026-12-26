@@ -131,7 +131,8 @@ pub struct Policy {
     pub confinement: Confinement,
 }
 
-/// Where sensitive things usually live, relative to the home folder.
+/// Where sensitive things usually live, relative to the home folder: keys,
+/// tokens, and the sign-ins of the coding agents.
 pub const SENSITIVE_IN_HOME: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -142,10 +143,23 @@ pub const SENSITIVE_IN_HOME: &[&str] = &[
     ".docker",
     ".netrc",
     ".git-credentials",
+    ".config/git/credentials",
     ".pgpass",
     ".password-store",
     ".local/share/keyrings",
     ".config/gh",
+    ".config/glab-cli",
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".gemini",
+    ".cargo/credentials.toml",
+    ".cargo/credentials",
+    ".npmrc",
+    ".pypirc",
+    // (Maven does not work without its `.m2/settings.xml`, where one is
+    // needed: the documents say that it is readable.)
+    ".gradle/gradle.properties",
 ];
 
 impl Policy {

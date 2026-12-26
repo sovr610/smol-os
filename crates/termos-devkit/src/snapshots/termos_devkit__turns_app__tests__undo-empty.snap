@@ -1,0 +1,20 @@
+---
+source: crates/termos-devkit/src/turns_app.rs
+expression: render(&mut a)
+---
+ project   0 turns, kept for 7 days
+ [Take back this turn] [Review the last turn]
+ No turn kept here.
+
+ The files are kept when an agent in a TermOS window gets a
+ prompt here and when it is done: Claude Code, Codex, Gemini
+ CLI and TermOS's own agent. It needs a git repository.
+
+
+
+
+
+
+
+ Not kept: files git ignores, files outside this folder, databases, what a command did elsewhere
+ ↑↓ move · Enter files, then the diff · u take back · R review the last turn · r refresh · q close

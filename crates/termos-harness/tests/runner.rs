@@ -79,16 +79,39 @@ impl Programs for StandIns {
         if !path.exists() {
             return Err(format!("{name} is not installed"));
         }
+        let path_with = std::env::join_paths(std::iter::once(self.bin.clone()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .expect("PATH");
+        // One too old for its sandbox, unless the test has one.
+        let version = if self.bin.join("bwrap").exists() {
+            "2.1.358"
+        } else {
+            "2.1.100"
+        };
         Ok(Program {
             path,
-            env: vec![(
-                "STAND_IN_ACCOUNT".into(),
-                account.unwrap_or("default").into(),
-            )],
-            unset: Vec::new(),
-            secrets: Default::default(),
-            account: account.map(str::to_owned),
+            env: vec![
+                (
+                    "STAND_IN_ACCOUNT".into(),
+                    account.unwrap_or("default").into(),
+                ),
+                ("PATH".into(), path_with.to_string_lossy().into_owned()),
+            ],
+            account: Some(account.unwrap_or("default").to_owned()),
+            version: Some(version.into()),
+            config_dir: Some(self.bin.join("account")),
+            ..Program::default()
         })
+    }
+}
+
+/// What Claude Code's sandbox needs on Linux, which this machine may not
+/// have.
+#[cfg(unix)]
+fn stand_in_sandbox(bin: &Path) {
+    for name in ["bwrap", "socat"] {
+        script(&bin.join(name), "exit 0\n");
     }
 }
 
@@ -120,6 +143,7 @@ fn context(dir: &Path, config: Config, programs: Arc<dyn Programs>, api: bool) -
         programs,
         state_dir: p.state_dir.clone(),
         data_dir: Some(p.data_dir.clone()),
+        sandbox: None,
         journal: Some(Arc::new(termos_core::journal::Journal::new(
             &p.state_dir,
             7,
@@ -578,7 +602,9 @@ fn an_api_model_plans_and_edits_unattended() {
         "{:?}",
         t.log
     );
-    assert!(t.cost.is_some_and(|c| c > 0.0) && v.spent > 0.0);
+    // The plan's request and the task's, each once and at the same price.
+    let cost = t.cost.expect("a cost");
+    assert!(cost > 0.0 && (v.spent - 2.0 * cost).abs() < 1e-9, "{v:#?}");
     assert_eq!(
         std::fs::read_to_string(project.join("out.txt")).expect("written"),
         "hello from the api\n"
@@ -938,8 +964,12 @@ fn best_of_n_runs_each_attempt_apart_tests_them_and_keeps_one() {
     );
     let data = paths(dir.path()).data_dir;
     let h = Harness::start(ctx).expect("start");
-    // The project's `[tasks]` run only when it is trusted (D-131).
+    // The project's `[tasks]` run only when it is trusted (D-131), and where
+    // there is no sandbox only with a yes to that too (D-140).
     h.set_trust(&h.trust(), true).expect("trust");
+    termos_devkit::trust::unsandboxed_checks(Some(&data), &dir.path().join("project"))
+        .save(&data, true)
+        .expect("save");
     h.best("make a.txt good", spec);
     let v = wait(&h, "the attempts", |v| {
         matches!(v.phase, Phase::Finished { .. })
@@ -1030,6 +1060,7 @@ fn a_projects_own_commands_need_an_answer() {
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(bin.join("answers")).expect("bin");
         stand_in(&bin, "claude", &["task t1 ", "task t2 "]);
+        stand_in_sandbox(&bin);
         for t in ["t1", "t2"] {
             std::fs::write(
                 bin.join("answers").join(format!("claude-task {t} ")),
@@ -1064,6 +1095,11 @@ fn a_projects_own_commands_need_an_answer() {
         if trusted {
             h.set_trust(&check, true).expect("trust");
         }
+        // The other question, where there is no sandbox (macOS).
+        let data = dir.path().join("data");
+        termos_devkit::trust::unsandboxed_checks(Some(&data), &dir.path().join("project"))
+            .save(&data, true)
+            .expect("save");
         let plan: Plan =
             serde_json::from_value(serde_json::json!({"goal": "g", "summary": "s", "tasks": [
             {"id": "t1", "kind": "coding", "title": "a", "prompt": "one"},
@@ -1273,7 +1309,11 @@ fn attempt(
         writes: true,
         project: project.to_owned(),
         commands: Vec::new(),
+        project_commands: Vec::new(),
+        unsandboxed_commands: false,
+        claude_sandbox: Default::default(),
         trusted: false,
+        resume: None,
         timeout,
     };
     let (_never, stop) = tokio::sync::watch::channel(false);
@@ -1369,4 +1409,46 @@ fn rules_are_not_read_through_a_link_out_of_the_repository() {
     let prompt = std::fs::read_to_string(project.join("prompt")).expect("prompt");
     assert!(prompt.contains("Use tabs."), "{prompt}");
     assert!(!prompt.contains("q8w7e6"), "{prompt}");
+}
+
+/// What a review found is another turn for an API model, which costs as any
+/// other does.
+#[cfg(unix)]
+#[test]
+fn a_reviews_findings_wait_when_the_budget_is_spent() {
+    let (base, bodies) = mock_provider(scripted);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(bin.join("answers")).expect("bin");
+    stand_in(&bin, "claude", &["task t2 "]);
+    std::fs::write(
+        bin.join("answers/claude-task t2 "),
+        claude_result("It says nothing.\nFindings: 1", false),
+    )
+    .expect("w");
+    let cfg = config(&format!(
+        "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"{base}/v1\"\n\
+         [agents.providers.lab.prices.\"fixture-model\"]\ninput = 1.0\noutput = 2.0\n\
+         [harness]\nbudget-usd = 0.00001\nchecks = false\n\
+         [harness.backends.lab]\nmodels = {{ balanced = \"fixture-model\" }}\n"
+    ));
+    let ctx = context(dir.path(), cfg, Arc::new(StandIns { bin }), true);
+    repository(&ctx.project, &[("README", "x\n")]);
+    let h = Harness::start(ctx).expect("start");
+    let plan: Plan = serde_json::from_value(serde_json::json!({"goal": "g", "summary": "", "tasks": [
+        {"id": "t1", "kind": "coding", "title": "a", "prompt": "x", "backend": "lab"},
+        {"id": "t2", "kind": "review", "title": "b", "prompt": "y", "depends_on": ["t1"], "backend": "claude"}]}))
+    .expect("plan");
+    h.load(plan).expect("load");
+    h.run();
+    let v = wait(&h, "the run", |v| matches!(v.phase, Phase::Finished { .. }));
+    assert_eq!(v.phase, Phase::Finished { failed: 0 }, "{:#?}", v.tasks);
+    let sent = bodies.lock().expect("lock").clone();
+    assert!(
+        !sent
+            .iter()
+            .any(|b| b.contains("Another agent has reviewed"))
+    );
+    let review = v.tasks[1].result.as_deref().unwrap_or_default();
+    assert!(review.contains("the plan's API budget"), "{review}");
 }

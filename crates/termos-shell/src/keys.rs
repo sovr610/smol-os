@@ -94,6 +94,7 @@ pub fn default_prefix_bindings() -> Vec<Binding> {
         b("=", C::ClipboardOpen),
         b("g", C::GitOpen),
         b("v", C::ReviewOpen(String::new())),
+        b("U", C::UndoOpen(String::new())),
         b("a", C::AgentOpen(String::new())),
         b("A", C::AgentResume(String::new())),
         b("C", C::CenterOpen),

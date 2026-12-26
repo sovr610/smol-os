@@ -10,14 +10,15 @@ the one a window of TermOS is about, such as Files.
 
 ```
  api  main, since the last commit   +127 -9, 2 of 5 read
- [Send to agent (1)] [Commit] [Since main]
+ [Send to agent (1)] [Check] [Commit] [Since main]
 ✓M src/login.rs    +80 -5 │ @@ -10,6 +10,7 @@
 !M src/session.rs  +12 -4 │   10   10   fn login() {
  A tests/login.rs  +20 -0 │   11      -     check(user)
 ✓M README.md        +3 -0 │        11 +     check(user, password)
 ▸ 1 lock and generated …  │   12   12   }
+ ✓ checks: lint, test passed · 14:32
  1 comment for the agent (last: also check the password); s sends them
- ↑↓ move · Tab files/diff · v read · c comment · s send · e editor …
+ ↑↓ move · Tab files/diff · v read · c comment · s send · x check …
 ```
 
 It looks again every few seconds while it is on screen, so an agent's edits
@@ -29,9 +30,14 @@ the least.
 - **The last commit:** everything not committed yet, new files too. This is
   how it opens.
 - **A branch:** `b` compares with the branch yours came from, commits and
-  edits together, and `b` again goes back. TermOS takes the branch your pull
+  edits together. TermOS takes the branch your pull
   request goes to, the one yours follows, or the default branch, as this
   computer knows it: nothing is fetched. `review.since BRANCH` names one.
+- **The last turn:** `b` once more, or `review.turn`: what changed since the
+  last agent's turn began ([undo.md](undo.md)). New files, edits and deleted
+  files are compared with what was there before the prompt, not with a commit.
+  Files over 8 MiB and repositories inside are not compared; the top line names
+  those that are not what they were.
 - **In a worktree** it opens against the branch the worktree started from.
 
 ## The order
@@ -84,6 +90,32 @@ the review closes and shows you the agent.
 Comments are not lost: a review with some of them closes only when you press
 `q` twice, and what was not sent is on the clipboard then, also when the
 session ends.
+
+## Checks
+
+`x` runs the project's checks in a window, as `termos check` does
+([checks.md](checks.md)). The tests of a project with a `check` task are left
+out then: "test not run". `termos check --all` runs them. The line above the keys
+says how the checks stand, for exactly the code in the review:
+
+- `✓` passed and `✗` failed are about this very code. Committing it changes
+  nothing about that.
+- `○`: not all of it could be checked. The line says what: no tests, a missing
+  program, a time limit.
+- `○ out of date`: the code changed since. What was said then is in brackets.
+- `○ never run here`: nobody ran them. An agent that says "all tests pass" has
+  not made this line say so.
+- `◐ checks run here since 14:32`: `x` shows their window. When they run
+  elsewhere (`termos check` in a shell, the end of a plan) there is none, and
+  their result appears here.
+
+Behind the result stands what else to know: that the checks themselves were
+changed, or ran without a sandbox.
+
+`l` shows the end of what they printed in place of the diff, until you press it
+again. `f` sends what failed to the agent that works here, with your comments, as
+`s` does. After a plan of the [harness](harness.md#checks) TermOS knows what
+failed before it: that is not sent, or named as not the agent's to repair.
 
 ## In your editor
 

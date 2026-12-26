@@ -2058,6 +2058,22 @@ impl Server {
 
     // ----- control API --------------------------------------------------
 
+    /// When this server was started, and the panes with an agent in them,
+    /// each with the time since when it is that one (Unix milliseconds).
+    fn agents_running(&self) -> Value {
+        let panes: Vec<Value> = self
+            .sessions
+            .values()
+            .flat_map(|e| e.desktop.agents_running())
+            .map(|(id, since)| json!({ "pane": id.0, "since": since }))
+            .collect();
+        let started = self
+            .started
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        json!({ "started": u64::try_from(started).unwrap_or(u64::MAX), "panes": panes })
+    }
+
     fn control(&mut self, req: &Request) -> Result<Value, RpcError> {
         let target = || req.params_as::<TargetParams>().ok().and_then(|t| t.session);
         match req.method.as_str() {
@@ -2347,6 +2363,35 @@ impl Server {
                 e.desktop
                     .agent_event(p.event)
                     .map_err(RpcError::not_found)?;
+                // Whether the hook keeps the files of the turn, and which
+                // turns are over without a word (D-141).
+                let agents = &e.desktop.config().agents;
+                let (undo, days) = (agents.undo && agents.undo_days > 0, agents.undo_days);
+                let mut answer = self.agents_running();
+                answer["undo"] = Value::from(undo);
+                answer["undo_days"] = Value::from(days);
+                Ok(answer)
+            }
+            // Which agents are there, for the turns that nobody ended.
+            "agent.running" => Ok(self.agents_running()),
+            // The files at a turn's begin or end were not kept: the hook has
+            // no log of its own.
+            "agent.not-kept" => {
+                #[derive(Deserialize)]
+                struct P {
+                    cli: String,
+                    #[serde(default)]
+                    pane: Option<u64>,
+                    why: String,
+                }
+                let p: P = req.params_as()?;
+                let short = |s: &str| s.chars().take(500).collect::<String>();
+                tracing::warn!(
+                    "{:?} in pane {:?}: a turn's files were not kept: {:?}",
+                    short(&p.cli),
+                    p.pane,
+                    short(&p.why)
+                );
                 Ok(json!({}))
             }
             // The command center's Go (D-093): show a pane, switching to

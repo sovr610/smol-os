@@ -21,6 +21,7 @@ jiff.workspace = true
 ratatui-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 termos-ai.workspace = true
 termos-core.workspace = true
 termos-devkit.workspace = true
@@ -35,7 +36,6 @@ rustix.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

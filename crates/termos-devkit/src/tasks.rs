@@ -388,6 +388,18 @@ const MISE_FILES: &[&str] = &[
     ".config/mise/config.toml",
 ];
 
+const MAKEFILES: &[&str] = &["GNUmakefile", "makefile", "Makefile"];
+const JUSTFILES: &[&str] = &["justfile", "Justfile", ".justfile"];
+const DENO_FILES: &[&str] = &["deno.json", "deno.jsonc"];
+
+/// The files that name tasks, in the folder of their project.
+/// [`LANGUAGE_FILES`] only say what kind of project it is.
+pub(crate) fn naming_files() -> impl Iterator<Item = &'static str> {
+    [termos_core::project::FILE, "package.json"]
+        .into_iter()
+        .chain([DENO_FILES, MAKEFILES, JUSTFILES, MISE_FILES].concat())
+}
+
 /// Where mise looks for tasks that are scripts of their own.
 const MISE_FOLDERS: &[&str] = &[
     "mise-tasks",
@@ -608,6 +620,37 @@ fn tasks<N: AsRef<str>>(from: &str, pairs: impl IntoIterator<Item = (N, String)>
         .collect()
 }
 
+/// The files by which [`language`] tells the test command, but for the ones
+/// it knows by their ending.
+pub(crate) const LANGUAGE_FILES: &[&str] = &[
+    "Cargo.toml",
+    "go.mod",
+    "pyproject.toml",
+    "setup.py",
+    "requirements.txt",
+    "main.py",
+    "uv.lock",
+    "poetry.lock",
+    "pytest.ini",
+    "conftest.py",
+    "tests/conftest.py",
+    "setup.cfg",
+    "tox.ini",
+    "requirements-dev.txt",
+    "requirements/dev.txt",
+    "dev-requirements.txt",
+    "CMakeLists.txt",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "gradlew",
+    "pom.xml",
+    "mvnw",
+    "build.zig",
+    "main.sh",
+];
+
 /// The language of the project in `dir`, and what its tools do.
 fn language(dir: &Path) -> Option<(&'static str, Tasks)> {
     let s = |x: &str| x.to_owned();
@@ -808,7 +851,7 @@ fn scripts(dir: &Path) -> Vec<Scripts> {
             runner: (kind == "bun").then_some("bun test"),
         });
     }
-    if let Some((file, text)) = first_file(dir, &["deno.json", "deno.jsonc"]) {
+    if let Some((file, text)) = first_file(dir, DENO_FILES) {
         let v = jsonc(&text).unwrap_or_default();
         let names = names_in(&v, "tasks");
         out.push(Scripts {
@@ -850,14 +893,14 @@ pub fn detect_here(dir: &Path) -> Option<Project> {
     for s in scripts {
         add(s.kind, s.tasks);
     }
-    if let Some((file, text)) = first_file(dir, &["GNUmakefile", "makefile", "Makefile"]) {
+    if let Some((file, text)) = first_file(dir, MAKEFILES) {
         let names = make_targets(&text, |n| exists(dir, n));
         add(
             "make",
             tasks(file, names.iter().map(|n| (n, format!("make {n}")))),
         );
     }
-    if let Some((file, text)) = first_file(dir, &["justfile", "Justfile", ".justfile"]) {
+    if let Some((file, text)) = first_file(dir, JUSTFILES) {
         let names = just_recipes(&text);
         add(
             "just",

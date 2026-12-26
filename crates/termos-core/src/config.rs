@@ -1184,6 +1184,8 @@ default-profile = "default"   # the profile agent.open uses
 history = true                # keep conversations (mode 0600) to resume them
 claude-lsp = false            # Claude Code windows get TermOS's language servers (much memory)
 codex-daemon = false          # let Codex windows share its background server
+undo = true                   # keep each turn's files in the repository, to take a turn back
+undo-days = 7                 # for so many days, also when undo is switched off (docs/undo.md)
 # Providers. API keys are never written here: name them as keyring:<name>
 # and store them with `termos secret set <name>`. Models are listed from
 # each provider when a window opens.
@@ -1237,6 +1239,12 @@ codex-daemon = false          # let Codex windows share its background server
 # budget-usd = 0                # API spend per plan (0: no limit)
 # auto-run = 0                  # plans this small start without asking
 # allow-commands = []           # besides the project's build/test/lint tasks
+# checks = true                 # run the project's lint and tests before a task is merged
+# check-rounds = 3              # how often on one task; then it is merged and marked
+# check-minutes = 15            # checks running longer are stopped
+# claude-sandbox = "auto"       # auto | required | off: Claude Code's sandbox for its commands
+# claude-hosts = []             # hosts its commands may reach, e.g. ["registry.npmjs.org"]
+# claude-writable = []          # folders they may write to besides the project (they must exist)
 # [harness.backends.claude]
 # models = { frontier = "…", balanced = "…", fast = "…" }   # docs/model-guide.md
 # [harness.routes]

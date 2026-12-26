@@ -330,7 +330,8 @@ impl RunLogs {
             end: VecDeque::new(),
             end_size: 0,
         };
-        log.line(0, &format!("$ {command}   (in {})", cwd.display()));
+        let own = format!("$ {command}   (in {})", cwd.display());
+        log.line(Stream::Out, &own, &mut |_, _| {});
         log
     }
 
@@ -585,20 +586,32 @@ impl RunLog {
 
     /// The same, of one of its two streams.
     pub fn write_from(&mut self, stream: Stream, bytes: &[u8]) {
+        self.write_shown(stream, bytes, &mut |_, _| {});
+    }
+
+    /// The same; `show` gets each line as it is kept, so masked, for those
+    /// who look on.
+    pub fn write_shown(
+        &mut self,
+        stream: Stream,
+        bytes: &[u8],
+        show: &mut dyn FnMut(Stream, &str),
+    ) {
         let i = stream as usize;
         let mut plain = std::mem::take(&mut self.plain[i]);
-        plain.feed(bytes, &mut |l| self.line(i, l));
+        plain.feed(bytes, &mut |l| self.line(stream, l, show));
         self.plain[i] = plain;
     }
 
-    fn line(&mut self, stream: usize, l: &str) {
-        let mut mask = std::mem::take(&mut self.mask[stream]);
-        mask.line(l, &mut |l, was| self.keep(l, was));
-        self.mask[stream] = mask;
+    fn line(&mut self, stream: Stream, l: &str, show: &mut dyn FnMut(Stream, &str)) {
+        let i = stream as usize;
+        let mut mask = std::mem::take(&mut self.mask[i]);
+        mask.line(l, &mut |l, was| self.keep(l, was, &mut |l| show(stream, l)));
+        self.mask[i] = mask;
     }
 
     /// Takes a masked line, which was `was` bytes long.
-    fn keep(&mut self, mut l: String, was: usize) {
+    fn keep(&mut self, mut l: String, was: usize, show: &mut dyn FnMut(&str)) {
         let cut = was >= MAX_LINE + SPARE;
         if cut || l.len() > MAX_LINE {
             // A secret at the very end was not whole, so not masked.
@@ -609,6 +622,7 @@ impl RunLog {
             l.truncate(to);
             l.push('…');
         }
+        show(&l);
         self.lines += 1;
         if self.written + l.len() < START && self.written_lines + 1 == self.lines {
             self.put(&l);
@@ -641,12 +655,23 @@ impl RunLog {
 
     /// The run has ended, as `how` says (`exit status 1`); the last `tail`
     /// lines of its output.
-    pub fn finish(mut self, how: &str, tail: usize) -> Kept {
-        for i in 0..self.plain.len() {
+    pub fn finish(self, how: &str, tail: usize) -> Kept {
+        self.finish_shown(how, tail, &mut |_, _| {})
+    }
+
+    /// The same; `show` gets the lines that were still held back.
+    pub fn finish_shown(
+        mut self,
+        how: &str,
+        tail: usize,
+        show: &mut dyn FnMut(Stream, &str),
+    ) -> Kept {
+        for stream in [Stream::Out, Stream::Err] {
+            let i = stream as usize;
             let mut plain = std::mem::take(&mut self.plain[i]);
-            plain.finish(&mut |l| self.line(i, l));
+            plain.finish(&mut |l| self.line(stream, l, show));
             let mut mask = std::mem::take(&mut self.mask[i]);
-            mask.finish(&mut |l, was| self.keep(l, was));
+            mask.finish(&mut |l, was| self.keep(l, was, &mut |l| show(stream, l)));
         }
         let from = self.end.len().saturating_sub(tail);
         // Not the command, which is the log's own line.
@@ -712,6 +737,28 @@ mod tests {
         let mut got = Vec::new();
         Plain::default().feed(b"a\xffb\n", &mut |l| got.push(l.to_owned()));
         assert_eq!(got, ["a\u{fffd}b"]);
+    }
+
+    /// Whoever looks on sees what is kept, not what the program wrote.
+    #[test]
+    fn what_is_shown_is_masked_too() {
+        let (_dir, logs) = logs();
+        let mut mask = Redactor::new();
+        mask.add(&SecretString::from("plain-looking-canary".to_owned()));
+        let mut log = start(&logs, mask);
+        let mut seen = Vec::new();
+        let mut show = |s: Stream, l: &str| seen.push((s, l.to_owned()));
+        log.write_shown(Stream::Out, b"one\nis plain-looking-", &mut show);
+        log.write_shown(Stream::Err, b"two\n", &mut show);
+        log.write_shown(Stream::Out, b"canary\nthe end", &mut show);
+        log.finish_shown("exit status 0", 1, &mut show);
+        let expected = [
+            (Stream::Out, "one"),
+            (Stream::Err, "two"),
+            (Stream::Out, "is [redacted]"),
+            (Stream::Out, "the end"),
+        ];
+        assert_eq!(seen, expected.map(|(s, l)| (s, l.to_owned())));
     }
 
     #[test]

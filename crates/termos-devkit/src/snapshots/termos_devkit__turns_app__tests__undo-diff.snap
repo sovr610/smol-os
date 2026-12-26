@@ -1,0 +1,20 @@
+---
+source: crates/termos-devkit/src/turns_app.rs
+expression: render(&mut a)
+---
+ project   2 turns, kept for 7 days
+ [Take back this file] [Review the last turn]
+ 14:32 claude  1 file +1 -0  Write notes    │ @@ -1 +1 @@
+ 14:32 claude  3 files +2 -2  Fix the login │    1      - fn login() {}
+                                            │         1 + fn login() { check() }
+                                            │
+                                            │
+                                            │
+                                            │
+                                            │
+                                            │
+                                            │
+                                            │
+
+ Not kept: files git ignores, files outside this folder, databases, what a command did elsewhere
+ ↑↓ move · Enter files, then the diff · u take back · R review the last turn · r refresh · q close

@@ -10,9 +10,11 @@
 //!   it is small enough for `[harness] auto-run`;
 //! - **runs:** a task starts when the tasks it depends on are done, up to
 //!   `[harness] parallel` at a time. In a git repository (D-113) the plan
-//!   gets a worktree and branch of its own; each task that changes files
+//!   gets a worktree and branch of its own, where the project's setup runs
+//!   first (`setup`); each task that changes files
 //!   runs in a worktree of its own made from that branch, and its changes
-//!   are committed and merged into it when it finishes (a conflict runs
+//!   are committed, checked (`checked`, D-141) and merged into it when
+//!   it finishes (a conflict runs
 //!   the task again on top, once; a second stops the plan). Read-only
 //!   tasks look at the plan's worktree. The result is reviewed there.
 //!   Elsewhere (or with `[harness] worktrees = false`) tasks that change
@@ -28,7 +30,7 @@
 //!   (`harness-<plan>` in the audit folder) and in the command center's
 //!   journal.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,17 +38,29 @@ use std::time::{Duration, Instant};
 use termos_ai::audit::{self, AuditLog};
 use termos_core::app::AppWaker;
 use termos_core::config::Config;
+use termos_core::config::agents::SandboxMode;
 use termos_core::config::harness::{BackendKind, TaskKind};
 use termos_core::journal::{self, Journal};
-use termos_devkit::worktrees::{self, NewWorktree, Repo, Store, Worktree, WorktreeError};
+use termos_devkit::checks::{Done, Outcome as Came};
+use termos_devkit::trust::Made;
+use termos_devkit::worktrees::{self, Hooks, NewWorktree, Repo, Store, Worktree, WorktreeError};
 use tokio::sync::{mpsc, watch};
 
-use crate::backends::{self, ApiContext, Attempt, Outcome, Programs, Progress};
+use crate::backends::{self, ApiContext, Attempt, Outcome, Programs, Progress, Resume};
+use crate::checks::{Cache, Policy};
+use crate::claude_sandbox;
 use crate::events::{self, Tokens};
 use crate::plan::{self, Plan, Task};
 use crate::route::{self, Availability, Backend, Choice, Route};
 
+mod asking;
 pub mod best;
+mod checked;
+mod setup;
+
+pub use asking::{Answer, Question};
+use checked::PlanChecks;
+pub use checked::{Checked, Failing};
 
 /// Everything the harness works with.
 #[derive(Clone)]
@@ -63,6 +77,9 @@ pub struct Context {
     /// TermOS's data folder, where worktrees are recorded (`None`: tasks
     /// edit the project in place).
     pub data_dir: Option<PathBuf>,
+    /// What sandbox there is for the project's checks, when that is not to
+    /// be looked up.
+    pub sandbox: Option<termos_ai::sandbox::Capabilities>,
 }
 
 impl std::fmt::Debug for Context {
@@ -124,6 +141,8 @@ pub struct TaskView {
     pub held: Option<String>,
     /// The project's tests, run in its worktree.
     pub check: Option<Check>,
+    /// The project's checks on its work, before it was merged (D-141).
+    pub checked: Option<Checked>,
 }
 
 /// The project's test task, run on an attempt (best-of-N).
@@ -187,7 +206,13 @@ impl TaskView {
             changes: None,
             held: None,
             check: None,
+            checked: None,
         }
+    }
+
+    /// It was merged though the checks fail because of it.
+    pub fn failing(&self) -> bool {
+        self.checked.as_ref().is_some_and(|c| !c.failing.is_empty())
     }
 
     /// How long it ran (or has been running).
@@ -241,7 +266,8 @@ pub struct RunView {
     pub planner: Option<String>,
     /// The planner's answer when it was not a plan.
     pub raw_plan: Option<String>,
-    /// Warnings about settings.
+    /// What the user has to know about the settings and the run as a whole.
+    /// They only get more while it runs.
     pub notes: Vec<String>,
     /// The plan's worktree, where its result is (D-113).
     pub worktree: Option<PlanTree>,
@@ -249,6 +275,17 @@ pub struct RunView {
     pub best: bool,
     /// The attempt kept; the others' worktrees are gone.
     pub kept: Option<usize>,
+    /// All checks on the plan's branch at the end (D-141).
+    pub checked: Option<Checked>,
+    /// They run now.
+    pub checking: bool,
+    /// The command of the project's setup that runs now.
+    pub setting_up: Option<String>,
+    /// The work was merged, or left in the folder, without any check of
+    /// TermOS's.
+    pub unchecked: bool,
+    /// The run waits for the user's answer ([`Harness::answer`]).
+    pub question: Option<Question>,
     /// Bumped on every change.
     pub generation: u64,
 }
@@ -276,6 +313,11 @@ impl RunView {
             worktree: None,
             best: false,
             kept: None,
+            checked: None,
+            checking: false,
+            setting_up: None,
+            unchecked: false,
+            question: None,
             generation: 0,
         }
     }
@@ -289,6 +331,55 @@ impl RunView {
         }
     }
 
+    /// An empty view for a new plan, with what there is to say about the
+    /// settings.
+    fn fresh(config: &Config) -> Self {
+        Self {
+            notes: settings_notes(config),
+            ..Self::new()
+        }
+    }
+
+    /// Whether what the plan merged fails the project's checks: the whole of
+    /// it at the end; where that says nothing of a check (it was stopped, or
+    /// could not run), one of its tasks.
+    pub fn failing(&self) -> bool {
+        let at_end = |step: &str| {
+            let mut all = self.checked.iter().flat_map(|c| &c.steps);
+            all.any(|d| d.step == step && has_run(d))
+        };
+        self.checked.as_ref().is_some_and(|c| !c.failing.is_empty())
+            || self
+                .merged()
+                .flat_map(|c| &c.failing)
+                .any(|f| !at_end(&f.done.step))
+    }
+
+    /// The checks on what the tasks have merged.
+    fn merged(&self) -> impl Iterator<Item = &Checked> {
+        let done = self.tasks.iter().filter(|t| t.state == TaskState::Done);
+        done.filter_map(|t| t.checked.as_ref())
+    }
+
+    /// What is missing from the checks of a finished plan, in a word or two
+    /// for the line that says it is done; `None` when all of them ran.
+    pub fn not_checked(&self) -> Option<&'static str> {
+        if self.unchecked {
+            return Some("unchecked");
+        }
+        let (some, all) = match &self.checked {
+            Some(c) => (c.steps.iter().any(has_run), c.steps.iter().all(has_run)),
+            // The user stopped the plan before, or there was no worktree for
+            // them.
+            None => (false, self.merged().next().is_none()),
+        };
+        match (some, all) {
+            (_, true) => None,
+            (true, false) => Some("not all checks ran"),
+            (false, false) => Some("no check ran on the result"),
+        }
+    }
+
     pub fn tokens(&self) -> Tokens {
         let mut t = Tokens::default();
         for v in &self.tasks {
@@ -296,6 +387,11 @@ impl RunView {
         }
         t
     }
+}
+
+/// Whether a check says something of the code.
+fn has_run(d: &Done) -> bool {
+    !matches!(d.outcome, Came::Stopped | Came::NotRun(_))
 }
 
 /// What the window asks the worker.
@@ -308,6 +404,8 @@ enum Command {
     Best(String, Vec<(String, usize)>),
     /// Keep one attempt; the others go.
     Keep(usize),
+    /// To [`RunView::question`].
+    Answer(Answer),
 }
 
 /// The window's (or the command line's) end of the harness.
@@ -350,6 +448,21 @@ impl Shared {
     fn read<T>(&self, f: impl FnOnce(&RunView) -> T) -> Option<T> {
         self.view.lock().ok().map(|v| f(&v))
     }
+
+    /// Tells the user something about the run as a whole, once, and keeps it
+    /// in the audit log.
+    fn say(&self, records: &Records, line: String) {
+        let new = self.update(|v| {
+            let new = !v.notes.contains(&line);
+            if new {
+                v.notes.push(line.clone());
+            }
+            new
+        });
+        if new == Some(true) {
+            records.note(line);
+        }
+    }
 }
 
 impl Harness {
@@ -363,8 +476,7 @@ impl Harness {
             view: Arc::clone(&view),
             waker: Arc::clone(&waker),
         };
-        let notes = settings_notes(&ctx.config);
-        shared.update(|v| v.notes = notes);
+        shared.update(|v| *v = RunView::fresh(&ctx.config));
         let worker_ctx = Arc::clone(&ctx);
         std::thread::Builder::new()
             .name("termos-harness".into())
@@ -442,10 +554,7 @@ impl Harness {
             .map_err(|e| e.to_string())?;
         let routes = planned_routes(&self.ctx, &plan.tasks);
         self.shared().update(|v| {
-            *v = RunView {
-                notes: std::mem::take(&mut v.notes),
-                ..RunView::new()
-            };
+            *v = RunView::fresh(&self.ctx.config);
             v.id = termos_ai::history::new_id();
             v.goal.clone_from(&plan.goal);
             v.summary.clone_from(&plan.summary);
@@ -469,6 +578,11 @@ impl Harness {
     /// each in a worktree of its own (D-114).
     pub fn best(&self, prompt: &str, spec: Vec<(String, usize)>) {
         let _ = self.tx.send(Command::Best(prompt.trim().to_owned(), spec));
+    }
+
+    /// Answers [`RunView::question`].
+    pub fn answer(&self, a: Answer) {
+        let _ = self.tx.send(Command::Answer(a));
     }
 
     /// Keeps attempt `index` of a best-of-N run; the others' worktrees go.
@@ -511,12 +625,8 @@ impl Harness {
             .read(|v| matches!(v.phase, Phase::Planning(_) | Phase::Running))
             .unwrap_or(false);
         if !busy {
-            self.shared().update(|v| {
-                *v = RunView {
-                    notes: std::mem::take(&mut v.notes),
-                    ..RunView::new()
-                };
-            });
+            self.shared()
+                .update(|v| *v = RunView::fresh(&self.ctx.config));
         }
     }
 }
@@ -535,6 +645,8 @@ struct Live<'a> {
     /// CLIs that reached their plan limit in this run.
     exhausted: &'a BTreeSet<String>,
     spent: f64,
+    /// For a task that changes files.
+    writes: bool,
 }
 
 fn kind_key(kind: BackendKind) -> &'static str {
@@ -555,7 +667,17 @@ impl Availability for Live<'_> {
                             .into(),
                     );
                 }
-                self.ctx.programs.cli(b.kind, b.account.as_deref()).err()
+                let program = match self.ctx.programs.cli(b.kind, b.account.as_deref()) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let required = self.writes
+                    && b.kind == BackendKind::Claude
+                    && self.ctx.config.harness.claude_sandbox == SandboxMode::Required;
+                required
+                    .then(|| claude_sandbox::available(&program).err())
+                    .flatten()
+                    .map(|why| claude_sandbox::required(&why))
             }
             BackendKind::Api => {
                 if self.ctx.api.is_none() {
@@ -580,11 +702,6 @@ impl Availability for Live<'_> {
 fn planned_routes(ctx: &Context, tasks: &[Task]) -> Vec<Route> {
     let all = route::backends(&ctx.config);
     let none = BTreeSet::new();
-    let live = Live {
-        ctx,
-        exhausted: &none,
-        spent: 0.0,
-    };
     tasks
         .iter()
         .map(|t| {
@@ -593,17 +710,43 @@ fn planned_routes(ctx: &Context, tasks: &[Task]) -> Vec<Route> {
                 &all,
                 t.kind,
                 t.backend.as_deref(),
-                &live,
+                &Live {
+                    ctx,
+                    exhausted: &none,
+                    spent: 0.0,
+                    writes: t.kind.writes(),
+                },
             )
         })
         .collect()
 }
 
-/// The commands tasks that change files may run: the settings' and the
-/// project's build, test, lint, check and format tasks (the repository's
-/// own `[tasks]` only when it is `trusted`, D-131).
+/// Where the tasks that change files would go first.
+fn writers(ctx: &Context, tasks: &[Task]) -> Vec<(TaskKind, Choice)> {
+    planned_routes(ctx, tasks)
+        .into_iter()
+        .zip(tasks)
+        .filter(|(_, t)| t.kind.writes())
+        .filter_map(|(r, t)| Some((t.kind, r.choices.into_iter().next()?)))
+        .collect()
+}
+
+/// The commands tasks that change files may run: the settings' and
+/// [`project_commands`].
 pub fn allowed_commands(config: &Config, project: &Path, trusted: bool) -> Vec<String> {
     let mut out: Vec<String> = config.harness.allow_commands.clone();
+    out.extend(project_commands(config, project, trusted));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The project's own part of them: its build, test, lint, check and format
+/// tasks (the repository's own `[tasks]` only when it is `trusted`, D-131).
+/// They run the code that agents write, so not without a sandbox unless the
+/// user said yes.
+pub fn project_commands(config: &Config, project: &Path, trusted: bool) -> Vec<String> {
+    let mut out = Vec::new();
     if config.harness.allow_project_tasks
         && let Ok(Some(p)) = termos_devkit::tasks::find_as(project, trusted)
     {
@@ -641,6 +784,12 @@ fn task_prompt(goal: &str, project: &Path, task: &Task, inputs: &[(String, Strin
     ));
     if !task.kind.writes() {
         p.push_str("Do not change any files.\n");
+    }
+    if task.kind == TaskKind::Review {
+        // What is found goes back to the author, once (D-141).
+        p.push_str(
+            "Number what you find, the worst first, each with its file and line. End with a line `Findings: N`, N being how many have to be fixed (0 for none).\n",
+        );
     }
     if !inputs.is_empty() {
         p.push_str("\nResults of the tasks this one builds on:\n");
@@ -690,7 +839,7 @@ async fn worker(ctx: Arc<Context>, shared: Shared, mut rx: mpsc::UnboundedReceiv
                 }
             }
             Command::Keep(i) => best::keep(&ctx, &shared, i).await,
-            Command::Stop(_) => {}
+            Command::Stop(_) | Command::Answer(_) => {}
         }
     }
 }
@@ -797,6 +946,168 @@ impl Records {
     }
 }
 
+/// How the project's checks run in a checkout of it: `dir` is the project's
+/// folder there.
+fn checks_policy(
+    ctx: &Context,
+    dir: &Path,
+    env: Vec<(String, String)>,
+    cache: &Cache,
+    limit: Duration,
+) -> Policy {
+    let api = ctx.api.as_ref();
+    Policy {
+        env,
+        helper: api.and_then(|a| a.helper.clone()),
+        hide: api.and_then(|a| a.record_dir.clone()).into_iter().collect(),
+        caps: ctx.sandbox.clone(),
+        ..Policy::new(dir, ctx.data_dir.as_deref(), &ctx.state_dir, cache, limit)
+    }
+}
+
+/// A folder an agent works in.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    folder: &'a Path,
+    /// What the project's setup made there.
+    made: Option<&'a Made>,
+}
+
+impl<'a> Place<'a> {
+    /// One without a setup of TermOS's.
+    fn plain(folder: &'a Path) -> Self {
+        Self { folder, made: None }
+    }
+}
+
+/// What an attempt is about, besides who makes it.
+struct Go<'a> {
+    index: Option<usize>,
+    task_id: &'a str,
+    kind: TaskKind,
+    prompt: String,
+    /// Where it works: the project, or a worktree.
+    at: Place<'a>,
+    /// Goes on with this conversation.
+    resume: Option<Resume>,
+    stop: watch::Receiver<bool>,
+}
+
+/// An attempt at a task of this kind in `project`, without its prompt.
+fn attempt_for(
+    ctx: &Context,
+    project: &Path,
+    choice: &Choice,
+    kind: TaskKind,
+    trusted: bool,
+) -> Attempt {
+    let h = &ctx.config.harness;
+    let writes = kind.writes();
+    let only = |commands: Vec<String>| if writes { commands } else { Vec::new() };
+    Attempt {
+        choice: choice.clone(),
+        prompt: String::new(),
+        writes,
+        project: project.to_owned(),
+        commands: only(h.allow_commands.clone()),
+        project_commands: only(project_commands(&ctx.config, project, trusted)),
+        // As for the checks: it is the same code (D-140).
+        unsandboxed_commands: termos_devkit::trust::unsandboxed_checks(
+            ctx.data_dir.as_deref(),
+            &ctx.project,
+        )
+        .allowed(),
+        claude_sandbox: claude_sandbox::Wanted::of(h),
+        trusted,
+        resume: None,
+        timeout: Duration::from_secs(h.task_minutes.max(1) * 60),
+    }
+}
+
+/// One attempt on one backend; what it cost counts.
+async fn one_attempt(
+    ctx: &Arc<Context>,
+    shared: &Shared,
+    records: &Records,
+    choice: &Choice,
+    go: Go<'_>,
+) -> Outcome {
+    let (index, task_id, kind, project) = (go.index, go.task_id, go.kind, go.at.folder);
+    let progress_shared = shared.clone();
+    let (progress_records, progress_id) = (records.clone(), task_id.to_owned());
+    let progress: Arc<dyn Fn(Progress) + Send + Sync> = Arc::new(move |p| {
+        if let Progress::Note(t) = &p {
+            // It can quote what a CLI said.
+            let t = termos_ai::redact::Redactor::new().notice(t);
+            progress_records.note(format!("{progress_id}: {t}"));
+        }
+        let line = match p {
+            Progress::Tool { name, detail } if detail.is_empty() => format!("· {name}"),
+            Progress::Tool { name, detail } => format!("· {name} {detail}"),
+            Progress::Text(t) => format!("  {t}"),
+            Progress::Note(t) => t,
+        };
+        if let Some(i) = index {
+            progress_shared.update(|v| v.tasks[i].note(line));
+        }
+    });
+    // In the folder it starts in, just before: an earlier task may
+    // have added a hook there (D-131).
+    let none = Made::default();
+    let made = go.at.made.unwrap_or(&none);
+    let trust = termos_devkit::trust::check_made(ctx.data_dir.as_deref(), project, made);
+    let trusted = trust.allowed();
+    if !trusted {
+        let why = if trust.unanswered() {
+            "you have not been asked about what it runs now"
+        } else {
+            "you said no"
+        };
+        let line =
+            format!("without the project's own hooks, servers and tasks: {why} (`termos trust`)");
+        records.note(format!("{task_id}: {line}"));
+        shared.update(|v| match index {
+            Some(i) => v.tasks[i].note(line),
+            None if !v.notes.contains(&line) => v.notes.push(line),
+            None => {}
+        });
+    }
+    let attempt = Attempt {
+        prompt: go.prompt,
+        resume: go.resume.clone(),
+        ..attempt_for(ctx, project, choice, kind, trusted)
+    };
+    let mut out = backends::run(
+        &attempt,
+        ctx.programs.as_ref(),
+        ctx.api.as_ref(),
+        progress,
+        go.stop,
+    )
+    .await;
+    // Claude Code's estimate runs on over a session: here only this
+    // attempt's part of it counts.
+    if let (Some(all), Some(before)) = (out.estimate, &go.resume)
+        && out.session.as_ref() == Some(&before.session)
+    {
+        out.estimate = Some((all - before.cost.unwrap_or(0.0)).max(0.0));
+    }
+    if let Some(c) = out.cost {
+        shared.update(|v| v.spent += c);
+    }
+    out
+}
+
+/// Remembers that a CLI reached its plan's limit (D-096).
+fn exhaust(exhausted: &Mutex<BTreeSet<String>>, choice: &Choice, out: &Outcome) {
+    if out.limit
+        && choice.backend.is_subscription()
+        && let Ok(mut e) = exhausted.lock()
+    {
+        e.insert(kind_key(choice.backend.kind).to_owned());
+    }
+}
+
 /// Runs `prompt` on a route's backends in turn until one answers.
 #[allow(clippy::too_many_arguments)]
 async fn attempt_all(
@@ -813,7 +1124,7 @@ async fn attempt_all(
     others_first: &[String],
     stop: watch::Receiver<bool>,
     // Where it works: the project, or a worktree.
-    project: &Path,
+    at: Place<'_>,
 ) -> (Outcome, Option<Choice>) {
     let all = route::backends(&ctx.config);
     let mut tried: Vec<String> = Vec::new();
@@ -835,6 +1146,7 @@ async fn attempt_all(
                 ctx,
                 exhausted: &ex,
                 spent,
+                writes: kind.writes(),
             },
         );
         if !others_first.is_empty() {
@@ -875,61 +1187,16 @@ async fn attempt_all(
             "started",
             &r.explain(),
         );
-        let progress_shared = shared.clone();
-        let progress: Arc<dyn Fn(Progress) + Send + Sync> = Arc::new(move |p| {
-            let line = match p {
-                Progress::Tool { name, detail } if detail.is_empty() => format!("· {name}"),
-                Progress::Tool { name, detail } => format!("· {name} {detail}"),
-                Progress::Text(t) => format!("  {t}"),
-            };
-            if let Some(i) = index {
-                progress_shared.update(|v| v.tasks[i].note(line));
-            }
-        });
-        // In the folder it starts in, just before: an earlier task may
-        // have added a hook there (D-131).
-        let trust = termos_devkit::trust::check(ctx.data_dir.as_deref(), project);
-        let trusted = trust.allowed();
-        if !trusted {
-            let why = if trust.unanswered() {
-                "you have not been asked about what it runs now"
-            } else {
-                "you said no"
-            };
-            let line = format!(
-                "without the project's own hooks, servers and tasks: {why} (`termos trust`)"
-            );
-            records.note(format!("{task_id}: {line}"));
-            shared.update(|v| match index {
-                Some(i) => v.tasks[i].note(line),
-                None if !v.notes.contains(&line) => v.notes.push(line),
-                None => {}
-            });
-        }
-        let attempt = Attempt {
-            choice: choice.clone(),
+        let go = Go {
+            index,
+            task_id,
+            kind,
             prompt: prompt.clone(),
-            writes: kind.writes(),
-            project: project.to_owned(),
-            commands: if kind.writes() {
-                allowed_commands(&ctx.config, project, trusted)
-            } else {
-                Vec::new()
-            },
-            trusted,
-            timeout: Duration::from_secs(ctx.config.harness.task_minutes.max(1) * 60),
+            at,
+            resume: None,
+            stop: stop.clone(),
         };
-        let out = backends::run(
-            &attempt,
-            ctx.programs.as_ref(),
-            ctx.api.as_ref(),
-            progress,
-            stop.clone(),
-        )
-        .await;
-        if let Some(c) = out.cost {
-            shared.update(|v| v.spent += c);
-        }
+        let out = one_attempt(ctx, shared, records, &choice, go).await;
         let account = out.account.clone();
         if out.ok || out.stopped {
             let outcome = if out.ok { "done" } else { "stopped" };
@@ -940,12 +1207,7 @@ async fn attempt_all(
             );
             return (out, Some(choice));
         }
-        if out.limit
-            && choice.backend.is_subscription()
-            && let Ok(mut e) = exhausted.lock()
-        {
-            e.insert(kind_key(choice.backend.kind).to_owned());
-        }
+        exhaust(exhausted, &choice, &out);
         records.write(
             &Handoff::of(task_id, kind, &choice, account.as_deref()),
             "failed",
@@ -959,11 +1221,20 @@ async fn attempt_all(
         if let Some(i) = index {
             shared.update(|v| {
                 v.tasks[i].tried.push(line.clone());
-                v.tasks[i].note(format!("✗ {line}"));
-                v.tasks[i].tokens.add(out.tokens);
+                let t = &mut v.tasks[i];
+                t.note(format!("✗ {line}"));
+                t.tokens.add(out.tokens);
+                t.cost = backends::sum(t.cost, out.cost);
+                t.estimate = backends::sum(t.estimate, out.estimate);
             });
         }
-        last = out;
+        // The caller adds what it is given.
+        last = Outcome {
+            tokens: Tokens::default(),
+            cost: None,
+            estimate: None,
+            ..out
+        };
         if *stop.borrow() {
             last.stopped = true;
             return (last, None);
@@ -975,10 +1246,7 @@ async fn attempt_all(
 async fn make_plan(ctx: &Arc<Context>, shared: &Shared, goal: &str) -> bool {
     let id = termos_ai::history::new_id();
     shared.update(|v| {
-        *v = RunView {
-            notes: std::mem::take(&mut v.notes),
-            ..RunView::new()
-        };
+        *v = RunView::fresh(&ctx.config);
         v.id.clone_from(&id);
         v.goal = goal.to_owned();
         v.phase = Phase::Planning(String::new());
@@ -1001,7 +1269,7 @@ async fn make_plan(ctx: &Arc<Context>, shared: &Shared, goal: &str) -> bool {
         &records,
         &[],
         stop,
-        &ctx.project,
+        Place::plain(&ctx.project),
     )
     .await;
     if !out.ok {
@@ -1037,7 +1305,6 @@ async fn make_plan(ctx: &Arc<Context>, shared: &Shared, goal: &str) -> bool {
                     .zip(routes)
                     .map(|(t, r)| TaskView::new(t, r))
                     .collect();
-                v.spent += out.cost.unwrap_or(0.0);
                 v.phase = Phase::Review;
             });
             auto
@@ -1059,6 +1326,44 @@ struct PlanTrees {
     plan: Worktree,
     /// Merges into the plan's branch, one at a time.
     merging: tokio::sync::Mutex<()>,
+    /// What a review found, one review at a time: two can be about the work
+    /// of the same agent, whose conversation cannot go on in two places.
+    taking_up: tokio::sync::Mutex<()>,
+    /// The project's folder in the repository.
+    below: PathBuf,
+    /// Who did the tasks merged so far.
+    by: Mutex<HashMap<String, Author>>,
+    /// What the project's setup made in the plan's worktree, if it ran.
+    made: Option<Arc<setup::SetUp>>,
+}
+
+impl PlanTrees {
+    fn authored(&self, task: &str, kind: TaskKind, choice: &Choice, out: &Outcome) {
+        if let (Some(a), Ok(mut by)) = (Author::of(kind, choice, out), self.by.lock()) {
+            by.insert(task.to_owned(), a);
+        }
+    }
+
+    /// The conversation `was` has gone on, or in another one: `now` says
+    /// what it has used so far, which does not count again the next time.
+    fn went_on(&self, was: &str, now: &Resume) {
+        if let Ok(mut by) = self.by.lock() {
+            for a in by.values_mut().filter(|a| a.resume.session == was) {
+                a.resume = now.clone();
+            }
+        }
+    }
+
+    /// Whose work a review of `tasks` is about: who wrote the code, else the
+    /// last of them.
+    fn author(&self, tasks: &[&str]) -> Option<Author> {
+        let by = self.by.lock().ok()?;
+        let all: Vec<&Author> = tasks.iter().filter_map(|t| by.get(*t)).collect();
+        all.iter()
+            .rfind(|a| a.kind == TaskKind::Coding)
+            .or(all.last())
+            .map(|a| (*a).clone())
+    }
 }
 
 /// Runs `f` (git's work) off the worker's thread.
@@ -1070,19 +1375,26 @@ async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|e| Err(WorktreeError::Invalid(format!("git's work stopped: {e}"))))
 }
 
+/// The worktrees of a plan that are no task's: the state before a task, and
+/// the result of all of them.
+const BEFORE: &str = "before";
+const RESULT: &str = "result";
+
 /// A worktree name for a plan's task (`plan-<id>-<task>`, `-2` for its
 /// second attempt).
 fn tree_name(plan: &str, task: &str, attempt: usize) -> String {
-    let task: String = worktrees::name_from(task).chars().take(12).collect();
-    let task = if task.is_empty() {
-        "task".to_owned()
-    } else {
-        task
-    };
-    if attempt == 0 {
-        format!("{plan}-{task}")
-    } else {
-        format!("{plan}-{task}-{}", attempt + 1)
+    let mut task: String = worktrees::name_from(task).chars().take(12).collect();
+    if task.is_empty() || [BEFORE, RESULT].iter().any(|own| task.starts_with(own)) {
+        task.insert_str(0, "task-");
+    }
+    nth_name(plan, task.trim_end_matches('-'), attempt)
+}
+
+/// The name of the plan's worktree for `what`, after `earlier` others for it.
+fn nth_name(plan: &str, what: &str, earlier: usize) -> String {
+    match earlier {
+        0 => format!("{plan}-{what}"),
+        n => format!("{plan}-{what}-{}", n + 1),
     }
 }
 
@@ -1094,7 +1406,7 @@ async fn plan_trees(
     id: &str,
     goal: &str,
     records: &Records,
-) -> Option<Arc<PlanTrees>> {
+) -> Option<PlanTrees> {
     if !ctx.config.harness.worktrees {
         return None;
     }
@@ -1107,6 +1419,9 @@ async fn plan_trees(
         format!("harness:{id}"),
     );
     let made = blocking(move || {
+        let top = worktrees::git(&project, &["rev-parse", "--show-toplevel"])
+            .map(|t| PathBuf::from(t.trim_end_matches(['\r', '\n'])))
+            .unwrap_or_else(|_| project.clone());
         let repo = Repo::find(&project)?;
         let store = Store::new(&data_dir, &config);
         let dirty = worktrees::has_changes(&project);
@@ -1120,47 +1435,51 @@ async fn plan_trees(
                 title,
                 origin,
                 ports: false,
+                hooks: Hooks::Off,
             },
         )?;
-        Ok((repo, store, plan, dirty))
+        Ok((repo, store, plan, dirty, top))
     })
     .await;
     match made {
-        Ok((repo, store, plan, dirty)) => {
+        Ok((repo, store, plan, dirty, top)) => {
             records.note(format!(
                 "worktree: {} on {} from {}",
                 plan.name, plan.branch, plan.base
             ));
+            if dirty {
+                let line = format!(
+                    "Changes not committed in {} are not in the plan's worktree: it starts from {}'s last commit.",
+                    ctx.project.display(),
+                    plan.base
+                );
+                shared.say(records, line);
+            }
             shared.update(|v| {
-                if dirty {
-                    v.notes.push(format!(
-                        "Changes not committed in {} are not in the plan's worktree: it starts from {}'s last commit.",
-                        ctx.project.display(),
-                        plan.base
-                    ));
-                }
                 v.worktree = Some(PlanTree {
                     name: plan.name.clone(),
                     branch: plan.branch.clone(),
                     path: plan.path.clone(),
                 });
             });
-            Some(Arc::new(PlanTrees {
+            Some(PlanTrees {
                 store,
                 repo,
                 plan,
                 merging: tokio::sync::Mutex::new(()),
-            }))
+                taking_up: tokio::sync::Mutex::new(()),
+                below: checked::below(&top, &ctx.project),
+                by: Mutex::new(HashMap::new()),
+                made: None,
+            })
         }
         // Not a repository: in place, as always.
         Err(WorktreeError::NotARepo(_)) => None,
         Err(e) => {
-            records.note(format!("no worktree ({e}); editing in place"));
-            shared.update(|v| {
-                v.notes.push(format!(
-                    "The plan's worktree could not be made ({e}); its tasks edit the project in place."
-                ));
-            });
+            let line = format!(
+                "The plan's worktree could not be made ({e}); its tasks edit the project in place."
+            );
+            shared.say(records, line);
             None
         }
     }
@@ -1177,10 +1496,196 @@ struct TreeRun<'a> {
     exhausted: &'a Arc<Mutex<BTreeSet<String>>>,
     records: &'a Records,
     authors: &'a [String],
+    /// The project's checks, when there are any to run.
+    checks: Option<&'a PlanChecks>,
+    /// Goes on with the conversation of an earlier task's agent, instead of
+    /// a new one on the task's route.
+    go_on: Option<&'a Author>,
+}
+
+/// The agent that did a task's work, to go on with it.
+#[derive(Debug, Clone)]
+struct Author {
+    kind: TaskKind,
+    choice: Choice,
+    resume: Resume,
+}
+
+impl Author {
+    /// `None` when its conversation cannot be taken up again.
+    fn of(kind: TaskKind, choice: &Choice, out: &Outcome) -> Option<Self> {
+        let mut choice = choice.clone();
+        // The account it ran as, also when another is in use by now: only
+        // that one has the conversation.
+        choice.backend.account = out.account.clone().or(choice.backend.account);
+        Some(Self {
+            kind,
+            choice,
+            resume: out.resume(String::new())?,
+        })
+    }
+
+    /// Its conversation, with `instead` as the prompt for a new one should
+    /// it not be there any more.
+    fn resume(&self, instead: String) -> Resume {
+        Resume {
+            instead,
+            ..self.resume.clone()
+        }
+    }
+}
+
+/// Commits the task's work in `wt` and runs the project's checks on it.
+/// What fails because of it goes back to the agent that did it, until the
+/// checks have run `check-rounds` times (D-140). `out` is what the agent
+/// said, all in all; `prompt` what it was asked.
+#[allow(clippy::too_many_arguments)]
+async fn rounds(
+    r: &TreeRun<'_>,
+    trees: &Arc<PlanTrees>,
+    checks: &PlanChecks,
+    wt: &Worktree,
+    at: Place<'_>,
+    out: &mut Outcome,
+    choice: &Choice,
+    prompt: &str,
+    stop: &watch::Receiver<bool>,
+) {
+    let note = |line: String| {
+        r.shared.update(|v| v.tasks[r.index].note(line));
+    };
+    let most = r.ctx.config.harness.check_rounds.max(1);
+    // It cannot go on: what it did until then is looked at once more.
+    let mut over = false;
+    for round in 1..=most {
+        let message = if round == 1 {
+            format!("{}: {}", r.task.id, r.task.title)
+        } else {
+            format!("{}: {} (after its checks)", r.task.id, r.task.title)
+        };
+        let w = wt.clone();
+        let some = blocking(move || {
+            worktrees::commit_all(&w, &message)?;
+            worktrees::moved(&w)
+        })
+        .await;
+        // What cannot be committed is not checked: who merges says why.
+        if !some.is_ok_and(|some| some) {
+            return;
+        }
+        note("checks…".into());
+        let steps = &checks.steps.each;
+        let run = checked::Around {
+            ctx: r.ctx,
+            shared: r.shared,
+            records: r.records,
+            trees,
+        };
+        let mut found = checks.look(run, wt, &wt.base_commit, steps, stop).await;
+        if *stop.borrow() {
+            out.ok = false;
+            out.stopped = true;
+            out.text = "stopped while its checks ran".into();
+            return;
+        }
+        found.rounds = round;
+        let words = found.words();
+        note(format!("checks: {words}"));
+        r.records
+            .note(format!("{}: checks {round} of {most}: {words}", r.task.id));
+        let failing = found.failing.clone();
+        r.shared.update(|v| v.tasks[r.index].checked = Some(found));
+        if failing.is_empty() {
+            return;
+        }
+        if round == most || over {
+            note(format!(
+                "still failing after {round} runs: merged and marked"
+            ));
+            return;
+        }
+        let Some(author) = Author::of(r.task.kind, choice, out) else {
+            note("its conversation cannot be continued: merged and marked".into());
+            return;
+        };
+        if let Some(why) = cannot_go_on(r, &author) {
+            note(format!("{why}: merged and marked"));
+            return;
+        }
+        note(format!("→ back to {}", author.choice.describe()));
+        let message = checked::send_back(&failing, round, most);
+        let instead = format!(
+            "{prompt}\n\nAnother agent has done this already, in the folder you are in. {message}"
+        );
+        let go = Go {
+            index: Some(r.index),
+            task_id: &r.task.id,
+            kind: r.task.kind,
+            prompt: message,
+            at,
+            resume: Some(author.resume(instead)),
+            stop: stop.clone(),
+        };
+        let next = go_on(r, &author, go).await;
+        out.add(&next);
+        out.take_session(&next);
+        if next.stopped {
+            out.ok = false;
+            out.stopped = true;
+            out.text.clone_from(&next.text);
+            return;
+        }
+        if !next.ok {
+            note(format!(
+                "it could not go on: {}",
+                events::one_line(&next.text, 200)
+            ));
+            over = true;
+            continue;
+        }
+        out.text = format!("{}\n\nAfter its checks failed: {}", out.text, next.text);
+    }
+}
+
+/// Why the author of some work cannot go on with it now, if so: its plan's
+/// limit is reached, or the budget spent.
+fn cannot_go_on(r: &TreeRun<'_>, author: &Author) -> Option<String> {
+    let ex = r.exhausted.lock().map(|e| e.clone()).unwrap_or_default();
+    let live = Live {
+        ctx: r.ctx,
+        exhausted: &ex,
+        spent: r.shared.read(|v| v.spent).unwrap_or(0.0),
+        writes: r.task.kind.writes(),
+    };
+    let why = live.unavailable(&author.choice.backend)?;
+    let handoff = Handoff::of(&r.task.id, r.task.kind, &author.choice, None);
+    r.records.write(&handoff, "skipped", &why);
+    Some(why)
+}
+
+/// Lets the author of some work go on in its conversation: a hand-off as any
+/// other, which counts and is recorded (D-100).
+async fn go_on(r: &TreeRun<'_>, author: &Author, go: Go<'_>) -> Outcome {
+    let (id, kind, choice) = (go.task_id, go.kind, &author.choice);
+    r.records.write(
+        &Handoff::of(id, kind, choice, None),
+        "started",
+        "goes on with its own work",
+    );
+    let out = one_attempt(r.ctx, r.shared, r.records, choice, go).await;
+    exhaust(r.exhausted, choice, &out);
+    let how = match (out.ok, out.stopped) {
+        (true, _) => "done",
+        (false, true) => "stopped",
+        (false, false) => "failed",
+    };
+    let ended = Handoff::of(id, kind, choice, out.account.as_deref());
+    r.records.write(&ended, how, &out.text);
+    out
 }
 
 /// A task that changes files, in a worktree of its own made from the
-/// plan's branch: run, committed, merged into the plan's branch. A
+/// plan's branch: run, committed, checked, merged into the plan's branch. A
 /// conflict runs it again on top of the branch as it is now, once; a
 /// second leaves the plan to the user (D-113).
 async fn run_in_tree(
@@ -1192,19 +1697,23 @@ async fn run_in_tree(
         r.shared.update(|v| v.tasks[r.index].note(line));
     };
     let mut again = String::new();
+    let mut author = r.go_on.cloned();
     for attempt in 0..2 {
+        if let Some(why) = author.as_ref().and_then(|a| cannot_go_on(r, a)) {
+            let out = Outcome {
+                text: why,
+                ..Outcome::default()
+            };
+            return (out, None);
+        }
+        // Before the worktree: one merged meanwhile may not be in it.
+        let began = r.checks.map(PlanChecks::merges);
         let name = tree_name(&trees.plan.name, &r.task.id, attempt);
-        let (store, repo) = (trees.store.clone(), trees.repo.clone());
-        let req = NewWorktree {
-            name: Some(name),
-            from: Some(trees.plan.branch.clone()),
-            branch: None,
-            title: r.task.title.clone(),
-            origin: trees.plan.origin.clone(),
-            ports: false,
-        };
-        let wt = match blocking(move || store.create(&repo, &req)).await {
-            Ok(w) => w,
+        let grown = trees
+            .grow(r.shared, r.records, name, &trees.plan.branch, &r.task.title)
+            .await;
+        let (wt, made) = match grown {
+            Ok(all) => all,
             Err(e) => {
                 let out = Outcome {
                     text: format!("its worktree could not be made: {e}"),
@@ -1213,24 +1722,58 @@ async fn run_in_tree(
                 return (out, None);
             }
         };
+        let at = Place {
+            folder: &wt.path,
+            made: made.as_ref(),
+        };
         note(format!("worktree {}", wt.name));
-        let mut prompt = task_prompt(r.goal, &wt.path, r.task, r.inputs);
-        prompt.push_str(&again);
-        let (mut out, choice) = attempt_all(
-            r.ctx,
-            r.shared,
-            Some(r.index),
-            &r.task.id,
-            r.task.kind,
-            r.task.backend.as_deref(),
-            prompt,
-            r.exhausted,
-            r.records,
-            r.authors,
-            stop.clone(),
-            &wt.path,
-        )
-        .await;
+        let now = r
+            .checks
+            .and_then(PlanChecks::known_failures)
+            .unwrap_or_default()
+            + &again;
+        // All that a new conversation has to know.
+        let whole = task_prompt(r.goal, &wt.path, r.task, r.inputs) + &now;
+        let (mut out, choice) = match &author {
+            Some(author) => {
+                note(format!("→ {}", author.choice.describe()));
+                let go = Go {
+                    index: Some(r.index),
+                    task_id: &r.task.id,
+                    kind: r.task.kind,
+                    prompt: format!("{}{now}", r.task.prompt),
+                    at,
+                    resume: Some(author.resume(whole.clone())),
+                    stop: stop.clone(),
+                };
+                let out = go_on(r, author, go).await;
+                (out, Some(author.choice.clone()))
+            }
+            None => {
+                attempt_all(
+                    r.ctx,
+                    r.shared,
+                    Some(r.index),
+                    &r.task.id,
+                    r.task.kind,
+                    r.task.backend.as_deref(),
+                    whole.clone(),
+                    r.exhausted,
+                    r.records,
+                    r.authors,
+                    stop.clone(),
+                    at,
+                )
+                .await
+            }
+        };
+        if let (true, Some(checks), Some(choice)) = (out.ok, r.checks, &choice) {
+            rounds(r, trees, checks, &wt, at, &mut out, choice, &whole, &stop).await;
+        }
+        if let (Some(a), Some(now)) = (&mut author, out.resume(String::new())) {
+            trees.went_on(&a.resume.session, &now);
+            a.resume = now;
+        }
         let store = trees.store.clone();
         if !out.ok {
             // Kept for a look (`termos worktree restore`): what it did so
@@ -1300,11 +1843,46 @@ async fn run_in_tree(
                 return (out, choice);
             }
             Ok(Some(_)) => {
-                note(format!("merged into {}", trees.plan.branch));
+                let checked = r
+                    .shared
+                    .read(|v| v.tasks[r.index].checked.clone())
+                    .flatten();
+                let mark = checked
+                    .as_ref()
+                    .filter(|c| !c.failing.is_empty())
+                    .map(|c| checked::mark(&c.failing));
+                if let (Some(c), Some(began), Some(checked)) = (r.checks, began, &checked) {
+                    c.merged(&r.task.id, began, checked);
+                }
+                note(match &mark {
+                    Some(m) => format!("merged into {}, though {m}", trees.plan.branch),
+                    None => format!("merged into {}", trees.plan.branch),
+                });
+                if let Some(c) = checked.filter(|c| !c.failing.is_empty()) {
+                    // The tasks that build on it have to know. Which tests
+                    // they are, they are told as data ([`PlanChecks`]).
+                    let steps: Vec<&str> = c.failing.iter().map(|f| f.done.step.as_str()).collect();
+                    out.text = format!(
+                        "{}\n\nMerged, but its checks still fail: {}",
+                        out.text,
+                        steps.join(", ")
+                    );
+                }
+                if let Some(choice) = &choice {
+                    trees.authored(&r.task.id, r.task.kind, choice, &out);
+                }
                 return (out, choice);
             }
             Err(e @ WorktreeError::Conflict { .. }) if attempt == 0 => {
                 note(format!("{e}; again on top of {}", trees.plan.branch));
+                // Its work is gone, but not what it has used.
+                r.shared.update(|v| {
+                    let t = &mut v.tasks[r.index];
+                    t.tokens.add(out.tokens);
+                    t.cost = backends::sum(t.cost, out.cost);
+                    t.estimate = backends::sum(t.estimate, out.estimate);
+                    t.checked = None;
+                });
                 again = format!(
                     "\n\nA first attempt at this task conflicted with changes that other tasks made meanwhile ({e}). \
                      The folder now has their changes: do the task on top of them.\n"
@@ -1326,6 +1904,161 @@ async fn run_in_tree(
         ..Outcome::default()
     };
     (out, None)
+}
+
+/// A review that found something: its findings go back to the agent whose
+/// work it is, once, and the checks run again. Whether they are right is for
+/// that agent to say, and for the user, who reviews the plan (D-141).
+async fn address_findings(
+    r: &TreeRun<'_>,
+    trees: &Arc<PlanTrees>,
+    out: &mut Outcome,
+    stop: watch::Receiver<bool>,
+) {
+    let found = checked::findings(&out.text);
+    if !out.ok || found == Some(0) {
+        return;
+    }
+    let note = |line: &str| {
+        r.shared.update(|v| v.tasks[r.index].note(line.to_owned()));
+    };
+    let about: Vec<&str> = r.task.depends_on.iter().map(String::as_str).collect();
+    if found.is_none() {
+        if trees.author(&about).is_some() {
+            note(
+                "it does not end with a line `Findings: N`, so nothing it says went back to the author",
+            );
+        }
+        return;
+    }
+    let Some(_one) = checked::turn(&trees.taking_up, &stop).await else {
+        out.ok = false;
+        out.stopped = true;
+        return;
+    };
+    let Some(author) = trees.author(&about) else {
+        note("no agent here can take up what it found");
+        return;
+    };
+    let task = Task {
+        kind: author.kind,
+        title: format!("What the review found ({})", r.task.title),
+        prompt: checked::to_author(&out.text, &trees.plan.path),
+        ..r.task.clone()
+    };
+    let run = TreeRun {
+        task: &task,
+        go_on: Some(&author),
+        ..*r
+    };
+    // A review needs hardly more than this; the box keeps the two apart.
+    let (fixed, _) = Box::pin(run_in_tree(&run, trees, stop)).await;
+    out.add(&fixed);
+    out.stopped |= fixed.stopped;
+    if fixed.conflict {
+        out.ok = false;
+        out.conflict = true;
+        out.text = fixed.text;
+        return;
+    }
+    if fixed.stopped {
+        out.ok = false;
+    }
+    let who = author.choice.backend.title();
+    out.text = if fixed.ok {
+        format!("{}\n\n{who} on these findings: {}", out.text, fixed.text)
+    } else {
+        format!(
+            "{}\n\n{who} did not take them up: {}",
+            out.text,
+            events::one_line(&fixed.text, 300)
+        )
+    };
+}
+
+/// All checks, once, on what the plan has merged.
+async fn check_result(
+    ctx: &Arc<Context>,
+    shared: &Shared,
+    trees: &Arc<PlanTrees>,
+    checks: &PlanChecks,
+    records: &Records,
+    stop: &watch::Receiver<bool>,
+) {
+    if !some_work(shared, Some(trees)).await {
+        return;
+    }
+    shared.update(|v| v.checking = true);
+    let run = checked::Around {
+        ctx,
+        shared,
+        records,
+        trees,
+    };
+    let found = checks.look_at_all(run, stop).await;
+    if let Some(found) = &found {
+        records.note(format!("checks on the result: {}", found.words()));
+    }
+    shared.update(|v| {
+        v.checking = false;
+        v.checked = found;
+    });
+}
+
+/// Once the user stops it.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|s| *s).await.is_err() {
+        // Nobody can any more.
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Does `work`, which ends early once `stopper` tells it to: when the user
+/// stops the run, or the last task that waited for it, or nobody is there any
+/// more. Whether that was so.
+async fn unless_stopped(
+    shared: &Shared,
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+    stopper: watch::Sender<bool>,
+    work: impl Future<Output = ()>,
+) -> bool {
+    tokio::pin!(work);
+    let (mut stopped, mut open) = (false, true);
+    loop {
+        tokio::select! {
+            () = &mut work => return stopped,
+            cmd = rx.recv(), if open => {
+                open = cmd.is_some();
+                let stop = match cmd {
+                    Some(Command::Stop(Some(task))) => !others_wait(shared, &task),
+                    Some(Command::Stop(None)) | None => true,
+                    Some(_) => false,
+                };
+                if stop {
+                    stopped = true;
+                    let _ = stopper.send(true);
+                }
+            }
+        }
+    }
+}
+
+/// Stops `task` if it waits; whether others still do.
+fn others_wait(shared: &Shared, task: &str) -> bool {
+    stop_waiting(shared, task);
+    shared
+        .read(|v| v.tasks.iter().any(|t| t.state == TaskState::Waiting))
+        .unwrap_or(false)
+}
+
+/// Stops a task that has not begun.
+fn stop_waiting(shared: &Shared, task: &str) {
+    shared.update(|v| {
+        let mut waiting = v.tasks.iter_mut().filter(|t| t.state == TaskState::Waiting);
+        if let Some(t) = waiting.find(|t| t.task.id == task) {
+            t.state = TaskState::Stopped;
+        }
+    });
 }
 
 /// Why a task's work is not in the plan's branch: in short on the first
@@ -1387,6 +2120,13 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
     }) else {
         return;
     };
+    let h = &ctx.config.harness;
+    let writes = tasks.iter().any(|t| t.kind.writes());
+    // Without a worktree nothing is checked, so there is nothing to ask.
+    let checked = h.checks && h.worktrees && writes;
+    let Some(said) = asking::settle(ctx, shared, rx, writers(ctx, &tasks), checked).await else {
+        return;
+    };
     shared.update(|v| v.phase = Phase::Running);
     let records = open_records(ctx, &id);
     records.note(format!(
@@ -1397,14 +2137,31 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
             .collect::<Vec<_>>()
             .join(", ")
     ));
-    let trees = plan_trees(ctx, shared, &id, &goal, &records).await;
+    for line in said {
+        shared.say(&records, line);
+    }
+    let mut trees = plan_trees(ctx, shared, &id, &goal, &records).await;
+    let mut stopping = false;
+    if let Some(t) = trees.as_mut().filter(|_| writes) {
+        let (stopper, stop) = watch::channel(false);
+        let work = setup::run(ctx, shared, &records, t, stop);
+        stopping = unless_stopped(shared, rx, stopper, work).await;
+    }
+    let trees = trees.map(Arc::new);
+    let checks = match &trees {
+        Some(t) if writes && !stopping => {
+            PlanChecks::of(ctx, shared, &records, t).await.map(Arc::new)
+        }
+        _ => None,
+    };
     let exhausted = Arc::new(Mutex::new(BTreeSet::new()));
     let parallel = ctx.config.harness.parallel.max(1);
     let mut stops: Vec<watch::Sender<bool>> =
         tasks.iter().map(|_| watch::channel(false).0).collect();
     let mut running: tokio::task::JoinSet<(usize, Outcome, Option<Choice>)> =
         tokio::task::JoinSet::new();
-    let mut stopping = false;
+    // Whether somebody can still say something.
+    let mut open = true;
     loop {
         // Start what can start.
         let snapshot = shared.read(|v| v.tasks.clone()).unwrap_or_default();
@@ -1516,29 +2273,34 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
             );
             let stop = stops[i].subscribe();
             let trees2 = trees.clone();
+            let checks2 = checks.clone();
             running.spawn_local(async move {
+                let run = TreeRun {
+                    ctx: &ctx2,
+                    shared: &shared2,
+                    index: i,
+                    task: &task,
+                    goal: &goal2,
+                    inputs: &inputs,
+                    exhausted: &exhausted2,
+                    records: &records2,
+                    authors: &authors,
+                    checks: checks2.as_deref(),
+                    go_on: None,
+                };
                 let (out, choice) = match &trees2 {
-                    Some(t) if task.kind.writes() => {
-                        let run = TreeRun {
-                            ctx: &ctx2,
-                            shared: &shared2,
-                            index: i,
-                            task: &task,
-                            goal: &goal2,
-                            inputs: &inputs,
-                            exhausted: &exhausted2,
-                            records: &records2,
-                            authors: &authors,
-                        };
-                        run_in_tree(&run, t, stop).await
-                    }
+                    Some(t) if task.kind.writes() => run_in_tree(&run, t, stop).await,
                     _ => {
                         // Read-only tasks look at the plan's worktree.
-                        let project = trees2
-                            .as_ref()
-                            .map_or_else(|| ctx2.project.clone(), |t| t.plan.path.clone());
-                        let prompt = task_prompt(&goal2, &project, &task, &inputs);
-                        attempt_all(
+                        let at = match &trees2 {
+                            Some(t) => Place {
+                                folder: &t.plan.path,
+                                made: t.made.as_ref().map(|m| &m.scripts),
+                            },
+                            None => Place::plain(&ctx2.project),
+                        };
+                        let prompt = task_prompt(&goal2, at.folder, &task, &inputs);
+                        let (mut out, choice) = attempt_all(
                             &ctx2,
                             &shared2,
                             Some(i),
@@ -1549,10 +2311,14 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
                             &exhausted2,
                             &records2,
                             &authors,
-                            stop,
-                            &project,
+                            stop.clone(),
+                            at,
                         )
-                        .await
+                        .await;
+                        if let Some(t) = trees2.as_ref().filter(|_| task.kind == TaskKind::Review) {
+                            address_findings(&run, t, &mut out, stop).await;
+                        }
+                        (out, choice)
                     }
                 };
                 (i, out, choice)
@@ -1568,8 +2334,8 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
                     let t = &mut v.tasks[i];
                     t.finished = Some(Instant::now());
                     t.tokens.add(out.tokens);
-                    t.cost = out.cost.or(t.cost);
-                    t.estimate = out.estimate.or(t.estimate);
+                    t.cost = backends::sum(t.cost, out.cost);
+                    t.estimate = backends::sum(t.estimate, out.estimate);
                     t.session.clone_from(&out.session);
                     for d in &out.denied {
                         t.note(format!("! not allowed: {d}"));
@@ -1593,8 +2359,9 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
                     records.note(format!("stopped: {}", events::one_line(&out.text, 500)));
                 }
             }
-            cmd = rx.recv() => match cmd {
+            cmd = rx.recv(), if open => match cmd {
                 Some(Command::Stop(None)) | None => {
+                    open = cmd.is_some();
                     stopping = true;
                     for s in &stops {
                         let _ = s.send(true);
@@ -1604,18 +2371,31 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
                     let found = shared.read(|v| v.tasks.iter().position(|t| t.task.id == task)).flatten();
                     if let Some(i) = found {
                         let _ = stops[i].send(true);
-                        let waiting = shared.read(|v| v.tasks[i].state == TaskState::Waiting).unwrap_or(false);
-                        if waiting {
-                            shared.update(|v| v.tasks[i].state = TaskState::Stopped);
-                        }
+                        stop_waiting(shared, &task);
                     }
                 }
                 // Planning or running again waits for this run.
-                Some(Command::Plan(_) | Command::Run | Command::Best(..) | Command::Keep(_)) => {}
+                Some(
+                    Command::Plan(_)
+                    | Command::Run
+                    | Command::Best(..)
+                    | Command::Keep(_)
+                    | Command::Answer(_),
+                ) => {}
             },
         }
     }
     stops.clear();
+    let unchecked = checks.is_none() && some_work(shared, trees.as_deref()).await;
+    if let (Some(t), Some(c)) = (&trees, checks) {
+        if !stopping {
+            let (stopper, stop) = watch::channel(false);
+            let work = check_result(ctx, shared, t, &c, &records, &stop);
+            unless_stopped(shared, rx, stopper, work).await;
+        }
+        // The last one who has it.
+        c.close();
+    }
     let failed = shared
         .read(|v| {
             v.tasks
@@ -1636,12 +2416,49 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
             t.plan.path.display()
         ));
     }
-    shared.update(|v| v.phase = Phase::Finished { failed });
+    if unchecked {
+        records.note("the work is unchecked".into());
+    }
+    shared.update(|v| {
+        v.unchecked = unchecked;
+        v.phase = Phase::Finished { failed };
+    });
+}
+
+/// Whether the plan has changed something: its branch, or (in place) what
+/// its tasks were allowed to.
+async fn some_work(shared: &Shared, trees: Option<&PlanTrees>) -> bool {
+    match trees {
+        Some(t) => {
+            let plan = t.plan.clone();
+            blocking(move || worktrees::moved(&plan))
+                .await
+                .unwrap_or(false)
+        }
+        None => shared
+            .read(|v| {
+                v.tasks
+                    .iter()
+                    .any(|t| t.task.kind.writes() && t.state == TaskState::Done)
+            })
+            .unwrap_or(false),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The state before a task and the result have worktrees too.
+    #[test]
+    fn no_task_has_the_name_of_another_worktree_of_the_plan() {
+        let names = |task: &str| [0, 1].map(|n| tree_name("plan-1", task, n));
+        assert_eq!(names("t1"), ["plan-1-t1", "plan-1-t1-2"]);
+        assert_eq!(names("?"), ["plan-1-task", "plan-1-task-2"]);
+        assert_eq!(names("before")[0], "plan-1-task-before");
+        assert_ne!(names("before-2")[0], nth_name("plan-1", BEFORE, 1));
+        assert_ne!(names("Result")[0], nth_name("plan-1", RESULT, 0));
+    }
 
     /// Claude Code compares a rule with the command as it is typed.
     #[test]

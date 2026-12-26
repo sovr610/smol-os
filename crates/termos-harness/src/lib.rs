@@ -12,11 +12,15 @@
 //! - [`route`]: backends, tiers and the order they are tried in;
 //! - [`events`]: what headless Claude Code and Codex CLI print;
 //! - [`backends`]: running one task on one backend;
+//! - [`checks`]: running the project's checks in the sandbox (D-140);
+//! - [`claude_sandbox`]: the sandbox Claude Code runs a task's commands in;
 //! - [`runner`]: the [`runner::Harness`]: planning, approval and the run;
 //! - [`app`]: its window.
 
 pub mod app;
 pub mod backends;
+pub mod checks;
+pub mod claude_sandbox;
 pub mod events;
 pub mod plan;
 pub mod route;

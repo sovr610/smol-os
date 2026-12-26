@@ -22,6 +22,7 @@ use termos_core::config::agents::{AgentsConfig, Price, ProfileConfig, SecretStor
 use termos_core::journal::{self, Journal};
 use termos_core::paths::Paths;
 use termos_core::runs::RunLogs;
+use termos_core::turns::{Moment, Turn, TurnHook};
 use termos_term::{AlacrittyVt, VtBackend};
 use tokio::sync::mpsc;
 
@@ -286,6 +287,9 @@ pub struct Launch {
     /// tasks, D-100): what the session may do by itself, and what it would
     /// ask is an error or a refusal instead.
     pub headless: crate::tools::Headless,
+    /// Told where each turn begins and ends (the undo, D-141). Not for a
+    /// headless session: its project is a worktree, or it changes nothing.
+    pub turns: Option<TurnHook>,
 }
 
 impl std::fmt::Debug for Launch {
@@ -584,7 +588,10 @@ async fn run(launch: Launch, shared: Shared, mut rx: mpsc::UnboundedReceiver<Inp
             Input::Send(text) => {
                 shared.update(|v| v.finished = None);
                 shared.phase(Phase::Busy, "thinking…");
-                match session.turn(text, &mut rx).await {
+                session.tell_turn(Moment::Begins).await;
+                let turn = session.turn(text, &mut rx).await;
+                session.tell_turn(Moment::Ends).await;
+                match turn {
                     Ok(()) => {
                         shared.update(View::turn_finished);
                         shared.phase(Phase::Ready, "");
@@ -627,6 +634,7 @@ struct Session {
     journal: Option<Arc<Journal>>,
     /// Nobody talks to it.
     headless: bool,
+    turns: Option<TurnHook>,
 }
 
 /// Waits for an input the predicate accepts; `None` when the window
@@ -858,10 +866,14 @@ impl Session {
             &profile,
             &launch.workspace,
             launch.home.as_deref(),
-            vec![secrets_file.clone()],
+            vec![secrets_file],
             confinement,
         );
-        let hidden = hidden_paths(launch, &secrets_file);
+        let hidden = sandbox::hidden(
+            &launch.paths,
+            launch.home.as_deref(),
+            launch.record_dir.as_deref(),
+        );
         let setup = SandboxSetup {
             caps: caps.clone(),
             helper: launch.helper.clone(),
@@ -993,6 +1005,7 @@ impl Session {
             workspace,
             journal: launch.journal.clone(),
             headless: launch.headless.is_on(),
+            turns: launch.turns.clone(),
         })
     }
 
@@ -1055,6 +1068,25 @@ impl Session {
             self.shared
                 .error(format!("cannot write the audit log: {e}"));
             self.audit = None;
+        }
+    }
+
+    async fn tell_turn(&self, moment: Moment) {
+        let Some(hook) = self.turns.clone() else {
+            return;
+        };
+        let turn = Turn {
+            who: "termos".into(),
+            account: None,
+            conversation: Some(self.id.clone()),
+            turn: None,
+            pane: None,
+            folder: self.workspace.clone(),
+        };
+        // It reads the project's files.
+        let told = tokio::task::spawn_blocking(move || hook(&turn, moment)).await;
+        if let Err(e) = told {
+            tracing::warn!("a turn was not noted: {e}");
         }
     }
 
@@ -1538,31 +1570,6 @@ async fn read_secret(
             Err(e) => return Err(Some(e.to_string())),
         }
     }
-}
-
-/// What the sandbox hides: credentials in the home folder, the runtime
-/// folder (D-Bus, ssh-agent and TermOS sockets), what TermOS keeps about
-/// the user, and the secrets file.
-fn hidden_paths(launch: &Launch, secrets_file: &std::path::Path) -> Vec<PathBuf> {
-    let mut hidden: Vec<PathBuf> = launch
-        .home
-        .iter()
-        .flat_map(|h| {
-            crate::policy::SENSITIVE_IN_HOME
-                .iter()
-                .map(move |s| h.join(s))
-        })
-        .collect();
-    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        hidden.push(PathBuf::from(run));
-    }
-    hidden.push(launch.paths.runtime_dir.clone());
-    hidden.extend(crate::sandbox::private_folders(
-        &launch.paths,
-        launch.record_dir.as_deref(),
-    ));
-    hidden.push(secrets_file.to_owned());
-    hidden
 }
 
 fn tool_result(id: &str, out: Output) -> Block {

@@ -8,20 +8,24 @@
 //! are discarded.
 
 use super::{
-    Arc, BTreeSet, Check, CheckResult, Context, Instant, Mutex, Outcome, Phase, RunView, Shared,
-    TaskView, attempt_all, blocking, events, open_records, planned_routes, watch,
+    Arc, BTreeSet, Check, CheckResult, Context, Instant, Mutex, Outcome, Phase, Place, RunView,
+    Shared, TaskView, attempt_all, blocking, checks_policy, events, open_records, planned_routes,
+    watch,
 };
+use crate::checks::{self, Cache, Policy};
 use crate::plan::Task;
 use crate::route;
 use termos_core::config::Config;
 use termos_core::config::harness::TaskKind;
-use termos_core::runs::RunLogs;
-use termos_devkit::run::{End, Run, Runner};
-use termos_devkit::worktrees::{self, NewWorktree, Repo, Store, Worktree};
+use termos_devkit::checks::Outcome as Came;
+use termos_devkit::worktrees::{self, Hooks, NewWorktree, Repo, Store, Worktree};
 use tokio::sync::mpsc;
 
 /// The last lines of an attempt's tests that are shown.
 const TAIL: usize = 200;
+
+/// How the line about tests that did not run begins in an attempt's log.
+pub const NOT_RUN: &str = "tests not run";
 
 /// The most attempts at once.
 pub const MAX: usize = 8;
@@ -101,6 +105,10 @@ pub(super) async fn run(
 ) {
     let id = termos_ai::history::new_id();
     let tasks = attempts(&prompt, &spec);
+    let writers = super::writers(ctx, &tasks);
+    let Some(said) = super::asking::settle(ctx, shared, rx, writers, true).await else {
+        return;
+    };
     let routes = planned_routes(ctx, &tasks);
     let summary = format!(
         "Best of {}: {}",
@@ -115,10 +123,7 @@ pub(super) async fn run(
             .join(", ")
     );
     shared.update(|v| {
-        *v = RunView {
-            notes: std::mem::take(&mut v.notes),
-            ..RunView::new()
-        };
+        *v = RunView::fresh(&ctx.config);
         v.id.clone_from(&id);
         v.goal.clone_from(&prompt);
         v.summary.clone_from(&summary);
@@ -137,6 +142,9 @@ pub(super) async fn run(
         tasks.len(),
         events::one_line(&prompt, 300)
     ));
+    for line in said {
+        shared.say(&records, line);
+    }
     let Some(data_dir) = ctx.data_dir.clone() else {
         shared.update(|v| {
             v.phase =
@@ -163,12 +171,11 @@ pub(super) async fn run(
         }
     };
     if worktrees::has_changes(&ctx.project) {
-        shared.update(|v| {
-            v.notes.push(format!(
-                "Changes not committed in {} are not in the attempts' worktrees.",
-                ctx.project.display()
-            ));
-        });
+        let line = format!(
+            "Changes not committed in {} are not in the attempts' worktrees.",
+            ctx.project.display()
+        );
+        shared.say(&records, line);
     }
     let exhausted = Arc::new(Mutex::new(BTreeSet::new()));
     let mut stops: Vec<watch::Sender<bool>> =
@@ -198,6 +205,8 @@ pub(super) async fn run(
             (one.index, out, choice)
         });
     }
+    // Whether somebody can still say something.
+    let mut open = true;
     loop {
         if running.is_empty() {
             break;
@@ -226,8 +235,9 @@ pub(super) async fn run(
                     };
                 });
             }
-            cmd = rx.recv() => match cmd {
+            cmd = rx.recv(), if open => match cmd {
                 Some(super::Command::Stop(None)) | None => {
+                    open = cmd.is_some();
                     for s in &stops {
                         let _ = s.send(true);
                     }
@@ -283,6 +293,9 @@ impl Attempt {
             title: events::one_line(&self.task.prompt, 120),
             origin: format!("best:{}", self.id),
             ports: true,
+            // They can run what the project has, unasked and with nobody
+            // there.
+            hooks: Hooks::Off,
         };
         let wt = match blocking(move || store.create(&repo, &req)).await {
             Ok(w) => w,
@@ -314,7 +327,7 @@ impl Attempt {
             &self.records,
             &[],
             stop.clone(),
-            &wt.path,
+            Place::plain(&wt.path),
         )
         .await;
         if !out.ok {
@@ -348,77 +361,85 @@ impl Attempt {
             self.shared
                 .update(|v| v.tasks[self.index].changes = Some(stat));
         }
-        if let Some(check) = check(&self.ctx, &wt, stop).await {
-            self.note(format!(
-                "tests {}: {}{}",
-                check.result.word(),
-                check.command,
-                check.whole()
-            ));
-            self.shared
-                .update(|v| v.tasks[self.index].check = Some(check));
+        match check(&self.ctx, &wt, stop).await {
+            None => {}
+            Some(Err(why)) => {
+                let line = format!("{NOT_RUN}: {why}");
+                self.shared.say(&self.records, line.clone());
+                self.note(line);
+            }
+            Some(Ok(check)) => {
+                self.note(format!(
+                    "tests {}: {}{}",
+                    check.result.word(),
+                    check.command,
+                    check.whole()
+                ));
+                self.shared
+                    .update(|v| v.tasks[self.index].check = Some(check));
+            }
         }
         (out, choice)
     }
 }
 
-/// The project's test task (`termos task test`), run in the attempt's
-/// worktree with its ports; `None` when the project has none. `stop` stops it
-/// with the attempt.
-async fn check(ctx: &Context, wt: &Worktree, mut stop: watch::Receiver<bool>) -> Option<Check> {
-    let trusted = termos_devkit::trust::check(ctx.data_dir.as_deref(), &wt.path).allowed();
-    let command = termos_devkit::tasks::find_as(&wt.path, trusted)
-        .ok()
-        .flatten()?
-        .task("test")
-        .map(|(_, t)| t.command.clone())?;
-    let runner = Runner::new();
-    let stopper = runner.stopper();
-    let (dir, env, line) = (wt.path.clone(), wt.env(), command.clone());
-    let logs = RunLogs::new(&ctx.state_dir);
-    let data_dir = ctx.data_dir.clone();
-    let limit = std::time::Duration::from_secs(ctx.config.harness.task_minutes.max(1) * 60);
-    let mut run = tokio::task::spawn_blocking(move || {
-        runner.run(&Run {
-            command: &line,
-            dir: &dir,
-            env: &env,
-            limit,
-            data_dir: data_dir.as_deref(),
-            logs: &logs,
-            tail: TAIL,
-        })
+/// The project's tests, run in the attempt's worktree with its ports, in the
+/// sandbox (D-140); `None` when the project has none, an error when they did
+/// not run. `stop` stops them with the attempt.
+async fn check(
+    ctx: &Context,
+    wt: &Worktree,
+    stop: watch::Receiver<bool>,
+) -> Option<Result<Check, String>> {
+    let (data, state) = (ctx.data_dir.clone(), ctx.state_dir.clone());
+    let (top, project) = (wt.path.clone(), ctx.project.clone());
+    let limit = std::time::Duration::from_secs(ctx.config.harness.check_minutes.max(1) * 60);
+    let ready = tokio::task::spawn_blocking(move || {
+        // The project can be a folder of the repository.
+        let below = termos_core::project::repository(&project)
+            .and_then(|t| Some(project.strip_prefix(t).ok()?.to_owned()))
+            .unwrap_or_default();
+        let dir = top.join(&below);
+        let trusted = termos_devkit::trust::check(data.as_deref(), &dir).allowed();
+        let found = termos_devkit::checks::find(&top, &below, trusted);
+        let test = found.all().find(|s| s.name.starts_with("test")).cloned()?;
+        // Attempts do not see each other's: this one goes with the run.
+        let cache = Cache::new(&state).map_err(|e| format!("no folder for its caches: {e}"));
+        Some(cache.map(|c| (test, dir, c)))
     });
-    let ran = loop {
-        tokio::select! {
-            ran = &mut run => break ran.ok()?,
-            Ok(()) = stop.changed() => {
-                if *stop.borrow() {
-                    stopper.stop();
-                }
-            }
-        }
+    let (step, dir, cache) = match ready.await.ok()?? {
+        Ok(all) => all,
+        Err(why) => return Some(Err(why)),
     };
-    let mut output = ran.output.tail.join("\n");
-    match ran.end {
-        End::TimedOut => {
-            output.push_str(&format!("\nstopped after {} minutes", limit.as_secs() / 60))
-        }
-        End::Stopped => output.push_str("\nstopped"),
-        End::Exited(_) | End::NotStarted => {}
-    }
-    Some(Check {
-        result: if ran.passed() {
-            CheckResult::Passed
-        } else if ran.no_tests(&command) {
-            CheckResult::NoTests
-        } else {
+    let policy = Policy {
+        tail: TAIL,
+        ..checks_policy(ctx, &dir, wt.env(), &cache, limit)
+    };
+    let done = checks::run(&wt.path, &[step], &policy, stop, None).await;
+    drop(cache);
+    let done = done.into_iter().next()?;
+    let mut output = done.tail.join("\n");
+    let result = match done.outcome {
+        Came::Passed => CheckResult::Passed,
+        Came::NoTests => CheckResult::NoTests,
+        Came::Failed => CheckResult::Failed,
+        Came::TimedOut => {
+            output.push_str(&format!("\nstopped after {} minutes", limit.as_secs() / 60));
             CheckResult::Failed
-        },
-        command,
+        }
+        Came::Stopped => return Some(Err("stopped".into())),
+        // Nobody is there to ask while the attempts run.
+        Came::NotRun(why) if why.starts_with(checks::NO_SANDBOX) => {
+            return Some(Err(format!("{why} (`termos check` asks)")));
+        }
+        Came::NotRun(why) => return Some(Err(why)),
+    };
+    Some(Ok(Check {
+        result,
+        command: done.command,
         output: output.trim_start().to_owned(),
-        log: ran.output.id,
-    })
+        log: done.log,
+    }))
 }
 
 /// Keeps attempt `index`: the other attempts' worktrees are discarded and

@@ -203,8 +203,15 @@ pub enum Command {
     ReviewOpen(String),
     /// The same against a branch: `BRANCH [FOLDER]`.
     ReviewSince(String),
+    /// The same against where the last agent's turn began (D-141).
+    ReviewTurn(String),
     /// `termos commit` for this checkout, in a window.
     ReviewCommit(String),
+    /// `termos check` for this checkout, in a window (D-141).
+    ReviewCheck(String),
+    /// The agents' turns in the checkout a folder is in (empty: the focused
+    /// pane's), to take one back (D-141).
+    UndoOpen(String),
     /// The comments of the review in this window to an agent: its pane, a
     /// CLI to start, or `copy` (the menu's choice).
     ReviewSend(PaneId, String),
@@ -474,8 +481,20 @@ pub const COMMANDS: &[CommandInfo] = &[
         "Review: what changed here since the last commit",
     ),
     info(
+        "review.turn",
+        "Review: what the last agent's turn here changed",
+    ),
+    info(
         "review.commit",
         "Commit here: shows what changed and asks first",
+    ),
+    info(
+        "review.check",
+        "Check here: runs the project's checks, lint and tests",
+    ),
+    info(
+        "undo.open",
+        "Undo: the agents' turns here, to take one back",
     ),
     CommandInfo {
         name: "review.since",
@@ -639,12 +658,15 @@ pub const COMMANDS: &[CommandInfo] = &[
 
 /// Commands whose argument is the rest of the line: a path, spaces and
 /// all. The flag says whether the path may be left out.
-const PATH_COMMANDS: [(&str, bool); 8] = [
+const PATH_COMMANDS: [(&str, bool); 11] = [
     ("image.open", false),
     ("markdown.open", false),
     ("files.open", true),
     ("review.open", true),
     ("review.commit", true),
+    ("review.turn", true),
+    ("review.check", true),
+    ("undo.open", true),
     // Before `file.open`, which it starts with.
     ("file.open-system", false),
     ("file.open", false),
@@ -658,6 +680,9 @@ fn path_command(name: &str, path: String) -> Option<Command> {
         "files.open" => Command::FilesOpen(path),
         "review.open" => Command::ReviewOpen(path),
         "review.commit" => Command::ReviewCommit(path),
+        "review.turn" => Command::ReviewTurn(path),
+        "review.check" => Command::ReviewCheck(path),
+        "undo.open" => Command::UndoOpen(path),
         "file.open" => Command::FileOpen(path),
         "file.edit" => Command::FileEdit(path),
         "file.open-system" => Command::FileOpenSystem(path),
@@ -1224,6 +1249,12 @@ impl fmt::Display for Command {
             Command::ReviewSince(a) => write!(f, "review.since {a}"),
             Command::ReviewCommit(d) if d.is_empty() => f.write_str("review.commit"),
             Command::ReviewCommit(d) => write!(f, "review.commit {d}"),
+            Command::ReviewTurn(d) if d.is_empty() => f.write_str("review.turn"),
+            Command::ReviewTurn(d) => write!(f, "review.turn {d}"),
+            Command::ReviewCheck(d) if d.is_empty() => f.write_str("review.check"),
+            Command::ReviewCheck(d) => write!(f, "review.check {d}"),
+            Command::UndoOpen(d) if d.is_empty() => f.write_str("undo.open"),
+            Command::UndoOpen(d) => write!(f, "undo.open {d}"),
             Command::ReviewSend(w, to) => write!(f, "review.send {} {to}", w.0),
         }
     }
@@ -1316,6 +1347,10 @@ mod tests {
             ("review.open /a b/c", Command::ReviewOpen("/a b/c".into())),
             ("review.since main", Command::ReviewSince("main".into())),
             ("review.commit /a", Command::ReviewCommit("/a".into())),
+            ("review.turn", Command::ReviewTurn(String::new())),
+            ("review.check /a b", Command::ReviewCheck("/a b".into())),
+            ("undo.open", Command::UndoOpen(String::new())),
+            ("undo.open /a b", Command::UndoOpen("/a b".into())),
             (
                 "review.since main /a b",
                 Command::ReviewSince("main /a b".into()),

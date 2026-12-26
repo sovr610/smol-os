@@ -144,13 +144,9 @@ pub fn command_line(
         .iter()
         .map(|p| crate::policy::expand_home(p, home))
         .collect();
-    let hidden: Vec<PathBuf> = home
-        .iter()
-        .flat_map(|h| {
-            crate::policy::SENSITIVE_IN_HOME
-                .iter()
-                .map(move |s| h.join(s))
-        })
+    let hidden: Vec<PathBuf> = crate::sandbox::credentials(home)
+        .into_iter()
+        .chain(crate::sandbox::container_sockets_here())
         .chain(private.iter().cloned())
         .filter(|h| {
             !writable
@@ -163,7 +159,9 @@ pub fn command_line(
         writable,
         readable: Vec::new(),
         hidden,
-        network: preset.network,
+        // TermOS's own among them, for its MCP server.
+        hide_sockets: false,
+        network: crate::sandbox::Network::full(preset.network),
         cwd: workspace.to_owned(),
         keep_env: true,
         git_writable: false,

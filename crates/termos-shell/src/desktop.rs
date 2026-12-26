@@ -112,6 +112,10 @@ pub struct Pane {
     pub attention: Option<Attention>,
     /// The agent CLI its hooks reported, for restoring it (D-116).
     pub hooked: Option<Hooked>,
+    /// The process group of the agent whose hooks spoke last, and when it was
+    /// first heard of (Unix milliseconds): with another one, the agent that
+    /// was here before is gone (D-141).
+    agent_since: Option<(Option<u32>, i64)>,
     /// Its agent is in the middle of a turn, as its hooks say (D-139).
     working: bool,
     /// An agent here asked and has no answer yet. Unlike the mark, looking
@@ -570,6 +574,8 @@ pub struct Desktop {
     status_widgets: Vec<Cells>,
     /// The panel of each project task that ran (a re-run replaces it).
     task_panes: BTreeMap<String, PaneId>,
+    /// The window of `termos check` for each folder.
+    check_panes: BTreeMap<PathBuf, PaneId>,
     /// Floating windows' sizes before they were maximized.
     max_restore: BTreeMap<PaneId, Rect>,
     dirty: bool,
@@ -749,6 +755,7 @@ impl Desktop {
             wasm_widgets: Vec::new(),
             status_widgets: Vec::new(),
             task_panes: BTreeMap::new(),
+            check_panes: BTreeMap::new(),
             max_restore: BTreeMap::new(),
             dirty: true,
             layout_changed: true,
@@ -1425,6 +1432,7 @@ impl Desktop {
                 bell: false,
                 attention: None,
                 hooked: None,
+                agent_since: None,
                 asked: false,
                 remote: None,
                 own_program,
@@ -1548,6 +1556,8 @@ impl Desktop {
             Command::AgentDays => Some((LaunchKind::AgentDays, "")),
             Command::ReviewOpen(dir) => Some((LaunchKind::Review, dir.as_str())),
             Command::ReviewSince(arg) => Some((LaunchKind::ReviewSince, arg.as_str())),
+            Command::ReviewTurn(dir) => Some((LaunchKind::ReviewTurn, dir.as_str())),
+            Command::UndoOpen(dir) => Some((LaunchKind::Undo, dir.as_str())),
             _ => None,
         };
         let app = match launched {
@@ -1590,6 +1600,7 @@ impl Desktop {
                 bell: false,
                 attention: None,
                 hooked: None,
+                agent_since: None,
                 asked: false,
                 remote: None,
                 own_program: false,
@@ -3474,6 +3485,13 @@ impl Desktop {
             Command::ReviewSince(arg) => {
                 self.open_review(termos_core::app::LaunchKind::ReviewSince, &arg);
             }
+            Command::ReviewTurn(dir) => {
+                self.open_review(termos_core::app::LaunchKind::ReviewTurn, &dir);
+            }
+            Command::UndoOpen(dir) => {
+                self.open_review(termos_core::app::LaunchKind::Undo, &dir);
+            }
+            Command::ReviewCheck(dir) => self.open_check(&dir, area),
             Command::ReviewSend(window, to) => self.review_send(window, &to),
             Command::ReviewCommit(dir) => {
                 if let Some(dir) = self.folder_named(&dir, "review.commit") {
@@ -4373,7 +4391,8 @@ impl Desktop {
             }
             PtyEvent::Exited(id, code) => {
                 if self.panes.contains_key(&id) {
-                    let task = self.task_panes.values().any(|p| *p == id);
+                    let task = self.task_panes.values().any(|p| *p == id)
+                        || self.check_panes.values().any(|p| *p == id);
                     self.close_pane(id);
                     self.project_answered(id);
                     // A task's panel has said it, and waited for Enter.

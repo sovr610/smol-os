@@ -288,6 +288,12 @@ pub trait Launcher: Send + Sync {
         None
     }
 
+    /// What to tell the user when a project's checks run in the checkout of
+    /// `dir` just now (D-141).
+    fn checks_running(&self, _dir: &std::path::Path, _ctx: &LaunchContext<'_>) -> Option<String> {
+        None
+    }
+
     /// What a new pane in `dir` gets when `dir` is in a worktree: its
     /// name, branch and ports (D-114). Empty elsewhere.
     fn worktree_env(
@@ -367,6 +373,12 @@ pub enum LaunchKind {
     Review,
     /// The same against a branch: "BRANCH FOLDER" (`review.since`).
     ReviewSince,
+    /// The same against where the last agent's turn began (`review.turn
+    /// [folder]`, D-141).
+    ReviewTurn,
+    /// The agents' turns in the checkout a folder is in, to take one back
+    /// (`undo.open [folder]`, D-141).
+    Undo,
     /// The harness running a best-of-N: "SPEC PROMPT" (`harness.best`,
     /// D-114).
     HarnessBest,
