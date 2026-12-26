@@ -231,6 +231,11 @@ pub fn sum(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 /// Something to show while a task runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
+    /// A CLI's session began (or goes on), in this account.
+    Started {
+        session: String,
+        account: Option<String>,
+    },
     /// A tool it used: its name and what on.
     Tool { name: String, detail: String },
     /// Text from the model (its latest message).
@@ -818,6 +823,12 @@ async fn run_cli(
                                     ran.found = want.eq_ignore_ascii_case(is);
                                     ran.other_session = !claude && !ran.found;
                                 }
+                                if let Some(session) = &session {
+                                    progress(Progress::Started {
+                                        session: session.clone(),
+                                        account: program.account.clone(),
+                                    });
+                                }
                                 out.session = session.or(out.session.take());
                             }
                             Event::Text(t) => {
@@ -1066,7 +1077,7 @@ async fn run_api(
         home: api.home.clone(),
         record_dir: api.record_dir.clone(),
         journal: api.journal.clone(),
-        registry: None,
+        list: None,
         provider: b.provider.clone(),
         model: a.choice.model.clone(),
         headless: if a.writes {

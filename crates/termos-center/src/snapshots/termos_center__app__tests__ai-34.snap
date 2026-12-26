@@ -1,0 +1,34 @@
+---
+source: crates/termos-center/src/app.rs
+expression: screen
+---
+  Overview   AI   System   History
+──────────────────────────────────
+ Running agents
+   claude     Fix the… asking
+     asks: wants to use Bash
+     [Go]
+   default    fixture… asking
+     asks: cargo test number 1 of
+     the whole workspace —
+     commands ask in this profile
+     [Approve] [Deny] [Stop]
+     [Audit]
+   default    fixture… working
+     [Stop] [Audit]
+
+ Usage · last 24 h
+   fixture/fixture-coder         …
+ Tool calls  allowed 1 · approved…
+ Most used   run_command 3
+ Audit       3 logs, every chain …
+ Models      router not running ·…
+ MCP servers files (mcp-files)
+ CLI agents  [claude (1 open)]
+
+
+
+
+
+
+ 1-4 tabs · a approve · d deny · …

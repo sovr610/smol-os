@@ -1193,6 +1193,7 @@ fn context(dir: &Path, config: Config, programs: Arc<dyn Programs>) -> Context {
         state_dir: dir.join("state"),
         data_dir: Some(dir.join("data")),
         sandbox: None,
+        list: None,
         journal: None,
         project,
     }

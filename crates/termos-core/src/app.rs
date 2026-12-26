@@ -41,6 +41,9 @@ pub enum AppEffect {
     /// Close the app's window, then paste text into the pane that gets
     /// the focus (as if typed with bracketed paste).
     PasteAndClose(String),
+    /// Show an agent's pane, in whichever session it is, and not behind
+    /// this window.
+    GoTo(crate::agents::Place),
     /// A review's comments for the agent that works in the checkout `dir`
     /// (D-114, D-139): its next message. With none running there, the
     /// first message of a new one. The window closes once they are on
@@ -139,6 +142,15 @@ pub trait App: Send {
     fn attention(&self) -> Option<AppAttention> {
         None
     }
+    /// The user has looked at what [`App::attention`] said.
+    fn seen(&mut self) {}
+    /// Where the window is: told when it opens, and when its session gets
+    /// another name.
+    fn placed(&mut self, place: &crate::agents::Place) {
+        let _ = place;
+    }
+    /// The keys come to this window now; before, they went somewhere else.
+    fn focused(&mut self) {}
     /// The folder an agent's window works in; `None` for everything else.
     /// Text for the agent can then be pasted into it (`pane.ask-agent`).
     fn works_in(&self) -> Option<std::path::PathBuf> {

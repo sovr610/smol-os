@@ -15,9 +15,12 @@ use termos_ai::agent::{self, Input, Item, Launch, Phase, SecretSlot, ToolState};
 use termos_ai::audit;
 use termos_ai::history::{self, Saved};
 use termos_ai::secrets::{Backend, SecretStore};
+use termos_core::agents::{Agents, Answer as Said, Calm, Gone, Place, State};
 use termos_core::config::agents::{
     AgentsConfig, ProfileConfig, ProviderConfig, ProviderKind, SecretRef,
 };
+use termos_core::ids::PaneId;
+use termos_core::input::KeyEvent;
 use termos_core::paths::Paths;
 
 const CANARY: &str = "sk-canary-0000-1111-2222-3333-4444";
@@ -105,6 +108,49 @@ fn wait_until(handle: &agent::Handle, what: &str, f: impl Fn(&agent::View) -> bo
     }
 }
 
+/// Says yes to what it asks now, as its window does.
+fn approve(handle: &agent::Handle) {
+    let question = match &handle.view.lock().expect("view").phase {
+        Phase::Confirm(p) => p.question.id(),
+        other => panic!("nothing to approve: {other:?}"),
+    };
+    handle.send(Input::Approve {
+        question,
+        remember: false,
+    });
+}
+
+/// The user was typing a message when the question came up: that is no
+/// answer. After they stopped, a `y` is. (Closing the window would end the
+/// turn.)
+fn answered_in_its_window(handle: &agent::Handle) -> termos_ai::ui::AgentWindow {
+    use ratatui_core::{buffer::Buffer, layout::Rect};
+    use termos_core::app::App as _;
+    let mut window = termos_ai::ui::AgentWindow::attach(handle.clone());
+    let area = Rect::new(0, 0, 80, 24);
+    let screen = |window: &mut termos_ai::ui::AgentWindow| {
+        let mut buf = Buffer::empty(area);
+        window.render(area, &mut buf, &termos_render::theme::Theme::default());
+        let cells = buf.content().iter();
+        cells.map(|c| c.symbol()).collect::<String>()
+    };
+    let asks = |h: &agent::Handle| matches!(h.view.lock().expect("view").phase, Phase::Confirm(_));
+    assert!(screen(&mut window).contains("y allow"));
+    for c in "yes, and any other way you like".chars() {
+        window.handle_key(KeyEvent::ch(c));
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(screen(&mut window).contains("read it, then press again"));
+    // Another window was in front a moment ago.
+    std::thread::sleep(Calm::TIME);
+    window.focused();
+    window.handle_key(KeyEvent::ch('n'));
+    std::thread::sleep(Calm::TIME);
+    assert!(asks(handle), "nothing was answered");
+    window.handle_key(KeyEvent::ch('y'));
+    window
+}
+
 #[test]
 fn a_session_fixes_a_bug_with_approvals() {
     let server = MockServer::start_on_thread(script);
@@ -160,7 +206,7 @@ fn a_session_fixes_a_bug_with_approvals() {
         .insert("default".into(), ProfileConfig::default());
     // The command center's history and live list (D-093).
     let journal = Arc::new(termos_core::journal::Journal::new(&paths.state_dir, 7));
-    let registry = Arc::new(termos_ai::registry::Registry::default());
+    let list = Agents::default();
     let handle = agent::start(Launch {
         agents,
         secrets: Arc::new(SecretSlot::with(store)),
@@ -173,16 +219,21 @@ fn a_session_fixes_a_bug_with_approvals() {
         home: Some(dir.path().join("home")),
         record_dir: None,
         journal: Some(Arc::clone(&journal)),
-        registry: Some(Arc::clone(&registry)),
+        list: Some(list.clone()),
         provider: None,
         model: None,
         headless: termos_ai::tools::Headless::Off,
         turns: None,
     })
     .expect("start");
-    let live = registry.list();
+    let live = list.rows();
     assert_eq!(live.len(), 1, "listed while it runs");
     let key = live[0].key;
+    let place = Place {
+        session: "main".into(),
+        pane: PaneId(4),
+    };
+    handle.placed(&place);
 
     // The secrets file is locked: a wrong passphrase, then the right one.
     wait_until(&handle, "the passphrase", |v| {
@@ -223,22 +274,38 @@ fn a_session_fixes_a_bug_with_approvals() {
         assert!(diff.contains("+    a + b"), "{diff}");
         assert!(p.remember);
     }
-    // Approved from the command center: the live list shows what it
-    // waits for.
-    let asking = registry.list();
-    assert_eq!(asking[0].state, termos_ai::registry::State::Asking);
+    // Approved from the command center: the list shows all of what it
+    // asks, and where.
+    let asking = list.rows();
+    let edit = asking[0].question.clone().expect("a question");
     assert_eq!(
-        asking[0].pending.as_ref().map(|p| p.tool.as_str()),
-        Some("edit_file")
+        (asking[0].state, &asking[0].place),
+        (State::Asks, &Some(place))
     );
-    // Denying or approving needs a call waiting; this one is.
-    assert!(registry.act(key, termos_ai::registry::Act::Approve));
+    assert!(edit.text().starts_with("edit "), "{}", edit.text());
+    let change = edit.more().iter().find(|(label, _)| label == "change");
+    assert!(change.is_some_and(|(_, d)| d.contains("+    a + b")));
+    assert!(asking[0].title().starts_with("add() subtracts"));
+    assert!(!asking[0].title().contains(CANARY));
+    assert_eq!(list.answer(edit.id(), Said::Allow), Ok(()));
     wait_until(
         &handle,
         "the command to ask",
         |v| matches!(&v.phase, Phase::Confirm(p) if p.tool == "run_command"),
     );
-    handle.send(Input::Approve { remember: false });
+    // A second yes to the edit, from its window or the list, is no yes to
+    // the command that came after it.
+    assert_eq!(list.answer(edit.id(), Said::Allow), Err(Gone));
+    handle.send(Input::Approve {
+        question: edit.id(),
+        remember: false,
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(matches!(
+        handle.view.lock().expect("view").phase,
+        Phase::Confirm(_)
+    ));
+    let _window = answered_in_its_window(&handle);
     wait_until(&handle, "the end of the turn", |v| {
         v.phase == Phase::Ready
             && v.items
@@ -365,11 +432,11 @@ fn a_session_fixes_a_bug_with_approvals() {
         assert!(kinds.iter().any(|k| k == d), "{d}: {kinds:?}");
     }
     let start = Instant::now();
-    while !registry.list().is_empty() {
+    while !list.rows().is_empty() {
         assert!(start.elapsed() < Duration::from_secs(10), "still listed");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(!registry.act(key, termos_ai::registry::Act::Stop), "gone");
+    assert_eq!(list.stop(key), Err(Gone));
 
     // The canary key appears nowhere TermOS wrote.
     let mut written = Vec::new();
@@ -482,7 +549,7 @@ fn headless_launch(
         config_file: None,
         home: Some(dir.join("home")),
         record_dir: None,
-        registry: None,
+        list: None,
         provider: None,
         model: model.map(str::to_owned),
         headless: termos_ai::tools::Headless::Off,
@@ -531,14 +598,14 @@ fn where_its_turns_begin_and_end_is_told() {
         if closed {
             handle.send(Input::Close);
         } else {
-            handle.send(Input::Approve { remember: false });
+            approve(&handle);
             wait_until(
                 &handle,
                 "the command to ask",
                 |v| matches!(&v.phase, Phase::Confirm(p) if p.tool == "run_command"),
             );
             assert_eq!(all().len(), 1, "a turn has many calls");
-            handle.send(Input::Approve { remember: false });
+            approve(&handle);
         }
         let start = Instant::now();
         while all().len() < 2 {

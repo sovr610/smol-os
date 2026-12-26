@@ -38,16 +38,13 @@ use std::time::UNIX_EPOCH;
 
 use serde::Deserialize;
 use serde_json::Value;
-use termos_core::redact::Redactor;
+use termos_core::redact::{TITLE, title};
 
 use crate::accounts::{Account, Accounts, DEFAULT, Meta};
 use crate::cli_agents::Tool;
 use crate::conversations::{
     LONGEST_LINE, TAIL, codex_own, codex_thread, each_line, gemini_projects,
 };
-
-/// The longest title.
-const TITLE: usize = 100;
 /// A quarter of an hour.
 const SLOT: i64 = 900;
 const DAY: i64 = 86_400;
@@ -578,47 +575,6 @@ fn is(field: &Value, one_of: &[&str]) -> bool {
 
 fn yes(field: &Value) -> bool {
     field == &Value::Bool(true)
-}
-
-/// What a list shows for `text`: one line of at most 100 characters, with
-/// credentials masked and nothing in it that a terminal acts on or that
-/// hides a part.
-pub fn title(text: &str) -> String {
-    // Enough that a credential the cut goes through is still known as one.
-    const LOOKED_AT: usize = 1000;
-    let unseen = |c: char| {
-        c.is_control()
-            || matches!(c,
-                // Writing directions, and characters without a width.
-                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}'
-                | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
-                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e0fff}')
-    };
-    let mut line = String::new();
-    let mut length = 0;
-    for c in text.chars() {
-        let c = if c.is_whitespace() { ' ' } else { c };
-        if unseen(c) || (c == ' ' && (line.is_empty() || line.ends_with(' '))) {
-            continue;
-        }
-        line.push(c);
-        length += 1;
-        if length == LOOKED_AT {
-            break;
-        }
-    }
-    // Rather too much than too little: a title is worth less than a password.
-    let line = Redactor::new().text(line.trim_end());
-    match line.char_indices().nth(TITLE) {
-        None => line,
-        Some(_) => {
-            let cut: String = line.chars().take(TITLE - 1).collect();
-            format!("{}…", cut.trim_end())
-        }
-    }
 }
 
 /// The first of `texts` that makes a title.
@@ -1935,19 +1891,7 @@ mod tests {
     }
 
     #[test]
-    fn a_title_shows_no_secret_and_hides_nothing() {
-        let key = format!("ghp_{}", "a1B2c3D4".repeat(5));
-        let long = "word ".repeat(1000);
-        let masked = title(&format!("use {key} to push"));
-        assert_eq!(masked, "use [redacted] to push");
-        assert!(!title(&format!("{}{key}", "é ".repeat(48))).contains("ghp_a1"));
-        assert_eq!(title("one\r\n\ttwo   three"), "one two three");
-        assert_eq!(title("a\u{202e}b\u{200b}c\u{1b}[31md\u{7}"), "abc[31md");
-        assert_eq!(title("\u{200b} \u{feff}"), "");
-        assert_eq!(title(&long).chars().count(), TITLE);
-        assert!(title(&long).ends_with("word…"));
-        assert_eq!(title(&"é".repeat(100)), "é".repeat(100));
-        // It stays out of logs.
+    fn a_title_stays_out_of_logs() {
         let w = World::new();
         w.claude("me", A, &[user("2026-11-04T10:00:00Z", "the quiet part")]);
         let found = w.day(Tool::Claude, &["me"]);

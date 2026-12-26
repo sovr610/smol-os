@@ -13,7 +13,6 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use serde::Deserialize;
-use termos_core::ids::PaneId;
 
 /// What a pane wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,14 +116,6 @@ pub struct Hooked {
     pub group: Option<u32>,
 }
 
-/// The pane waiting longest: those that need the user first, then
-/// finished turns.
-pub fn longest_waiting<'a>(panes: impl Iterator<Item = (PaneId, &'a Attention)>) -> Option<PaneId> {
-    panes
-        .min_by_key(|(id, a)| (a.need != Need::You, a.since, id.0))
-        .map(|(id, _)| id)
-}
-
 /// A message cut to `max` characters on one line.
 pub fn short(text: &str, max: usize) -> String {
     let line: String = text
@@ -159,33 +150,6 @@ mod tests {
             "{text}"
         );
     }
-    use std::time::Duration;
-
-    #[test]
-    fn needs_you_comes_before_done_then_the_oldest() {
-        let t = Instant::now();
-        let a = |need, secs| Attention {
-            need,
-            since: t + Duration::from_secs(secs),
-            who: "claude".into(),
-            message: String::new(),
-        };
-        let list = [
-            (PaneId(1), a(Need::Done, 1)),
-            (PaneId(2), a(Need::You, 5)),
-            (PaneId(3), a(Need::You, 3)),
-        ];
-        assert_eq!(
-            longest_waiting(list.iter().map(|(id, a)| (*id, a))),
-            Some(PaneId(3))
-        );
-        assert_eq!(
-            longest_waiting(list[..1].iter().map(|(id, a)| (*id, a))),
-            Some(PaneId(1))
-        );
-        assert_eq!(longest_waiting(std::iter::empty()), None);
-    }
-
     #[test]
     fn messages_are_one_short_line() {
         assert_eq!(short("Allow\n  Bash?", 20), "Allow Bash?");

@@ -6,11 +6,13 @@
 
 use std::time::{Duration, Instant};
 
+use termos_core::agents::{Asks, Question};
 use termos_core::app::AppAttention;
 use termos_core::ids::PaneId;
 use termos_core::proto::ServerMsg;
 
 use super::ask;
+use super::listing::{Heard, Turn};
 use super::{Desktop, PaneKind};
 use crate::attention::{self, AgentEvent, Attention, EventKind, Hooked, Need};
 use crate::notify::Level;
@@ -100,6 +102,17 @@ impl Desktop {
         let Some(pane) = self.panes.get_mut(&id) else {
             return Err(format!("no pane {id}"));
         };
+        // `claude -p` in a command of the agent here has its environment, and
+        // so its pane. The agent goes on, and what it says counts; but what
+        // is asked in the pane is for the user, whoever asks.
+        if Self::is_inside(pane, &ev) {
+            if ev.kind == EventKind::NeedsYou {
+                pane.answering = false;
+                pane.heard.asks(Question::new(Asks::Other, &ev.message));
+                self.needs_you(id, &ev.cli, &ev.message);
+            }
+            return Ok(());
+        }
         // Remember the CLI and its conversation, for restoring it.
         let hooked = pane.hooked.get_or_insert_with(|| Hooked {
             cli: ev.cli.clone(),
@@ -109,7 +122,15 @@ impl Desktop {
             running: true,
             group: None,
         });
-        if hooked.cli != ev.cli || ev.kind == EventKind::Started {
+        // A conversation that was shortened starts again in the middle of a
+        // turn, and is the same agent.
+        let goes_on = ev.kind == EventKind::Started
+            && hooked.running
+            && hooked.cli == ev.cli
+            && hooked.conversation.is_some()
+            && hooked.conversation == ev.conversation;
+        if (hooked.cli != ev.cli || ev.kind == EventKind::Started) && !goes_on {
+            pane.heard = Heard::nothing();
             *hooked = Hooked {
                 cli: ev.cli.clone(),
                 account: None,
@@ -145,7 +166,6 @@ impl Desktop {
                 pane.agent_since = Some((hooked.group, unix_millis()));
             }
         }
-        pane.asked = ev.kind == EventKind::NeedsYou;
         pane.noticed = false;
         if ev.kind == EventKind::Started {
             pane.draft = false;
@@ -154,8 +174,20 @@ impl Desktop {
         if matches!(ev.kind, EventKind::Failed | EventKind::Done) {
             pane.told = Some((Instant::now(), ev.kind == EventKind::Failed));
         }
-        // A question comes in the middle of a turn.
-        pane.working = matches!(ev.kind, EventKind::Working | EventKind::NeedsYou);
+        if !goes_on {
+            pane.heard.turn_is(match ev.kind {
+                // A question comes in the middle of a turn.
+                EventKind::Working | EventKind::NeedsYou => Turn::Working,
+                EventKind::Done => Turn::Finished,
+                EventKind::Failed => Turn::Failed,
+                EventKind::Idle | EventKind::Started | EventKind::Ended => Turn::Idle,
+            });
+        }
+        if ev.kind == EventKind::NeedsYou {
+            pane.heard.asks(Question::new(Asks::Other, &ev.message));
+        } else {
+            pane.heard.asked = None;
+        }
         if ev.kind != EventKind::NeedsYou {
             pane.said = ev
                 .said
@@ -180,6 +212,21 @@ impl Desktop {
         Ok(())
     }
 
+    /// Whether `ev` is of an agent that the one in this pane has started. In
+    /// the middle of a turn a conversation does not become another one, and
+    /// one that ends says so. Of Codex the second is not known: there the
+    /// newest counts.
+    fn is_inside(p: &super::Pane, ev: &AgentEvent) -> bool {
+        p.heard.turn == Turn::Working
+            && Self::has_terminal(p)
+            && p.hooked.as_ref().is_some_and(|h| {
+                h.cli != "codex"
+                    && h.conversation.is_some()
+                    && ev.conversation.is_some()
+                    && h.conversation != ev.conversation
+            })
+    }
+
     /// The panes in which an agent runs whose hooks were heard, each with the
     /// time since when it is that one (Unix milliseconds).
     pub fn agents_running(&self) -> Vec<(PaneId, i64)> {
@@ -200,10 +247,11 @@ impl Desktop {
     /// The user did something in the app window `id`: they have seen what it
     /// wanted.
     pub(super) fn seen_app(&mut self, id: PaneId) {
-        if let Some(p) = self.panes.get_mut(&id)
-            && p.attention.take().is_some()
-        {
-            self.dirty = true;
+        if let Some(p) = self.panes.get_mut(&id) {
+            self.dirty |= p.attention.take().is_some();
+            if let PaneKind::App(app) = &mut p.kind {
+                app.seen();
+            }
         }
     }
 
@@ -233,7 +281,7 @@ impl Desktop {
         let had = pane.attention.take().is_some();
         self.dirty |= had;
         match now {
-            Some(AppAttention::Done(_)) if looking => {}
+            Some(AppAttention::Done(_)) if looking => self.seen_app(id),
             Some(AppAttention::NeedsYou(m)) if looking => {
                 pane.attention = Some(Attention {
                     need: Need::You,
@@ -347,10 +395,10 @@ impl Desktop {
     /// `pane.notify-when-done`, is announced.
     pub(super) fn command_finished(&mut self, id: PaneId, f: termos_term::blocks::Finished) {
         self.remember_place(id, f.block);
-        // The agent that asked something here has ended.
-        if let Some(p) = self.panes.get_mut(&id) {
-            p.asked = false;
-            p.answering = false;
+        // An agent that was this command, or a part of it, has ended. One
+        // that still has the terminal printed the marks itself.
+        if !self.panes.get(&id).is_some_and(Self::has_terminal) {
+            self.agent_left(id);
         }
         let asked = self.armed.remove(&id).is_some();
         let limit = self.config.notifications.long_command;
@@ -499,27 +547,8 @@ impl Desktop {
         }
     }
 
-    /// Goes to the agent waiting longest: those that need the user first,
-    /// then finished turns (`agent.waiting`).
-    pub(super) fn jump_to_waiting(&mut self) {
-        let next = attention::longest_waiting(
-            self.panes
-                .values()
-                .filter_map(|p| p.attention.as_ref().map(|a| (p.id, a))),
-        );
-        match next {
-            Some(id) => {
-                if let Err(e) = self.focus_pane(Some(id)) {
-                    self.notify(Level::Warn, e);
-                }
-                self.dirty = true;
-            }
-            None => self.notify(Level::Info, "no agent is waiting"),
-        }
-    }
-
-    /// The panes that want the user, longest waiting first (`pane.list`,
-    /// the command center).
+    /// The panes of this session that are marked, those that need the user
+    /// first, then the oldest.
     pub fn waiting(&self) -> Vec<(PaneId, Attention)> {
         let mut list: Vec<(PaneId, Attention)> = self
             .panes

@@ -16,6 +16,7 @@ use termos_core::input::{KeyCode, KeyEvent};
 use termos_wm::workspace::SplitHow;
 
 use super::ask::same_project;
+use super::listing::Turn;
 use super::{Desktop, FirstMessage, PaneKind, encode_paste, first_prompt_args};
 use crate::attention::short;
 use crate::commands::Command;
@@ -266,7 +267,7 @@ impl Desktop {
     /// Whether the agent in `id` is in the middle of a turn.
     fn works(&self, id: PaneId) -> bool {
         self.panes.get(&id).is_some_and(|p| match &p.kind {
-            PaneKind::Term { .. } => p.working,
+            PaneKind::Term { .. } => p.heard.turn == Turn::Working,
             PaneKind::App(app) => app.busy(),
         })
     }
@@ -396,7 +397,7 @@ impl Desktop {
         self.panes.get(&id).is_some_and(|p| match &p.kind {
             PaneKind::App(app) => !app.busy() && !app.drafting(),
             PaneKind::Term { pty, .. } => {
-                !(p.answering || p.draft || p.working || p.noticed)
+                !(p.answering || p.draft || p.noticed || p.heard.turn == Turn::Working)
                     && p.hooked.as_ref().is_some_and(|h| {
                         h.running
                             && h.cli != "codex"

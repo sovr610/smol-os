@@ -4,9 +4,14 @@
 //!
 //! The data comes from a [`Gather`] on the window's own thread, asked
 //! every two seconds while the window is on screen (the desktop gives
-//! hidden windows no timers, D-028), and from the live agent registry,
-//! read on the server loop. Actions that change things outside the window
+//! hidden windows no timers, D-028), and from the list of agents
+//! ([`termos_core::agents`]), read on the server loop, which wakes the
+//! window when it changes. Actions that change things outside the window
 //! (ending a process, closing a pane) ask first.
+//!
+//! An agent's question is answered here only as it stands on the screen: all
+//! of it can be read, the answer names it, and it was there for a moment
+//! before the key or the click ([`Calm`]).
 
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -15,8 +20,11 @@ use std::time::{Duration, Instant};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect as TuiRect;
 use ratatui_core::widgets::Widget;
-use termos_ai::registry::{Act, Live, Registry, State};
+use termos_core::agents::{
+    Agents, Answer, Calm, Key, Kind, Place, Question, QuestionId, Reader, Row, State,
+};
 use termos_core::app::{App, AppEffect, AppImage, AppWaker, new_image_key, tui_style};
+use termos_core::ids::PaneId;
 use termos_core::input::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseKind};
 use termos_core::widgets::{LineChart, Meter, Series, Sparkline};
 use termos_render::cell::{Attrs, Style};
@@ -35,20 +43,9 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// How often it reads the history again.
 const HISTORY_REFRESH: Duration = Duration::from_secs(30);
 
-/// The live agent sessions (the registry, or fixtures in tests).
-pub trait Agents: Send + Sync {
-    fn list(&self) -> Vec<Live>;
-    fn act(&self, key: u64, act: Act) -> bool;
-}
-
-impl Agents for Registry {
-    fn list(&self) -> Vec<Live> {
-        Registry::list(self)
-    }
-    fn act(&self, key: u64, act: Act) -> bool {
-        Registry::act(self, key, act)
-    }
-}
+/// The most lines of a question in the Overview, and in the list.
+const FEW_LINES: usize = 3;
+const MANY_LINES: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -77,11 +74,12 @@ enum Button {
     Tab(Tab),
     Range(Range),
     Refresh,
-    Agent(u64, Act),
+    Answer(QuestionId, Answer),
+    Stop(Key),
     /// Select a process row.
     Process(usize),
     End,
-    Go(u64),
+    Go(Place),
     Close(u64, String),
     Yes,
     No,
@@ -98,6 +96,9 @@ struct Chart {
     picture: Arc<Picture>,
 }
 
+/// A button that answers a question, and where it is.
+type Spot = (TuiRect, QuestionId, Answer);
+
 /// An action waiting for "yes".
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Confirm {
@@ -112,7 +113,13 @@ pub struct CommandCenter {
     snap: Snapshot,
     /// The first snapshot has arrived.
     loaded: bool,
-    agents: Arc<dyn Agents>,
+    agents: Reader,
+    /// The buttons that answer, and since when each is where it is.
+    spots: Vec<(Spot, Calm)>,
+    /// The question the keys answer: the first on the screen with buttons.
+    asked: Option<QuestionId>,
+    /// Since that question came up, or the keys to this window.
+    calm: Calm,
     jobs: Option<Sender<Job>>,
     done: Receiver<Done>,
     waker: Arc<Mutex<Option<AppWaker>>>,
@@ -144,7 +151,7 @@ pub type MakeGather = Box<dyn FnOnce() -> Box<dyn Gather> + Send>;
 impl CommandCenter {
     /// Opens the window; the source `make` makes runs on a thread of its
     /// own.
-    pub fn open(make: MakeGather, agents: Arc<dyn Agents>) -> Self {
+    pub fn open(make: MakeGather, agents: &Agents) -> Self {
         let (job_tx, job_rx) = channel::<Job>();
         let (done_tx, done_rx) = channel::<Done>();
         let waker: Arc<Mutex<Option<AppWaker>>> = Arc::new(Mutex::new(None));
@@ -173,7 +180,10 @@ impl CommandCenter {
             range,
             snap: Snapshot::empty(range),
             loaded: false,
-            agents,
+            agents: agents.reader(),
+            spots: Vec::new(),
+            asked: None,
+            calm: Calm::starts(Instant::now()),
             jobs,
             done: done_rx,
             waker,
@@ -259,13 +269,21 @@ impl CommandCenter {
                 self.refresh(Instant::now(), true);
             }
             Button::Refresh => self.refresh(Instant::now(), true),
-            Button::Agent(key, act) => {
-                let done = self.agents.act(key, act);
-                self.message = Some(match (act, done) {
-                    (Act::Approve, true) => ("approved".into(), false),
-                    (Act::Deny, true) => ("denied".into(), false),
-                    (Act::Stop, true) => ("stopped".into(), false),
-                    (_, false) => ("that agent is no longer waiting for this".into(), true),
+            Button::Answer(id, answer) => {
+                let sent = self.agents.agents().answer(id, answer);
+                self.message = Some(match (sent, answer) {
+                    (Ok(()), Answer::Allow) => ("your yes is sent".into(), false),
+                    (Ok(()), Answer::Deny) => ("your no is sent".into(), false),
+                    (Err(_), _) => (
+                        "that question is no longer open: nothing was answered".into(),
+                        true,
+                    ),
+                });
+            }
+            Button::Stop(key) => {
+                self.message = Some(match self.agents.agents().stop(key) {
+                    Ok(()) => ("told it to stop".into(), false),
+                    Err(_) => ("there is nothing to stop any more".into(), true),
                 });
             }
             Button::Process(i) => self.process = i,
@@ -277,7 +295,7 @@ impl CommandCenter {
                     });
                 }
             }
-            Button::Go(id) => self.send(Job::GoToPane(id)),
+            Button::Go(place) => return AppEffect::GoTo(place),
             Button::Close(id, name) => self.confirm = Some(Confirm::Close { id, name }),
             Button::Yes => match self.confirm.take() {
                 Some(Confirm::End { pid, name }) => self.send(Job::EndProcess { pid, name }),
@@ -290,12 +308,63 @@ impl CommandCenter {
         AppEffect::Redraw
     }
 
-    /// The first agent waiting for an answer.
-    fn asking(&self) -> Option<Live> {
-        self.agents
-            .list()
+    /// Whether this button, and this window, have been there long enough for
+    /// a click to be meant.
+    fn is_steady(&self, spot: Spot) -> bool {
+        let now = Instant::now();
+        let there = self.spots.iter().any(|(s, c)| *s == spot && c.is_calm(now));
+        there && self.calm.is_calm(now)
+    }
+
+    fn too_soon(&mut self) -> AppEffect {
+        let text = "that has just come up: read it, then press again";
+        self.message = Some((text.into(), false));
+        AppEffect::Redraw
+    }
+
+    /// The key for `answer`: for the first question on the screen that can
+    /// be answered. `calm`: it was there before the keys that came last.
+    fn answer_key(&mut self, answer: Answer, calm: bool) -> AppEffect {
+        let Some(id) = self.asked else {
+            let asks = |r: &Row| r.state == State::Asks;
+            let text = if self.agents.rows().iter().any(asks) {
+                "no question that can be answered here is on the screen"
+            } else {
+                "no agent is waiting for an answer"
+            };
+            self.message = Some((text.into(), false));
+            return AppEffect::Redraw;
+        };
+        if calm {
+            self.press(Button::Answer(id, answer))
+        } else {
+            self.too_soon()
+        }
+    }
+
+    /// Remembers where questions can be answered after a draw: a button that
+    /// is where it was keeps its time.
+    fn note_spots(&mut self, now: Instant) {
+        let spots: Vec<Spot> = self
+            .buttons
+            .iter()
+            .filter_map(|(at, b)| match b {
+                Button::Answer(id, answer) => Some((*at, *id, *answer)),
+                _ => None,
+            })
+            .collect();
+        let asked = spots.first().map(|(_, id, _)| *id);
+        if asked != self.asked {
+            self.asked = asked;
+            self.calm = Calm::starts(now);
+        }
+        self.spots = spots
             .into_iter()
-            .find(|l| l.state == State::Asking)
+            .map(|s| {
+                let before = self.spots.iter().find(|(old, _)| *old == s);
+                (s, before.map_or(Calm::starts(now), |(_, calm)| *calm))
+            })
+            .collect();
     }
 }
 
@@ -391,12 +460,19 @@ pub(crate) fn dollars(c: Option<f64>) -> String {
 }
 
 impl<B> Ui<'_, B> {
+    /// What is drawn over a button takes its click area away: a click must
+    /// not press what cannot be seen.
+    fn cover(&mut self, rect: TuiRect) {
+        self.buttons.retain(|(r, _)| !r.intersects(rect));
+    }
+
     pub(crate) fn text(&mut self, x: u16, y: u16, s: &str, style: Style) -> u16 {
         if y >= self.area.bottom() || x >= self.area.right() {
             return x;
         }
         let room = self.area.right() - x;
         let shown = fit(s, room);
+        self.cover(TuiRect::new(x, y, width(&shown), 1));
         self.buf.set_string(x, y, &shown, tui_style(style));
         x + width(&shown)
     }
@@ -422,12 +498,30 @@ impl<B> Ui<'_, B> {
             return x;
         }
         let style = self.theme.overlay_key;
+        self.cover(TuiRect::new(x, y, w, 1));
         self.buf.set_string(x, y, &text, tui_style(style));
         self.buttons.push((TuiRect::new(x, y, w, 1), button));
         x + w + 1
     }
 
+    /// Buttons one after the other from `x`; one that does not fit any more
+    /// goes to the next line, at `from`. Returns the line after them.
+    fn flow(&mut self, x: u16, from: u16, y: u16, buttons: Vec<(&str, B)>) -> u16 {
+        let (mut x, mut y) = (x, y);
+        for (label, b) in buttons {
+            if x > from && x + width(label) + 2 > self.area.right() {
+                (x, y) = (from, y + 1);
+            }
+            x = self.button(x, y, label, b);
+        }
+        y + 1
+    }
+
     pub(crate) fn meter(&mut self, rect: TuiRect, label: &str, ratio: f64, value: &str) {
+        let rect = rect.intersection(self.area);
+        if rect.is_empty() {
+            return;
+        }
         let c = &self.theme.colors;
         let fill = if ratio > 0.9 {
             c.error
@@ -447,6 +541,7 @@ impl<B> Ui<'_, B> {
             fill_at: None,
         }
         .render(rect, self.buf);
+        self.cover(rect);
     }
 
     pub(crate) fn hline(&mut self, y: u16) {
@@ -458,7 +553,83 @@ impl<B> Ui<'_, B> {
     }
 }
 
+/// `text` in lines of `room` columns, with every character of it: broken at a
+/// space where one is near, never shortened.
+fn lines_of(text: &str, room: u16) -> Vec<String> {
+    let room = usize::from(room.max(2));
+    let mut out = Vec::new();
+    for whole in text.split('\n') {
+        let mut line = String::new();
+        for c in whole.chars() {
+            let w = UnicodeWidthStr::width(c.encode_utf8(&mut [0; 4]) as &str);
+            if UnicodeWidthStr::width(line.as_str()) + w > room {
+                let near = line.rfind(' ').filter(|i| i * 2 > line.len());
+                let rest = near.map(|i| line.split_off(i + 1)).unwrap_or_default();
+                out.push(std::mem::replace(&mut line, rest));
+            }
+            line.push(c);
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// What an agent asks, for the screen; `why`: with the reason. Whatever else
+/// there is to know follows on lines of its own.
+fn asked(q: &Question, why: bool) -> String {
+    let mut text = q.text().to_owned();
+    for (label, more) in q.more() {
+        if label == "why" {
+            if why {
+                text.push_str(&format!(" — {more}"));
+            }
+        } else {
+            text.push_str(&format!("\n{label}:\n{more}"));
+        }
+    }
+    text
+}
+
+/// What the row of an agent is called here.
+fn called(r: &Row) -> &str {
+    match r.kind {
+        // Its profile.
+        Kind::Own => r.account.as_deref().unwrap_or("agent"),
+        _ => &r.who,
+    }
+}
+
 impl CommandCenter {
+    /// Draws what an agent asks from `(x, y)`, in `most` lines at most, and
+    /// says whether all of it is there: only then can it be answered here.
+    /// Returns the line after it, too.
+    fn draw_asked(
+        ui: &mut Ui<'_, Button>,
+        (x, y): (u16, u16),
+        text: &str,
+        most: usize,
+        style: Style,
+    ) -> (u16, bool) {
+        let lines = lines_of(text, ui.area.right().saturating_sub(x));
+        let room = most.min(usize::from(ui.area.bottom().saturating_sub(y)));
+        let whole = lines.len() <= room;
+        let some = if whole { room } else { room.saturating_sub(1) };
+        let note = (!whole && room > 0).then(|| "… (not all of it)".to_owned());
+        let mut y = y;
+        for line in lines.into_iter().take(some).chain(note) {
+            ui.text(x, y, &line, style);
+            y += 1;
+        }
+        (y, whole)
+    }
+
+    fn answers(q: &Question) -> Vec<(&'static str, Button)> {
+        vec![
+            ("Approve", Button::Answer(q.id(), Answer::Allow)),
+            ("Deny", Button::Answer(q.id(), Answer::Deny)),
+        ]
+    }
+
     fn draw_tabs(&mut self, ui: &mut Ui<'_, Button>) {
         let mut x = ui.area.x + 1;
         let y = ui.area.y;
@@ -529,27 +700,26 @@ impl CommandCenter {
     }
 
     fn draw_overview(&mut self, ui: &mut Ui<'_, Button>, body: TuiRect) {
-        let half = body.width / 2;
+        let whole = ui.area;
+        // Side by side, or one below the other where that is too narrow.
+        let beside = body.width >= 64;
+        let half = if beside { body.width / 2 } else { body.width };
         let left = TuiRect::new(body.x + 1, body.y, half.saturating_sub(2), body.height);
-        let right = TuiRect::new(
-            body.x + half + 1,
-            body.y,
-            body.width - half - 2,
-            body.height,
-        );
+        // Each in its own columns: nothing reaches into the other's.
+        ui.area = left;
         // AI
         let mut y = left.y;
         ui.heading(left.x, y, "AI");
         y += 1;
-        let live = self.agents.list();
-        let asking: Vec<&Live> = live.iter().filter(|l| l.state == State::Asking).collect();
+        let rows = self.agents.rows();
+        let asking: Vec<&Row> = rows.iter().filter(|r| r.state == State::Asks).collect();
         let fgs = ui.fg(ui.theme.colors.fg);
         ui.text(
             left.x,
             y,
             &format!(
                 "Agents     {} running{}",
-                live.len(),
+                rows.len(),
                 if asking.is_empty() {
                     String::new()
                 } else {
@@ -559,18 +729,31 @@ impl CommandCenter {
             fgs,
         );
         y += 1;
-        for l in asking.iter().take(3) {
-            let Some(p) = &l.pending else { continue };
+        for r in asking.iter().take(3) {
             let warn = ui.fg(ui.theme.colors.warn);
-            let x = ui.text(
-                left.x + 2,
-                y,
-                &format!("⚠ {}: {}", l.profile, fit(&p.summary, left.width / 2)),
-                warn,
-            ) + 1;
-            let x = ui.button(x, y, "Approve", Button::Agent(l.key, Act::Approve));
-            ui.button(x, y, "Deny", Button::Agent(l.key, Act::Deny));
-            y += 1;
+            let Some(q) = &r.question else {
+                ui.text(left.x + 2, y, &format!("⚠ {}", called(r)), warn);
+                y += 1;
+                continue;
+            };
+            let x = left.x + 2;
+            let text = format!("⚠ {}: {}", called(r), asked(q, false));
+            // On one line with its buttons, else they come below.
+            let end = x.saturating_add(width(&text)).saturating_add(1);
+            let one_line = !text.contains('\n') && end + 16 <= ui.area.right();
+            let (next, shown) = Self::draw_asked(ui, (x, y), &text, FEW_LINES, warn);
+            let buttons = if !shown {
+                vec![("Show", Button::Tab(Tab::Ai))]
+            } else if q.can_answer() {
+                Self::answers(q)
+            } else {
+                Vec::new()
+            };
+            y = match (buttons.is_empty(), one_line) {
+                (true, _) => next,
+                (false, true) => ui.flow(end, x, y, buttons),
+                (false, false) => ui.flow(x, x, next, buttons),
+            };
         }
         let h = &self.snap.history;
         ui.text(
@@ -619,7 +802,21 @@ impl CommandCenter {
             ),
             fgs,
         );
+        y += 1;
         // System
+        let right = if beside {
+            TuiRect::new(
+                body.x + half + 1,
+                body.y,
+                body.width - half - 2,
+                body.height,
+            )
+        } else {
+            let at = (y + 1).min(body.bottom());
+            TuiRect::new(left.x, at, left.width, body.bottom() - at)
+        };
+        ui.area = right;
+        let below = y;
         let mut y = right.y;
         ui.heading(right.x, y, "System");
         y += 1;
@@ -674,8 +871,10 @@ impl CommandCenter {
             ),
         };
         ui.text(right.x, y, &text, fgs);
+        ui.area = whole;
         // The history at the bottom, filling what is left.
-        let chart_y = left.y + 9;
+        let below = if beside { below } else { y + 1 };
+        let chart_y = (left.y + 9).max(below + 1);
         if chart_y + 4 < body.bottom() {
             let x = body.x + 1;
             ui.heading(x, chart_y, &format!("Last {}", self.range.label()));
@@ -716,6 +915,75 @@ impl CommandCenter {
         }
     }
 
+    /// One agent: what it is and does, its buttons, and what it asks.
+    fn draw_agent(ui: &mut Ui<'_, Button>, x: u16, y: u16, r: &Row) -> u16 {
+        let used = r.used.unwrap_or_default();
+        let model = if r.model.is_empty() {
+            r.title()
+        } else {
+            &r.model
+        };
+        // What it does has its place, however narrow the window is.
+        let room = ui.area.right().saturating_sub(x + 25).min(24);
+        let mut what = format!(
+            "{:<10} {:<w$} {:<10}",
+            fit(called(r), 10),
+            fit(model, room),
+            r.state.word(),
+            w = usize::from(room),
+        );
+        if r.used.is_some() && ui.area.right() >= x + 65 {
+            what.push_str(&format!(
+                " {:>7} {:>7}",
+                tokens(used.tokens),
+                dollars(used.cost)
+            ));
+        }
+        let style = if r.state == State::Asks {
+            ui.fg(ui.theme.colors.warn)
+        } else {
+            ui.fg(ui.theme.colors.fg)
+        };
+        let mut bx = ui.text(x + 2, y, &what, style) + 1;
+        let mut buttons = Vec::new();
+        if let Some(place) = &r.place {
+            buttons.push(("Go", Button::Go(place.clone())));
+        }
+        if r.can_stop {
+            buttons.push(("Stop", Button::Stop(r.key)));
+        }
+        if let (Kind::Own, Some(id)) = (r.kind, &r.conversation) {
+            buttons.push(("Audit", Button::Command(format!("audit.open {id}"))));
+        }
+        // They stay together: on the agent's line, or below what it asks.
+        let answer = r.question.as_ref().filter(|q| q.can_answer());
+        let needed: u16 = buttons.iter().map(|(l, _)| width(l) + 3).sum();
+        let needed = needed + if answer.is_some() { 17 } else { 0 };
+        let beside = bx + needed <= ui.area.right() + 1;
+        let mut next = y + 1;
+        let mut shown = false;
+        if let Some(q) = &r.question {
+            let text = format!("asks: {}", asked(q, true));
+            let muted = ui.muted();
+            (next, shown) = Self::draw_asked(ui, (x + 4, next), &text, MANY_LINES, muted);
+        }
+        if let Some(q) = answer.filter(|_| shown) {
+            let mut all = Self::answers(q);
+            all.append(&mut buttons);
+            buttons = all;
+        }
+        if beside {
+            for (label, b) in buttons {
+                bx = ui.button(bx, y, label, b);
+            }
+            next
+        } else if buttons.is_empty() {
+            next
+        } else {
+            ui.flow(x + 4, x + 4, next, buttons)
+        }
+    }
+
     fn draw_ai(&mut self, ui: &mut Ui<'_, Button>, body: TuiRect) {
         let x = body.x + 1;
         let mut y = body.y;
@@ -723,47 +991,14 @@ impl CommandCenter {
         let muted = ui.muted();
         ui.heading(x, y, "Running agents");
         y += 1;
-        let live = self.agents.list();
-        if live.is_empty() {
+        let rows = self.agents.rows();
+        if rows.is_empty() {
             let nx = ui.text(x + 2, y, "No agent is running.", muted) + 1;
             ui.button(nx, y, "New agent", Button::Command("agent.open".into()));
             y += 1;
         }
-        for l in &live {
-            let what = format!(
-                "{:<10} {:<24} {:<10} {:>7} {:>7}",
-                fit(&l.profile, 10),
-                fit(&format!("{}/{}", l.provider, l.model), 24),
-                l.state.label(),
-                tokens(l.usage.input + l.usage.output + l.usage.cache_read + l.usage.cache_write),
-                dollars(l.cost),
-            );
-            let style = if l.state == State::Asking {
-                ui.fg(ui.theme.colors.warn)
-            } else {
-                fgs
-            };
-            let mut bx = ui.text(x + 2, y, &what, style) + 1;
-            if l.state == State::Asking {
-                bx = ui.button(bx, y, "Approve", Button::Agent(l.key, Act::Approve));
-                bx = ui.button(bx, y, "Deny", Button::Agent(l.key, Act::Deny));
-            }
-            if matches!(l.state, State::Busy | State::Asking | State::Starting) {
-                bx = ui.button(bx, y, "Stop", Button::Agent(l.key, Act::Stop));
-            }
-            if !l.session.is_empty() {
-                ui.button(
-                    bx,
-                    y,
-                    "Audit",
-                    Button::Command(format!("audit.open {}", l.session)),
-                );
-            }
-            y += 1;
-            if let Some(p) = &l.pending {
-                ui.text(x + 4, y, &format!("asks: {} — {}", p.summary, p.why), muted);
-                y += 1;
-            }
+        for r in rows.iter() {
+            y = Self::draw_agent(ui, x, y, r);
         }
         y += 1;
         let h = self.snap.history.clone();
@@ -904,6 +1139,8 @@ impl CommandCenter {
         );
         let fgs = ui.fg(ui.theme.colors.fg);
         let muted = ui.muted();
+        let whole = ui.area;
+        ui.area = left;
         // Processes.
         let mut y = left.y;
         let hx = ui.heading(left.x, y, "Processes (by CPU)") + 1;
@@ -950,6 +1187,7 @@ impl CommandCenter {
         if procs.is_empty() {
             ui.text(left.x, y, "reading…", muted);
         }
+        ui.area = right;
         // Sessions and panes.
         let mut y = right.y;
         ui.heading(right.x, y, "Sessions and panes");
@@ -982,7 +1220,11 @@ impl CommandCenter {
                 let room = bx.saturating_sub(right.x + 10);
                 let line = format!("{mark} %{:<4} {}", p.id, fit(&p.name, room));
                 ui.text(right.x + 1, y, &line, fgs);
-                let bx = ui.button(bx, y, "Go", Button::Go(p.id));
+                let place = Place {
+                    session: p.session.clone(),
+                    pane: PaneId(p.id),
+                };
+                let bx = ui.button(bx, y, "Go", Button::Go(place));
                 ui.button(bx, y, "Close", Button::Close(p.id, p.name.clone()));
                 y += 1;
             }
@@ -1045,6 +1287,7 @@ impl CommandCenter {
             ui.text(right.x, y, short, muted);
             y += 1;
         }
+        ui.area = whole;
     }
 
     fn draw_history(&mut self, ui: &mut Ui<'_, Button>, body: TuiRect) {
@@ -1230,7 +1473,12 @@ impl App for CommandCenter {
         self.take_done();
     }
 
+    fn focused(&mut self) {
+        self.calm = Calm::starts(Instant::now());
+    }
+
     fn set_waker(&mut self, waker: AppWaker) {
+        self.agents.on_change(waker.clone());
         if let Ok(mut w) = self.waker.lock() {
             *w = Some(waker);
         }
@@ -1246,6 +1494,7 @@ impl App for CommandCenter {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> AppEffect {
+        let calm = self.calm.key(Instant::now());
         if self.confirm.is_some() {
             return match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => self.press(Button::Yes),
@@ -1285,24 +1534,15 @@ impl App for CommandCenter {
                     .unwrap_or(0);
                 self.press(Button::Range(Range::ALL[(i + 1).min(Range::ALL.len() - 1)]))
             }
-            KeyCode::Char(c @ ('a' | 'd')) => match self.asking() {
-                Some(l) => {
-                    let act = if c == 'a' { Act::Approve } else { Act::Deny };
-                    self.press(Button::Agent(l.key, act))
-                }
-                None => {
-                    self.message = Some(("no agent is waiting for an answer".into(), false));
-                    AppEffect::Redraw
-                }
-            },
+            KeyCode::Char('a') => self.answer_key(Answer::Allow, calm),
+            KeyCode::Char('d') => self.answer_key(Answer::Deny, calm),
+            KeyCode::Char('s') if !calm => self.too_soon(),
+            KeyCode::Char('e') if !calm && self.tab == Tab::System => self.too_soon(),
             KeyCode::Char('s') => {
-                let busy = self
-                    .agents
-                    .list()
-                    .into_iter()
-                    .find(|l| matches!(l.state, State::Busy | State::Asking));
-                match busy {
-                    Some(l) => self.press(Button::Agent(l.key, Act::Stop)),
+                let rows = self.agents.rows();
+                let works = |r: &&Row| r.kind == Kind::Own && r.can_stop;
+                match rows.iter().find(works) {
+                    Some(r) => self.press(Button::Stop(r.key)),
                     None => AppEffect::None,
                 }
             }
@@ -1334,9 +1574,14 @@ impl App for CommandCenter {
                             && event.y >= r.y
                             && event.y < r.bottom()
                     })
-                    .map(|(_, b)| b.clone());
+                    .map(|(r, b)| (*r, b.clone()));
                 match hit {
-                    Some(b) => {
+                    // Another question, or this window, may have come under
+                    // the pointer just now.
+                    Some((at, Button::Answer(id, answer))) if !self.is_steady((at, id, answer)) => {
+                        self.too_soon()
+                    }
+                    Some((_, b)) => {
                         self.message = None;
                         self.press(b)
                     }
@@ -1360,6 +1605,7 @@ impl App for CommandCenter {
     fn render(&mut self, area: TuiRect, buf: &mut Buffer, theme: &Theme) {
         self.take_done();
         self.images.clear();
+        self.buttons.clear();
         let mut buttons = Vec::new();
         {
             let mut ui = Ui {
@@ -1369,19 +1615,24 @@ impl App for CommandCenter {
                 area,
             };
             if area.height < 4 || area.width < 20 {
+                self.note_spots(Instant::now());
                 return;
             }
             self.draw_tabs(&mut ui);
             let body = TuiRect::new(area.x, area.y + 2, area.width, area.height - 3);
+            // Not over the last line, which is the footer's.
+            ui.area = body;
             match self.tab {
                 Tab::Overview => self.draw_overview(&mut ui, body),
                 Tab::Ai => self.draw_ai(&mut ui, body),
                 Tab::System => self.draw_system(&mut ui, body),
                 Tab::History => self.draw_history(&mut ui, body),
             }
+            ui.area = area;
             self.draw_footer(&mut ui);
         }
         self.buttons = buttons;
+        self.note_spots(Instant::now());
     }
 
     fn images(&self) -> Vec<AppImage> {
@@ -1393,8 +1644,7 @@ impl App for CommandCenter {
 mod tests {
     use super::*;
     use crate::data::{AuditInfo, ExternalAgent, ModelsInfo, PaneRow, SessionRow, history};
-    use termos_ai::agent::Pending;
-    use termos_ai::provider::Usage;
+    use termos_core::agents::{Act, Asks, Seat, Used};
     use termos_core::input::Mods;
     use termos_core::journal::{Event, Record};
     use termos_hw::{CpuSample, DiskSample, MemorySample, NetSample, ProcessSample, Sample};
@@ -1551,65 +1801,64 @@ mod tests {
             self.0.lock().expect("calls").push(format!("close {id}"));
             Err("no pane %9".into())
         }
-        fn go_to_pane(&mut self, id: u64) -> Result<String, String> {
-            self.0.lock().expect("calls").push(format!("go {id}"));
-            Ok(format!("pane %{id} is in front"))
-        }
     }
 
-    struct FixtureAgents(Calls);
-
-    impl Agents for FixtureAgents {
-        fn list(&self) -> Vec<Live> {
-            let live = |key, state, pending| Live {
-                key,
-                session: format!("s{key}"),
-                profile: "default".into(),
-                provider: "fixture".into(),
-                model: "fixture-coder".into(),
-                state,
-                status: String::new(),
-                usage: Usage {
-                    input: 12_000,
-                    output: 800,
-                    cache_read: 0,
-                    cache_write: 0,
-                },
-                cost: Some(0.42),
-                pending,
-                started: NOW - 1_200,
-            };
-            vec![
-                live(1, State::Busy, None),
-                live(
-                    2,
-                    State::Asking,
-                    Some(Pending {
-                        call_id: "c1".into(),
-                        tool: "run_command".into(),
-                        summary: "cargo test".into(),
-                        why: "commands ask in this profile".into(),
-                        remember: true,
-                        preview: termos_ai::tools::Preview::None,
-                    }),
-                ),
-            ]
-        }
-        fn act(&self, key: u64, act: Act) -> bool {
-            self.0.lock().expect("calls").push(format!("{act:?} {key}"));
-            true
-        }
+    fn own(state: State, id: &str) -> Row {
+        let mut r = Row::new(Key::fresh(), Kind::Own, "termos", state, Instant::now());
+        r.account = Some("default".into());
+        r.model = "fixture/fixture-coder".into();
+        r.conversation = Some(id.into());
+        r.used = Some(Used {
+            tokens: 12_800,
+            cost: Some(0.42),
+        });
+        r.can_stop = true;
+        r
     }
 
-    fn center() -> (CommandCenter, Calls) {
+    fn asking(command: &str) -> Row {
+        let mut r = own(State::Asks, "s2");
+        let q =
+            Question::new(Asks::Permission, command).with("why", "commands ask in this profile");
+        r.question = Some(q.answerable(None));
+        r
+    }
+
+    /// The window over one agent that works and one that asks; what is done
+    /// to them goes into the calls.
+    fn center() -> (CommandCenter, Calls, Seat) {
         let calls: Calls = Arc::default();
         let c = Arc::clone(&calls);
+        let agents = Agents::default();
+        let done = Arc::clone(&calls);
+        let seat = agents.seat_with(move |act| {
+            done.lock().expect("calls").push(match act {
+                Act::Answer(_, a) => format!("{a:?}"),
+                Act::Stop(_) => "Stop".into(),
+            });
+            true
+        });
+        seat.set(vec![own(State::WORKING, "s1"), asking("cargo test")]);
         let app = CommandCenter::open(
             Box::new(move || Box::new(FixtureGather(c)) as Box<dyn Gather>),
-            Arc::new(FixtureAgents(Arc::clone(&calls))),
+            &agents,
         )
         .with_time_zone(jiff::tz::TimeZone::UTC);
-        (app, calls)
+        (app, calls, seat)
+    }
+
+    /// As if the user had looked at the window for a while.
+    fn look(app: &mut CommandCenter) {
+        let earlier = Instant::now().checked_sub(Calm::TIME);
+        let calm = Calm::starts(earlier.expect("up for a while"));
+        app.calm = calm;
+        app.spots.iter_mut().for_each(|(_, c)| *c = calm);
+    }
+
+    fn answers(calls: &Calls) -> Vec<String> {
+        let calls = calls.lock().expect("calls");
+        let answered = calls.iter().filter(|c| *c == "Allow" || *c == "Deny");
+        answered.cloned().collect()
     }
 
     /// Lets the window's thread answer.
@@ -1623,7 +1872,11 @@ mod tests {
     }
 
     fn render(app: &mut CommandCenter) -> String {
-        let area = TuiRect::new(0, 0, 100, 30);
+        render_wide(app, 100)
+    }
+
+    fn render_wide(app: &mut CommandCenter, cols: u16) -> String {
+        let area = TuiRect::new(0, 0, cols, 30);
         let mut buf = Buffer::empty(area);
         app.render(area, &mut buf, &Theme::default());
         let mut out = String::new();
@@ -1677,7 +1930,7 @@ mod tests {
 
     #[test]
     fn every_tab_from_fixtures() {
-        let (mut app, calls) = center();
+        let (mut app, calls, _seat) = center();
         assert!(app.busy(), "reading at first");
         loaded(&mut app);
         assert!(!app.busy());
@@ -1696,27 +1949,35 @@ mod tests {
 
     #[test]
     fn agents_are_approved_denied_and_stopped() {
-        let (mut app, calls) = center();
+        let (mut app, calls, seat) = center();
         loaded(&mut app);
         let screen = render(&mut app);
+        look(&mut app);
         click(&mut app, &screen, "[Approve]");
-        app.handle_key(KeyEvent::ch('d'));
+        assert_eq!(answers(&calls), ["Allow"]);
+        // Its answer is on the way: nothing to answer until it asks again.
+        let screen = render(&mut app);
+        assert!(screen.contains("your yes is sent"), "{screen}");
+        assert!(!screen.contains("[Approve]"), "{screen}");
+        seat.set(vec![own(State::WORKING, "s1"), asking("cargo build")]);
         app.handle_key(KeyEvent::ch('2'));
+        render(&mut app);
+        look(&mut app);
+        app.handle_key(KeyEvent::ch('d'));
+        assert_eq!(answers(&calls), ["Allow", "Deny"]);
         let screen = render(&mut app);
         click(&mut app, &screen, "[Stop]");
         assert_eq!(app.handle_key(KeyEvent::ch('q')), AppEffect::Close);
         let calls = calls.lock().expect("calls").clone();
-        assert!(calls.contains(&"Approve 2".to_owned()), "{calls:?}");
-        assert!(calls.contains(&"Deny 2".to_owned()), "{calls:?}");
-        assert!(calls.contains(&"Stop 1".to_owned()), "{calls:?}");
+        assert!(calls.contains(&"Stop".to_owned()), "{calls:?}");
         // Opening related windows runs desktop commands.
-        let mut app = center().0;
+        let (mut app, _, _seat) = center();
         loaded(&mut app);
         app.handle_key(KeyEvent::ch('2'));
         let screen = render(&mut app);
         assert_eq!(
             click(&mut app, &screen, "[Audit]"),
-            AppEffect::Command("audit.open s1".into())
+            AppEffect::Command("audit.open s2".into())
         );
         assert_eq!(
             click(&mut app, &screen, "[claude (1 open)]"),
@@ -1724,12 +1985,210 @@ mod tests {
         );
     }
 
+    /// What was on the screen is what is answered, or nothing.
+    #[test]
+    fn a_question_that_changed_is_not_answered() {
+        let (mut app, calls, seat) = center();
+        loaded(&mut app);
+        seat.set(vec![asking("ls")]);
+        let screen = render(&mut app);
+        look(&mut app);
+        // It changes between the draw and the key, or the click.
+        seat.set(vec![asking("rm -rf build")]);
+        app.handle_key(KeyEvent::ch('a'));
+        assert!(answers(&calls).is_empty());
+        assert!(
+            app.message
+                .as_ref()
+                .is_some_and(|m| m.0.contains("nothing was answered")),
+            "{:?}",
+            app.message
+        );
+        click(&mut app, &screen, "[Approve]");
+        assert!(answers(&calls).is_empty());
+        // The new one is on the screen now, but only just.
+        let screen = render(&mut app);
+        assert!(screen.contains("rm -rf build"), "{screen}");
+        app.handle_key(KeyEvent::ch('a'));
+        click(&mut app, &screen, "[Approve]");
+        assert!(answers(&calls).is_empty());
+        assert!(
+            app.message
+                .as_ref()
+                .is_some_and(|m| m.0.contains("just come up")),
+            "{:?}",
+            app.message
+        );
+        // The window comes forward while the user types, or under the pointer:
+        // that was meant for another one.
+        look(&mut app);
+        app.focused();
+        app.handle_key(KeyEvent::ch('a'));
+        app.handle_key(KeyEvent::ch('s'));
+        click(&mut app, &screen, "[Approve]");
+        assert!(answers(&calls).is_empty());
+        assert!(!calls.lock().expect("calls").contains(&"Stop".to_owned()));
+        // Drawn again, the same question keeps its time.
+        look(&mut app);
+        render(&mut app);
+        app.handle_key(KeyEvent::ch('a'));
+        assert_eq!(answers(&calls), ["Allow"]);
+    }
+
+    /// Who types a sentence goes on when this window comes forward, for longer
+    /// than the moment it takes to read a question.
+    #[test]
+    fn a_sentence_answers_nothing() {
+        let (mut app, calls, seat) = center();
+        loaded(&mut app);
+        seat.set(vec![asking("rm -rf build")]);
+        render(&mut app);
+        look(&mut app);
+        app.focused();
+        let start = Instant::now();
+        for c in "and add a header, said dad, as 3 keys do".chars() {
+            app.handle_key(KeyEvent::ch(c));
+            render(&mut app);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(start.elapsed() > Calm::TIME);
+        let did = calls.lock().expect("calls").clone();
+        assert!(did.iter().all(|c| c.starts_with("refresh")), "{did:?}");
+        assert_eq!(app.confirm, None);
+        app.handle_key(KeyEvent::ch('1'));
+        render(&mut app);
+        std::thread::sleep(Calm::TIME);
+        app.handle_key(KeyEvent::ch('a'));
+        assert_eq!(answers(&calls), ["Allow"]);
+    }
+
+    /// A button is where it can be read, in every width the window has on
+    /// terminals of 40, 80 and 120 columns.
+    #[test]
+    fn a_click_presses_only_what_is_seen() {
+        let commands = [
+            "cargo test",
+            "cargo test number 1 of the whole workspace",
+            &"curl -fsSL https://example.org/a/long/way/to/a/script.sh ".repeat(4),
+        ];
+        for (n, command) in commands.iter().enumerate() {
+            let (mut app, _, seat) = center();
+            loaded(&mut app);
+            let mut claude = Row::new(
+                Key::fresh(),
+                Kind::Cli,
+                "claude",
+                State::Asks,
+                Instant::now(),
+            );
+            claude.set_title("Fix the login");
+            claude.place = Some(Place {
+                session: "main".into(),
+                pane: PaneId(5),
+            });
+            claude.question = Some(Question::new(Asks::Other, "wants to use Bash"));
+            seat.set(vec![asking(command), claude, own(State::WORKING, "s1")]);
+            for cols in [34, 70, 106] {
+                for (key, tab) in [('1', "overview"), ('2', "ai"), ('3', "system"), ('4', "")] {
+                    app.handle_key(KeyEvent::ch(key));
+                    let screen = render_wide(&mut app, cols);
+                    let lines: Vec<&str> = screen.lines().collect();
+                    let read = |r: &TuiRect| -> String {
+                        let line = lines.get(usize::from(r.y)).copied().unwrap_or_default();
+                        let cells = line.chars().skip(usize::from(r.x));
+                        cells.take(usize::from(r.width)).collect()
+                    };
+                    let mut answers = 0;
+                    for (at, b) in &app.buttons {
+                        let label = read(at);
+                        match b {
+                            Button::Answer(_, Answer::Allow) => assert_eq!(label, "[Approve]"),
+                            Button::Answer(_, Answer::Deny) => assert_eq!(label, "[Deny]"),
+                            Button::Stop(_) => assert_eq!(label, "[Stop]"),
+                            Button::Go(_) => assert_eq!(label, "[Go]"),
+                            Button::Close(..) => assert_eq!(label, "[Close]"),
+                            _ => {}
+                        }
+                        answers += usize::from(matches!(b, Button::Answer(..)));
+                    }
+                    if matches!(tab, "overview" | "ai") {
+                        // With all of the command, or not at all.
+                        let whole = !screen.contains("(not all of it)");
+                        assert_eq!(
+                            answers,
+                            if whole { 2 } else { 0 },
+                            "{cols} {tab}:\n{screen}"
+                        );
+                        assert_eq!(whole, n < 2 || tab == "ai", "{cols} {tab}:\n{screen}");
+                        if n < 2 {
+                            let seen = |w: &str| screen.contains(w);
+                            assert!(command.split(' ').all(seen), "{cols} {tab}:\n{screen}");
+                        }
+                        if n == 1 && cols < 100 {
+                            insta::assert_snapshot!(format!("{tab}-{cols}"), screen);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_drawn_over_a_button_takes_its_click_away() {
+        let area = TuiRect::new(0, 0, 30, 2);
+        let (mut buf, theme) = (Buffer::empty(area), Theme::default());
+        let mut buttons = Vec::new();
+        let mut ui = Ui {
+            buf: &mut buf,
+            theme: &theme,
+            buttons: &mut buttons,
+            area,
+        };
+        let x = ui.button(4, 0, "Allow", 1);
+        ui.button(x, 0, "Deny", 2);
+        ui.text(0, 0, "hides", Style::new());
+        ui.text(0, 1, "does not", Style::new());
+        assert_eq!(buttons, [(TuiRect::new(12, 0, 6, 1), 2)]);
+    }
+
+    #[test]
+    fn go_shows_the_agents_pane_and_a_change_wakes_the_window() {
+        let (mut app, _, seat) = center();
+        loaded(&mut app);
+        let woken = Arc::new(Mutex::new(0));
+        let w = Arc::clone(&woken);
+        app.set_waker(AppWaker::new(move || *w.lock().expect("lock") += 1));
+        let mut r = own(State::WORKING, "s1");
+        r.place = Some(Place {
+            session: "other".into(),
+            pane: PaneId(9),
+        });
+        let place = r.place.clone().expect("a place");
+        seat.set(vec![r.clone()]);
+        r.state = State::Idle;
+        seat.set(vec![r]);
+        assert_eq!(*woken.lock().expect("lock"), 1, "once, until it draws");
+        app.handle_key(KeyEvent::ch('2'));
+        let screen = render(&mut app);
+        assert_eq!(click(&mut app, &screen, "[Go]"), AppEffect::GoTo(place));
+    }
+
+    #[test]
+    fn a_question_is_broken_into_lines_with_all_of_it() {
+        assert_eq!(lines_of("one two three", 9), ["one two ", "three"]);
+        assert_eq!(lines_of("0123456789\nab", 4), ["0123", "4567", "89", "ab"]);
+        assert_eq!(lines_of("", 4), [""]);
+        let long = "a b  c ".repeat(30);
+        assert_eq!(lines_of(&long, 11).concat(), long);
+    }
+
     #[test]
     fn processes_end_and_panes_close_after_asking() {
-        let (mut app, calls) = center();
+        let (mut app, calls, _seat) = center();
         loaded(&mut app);
         app.handle_key(KeyEvent::ch('3'));
         let screen = render(&mut app);
+        look(&mut app);
         // Select the second process, then End: it asks first.
         click(&mut app, &screen, "editor");
         app.handle_key(KeyEvent::plain(KeyCode::Up));
@@ -1751,18 +2210,19 @@ mod tests {
         click(&mut app, &screen, "[Close]");
         app.handle_key(KeyEvent::ch('n'));
         let screen = render(&mut app);
-        click(&mut app, &screen, "[Go]");
-        settle(&mut app, |a| {
-            a.message.as_ref().is_some_and(|m| m.0.contains("in front"))
-        });
+        let first = Place {
+            session: "main".into(),
+            pane: PaneId(1),
+        };
+        assert_eq!(click(&mut app, &screen, "[Go]"), AppEffect::GoTo(first));
         let calls = calls.lock().expect("calls").clone();
         let actions: Vec<&String> = calls.iter().filter(|c| !c.starts_with("refresh")).collect();
-        assert_eq!(actions, ["end 4242 runaway", "close 1", "go 1"]);
+        assert_eq!(actions, ["end 4242 runaway", "close 1"]);
     }
 
     #[test]
     fn the_range_reads_the_history_again() {
-        let (mut app, calls) = center();
+        let (mut app, calls, _seat) = center();
         loaded(&mut app);
         app.handle_key(KeyEvent::ch('4'));
         let screen = render(&mut app);

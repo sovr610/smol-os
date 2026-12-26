@@ -329,7 +329,7 @@ fn ask_command(
             &paths.state_dir,
             config.center.keep_days,
         ))),
-        registry: None,
+        list: None,
         provider: ask.provider.clone(),
         model: ask.model.clone(),
         headless: termos_ai::tools::Headless::ReadOnly,

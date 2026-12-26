@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The command center end to end (D-093): its data source against a real
-//! server (sessions and panes, Go, Close, ending a real process, the
+//! server (sessions and panes, Close, ending a real process, the
 //! history of what was done), and on Unix its window in a real client,
 //! where a click and `y` close a pane.
 
@@ -90,7 +90,8 @@ fn its_actions_reach_the_server_and_the_system() {
     );
 
     // Go: the first pane comes to the front.
-    live.go_to_pane(ids[0]).expect("go");
+    let go = format!("{{\"pane\": {}}}", ids[0]);
+    assert!(env.run(&["msg", "pane.focus", &go]).status.success());
     wait("the first pane focused", || {
         panes(env).iter().any(|p| {
             p.get("id").and_then(Value::as_u64) == Some(ids[0])
@@ -171,4 +172,43 @@ fn the_window_shows_panes_and_closes_one_with_a_click() {
     });
     t.send(b"y");
     wait("the pane closed", || !pane_ids(env).contains(&second));
+}
+
+/// An agent in a pane is in the window's list, and Go shows its pane: the
+/// window that lay over it steps aside.
+#[cfg(unix)]
+#[test]
+fn go_shows_the_agent_that_asks() {
+    let t = common::Termos::start("");
+    t.wait_ready();
+    let env = &t.env;
+    let first = pane_ids(env)[0];
+    assert!(env.run(&["msg", "pane.split-right"]).status.success());
+    wait("two panes", || pane_ids(env).len() == 2);
+    let event = serde_json::json!({
+        "pane": first, "cli": "claude", "kind": "needs-you", "message": "wants to use Bash",
+    });
+    let told = env.run(&["msg", "agent.event", &event.to_string()]);
+    assert!(told.status.success(), "{told:?}");
+    assert!(env.run(&["msg", "center.open"]).status.success());
+    t.wait_for("the command center", T, |s| s.contains("Overview"));
+    t.send(b"2");
+    let screen = t.wait_for("its agent", T, |s| {
+        s.contains("asks: wants to use Bash") && s.contains("[Go]")
+    });
+    let (x, y) = screen
+        .lines()
+        .enumerate()
+        .find_map(|(y, l)| Some((l[..l.find("[Go]")?].chars().count(), y)))
+        .expect("Go");
+    let (cx, cy) = (x + 2, y + 1);
+    t.send(format!("\x1b[<0;{cx};{cy}M\x1b[<0;{cx};{cy}m").as_bytes());
+    t.wait_for("the pane without the window over it", T, |s| {
+        !s.contains("Running agents") && s.contains("\u{25cf} needs you")
+    });
+    let focused = |p: &&Value| p["focused"] == true;
+    assert_eq!(
+        panes(env).iter().find(focused).map(|p| p["id"].clone()),
+        Some(first.into())
+    );
 }

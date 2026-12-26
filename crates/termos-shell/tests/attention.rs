@@ -83,6 +83,7 @@ impl Harness {
         ));
         let opts = DesktopOptions {
             clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
+            agents: termos_core::agents::Agents::default(),
             termos_exe: None,
             session_name: "test".into(),
             config_path: paths.config_file(),

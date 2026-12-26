@@ -1,0 +1,34 @@
+---
+source: crates/termos-center/src/app.rs
+expression: screen
+---
+  Overview   AI   System   History
+──────────────────────────────────
+ AI
+ Agents     3 running · 2 asking
+   ⚠ claude: wants to use Bash
+   ⚠ default: cargo test number
+   1 of the whole workspace
+   [Approve] [Deny]
+ 24 h       12.8k tokens · $0.42
+ Tool calls 3 (1 refused)
+ Audit      3 logs, all verified
+ Models     1 installed · router…
+
+ System
+ CPU      ██████▋···········  37%
+ Memory   █████▎········ 6.0G/16G
+ Network ↓ 2.0K/s ↑ 512B/s
+ Busiest runaway 97% · editor 3%
+ Sessions 1 · panes 2 · terminal…
+
+ Last 24 h
+ CPU %
+
+
+                                ⠈
+
+ Tokens
+
+
+ 1-4 tabs · a approve · d deny · …

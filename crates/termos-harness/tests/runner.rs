@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use termos_ai::agent::SecretSlot;
+#[cfg(unix)]
+use termos_core::agents::{Agents, Kind, State};
 use termos_core::config::Config;
 use termos_core::config::agents::SecretStoreKind;
 use termos_core::config::harness::BackendKind;
@@ -144,6 +146,7 @@ fn context(dir: &Path, config: Config, programs: Arc<dyn Programs>, api: bool) -
         state_dir: p.state_dir.clone(),
         data_dir: Some(p.data_dir.clone()),
         sandbox: None,
+        list: None,
         journal: Some(Arc::new(termos_core::journal::Journal::new(
             &p.state_dir,
             7,
@@ -402,6 +405,7 @@ fn edits_run_in_turn_reads_alongside_and_a_task_can_be_stopped() {
             r#"prompt="$(cat)"
 id=$(printf '%s' "$prompt" | sed -n 's/^This is task \([a-z0-9]*\) .*/\1/p')
 echo "start $id" >> '{order}'
+printf '%s\n' '{init}'
 case "$id" in
   slow) sleep 30;;
   *) sleep 1;;
@@ -410,6 +414,7 @@ echo "end $id" >> '{order}'
 printf '%s\n' '{done}'
 "#,
             order = order.display(),
+            init = serde_json::json!({"type": "system", "subtype": "init", "session_id": "the-session"}),
             done = serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": "ok"})
         ),
     );
@@ -420,22 +425,62 @@ printf '%s\n' '{done}'
                   task("w2", "coding", &[]), task("r3", "review", &[]), task("slow", "search", &[])]
     }))
     .expect("plan");
-    let ctx = context(
-        dir.path(),
-        config("[harness]\nparallel = 3\n"),
-        Arc::new(StandIns { bin: bin.clone() }),
-        false,
-    );
+    let agents = Agents::default();
+    let ctx = Context {
+        list: Some(agents.clone()),
+        ..context(
+            dir.path(),
+            config("[harness]\nparallel = 3\n"),
+            Arc::new(StandIns { bin: bin.clone() }),
+            false,
+        )
+    };
     let h = Harness::start(ctx).expect("start");
+    assert!(agents.rows().is_empty(), "no plan yet");
     h.load(plan).expect("load");
+    let rows = agents.rows();
+    let asked = rows[0].question.as_ref().expect("asks about the plan");
+    assert_eq!((rows.len(), rows[0].state), (1, State::Asks));
+    assert_eq!(asked.text(), "a plan of 6 tasks waits for you");
+    assert!(!asked.can_answer(), "the plan is approved in its window");
+    let plan = rows[0].key;
     h.run();
     // `slow` runs after the edits (it comes after them); stop it.
     wait(&h, "slow to start", |v| {
         v.tasks[5].state == TaskState::Running
     });
-    h.stop(Some("slow"));
+    // The list has it under its plan, by the session its CLI said it is, and
+    // can stop it.
+    wait(&h, "its session", |v| {
+        v.tasks[5]
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.session.is_some())
+    });
+    let rows = agents.rows();
+    let slow = rows.iter().find(|r| r.title() == "slow").expect("a row");
+    assert_eq!(
+        (slow.who.as_str(), slow.kind),
+        ("claude", Kind::Task { plan })
+    );
+    assert_eq!(slow.conversation.as_deref(), Some("the-session"));
+    let whole = rows.iter().find(|r| r.key == plan).expect("the plan");
+    assert!(
+        matches!(
+            whole.state,
+            State::Working {
+                progress: Some(66..=83)
+            }
+        ),
+        "{whole:?}"
+    );
+    assert_eq!(agents.stop(slow.key), Ok(()));
     let v = wait(&h, "the run", |v| matches!(v.phase, Phase::Finished { .. }));
     assert_eq!(v.tasks[5].state, TaskState::Stopped);
+    let rows = agents.rows();
+    assert_eq!((rows.len(), rows[0].state), (1, State::Failed));
+    h.seen();
+    assert_eq!(agents.rows()[0].state, State::Idle);
     assert_eq!(v.phase, Phase::Finished { failed: 1 });
     let log = std::fs::read_to_string(&order).expect("order");
     let at = |e: &str| {
@@ -453,6 +498,42 @@ printf '%s\n' '{done}'
     assert!(at("end w1") < at("start w2"), "{log}");
     assert!(at("end w2") < at("start r3"), "{log}");
     assert!(!log.contains("end slow"), "stopped: {log}");
+}
+
+/// The list keeps no run alive: it ends with its window.
+#[cfg(unix)]
+#[test]
+fn a_closed_window_ends_its_run_and_leaves_the_list() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(bin.join("answers")).expect("bin");
+    script(&bin.join("claude"), "cat > /dev/null; sleep 60\n");
+    let plan: Plan = serde_json::from_value(serde_json::json!({
+        "goal": "g", "summary": "s",
+        "tasks": [{"id": "a", "kind": "search", "title": "a", "prompt": "look", "depends_on": []}]
+    }))
+    .expect("plan");
+    let agents = Agents::default();
+    let ctx = Context {
+        list: Some(agents.clone()),
+        ..context(
+            dir.path(),
+            config(""),
+            Arc::new(StandIns { bin: bin.clone() }),
+            false,
+        )
+    };
+    let h = Harness::start(ctx).expect("start");
+    h.load(plan).expect("load");
+    h.run();
+    wait(&h, "the task", |v| v.tasks[0].state == TaskState::Running);
+    assert_eq!(agents.rows().len(), 2);
+    drop(h);
+    let start = Instant::now();
+    while !agents.rows().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "still listed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A scripted OpenAI-compatible provider: `answer` gets each request's

@@ -200,6 +200,7 @@ fn context(
         }),
         data_dir: Some(paths.data_dir.clone()),
         sandbox: None,
+        list: None,
         state_dir: paths.state_dir.clone(),
         journal: Some(journal),
         project,

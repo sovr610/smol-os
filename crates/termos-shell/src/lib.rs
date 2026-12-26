@@ -33,6 +33,7 @@ pub mod copymode;
 pub mod desktop;
 #[cfg(windows)]
 pub mod endsession;
+mod held;
 pub mod hints;
 pub mod images;
 pub mod integration;

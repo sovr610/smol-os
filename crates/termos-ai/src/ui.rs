@@ -4,12 +4,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect as TuiRect;
 use ratatui_core::style::Style as TuiStyle;
 use ratatui_core::text::{Line, Span};
 use secrecy::SecretString;
+use termos_core::agents::{Agents, Calm, Place, QuestionId};
 use termos_core::app::{
     App, AppAttention, AppEffect, AppWaker, LaunchContext, LaunchKind, Launcher, tui_style,
 };
@@ -36,9 +38,9 @@ pub struct AgentLauncher {
     config_file: Option<PathBuf>,
     home: Option<PathBuf>,
     secrets: std::sync::OnceLock<Arc<SecretSlot>>,
-    /// The command center's history and live sessions (D-093).
+    /// The command center's history (D-093), and the list of agents.
     journal: Option<Arc<termos_core::journal::Journal>>,
-    registry: Option<Arc<crate::registry::Registry>>,
+    list: Option<Agents>,
     turns: Option<termos_core::turns::TurnHook>,
 }
 
@@ -54,7 +56,7 @@ impl AgentLauncher {
             home,
             secrets: std::sync::OnceLock::new(),
             journal: None,
-            registry: None,
+            list: None,
             turns: None,
         }
     }
@@ -68,15 +70,15 @@ impl AgentLauncher {
     }
 
     /// Sessions record their usage and decisions in `journal` and list
-    /// themselves in `registry` while they run (the command center).
+    /// themselves in `list` while they run (the command center).
     #[must_use]
     pub fn with_center(
         mut self,
         journal: Arc<termos_core::journal::Journal>,
-        registry: Arc<crate::registry::Registry>,
+        list: Agents,
     ) -> Self {
         self.journal = Some(journal);
-        self.registry = Some(registry);
+        self.list = Some(list);
         self
     }
 
@@ -140,7 +142,7 @@ impl AgentLauncher {
                     .unwrap_or_else(|| ctx.paths.config_file()),
             ),
             journal: self.journal.clone(),
-            registry: self.registry.clone(),
+            list: self.list.clone(),
             provider: None,
             model: None,
             headless: crate::tools::Headless::Off,
@@ -429,7 +431,15 @@ pub struct AgentWindow {
     scroll: u16,
     sel: usize,
     confirm_scroll: u16,
+    /// The question on the screen: a key answers that one, not one that came
+    /// since.
+    asked: Option<QuestionId>,
+    /// Since that question came up, or the keys to this window.
+    calm: Calm,
+    /// A key came too soon to answer it.
+    hasty: bool,
     waker: Option<AppWaker>,
+    place: Option<Place>,
     /// The transcript's height at the last draw (for paging).
     page: u16,
 }
@@ -469,7 +479,11 @@ impl AgentWindow {
             scroll: 0,
             sel: 0,
             confirm_scroll: 0,
+            asked: None,
+            calm: Calm::starts(Instant::now()),
+            hasty: false,
             waker: None,
+            place: None,
             page: 10,
         }
     }
@@ -529,6 +543,9 @@ impl AgentWindow {
                         if let Some(w) = &self.waker {
                             h.set_waker(w.clone());
                         }
+                        if let Some(p) = &self.place {
+                            h.placed(p);
+                        }
                         self.handle = Some(h);
                         self.pending_launch = None;
                         self.sel = 0;
@@ -559,6 +576,23 @@ impl App for AgentWindow {
 
     fn attention(&self) -> Option<AppAttention> {
         self.handle.as_ref()?.view.lock().ok()?.attention()
+    }
+
+    fn seen(&mut self) {
+        if let Some(h) = &self.handle {
+            h.seen();
+        }
+    }
+
+    fn focused(&mut self) {
+        self.calm = Calm::starts(Instant::now());
+    }
+
+    fn placed(&mut self, place: &Place) {
+        if let Some(h) = &self.handle {
+            h.placed(place);
+        }
+        self.place = Some(place.clone());
     }
 
     fn works_in(&self) -> Option<PathBuf> {
@@ -636,6 +670,8 @@ impl App for AgentWindow {
         let Some(phase) = self.phase() else {
             return AppEffect::None;
         };
+        // What is typed when a question comes up was not meant for it.
+        let calm = self.calm.key(Instant::now());
         // Scrolling works in every phase but confirmation.
         if !matches!(phase, Phase::Confirm(_)) {
             match k.code {
@@ -653,19 +689,19 @@ impl App for AgentWindow {
         let cancel = k == KeyEvent::plain(KeyCode::Esc) || k == KeyEvent::ctrl('c');
         match phase {
             Phase::Confirm(p) => match k.code {
-                KeyCode::Char('y') => {
-                    self.confirm_scroll = 0;
-                    self.send(Input::Approve { remember: false });
-                    AppEffect::Redraw
-                }
-                KeyCode::Char('a') if p.remember => {
-                    self.confirm_scroll = 0;
-                    self.send(Input::Approve { remember: true });
-                    AppEffect::Redraw
-                }
-                KeyCode::Char('n') => {
-                    self.confirm_scroll = 0;
-                    self.send(Input::Deny);
+                KeyCode::Char(c @ ('y' | 'a' | 'n')) if c != 'a' || p.remember => {
+                    let question = p.question.id();
+                    self.hasty = !calm;
+                    if calm && self.asked == Some(question) {
+                        self.confirm_scroll = 0;
+                        self.send(match c {
+                            'n' => Input::Deny { question },
+                            _ => Input::Approve {
+                                question,
+                                remember: c == 'a',
+                            },
+                        });
+                    }
                     AppEffect::Redraw
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
@@ -800,6 +836,7 @@ impl App for AgentWindow {
     }
 
     fn render(&mut self, area: TuiRect, buf: &mut Buffer, theme: &Theme) {
+        let before = self.asked.take();
         if area.width < 10 || area.height < 4 {
             return;
         }
@@ -1001,7 +1038,12 @@ impl App for AgentWindow {
                 let lines = transcript(&view, theme, mid.width);
                 draw_bottom(buf, top, &lines, 0);
                 let panel = TuiRect::new(mid.x, mid.y + mid.height - panel_h, mid.width, panel_h);
-                render_confirm(buf, panel, p, theme, self.confirm_scroll);
+                self.asked = Some(p.question.id());
+                if self.asked != before {
+                    self.calm = Calm::starts(Instant::now());
+                    self.hasty = false;
+                }
+                render_confirm(buf, panel, p, theme, self.confirm_scroll, self.hasty);
             }
             Phase::Ready | Phase::Busy | Phase::Starting => {
                 let lines = transcript(&view, theme, mid.width);
@@ -1090,7 +1132,14 @@ fn draw_bottom(buf: &mut Buffer, area: TuiRect, lines: &[Line<'static>], scroll:
     draw_lines(buf, area, &lines[start..end], 0);
 }
 
-fn render_confirm(buf: &mut Buffer, area: TuiRect, p: &agent::Pending, theme: &Theme, scroll: u16) {
+fn render_confirm(
+    buf: &mut Buffer,
+    area: TuiRect,
+    p: &agent::Pending,
+    theme: &Theme,
+    scroll: u16,
+    hasty: bool,
+) {
     let bar = Line::from(Span::styled(
         "─".repeat(usize::from(area.width)),
         fg(theme, |c| c.warn),
@@ -1173,7 +1222,9 @@ fn render_confirm(buf: &mut Buffer, area: TuiRect, p: &agent::Pending, theme: &T
         }
         Preview::None => {}
     }
-    let keys = if p.remember {
+    let keys = if hasty {
+        "This has just come up: read it, then press again"
+    } else if p.remember {
         "y allow · a allow for this session · n refuse · Esc stop the turn · ↑↓ scroll"
     } else {
         "y allow · n refuse · Esc stop the turn · ↑↓ scroll (this always asks)"

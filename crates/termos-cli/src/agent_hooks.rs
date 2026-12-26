@@ -7,7 +7,8 @@
 //! or question (needs you), the end of a turn (done), a prompt submitted
 //! (working again), and a conversation starting or ending (its id, for
 //! restoring the pane). The command tells the TermOS server which pane
-//! (`$TERMOS_PANE`) and returns at once; outside TermOS it does nothing.
+//! (`$TERMOS_PANE`), waits for a second at most, and returns; outside TermOS
+//! it does nothing.
 //! It prints nothing and always succeeds, so it can never block or
 //! change the agent's work.
 //!
@@ -18,7 +19,7 @@
 use std::io::{IsTerminal as _, Read as _};
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
@@ -35,6 +36,9 @@ use crate::undo_cmd;
 const MAX_INPUT: u64 = 1024 * 1024;
 /// The longest last message passed on whole.
 const MAX_SAID: usize = 64 * 1024;
+/// How long the server may take to answer: the agent waits for its hook, and
+/// a server that hangs must not hang it too.
+const ANSWER: Duration = Duration::from_secs(1);
 
 /// What a hook reported, for the server's `agent.event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +214,15 @@ pub(crate) fn translate(cli: &str, v: &Value) -> Option<Reported> {
     })
 }
 
+/// Whether this is a session Claude Code runs in the background, or a CLI
+/// that such a one started. It has the environment of whoever started Claude
+/// Code's service first, and `$TERMOS_PANE` with it: that pane is not where
+/// it is.
+fn in_background(env: impl Fn(&str) -> Option<String>) -> bool {
+    env("CLAUDE_JOB_DIR").is_some_and(|d| !d.is_empty())
+        || env("CLAUDE_CODE_SESSION_KIND").is_some_and(|k| k == "bg")
+}
+
 /// `termos agent event --cli NAME [JSON]`: what a hook runs.
 pub(crate) fn event(cli: &str, json_arg: Option<&str>) -> ExitCode {
     if let Err(e) = report(cli, json_arg) {
@@ -259,6 +272,7 @@ fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
     let Some(((socket, session), pane)) = inside else {
         return Ok(());
     };
+    let pane = (!in_background(|k| std::env::var(k).ok())).then_some(pane);
     let tool = Tool::from_name(cli);
     let account = tool
         .and_then(|t| std::env::var(crate::shim::pin_variable(t)).ok())
@@ -275,7 +289,7 @@ fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
         account: account.clone(),
         conversation: r.conversation.clone(),
         turn: r.turn,
-        pane: Some(pane),
+        pane,
         folder: f.into(),
     });
     let mut params = json!({
@@ -302,7 +316,13 @@ fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
         name: String::new(),
         session: None,
     };
-    let answer = match (crate::call(&t, "agent.event", Some(params)), r.moment) {
+    // Without a pane there is nothing to mark. The files of its turns are
+    // kept all the same.
+    let told = match pane {
+        Some(_) => crate::call_within(&t, "agent.event", Some(params), ANSWER),
+        None => crate::call_within(&t, "agent.running", None, ANSWER),
+    };
+    let answer = match (told, r.moment) {
         (Ok(a), _) => a,
         // Its window is gone already. What it began ends all the same.
         (Err(e), Some(Moment::Ends | Moment::Closes)) => {
@@ -343,7 +363,7 @@ fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
     if let Err(e) = &done {
         let why = json!({ "cli": cli, "pane": pane, "why": format!("{e:#}") });
         // The server's log is where the user looks.
-        let _ = crate::call(&t, "agent.not-kept", Some(why));
+        let _ = crate::call_within(&t, "agent.not-kept", Some(why), ANSWER);
     }
     if let (Some(days), Moment::Ends | Moment::Closes) = (days, moment) {
         undo_cmd::clean_soon(&state, days);
@@ -505,6 +525,15 @@ mod tests {
     fn kind(cli: &str, j: &str) -> Option<(&'static str, String, Option<String>)> {
         let v: Value = serde_json::from_str(j).expect("json");
         translate(cli, &v).map(|r| (r.kind, r.message, r.conversation))
+    }
+
+    #[test]
+    fn a_background_session_is_known_by_its_environment() {
+        let bg = |name: &str, value: &str| in_background(|k| (k == name).then(|| value.to_owned()));
+        assert!(bg("CLAUDE_JOB_DIR", "/jobs/1"));
+        assert!(bg("CLAUDE_CODE_SESSION_KIND", "bg"));
+        assert!(!bg("CLAUDE_CODE_SESSION_KIND", "interactive"));
+        assert!(!bg("CLAUDE_JOB_DIR", ""));
     }
 
     #[test]

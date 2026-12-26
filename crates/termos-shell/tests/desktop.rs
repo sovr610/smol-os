@@ -142,6 +142,7 @@ impl Harness {
         let (tx, pty_rx) = mpsc::channel(1024);
         let clipboard = termos_core::clipboard::ClipboardHistory::shared(50);
         let opts = DesktopOptions {
+            agents: termos_core::agents::Agents::default(),
             clipboard: std::sync::Arc::clone(&clipboard),
             termos_exe,
             session_name: "test".into(),
@@ -1401,6 +1402,7 @@ async fn snapshots_keep_layout_and_scrollback() {
     let (tx, _rx) = mpsc::channel(1024);
     let opts = DesktopOptions {
         clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
+        agents: termos_core::agents::Agents::default(),
         termos_exe: None,
         launcher: None,
         server_socket: None,
@@ -1483,6 +1485,7 @@ async fn app_windows_come_back_with_the_session() {
     let (tx, _rx) = mpsc::channel(1024);
     let opts = DesktopOptions {
         clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
+        agents: termos_core::agents::Agents::default(),
         termos_exe: None,
         launcher: None,
         server_socket: None,

@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use termos_core::agents::State;
 use termos_core::clipboard::ClipSource;
 use termos_core::ids::PaneId;
 use termos_core::input::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseKind};
@@ -51,14 +52,13 @@ impl Desktop {
     pub(super) fn start_entries(&self) -> Vec<Entry> {
         let mut agents = Vec::new();
         // An agent waiting for you comes first (D-115).
-        if let Some((_, a)) = self.waiting().into_iter().next() {
-            let what = match a.need {
-                crate::attention::Need::You => "needs you",
-                crate::attention::Need::Done => "finished",
-                crate::attention::Need::Failed => "failed",
+        if let Some(w) = self.first_wanting() {
+            let what = match w.state {
+                State::Asks => "needs you",
+                other => other.word(),
             };
             agents.push(Entry::item(
-                format!("Go to {} ({what})", a.who),
+                format!("Go to {} ({what})", w.who),
                 Command::AgentWaiting,
             ));
         }

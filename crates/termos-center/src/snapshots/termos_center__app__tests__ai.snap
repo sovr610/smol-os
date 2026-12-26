@@ -5,9 +5,9 @@ expression: render(&mut app)
   Overview   AI   System   History                                                       ↻ 12:00:00
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  Running agents
-   default    fixture/fixture-coder    working      12.8k   $0.42 [Stop] [Audit]
    default    fixture/fixture-coder    asking       12.8k   $0.42 [Approve] [Deny] [Stop] [Audit]
      asks: cargo test — commands ask in this profile
+   default    fixture/fixture-coder    working      12.8k   $0.42 [Stop] [Audit]
 
  Usage · last 24 h
    fixture/fixture-coder                   1 turns  in   12.0k  out     800     $0.42

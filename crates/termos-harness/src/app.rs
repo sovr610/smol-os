@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect as TuiRect;
+use termos_core::agents::{Calm, Place};
 use termos_core::app::{App, AppAttention, AppEffect, AppWaker, tui_style};
 use termos_core::config::harness::TaskKind;
 use termos_core::input::{KeyCode, KeyEvent, Mods, MouseButton, MouseEvent, MouseKind};
@@ -142,6 +143,8 @@ pub struct HarnessApp {
     message: Option<(String, bool)>,
     /// The question before the first agent starts, and what follows it.
     ask: Option<(termos_devkit::trust::Check, Then)>,
+    /// Since a question came up, or the keys to this window.
+    calm: Calm,
     started: Instant,
 }
 
@@ -262,6 +265,7 @@ impl HarnessApp {
             buttons: Vec::new(),
             message: None,
             ask: None,
+            calm: Calm::starts(Instant::now()),
             started: Instant::now(),
         };
         if !goal.trim().is_empty() {
@@ -286,7 +290,9 @@ impl HarnessApp {
         let check = self.h.trust();
         if check.unanswered() {
             self.scroll = 0;
+            self.calm = Calm::starts(Instant::now());
             self.ask = Some((check, then));
+            self.h.asks_trust(true);
         } else {
             self.start(then);
         }
@@ -303,6 +309,7 @@ impl HarnessApp {
         let Some((check, then)) = self.ask.take() else {
             return;
         };
+        self.h.asks_trust(false);
         // What was shown is what is trusted, not what is there by now.
         if let Err(e) = self.h.set_trust(&check, trusted) {
             self.say(format!("The answer could not be kept: {e}"), true);
@@ -383,6 +390,7 @@ impl HarnessApp {
             Button::Without if self.ask.is_some() => self.answer(false),
             Button::Cancel if self.ask.is_some() => {
                 self.ask = None;
+                self.h.asks_trust(false);
                 self.focus = Focus::Goal;
             }
             Button::Trust | Button::Without | Button::Cancel if self.view.question.is_some() => {
@@ -1273,44 +1281,28 @@ impl App for HarnessApp {
     }
 
     fn attention(&self) -> Option<AppAttention> {
-        let you = |m: String| Some(AppAttention::NeedsYou(m));
-        if self.ask.is_some() {
-            return you("asks whether the project's own commands may run".into());
-        }
-        let v = self.h.view.lock().ok()?;
-        match &v.phase {
-            _ if v.question.is_some() => {
-                you("asks whether this project's commands may run without a sandbox".into())
-            }
-            Phase::Review => you(format!("a plan of {} tasks waits for you", v.tasks.len())),
-            Phase::Finished { failed: 0 } if v.best && v.kept.is_none() => {
-                you("the attempts are ready to compare".into())
-            }
-            Phase::Finished { failed: 0 } if v.failing() => you(format!(
-                "all {} tasks finished, but the checks fail",
-                v.tasks.len()
-            )),
-            Phase::Finished { failed: 0 } => {
-                let but = v.not_checked().map(|n| format!(", {n}"));
-                Some(AppAttention::Done(format!(
-                    "all {} tasks finished{}",
-                    v.tasks.len(),
-                    but.unwrap_or_default()
-                )))
-            }
-            Phase::Finished { failed } => you(format!(
-                "{failed} of {} tasks did not finish",
-                v.tasks.len()
-            )),
-            Phase::Failed(why) => you(why.lines().next().unwrap_or_default().to_owned()),
-            Phase::Idle | Phase::Planning(_) | Phase::Running => None,
-        }
+        self.h.view.lock().ok()?.attention()
+    }
+
+    fn seen(&mut self) {
+        self.h.seen();
+    }
+
+    fn focused(&mut self) {
+        self.calm = Calm::starts(Instant::now());
+    }
+
+    fn placed(&mut self, place: &Place) {
+        self.h.placed(place);
     }
 
     fn catch_up(&mut self) {
         if let Ok(v) = self.h.view.lock()
             && v.generation != self.view.generation
         {
+            if v.question != self.view.question {
+                self.calm = Calm::starts(Instant::now());
+            }
             self.view = v.clone();
         }
         self.selected = self.selected.min(self.view.tasks.len().saturating_sub(1));
@@ -1348,8 +1340,14 @@ impl App for HarnessApp {
 
     fn handle_key(&mut self, k: KeyEvent) -> AppEffect {
         self.message = None;
+        let calm = self.calm.key(Instant::now());
         if self.asking() {
             return match k.code {
+                // It may be a letter of a goal that is being typed.
+                KeyCode::Char('y' | 'n') if !calm => {
+                    self.say("This has just come up: read it, then press again", false);
+                    AppEffect::Redraw
+                }
                 KeyCode::Char('y') if k.mods.is_empty() => self.act(Button::Trust),
                 KeyCode::Char('n') if k.mods.is_empty() => self.act(Button::Without),
                 KeyCode::Esc => self.act(Button::Cancel),
@@ -1530,6 +1528,7 @@ mod tests {
             state_dir: dir.join("state"),
             data_dir: None,
             sandbox: None,
+            list: None,
             journal: None,
             project: dir.to_owned(),
         })
@@ -1588,6 +1587,7 @@ mod tests {
                 state_dir: dir.path().join("state"),
                 data_dir: Some(dir.path().join("data")),
                 sandbox: None,
+                list: None,
                 journal: None,
                 project: project.clone(),
             })
@@ -1608,11 +1608,26 @@ mod tests {
         a.handle_key(KeyEvent::plain(KeyCode::Esc));
         assert!(a.ask.is_none());
         assert!(a.h.trust().unanswered(), "Esc is not an answer");
+        // Nor is a letter of what was being typed when it came up, or when
+        // the window came to the front.
         let mut a = open();
+        a.handle_key(KeyEvent::ch('y'));
+        rest(&mut a);
+        a.focused();
+        a.handle_key(KeyEvent::ch('n'));
+        assert!(render(&mut a).contains("read it, then press again"));
+        assert!(a.ask.is_some() && a.h.trust().unanswered());
+        rest(&mut a);
         a.handle_key(KeyEvent::ch('y'));
         assert!(a.h.trust().allowed());
         // Not asked again.
         assert!(open().ask.is_none());
+    }
+
+    /// As if no key had come for a while.
+    fn rest(a: &mut HarnessApp) {
+        let earlier = Instant::now().checked_sub(Calm::TIME);
+        a.calm = Calm::starts(earlier.expect("up for a while"));
     }
 
     /// The run's question takes the window over, as the one before it.
@@ -1646,12 +1661,23 @@ mod tests {
         a.handle_key(KeyEvent::ch('r'));
         a.handle_key(KeyEvent::plain(KeyCode::Enter));
         assert!(a.view.question.is_some());
+        // It comes up in the middle of a run, and of what is being typed.
+        let question = a.view.question.take();
+        rest(&mut a);
+        if let Ok(mut v) = a.h.view.lock() {
+            v.question = question;
+            v.generation += 1;
+        }
+        a.catch_up();
+        a.handle_key(KeyEvent::ch('y'));
+        assert!(a.view.question.is_some());
         for key in [
             KeyEvent::ch('y'),
             KeyEvent::ch('n'),
             KeyEvent::plain(KeyCode::Esc),
         ] {
             ask(&mut a);
+            rest(&mut a);
             a.handle_key(key);
             assert!(a.view.question.is_none());
         }

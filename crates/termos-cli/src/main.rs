@@ -1346,6 +1346,20 @@ fn call(t: &Target, method: &str, params: Option<Value>) -> anyhow::Result<Value
         .map_err(|e| explain(t, e))
 }
 
+/// The same, for who cannot wait longer than `limit`.
+fn call_within(
+    t: &Target,
+    method: &str,
+    params: Option<Value>,
+    limit: Duration,
+) -> anyhow::Result<Value> {
+    let call = control_call(&t.socket, method, params);
+    runtime()?
+        .block_on(async { tokio::time::timeout(limit, call).await })
+        .map_err(|_| anyhow::anyhow!("TermOS did not answer in {} s", limit.as_secs_f32()))?
+        .map_err(|e| explain(t, e))
+}
+
 /// Starts the server daemon unless one is running. Returns whether it
 /// started one.
 fn ensure_server(paths: &Paths, t: &Target, config_path: &Path) -> anyhow::Result<bool> {
@@ -1665,14 +1679,13 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
-    // The command center's history and live agent list (D-093), shared by
-    // agent sessions and the command center; the machine's load goes into
-    // the history every minute (D-092).
+    // The command center's history (D-093), shared with the agent sessions;
+    // the machine's load goes into it every minute (D-092). The list of
+    // agents is the server's, for its panes, and these windows'.
     let journal = std::sync::Arc::new(termos_core::journal::Journal::new(
         &paths.state_dir,
         config.center.keep_days,
     ));
-    let registry = std::sync::Arc::new(termos_ai::registry::Registry::default());
     termos_center::sampler::start(std::sync::Arc::clone(&journal), config.center.sample);
     opts.launcher = Some(std::sync::Arc::new(launcher::Windows {
         agents: termos_ai::ui::AgentLauncher::new(
@@ -1680,10 +1693,7 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
             Some(config_path.to_owned()),
             home,
         )
-        .with_center(
-            std::sync::Arc::clone(&journal),
-            std::sync::Arc::clone(&registry),
-        )
+        .with_center(std::sync::Arc::clone(&journal), opts.agents.clone())
         .with_turns(undo_cmd::hook(
             paths.state_dir.clone(),
             config_path.to_owned(),
@@ -1691,7 +1701,7 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
             &t.socket,
         )),
         journal,
-        registry,
+        list: opts.agents.clone(),
     }));
     // Where no agent works any more, nobody else does it. Not with settings
     // that cannot be read: they may say longer.

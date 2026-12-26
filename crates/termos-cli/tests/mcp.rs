@@ -117,6 +117,21 @@ fn agents_use_termos_through_its_mcp_server() {
         let (text, err) = call(&client, "send_to_pane", json!({ "pane": own, "text": "x" })).await;
         assert!(err && text.contains("your own pane"), "{text}");
 
+        // Into a question of another agent nothing is typed.
+        let event = |kind: &str| {
+            let event = json!({ "pane": other, "cli": "codex", "kind": kind });
+            assert!(
+                env.run(&["msg", "agent.event", &event.to_string()])
+                    .status
+                    .success()
+            );
+        };
+        event("needs-you");
+        let yes = json!({ "pane": other, "text": "y", "enter": true });
+        let (text, err) = call(&client, "send_to_pane", yes).await;
+        assert!(err && text.contains("only the user answers"), "{text}");
+        event("ended");
+
         // A command TermOS's rules deny never runs; an allowed one does.
         let (text, err) = call(&client, "run_command", json!({ "command": "session.quit" })).await;
         assert!(err && text.contains("deny-commands"), "{text}");

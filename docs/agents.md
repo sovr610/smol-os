@@ -451,8 +451,19 @@ so they can work with your desktop:
 | `notify` | Posts a notification on the desktop |
 | `copy_to_clipboard` | Puts text on the clipboard |
 
-- **Who decides:** Claude Code and Codex ask you before each call, as they do
-  for their own tools.
+- **Who decides:** their own permission rules, as for any MCP server.
+  - Claude Code asks before a call, unless a rule of yours, its auto mode or
+    its bypass mode decides.
+  - Codex asks before the tools that can start programs: `send_to_pane`,
+    `open_pane` and `run_command`.
+  - **"Don't ask again" covers the whole tool,** in Claude Code, Codex and
+    Gemini CLI. If you say it once for a harmless command, the agent may run
+    any other the same way.
+  - What runs in a window runs with your rights, outside the sandbox the CLI
+    has for its own commands.
+- **Your answers stay yours:** while an agent waits for your answer, nothing
+  can be typed into its window through TermOS's control socket: not by
+  another agent's tools, and not by a script with `tos` or `termos msg`.
 - **TermOS's own rules,** on top:
 
   ```toml
@@ -462,7 +473,7 @@ so they can work with your desktop:
   deny-commands = [      # the default
     "session.quit", "client.detach", "workspace.kill", "pane.kill",
     "system.*", "session.lock", "clock.zone",
-    "workspace.sync", "pane.sync", "pane.record",
+    "workspace.sync", "pane.sync", "pane.record", "paste",
     "layout.open", "snippet.run",
     "review.commit", "review.send",
   ]

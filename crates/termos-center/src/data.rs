@@ -264,8 +264,8 @@ pub struct ExternalAgent {
     pub running: usize,
 }
 
-/// One look at everything but the live agents (those come from the
-/// registry, read on the server loop).
+/// One look at everything but the agents (their list is read on the server
+/// loop).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     /// Unix seconds.
@@ -320,7 +320,6 @@ pub enum Job {
         name: String,
     },
     ClosePane(u64),
-    GoToPane(u64),
 }
 
 /// What the thread answers.
@@ -337,7 +336,6 @@ pub trait Gather {
     fn snapshot(&mut self, range: Range, journal: bool) -> Snapshot;
     fn end_process(&mut self, pid: u32, name: &str) -> Result<String, String>;
     fn close_pane(&mut self, id: u64) -> Result<String, String>;
-    fn go_to_pane(&mut self, id: u64) -> Result<String, String>;
 }
 
 /// Answers `job` with `gather`.
@@ -352,7 +350,6 @@ pub fn answer(gather: &mut dyn Gather, job: Job) -> Done {
         }
         Job::EndProcess { pid, name } => message(gather.end_process(pid, &name)),
         Job::ClosePane(id) => message(gather.close_pane(id)),
-        Job::GoToPane(id) => message(gather.go_to_pane(id)),
     }
 }
 
@@ -649,11 +646,6 @@ impl Gather for Live {
         let what = format!("closed pane %{id}");
         self.journal.record(Event::Action { what: what.clone() });
         Ok(what)
-    }
-
-    fn go_to_pane(&mut self, id: u64) -> Result<String, String> {
-        self.call("pane.focus", Some(json!({ "pane": id })))?;
-        Ok(format!("pane %{id} is in front"))
     }
 }
 

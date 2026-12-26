@@ -10,6 +10,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use termos_core::agents::{Agents, Row, Seat};
 use termos_core::app::{App, AppEffect, AppWaker, render_app};
 use termos_core::clipboard::{ClipSource, SharedClipboard};
 use termos_core::config::{Config, StatusPosition, WindowSize};
@@ -54,6 +55,7 @@ use crate::whichkey;
 mod ask;
 mod attend;
 mod find;
+mod listing;
 mod menus;
 pub(crate) mod power;
 mod review;
@@ -116,11 +118,8 @@ pub struct Pane {
     /// first heard of (Unix milliseconds): with another one, the agent that
     /// was here before is gone (D-141).
     agent_since: Option<(Option<u32>, i64)>,
-    /// Its agent is in the middle of a turn, as its hooks say (D-139).
-    working: bool,
-    /// An agent here asked and has no answer yet. Unlike the mark, looking
-    /// around in its question does not end it.
-    asked: bool,
+    /// What its agent is doing, as its hooks say (D-139).
+    heard: listing::Heard,
     /// What its app window last said it wants the user for (D-132).
     app_attention: Option<termos_core::app::AppAttention>,
     /// What its agent said when its last turn ended; gone when it works on
@@ -309,6 +308,8 @@ pub struct DesktopOptions {
     pub cwd: Option<PathBuf>,
     /// Server-wide clipboard history (D-050), shared by every session.
     pub clipboard: SharedClipboard,
+    /// The server's list of agents.
+    pub agents: Agents,
     /// The `termos` program, for panes that run its subcommands (task
     /// panels, the Git UI, the editor); `None`: this program.
     pub termos_exe: Option<PathBuf>,
@@ -452,6 +453,8 @@ struct ClientUi {
     search: Option<crate::search::SearchBox>,
     /// The terminal has focus (as far as it reports it).
     focused: bool,
+    /// The pane its keys went to when last looked at.
+    keys_to: Option<PaneId>,
 }
 
 impl Default for ClientUi {
@@ -486,6 +489,7 @@ impl Default for ClientUi {
             hints: None,
             search: None,
             focused: true,
+            keys_to: None,
         }
     }
 }
@@ -513,6 +517,11 @@ pub enum SessionRequest {
     /// Search every session's panes for this client (`search.all
     /// --all-sessions`, D-118).
     SearchAll { client: ClientId },
+    /// Show the client an agent's pane in another session.
+    Show {
+        client: ClientId,
+        to: termos_core::agents::Place,
+    },
     /// Take the client to a match in another session.
     Reveal {
         client: ClientId,
@@ -618,6 +627,14 @@ pub struct Desktop {
     low: power::Low,
     /// The critical battery's countdown to suspend.
     critical_at: Option<Instant>,
+    /// This session's place in the list of agents, and what it wrote there
+    /// last, each with the title it was made from.
+    seat: Seat,
+    listed: Vec<(String, Row)>,
+    /// A control client's request is being carried out, and why a part of it
+    /// was not ([`Desktop::for_control`]).
+    by_control: bool,
+    refused: Option<String>,
 }
 
 impl std::fmt::Debug for Desktop {
@@ -725,6 +742,10 @@ impl Desktop {
             Workspace::new("shell", PaneId(0)),
         );
         let mut d = Self {
+            seat: opts.agents.seat(),
+            listed: Vec::new(),
+            by_control: false,
+            refused: None,
             opts,
             keys,
             term_colors: default_term_colors(None),
@@ -1195,6 +1216,7 @@ impl Desktop {
     /// Renames the session.
     pub fn rename(&mut self, name: impl Into<String>) {
         self.session.name = name.into();
+        self.tell_places();
         self.layout_changed = true;
         self.dirty = true;
     }
@@ -1433,13 +1455,12 @@ impl Desktop {
                 attention: None,
                 hooked: None,
                 agent_since: None,
-                asked: false,
                 remote: None,
                 own_program,
                 ran: None,
                 told: None,
                 said: None,
-                working: false,
+                heard: listing::Heard::nothing(),
                 answering: false,
                 draft: false,
                 noticed: false,
@@ -1587,6 +1608,7 @@ impl Desktop {
             // A full queue already has a wakeup in it.
             let _ = tx.try_send(PtyEvent::Wake(id));
         }));
+        app.placed(&self.place(id));
         self.panes.insert(
             id,
             Pane {
@@ -1601,13 +1623,12 @@ impl Desktop {
                 attention: None,
                 hooked: None,
                 agent_since: None,
-                asked: false,
                 remote: None,
                 own_program: false,
                 ran: None,
                 told: None,
                 said: None,
-                working: false,
+                heard: listing::Heard::nothing(),
                 answering: false,
                 draft: false,
                 noticed: false,
@@ -2286,13 +2307,16 @@ impl Desktop {
     /// Input for a pane's program: the user (or a script) answered it,
     /// so it no longer waits (D-115).
     fn write_to_pane(&mut self, id: PaneId, bytes: Vec<u8>) {
+        if self.is_refused(id) {
+            return;
+        }
         if let Some(p) = self.panes.get_mut(&id)
             && {
                 if !ask::only_reports(&bytes) {
                     p.draft = !ask::ends_line(&bytes);
                 }
-                if p.asked && !ask::only_moves(&bytes) {
-                    p.asked = false;
+                if p.heard.asked.is_some() && !ask::only_moves(&bytes) {
+                    p.heard.asked = None;
                     p.answering = true;
                 }
                 p.attention.take().is_some()
@@ -2606,6 +2630,8 @@ impl Desktop {
         if !self.enter(client) {
             return;
         }
+        // Before the input: it may be the first since the focus moved.
+        self.tell_focus();
         // Any input ends the splash at once; the input still counts.
         let input = match &msg {
             ClientMsg::Key(_) | ClientMsg::KeyDetail { .. } | ClientMsg::Paste(_) => true,
@@ -2674,6 +2700,7 @@ impl Desktop {
             ClientMsg::Bye => {}
         }
         self.after_focus_change();
+        self.tell_focus();
         self.leave();
     }
 
@@ -2712,6 +2739,8 @@ impl Desktop {
                 let others = self.sync_targets(id);
                 self.write_to_pane(id, b);
                 self.sync_paste(&others, text);
+            } else if self.is_refused(id) {
+                // Said to who asked for it.
             } else if let Some(Pane {
                 kind: PaneKind::App(app),
                 ..
@@ -2927,6 +2956,7 @@ impl Desktop {
                 self.close_pane(id);
                 self.on_paste(&text);
             }
+            AppEffect::GoTo(place) => self.go_to(&place),
             AppEffect::TellAgent {
                 worktree,
                 dir,
@@ -3014,6 +3044,7 @@ impl Desktop {
         match client {
             Some(c) if self.enter(c) => {
                 self.run(cmd);
+                self.tell_focus();
                 self.leave();
             }
             _ => {
@@ -4324,6 +4355,14 @@ impl Desktop {
                     return;
                 };
                 vt.advance(&bytes);
+                // Not every shell says that a command ended. With the shell
+                // in front again the agent is gone, killed perhaps.
+                let left = !pane.own_program
+                    && pane
+                        .hooked
+                        .as_ref()
+                        .is_some_and(|h| h.running && h.group.is_some())
+                    && pty.own_program_in_front();
                 let mut notices = Vec::new();
                 let mut finished = Vec::new();
                 for ev in vt.take_events() {
@@ -4368,6 +4407,9 @@ impl Desktop {
                 }
                 if self.recordings.contains_key(&id) {
                     self.record_output(id, &bytes);
+                }
+                if left {
+                    self.agent_left(id);
                 }
                 for f in finished {
                     self.command_finished(id, f);
@@ -4729,6 +4771,7 @@ impl Desktop {
         }
         grid.clear(Style::new());
         self.output_since_render = 0;
+        self.tell_focus();
         self.refresh_names();
         let area = self.layout_area();
         let placement = self.placement();
@@ -4755,8 +4798,10 @@ impl Desktop {
         for id in seen {
             if let Some(p) = self.panes.get_mut(&id) {
                 p.bell = false;
-                if p.attention.as_ref().is_some_and(|a| a.need.quiet()) {
-                    p.attention = None;
+                if p.attention.take_if(|a| a.need.quiet()).is_some()
+                    && let PaneKind::App(app) = &mut p.kind
+                {
+                    app.seen();
                 }
             }
         }

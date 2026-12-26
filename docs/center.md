@@ -18,8 +18,8 @@ a button you can click and a key.
 
 The first tab has the most important things on one screen:
 
-- **AI:** agents running, and any that wait for your approval, with
-  **[Approve]** and **[Deny]** right there;
+- **AI:** agents running, and those that wait for you, with **[Approve]** and
+  **[Deny]** where TermOS can pass your answer on;
 - **Usage:** tokens and cost over the chosen range, and tool calls (and how
   many were refused);
 - **Audit and models:** whether every audit log's chain verifies, and how
@@ -30,10 +30,27 @@ The first tab has the most important things on one screen:
 
 ## AI
 
-- **Running agents:** each session's profile, provider and model, state,
-  tokens and cost. Buttons: **[Approve]** / **[Deny]** a call waiting for
-  you, **[Stop]** a running turn, **[Audit]** for that session's audit log.
-  Keys: `a` approves, `d` denies, `s` stops.
+- **Running agents,** those that need you first: TermOS's own, Claude Code,
+  Codex and Gemini CLI in your panes (as far as their
+  [hooks](attention.md#how-termos-hears-from-the-agents) tell), and the
+  harness's plan with the tasks that run now. For each: its profile, account
+  or title, its state, and tokens and cost where they are known. Below one
+  that asks stands what it asks.
+  - **[Go]** shows its pane or window, in another session too.
+  - **[Approve]** / **[Deny]** answer a call of TermOS's own agent, once.
+    Other questions are answered where they are asked: press [Go].
+  - **[Stop]** ends a running turn or task, **[Audit]** opens that session's
+    audit log.
+  - Keys: `a` approves and `d` denies the first question on the screen that
+    can be answered here, `s` stops the first of TermOS's own agents that
+    works.
+- **You approve what you see.** Approve and Deny are only there when all of
+  the question is on the screen, and they answer that question alone. If it
+  changed meanwhile, nothing is answered. A key or a click may have been meant
+  for something else: it answers only when the question, and this window in
+  front, have been there for half a second in which you typed nothing. The
+  same goes for the questions of TermOS's own agent and of the harness, in
+  their windows.
 - **Usage by model** over the range: turns, tokens in and out, cost.
 - **Tool calls** by decision (allowed, approved, denied, refused,
   cancelled) and the most used tools.
@@ -57,8 +74,8 @@ the cost is "–".
   **[End]** (`e`). TermOS asks first, then asks the process to stop
   (SIGTERM; on Windows it is terminated). TermOS itself is never ended.
 - **Sessions and panes** of the whole server: **[Go]** brings a pane to
-  the front (switching to its workspace), **[Close]** closes it after
-  asking.
+  the front (going to its workspace or session, and minimizing the command
+  center where it hides the pane), **[Close]** closes it after asking.
 - **The machine:** disks, network (**[Network]** opens the network
   window), the TermOS version (**[Updates]**), **[Monitor]** for the system
   monitor.

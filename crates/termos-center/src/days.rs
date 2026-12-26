@@ -15,6 +15,7 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use termos_core::config::Config;
 use termos_core::paths::Paths;
+use termos_core::redact;
 use termos_devkit::accounts::{Accounts, DEFAULT};
 use termos_devkit::talks;
 
@@ -257,7 +258,7 @@ fn own(paths: &Paths, since: i64) -> Vec<Active> {
             item: Item {
                 who: "TermOS's agent".to_owned(),
                 account: None,
-                title: talks::title(&words),
+                title: redact::title(&words),
                 folder: Some(s.workspace),
                 from: 0,
                 to: 0,
@@ -292,7 +293,7 @@ fn plans(state_dir: &Path, since: i64) -> Vec<Active> {
             item: Item {
                 who: "Harness".to_owned(),
                 account: None,
-                title: talks::title(title.unwrap_or("a plan from a file")),
+                title: redact::title(title.unwrap_or("a plan from a file")),
                 folder,
                 from: 0,
                 to: 0,

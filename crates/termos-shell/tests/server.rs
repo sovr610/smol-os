@@ -7,7 +7,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use termos_core::config::Config;
@@ -1152,4 +1152,378 @@ async fn wasm_widgets_draw_and_hear_clicks() {
     // Any running countdown: a loaded runner can land the first tick late
     // and skip 0:59 (the clock is the widget's own).
     s.until("the countdown", |t| t.contains("🍅 0:")).await;
+}
+
+/// An RPC error's code and text.
+fn refused(r: Result<Value, ConnectError>) -> (i64, String) {
+    match r {
+        Err(ConnectError::Rpc(e)) => (e.code, e.message),
+        other => panic!("an error from the server: {other:?}"),
+    }
+}
+
+/// The first pane there is.
+async fn any_pane(socket: &Path) -> Value {
+    call(socket, "pane.list", json!({})).await[0]["id"].clone()
+}
+
+/// A control connection that is read and written by hand.
+#[cfg(unix)]
+struct Raw(tokio::net::UnixStream, Vec<u8>);
+
+#[cfg(unix)]
+impl Raw {
+    async fn open(socket: &Path) -> Self {
+        let mut raw = Self(
+            tokio::net::UnixStream::connect(socket)
+                .await
+                .expect("connect"),
+            Vec::new(),
+        );
+        let hello = serde_json::to_value(Hello::new(ConnKind::Control)).expect("json");
+        raw.send(&format!(
+            "{}\n",
+            json!({ "jsonrpc": "2.0", "id": 0, "method": "hello", "params": hello })
+        ))
+        .await;
+        assert_eq!(raw.line().await["id"], 0);
+        raw
+    }
+
+    async fn send(&mut self, text: &str) {
+        use tokio::io::AsyncWriteExt as _;
+        self.0.write_all(text.as_bytes()).await.expect("write");
+    }
+
+    async fn line(&mut self) -> Value {
+        use tokio::io::AsyncReadExt as _;
+        loop {
+            if let Some(i) = self.1.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.1.drain(..=i).collect();
+                return serde_json::from_slice(&line).expect("json");
+            }
+            let mut buf = [0; 4096];
+            let read = tokio::time::timeout(Duration::from_secs(20), self.0.read(&mut buf));
+            let n = read.await.expect("an answer").expect("read");
+            assert!(n > 0, "the server hung up");
+            self.1.extend_from_slice(&buf[..n]);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_request(id: u64, pane: &Value, timeout: Option<f64>) -> String {
+    let params = json!({ "pane": pane, "for": "exit", "timeout": timeout });
+    let req = json!({ "jsonrpc": "2.0", "id": id, "method": "pane.wait", "params": params });
+    format!("{req}\n")
+}
+
+/// `pane.wait`: the answer comes when the pane's program ends, the pane is
+/// closed, the time is up or the server stops.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_wait_is_answered_when_it_ends() {
+    let srv = start().await;
+    let open = async |script: &str| {
+        let argv = json!({ "argv": ["/bin/sh", "-c", script], "where": "float" });
+        call(&srv.socket, "pane.open", argv).await["pane"].clone()
+    };
+    let wait = |pane: &Value, timeout: Option<f64>| {
+        let params = json!({ "pane": pane, "for": "exit", "timeout": timeout });
+        let socket = srv.socket.clone();
+        tokio::spawn(async move { control_call(&socket, "pane.wait", Some(params)).await })
+    };
+    let _screen = Screen::attach(&srv.socket, frontend(None, true), 80, 24).await;
+
+    let shell = any_pane(&srv.socket).await;
+
+    // Two wait for one program; others go on meanwhile.
+    let pane = open("read line; exit 3").await;
+    let waits = [wait(&pane, None), wait(&pane, Some(3600.0))];
+    let late = wait(&pane, Some(0.2)).await.expect("task").expect("ok");
+    assert_eq!((&late["state"], &late["pane"]), (&json!("timeout"), &pane));
+    call(
+        &srv.socket,
+        "pane.send-text",
+        json!({ "pane": pane, "text": "\r" }),
+    )
+    .await;
+    for w in waits {
+        let end = w.await.expect("task").expect("ok");
+        assert_eq!((&end["state"], &end["exit"]), (&json!("exited"), &json!(3)));
+        assert!(end["seconds"].as_f64().is_some_and(|s| s >= 0.1), "{end}");
+    }
+
+    // Closed by somebody: there is no status.
+    let pane = open("sleep 300").await;
+    let closed = wait(&pane, None);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    call(&srv.socket, "pane.kill", json!({ "pane": pane })).await;
+    let closed = closed.await.expect("task").expect("ok");
+    assert_eq!(closed["state"], "closed");
+    assert!(closed.get("exit").is_none(), "{closed}");
+
+    // What cannot be waited for says so at once.
+    for (params, why) in [
+        (json!({ "pane": pane, "for": "exit" }), "no pane"),
+        (
+            json!({ "pane": shell, "for": "rain" }),
+            "cannot wait for `rain`",
+        ),
+        (
+            json!({ "pane": shell, "for": "exit", "timeout": -1 }),
+            "seconds",
+        ),
+        (json!({ "pane": shell }), "for"),
+    ] {
+        let r = control_call(&srv.socket, "pane.wait", Some(params)).await;
+        let (_, text) = refused(r);
+        assert!(text.contains(why), "{text}");
+    }
+
+    // The server stops: nobody waits for ever.
+    let last = wait(&shell, None);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    kill(srv).await;
+    let last = tokio::time::timeout(Duration::from_secs(20), last);
+    let (_, text) = refused(last.await.expect("an end").expect("task"));
+    assert!(text.contains("stopping"), "{text}");
+}
+
+/// A client that goes away waits for nothing any more, and there are only so
+/// many waits. What comes meanwhile on a connection is not lost, and a client
+/// that has closed its end after asking still gets quick answers.
+#[cfg(unix)]
+#[tokio::test]
+async fn waits_go_with_their_client() {
+    use tokio::io::AsyncWriteExt as _;
+    let srv = start().await;
+    let _screen = Screen::attach(&srv.socket, frontend(None, true), 80, 24).await;
+    let info = |id: u64| {
+        let req = json!({ "jsonrpc": "2.0", "id": id, "method": "server.info" });
+        format!("{req}\n")
+    };
+    let pane = any_pane(&srv.socket).await;
+    let mut clients = Vec::new();
+    for i in 0..64 {
+        let mut c = Raw::open(&srv.socket).await;
+        c.send(&wait_request(i, &pane, None)).await;
+        clients.push(c);
+    }
+    let one_more = async || {
+        let params = json!({ "pane": pane, "for": "exit", "timeout": 0 });
+        control_call(&srv.socket, "pane.wait", Some(params)).await
+    };
+    let full = Instant::now();
+    while let Ok(v) = one_more().await {
+        assert_eq!(v["state"], "timeout");
+        assert!(full.elapsed() < Duration::from_secs(20), "never full");
+    }
+    let (_, text) = refused(one_more().await);
+    assert!(text.contains("64 requests wait"), "{text}");
+    drop(clients);
+    let gone = Instant::now();
+    while one_more().await.is_err() {
+        assert!(gone.elapsed() < Duration::from_secs(20), "still held");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // With so much behind a wait nobody would notice that its client leaves:
+    // it ends, and the rest has its answers.
+    let mut c = Raw::open(&srv.socket).await;
+    c.send(&wait_request(1, &pane, None)).await;
+    c.send(&info(2).repeat(40)).await;
+    let first = c.line().await;
+    let why = first["error"]["message"].as_str().unwrap_or_default();
+    assert!(first["id"] == 1 && why.contains("too many"), "{first}");
+    for _ in 0..40 {
+        assert!(c.line().await["result"]["pid"].is_u64());
+    }
+
+    // A second request that comes by halves around the first one's answer.
+    let mut c = Raw::open(&srv.socket).await;
+    let second = info(2);
+    let (head, tail) = second.split_at(second.len() / 2);
+    c.send(&format!("{}{head}", wait_request(1, &pane, Some(0.2))))
+        .await;
+    let first = c.line().await;
+    assert_eq!(
+        (&first["id"], &first["result"]["state"]),
+        (&json!(1), &json!("timeout"))
+    );
+    c.send(tail).await;
+    let answer = c.line().await;
+    assert_eq!(answer["id"], 2);
+    assert!(answer["result"]["pid"].is_u64(), "{answer}");
+
+    // It asks and closes its end at once, as `nc` does.
+    let mut c = Raw::open(&srv.socket).await;
+    c.send(&format!("{}{}", info(3), info(4))).await;
+    c.send(&wait_request(5, &pane, None)).await;
+    // The last one without the end of its line, or by halves.
+    c.send(info(6).trim_end()).await;
+    c.0.shutdown().await.expect("shutdown");
+    assert_eq!(c.line().await["id"], 3);
+    assert_eq!(c.line().await["id"], 4);
+    let wait = c.line().await;
+    assert!(wait["id"] == 5 && wait["error"].is_object(), "{wait}");
+    assert_eq!(c.line().await["id"], 6);
+    let mut c = Raw::open(&srv.socket).await;
+    c.send(head).await;
+    c.0.shutdown().await.expect("shutdown");
+    assert_eq!(c.line().await["error"]["code"], codes::PARSE_ERROR);
+}
+
+/// The key that goes to the agent that needs the user takes the terminal to
+/// its session.
+#[tokio::test]
+async fn the_way_to_an_agent_in_another_session() {
+    let srv = start().await;
+    let mut screen = Screen::attach(&srv.socket, frontend(Some("one"), true), 100, 30).await;
+    screen.until("a prompt", common::has_prompt).await;
+    call(&srv.socket, "session.new", json!({ "name": "two" })).await;
+    let panes = call(&srv.socket, "pane.list", json!({ "session": "two" })).await;
+    let pane = panes[0]["id"].clone();
+    let event = json!({ "pane": pane, "cli": "codex", "kind": "needs-you", "message": "wants to use Bash" });
+    call(&srv.socket, "agent.event", event).await;
+    // Scripts see who asks and where, not what, and cannot type there.
+    let agents = call(&srv.socket, "agents.list", json!({})).await;
+    assert_eq!(agents[0]["state"], "asking", "{agents}");
+    assert_eq!(
+        (&agents[0]["session"], &agents[0]["pane"]),
+        (&json!("two"), &pane)
+    );
+    assert!(!agents.to_string().contains("Bash"), "{agents}");
+    let of_one = call(&srv.socket, "agents.list", json!({ "session": "one" })).await;
+    assert_eq!(of_one, json!([]));
+    call(&srv.socket, "clipboard.copy", json!({ "text": "1\n" })).await;
+    for (method, params) in [
+        ("pane.send-text", json!({ "pane": pane, "text": "1\r" })),
+        (
+            "pane.send-text",
+            json!({ "pane": pane, "text": "1", "paste": true, "enter": true }),
+        ),
+        (
+            "pane.send-keys",
+            json!({ "pane": pane, "keys": ["1", "Enter"] }),
+        ),
+        ("pane.command", json!({ "pane": pane, "command": "paste" })),
+        (
+            "command.run",
+            json!({ "session": "two", "command": "paste" }),
+        ),
+        ("paste", json!({ "session": "two" })),
+        ("send-prefix", json!({ "session": "two" })),
+    ] {
+        let r = control_call(&srv.socket, method, Some(params)).await;
+        let (code, text) = refused(r);
+        assert_eq!(code, codes::FORBIDDEN, "{method}: {text}");
+        assert!(text.contains("codex in 0:"), "{method}: {text}");
+    }
+
+    let session = async || call(&srv.socket, "client.list", json!({})).await[0]["session"].clone();
+    assert_eq!(session().await, "one");
+    screen.key(KeyEvent::ctrl('b'));
+    screen.key(KeyEvent::ch('j'));
+    let start = Instant::now();
+    while session().await != "two" {
+        assert!(start.elapsed() < Duration::from_secs(20), "it stayed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // There the user answers.
+    screen.key(KeyEvent::ch('x'));
+    while call(&srv.socket, "agents.list", json!({})).await[0]["state"] != "working" {
+        assert!(start.elapsed() < Duration::from_secs(20), "still asking");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let text = json!({ "pane": pane, "text": "x" });
+    let r = control_call(&srv.socket, "pane.send-text", Some(text.clone())).await;
+    assert_eq!(refused(r).0, codes::FORBIDDEN, "it has not gone on yet");
+    let event = json!({ "pane": pane, "cli": "codex", "kind": "done" });
+    call(&srv.socket, "agent.event", event).await;
+    call(&srv.socket, "pane.send-text", text).await;
+}
+
+/// Every method of the control API, with an answer in all its words: none
+/// answers an agent's question.
+#[tokio::test]
+async fn no_method_answers_a_question() {
+    use termos_core::agents::{Agents, Answer, Asks, Key, Kind, Question, Row, State};
+    // Every `"name.name"` the server knows of.
+    let source = include_str!("../src/server.rs");
+    let is_name = |s: &&str| {
+        let word = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c == '-');
+        s.split_once('.').is_some_and(|(a, b)| word(a) && word(b))
+    };
+    let mut methods: Vec<&str> = source.split('"').filter(is_name).collect();
+    methods.sort_unstable();
+    methods.dedup();
+    for known in [
+        "agent.event",
+        "agents.list",
+        "command.run",
+        "pane.wait",
+        "server.kill",
+    ] {
+        assert!(methods.contains(&known), "{known} in {methods:?}");
+    }
+
+    let agents = Agents::default();
+    let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let d = std::sync::Arc::clone(&done);
+    let seat = agents.seat_with(move |act| {
+        d.lock().expect("lock").push(act);
+        true
+    });
+    let mut row = Row::new(
+        Key::fresh(),
+        Kind::Own,
+        "termos",
+        State::Asks,
+        Instant::now(),
+    );
+    let question = Question::new(Asks::Permission, "rm -rf build").answerable(None);
+    let id = question.id();
+    row.question = Some(question);
+    let key = row.key.get();
+    seat.set(vec![row]);
+    let list = agents.clone();
+    let srv = start_with("", |o| {
+        o.agents = list;
+        o.exit_when_empty = false;
+    })
+    .await;
+    let _screen = Screen::attach(&srv.socket, frontend(Some("main"), true), 80, 24).await;
+    // What ends the server or the session comes last.
+    let ends = ["pane.kill", "session.kill", "server.kill"];
+    let ends = |m: &&str| ends.contains(m);
+    let pane = any_pane(&srv.socket).await;
+    let (last, first): (Vec<&str>, Vec<&str>) = methods.into_iter().partition(ends);
+    for method in first
+        .into_iter()
+        .chain(["answer", "agent.answer", "agents.answer"])
+    {
+        // By every id a client could guess: they are small numbers.
+        for n in [1, key, key + 1, key + 2] {
+            let params = json!({
+                "id": n, "question": n, "key": n, "pane": pane, "for": "exit", "timeout": 0,
+                "answer": "allow", "allow": true, "act": "approve", "arg": n.to_string(),
+                "command": "center.open", "text": "y", "keys": ["y", "a", "Enter"], "name": "x",
+                "cli": "claude", "kind": "working", "why": "", "argv": ["hostname"],
+            });
+            let _ = control_call(&srv.socket, method, Some(params)).await;
+        }
+    }
+    let asks = |a: &Agents| {
+        let rows = a.rows();
+        let mut rows = rows.iter().filter_map(|r| r.question.as_ref());
+        rows.any(|q| q.id() == id && q.can_answer())
+    };
+    assert!(asks(&agents), "still open");
+    for method in last {
+        let _ = control_call(&srv.socket, method, None).await;
+    }
+    assert!(asks(&agents), "still open");
+    assert!(done.lock().expect("lock").is_empty());
+    assert_eq!(agents.answer(id, Answer::Allow), Ok(()));
 }

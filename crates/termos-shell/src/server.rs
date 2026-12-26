@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use termos_core::agents::{Agents, Row};
 use termos_core::config::{Config, RestorePolicy};
 use termos_core::ids::{ClientId, PaneId, PaneIds};
 use termos_core::input::KeyEvent;
@@ -39,7 +40,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::commands::{Command, CommandError};
-use crate::desktop::{Desktop, DesktopOptions, SessionRequest};
+use crate::desktop::{Desktop, DesktopOptions, PaneKind, SessionRequest};
+use crate::held::{Caller, On, Reply, Waits};
 use crate::images::ShownImage;
 use crate::notify::Level;
 use crate::plugins::{
@@ -73,6 +75,9 @@ pub struct ServerOptions {
     pub handle_signals: bool,
     /// Extra environment for every pane (tests set a predictable prompt).
     pub pane_env: Vec<(String, String)>,
+    /// The list of agents: every session's panes write it, and the launcher's
+    /// windows, which get the same one.
+    pub agents: Agents,
     /// Opens agent windows (see [`DesktopOptions::launcher`]).
     pub launcher: Option<std::sync::Arc<dyn termos_core::app::Launcher>>,
     /// The `termos` binary that sandboxes plugins (`termos sandbox run`,
@@ -97,6 +102,7 @@ impl ServerOptions {
             exit_when_empty: true,
             handle_signals: false,
             pane_env: Vec::new(),
+            agents: Agents::default(),
             launcher: None,
             plugin_sandbox: None,
         }
@@ -121,9 +127,13 @@ enum Event {
         client: ClientId,
     },
     Control {
+        caller: Caller,
         req: Request,
         reply: oneshot::Sender<Option<Response>>,
     },
+    /// The client that sent this request went away before its answer, or
+    /// asked too much more to be noticed when it does.
+    CallerLeft(Caller),
     PluginHello {
         token: String,
         reply: oneshot::Sender<Result<PluginConn, RpcError>>,
@@ -434,12 +444,22 @@ impl Connector {
 
     /// Handles one JSON-RPC request; `None` for notifications.
     pub async fn control(&self, req: Request) -> Option<Response> {
-        let id = req.id.clone();
+        self.request(Caller::fresh(), req).await.ok().flatten()
+    }
+
+    /// Sends a request; its answer comes when the server has one.
+    fn request(&self, caller: Caller, req: Request) -> oneshot::Receiver<Option<Response>> {
         let (tx, rx) = oneshot::channel();
-        if self.events.send(Event::Control { req, reply: tx }).is_err() {
-            return id.map(|id| Response::err(id, stopping()));
+        let ev = Event::Control {
+            caller,
+            req,
+            reply: tx,
+        };
+        if let Err(mpsc::error::SendError(Event::Control { req, reply, .. })) = self.events.send(ev)
+        {
+            Reply::new(caller, &req, reply).send(Err(stopping()));
         }
-        rx.await.ok().flatten()
+        rx
     }
 
     /// Calls a control method and returns its result.
@@ -507,6 +527,8 @@ pub struct Server {
     started: SystemTime,
     known_names: Vec<String>,
     variants: VariantCache,
+    /// Control requests that are answered later.
+    waits: Waits,
 }
 
 impl std::fmt::Debug for Server {
@@ -600,6 +622,7 @@ impl Server {
             started: SystemTime::now(),
             known_names: Vec::new(),
             variants: VariantCache::default(),
+            waits: Waits::default(),
         }
     }
 
@@ -717,6 +740,7 @@ impl Server {
             env_shell: self.opts.env_shell.clone(),
             pane_ids: self.pane_ids.clone(),
             clipboard: std::sync::Arc::clone(&self.clipboard),
+            agents: self.opts.agents.clone(),
             termos_exe: None,
             launcher: self.opts.launcher.clone(),
             server_socket: Some(self.opts.socket_path.clone()),
@@ -1119,6 +1143,8 @@ impl Server {
                     for e in self.sessions.values_mut() {
                         e.desktop.on_timer(now);
                     }
+                    self.waits
+                        .answer(|w| w.is_due(now).then(|| Ok(w.ended("timeout"))));
                 }
             }
         };
@@ -1135,6 +1161,7 @@ impl Server {
         if let Some(s) = &mut signals {
             s.saved();
         }
+        self.waits.answer(|_| Some(Err(stopping())));
         // Before their last message.
         for e in self.sessions.values_mut() {
             e.desktop.keep_all_unsent();
@@ -1562,15 +1589,32 @@ impl Server {
             .iter()
             .filter(|(k, _)| self.ask != Ask::Asked(**k))
             .filter_map(|(_, e)| e.snapshot_due);
-        desktops.chain(frames).chain(snapshots).min()
+        desktops
+            .chain(frames)
+            .chain(snapshots)
+            .chain(self.waits.deadline())
+            .min()
     }
 
     fn on_pty(&mut self, ev: PtyEvent) {
         let id = match &ev {
             PtyEvent::Output(id, _) | PtyEvent::Exited(id, _) | PtyEvent::Wake(id) => *id,
         };
+        let ended = match &ev {
+            PtyEvent::Exited(_, status) => Some(*status),
+            PtyEvent::Output(..) | PtyEvent::Wake(_) => None,
+        };
         if let Some(e) = self.sessions.values_mut().find(|e| e.desktop.has_pane(id)) {
             e.desktop.on_pty(ev);
+            if let Some(status) = ended {
+                self.waits.answer(|w| {
+                    (w.on == On::Exit(id)).then(|| {
+                        let mut said = w.ended("exited");
+                        said["exit"] = json!(status);
+                        Ok(said)
+                    })
+                });
+            }
         }
     }
 
@@ -1660,15 +1704,18 @@ impl Server {
                 self.close_windows(&closed);
                 self.push_plugin_ui();
             }
-            Event::Control { req, reply } => {
-                let id = req.id.clone();
-                let result = self.control(&req);
-                let resp = id.map(|id| match result {
-                    Ok(v) => Response::ok(id, v),
-                    Err(e) => Response::err(id, e),
-                });
-                let _ = reply.send(resp);
+            Event::Control { caller, req, reply } => {
+                let reply = Reply::new(caller, &req, reply);
+                match self.wait_for(&req) {
+                    Some(Ok((on, limit))) => self.waits.add(on, limit, reply),
+                    Some(Err(e)) => reply.send(Err(e)),
+                    None => {
+                        let result = self.control(&req);
+                        reply.send(result);
+                    }
+                }
             }
+            Event::CallerLeft(caller) => self.waits.left(caller),
         }
     }
 
@@ -1732,6 +1779,16 @@ impl Server {
                 e.desktop.set_known_sessions(names.clone());
             }
             self.known_names = names;
+        }
+        for e in self.sessions.values_mut() {
+            e.desktop.list_agents();
+        }
+        // Whatever closed a pane, nothing can come from it any more.
+        if !self.waits.is_empty() {
+            let sessions = &self.sessions;
+            let is_there = |pane| sessions.values().any(|e| e.desktop.has_pane(pane));
+            self.waits
+                .answer(|w| (!is_there(w.on.pane())).then(|| Ok(w.ended("closed"))));
         }
         self.snapshots();
         self.schedule_frames();
@@ -1890,6 +1947,17 @@ impl Server {
                 }
                 None => {
                     self.post_to_client(client, &format!("the session {} has ended", hit.session))
+                }
+            },
+            SessionRequest::Show { client, to } => match self.find_session(&to.session) {
+                Some(k) => {
+                    self.move_client(client, k);
+                    if let Some(e) = self.sessions.get_mut(&k) {
+                        e.desktop.show_for(client, to.pane);
+                    }
+                }
+                None => {
+                    self.post_to_client(client, &format!("the session {} has ended", to.session))
                 }
             },
             SessionRequest::WidgetClick { name, column } => {
@@ -2058,8 +2126,10 @@ impl Server {
 
     // ----- control API --------------------------------------------------
 
-    /// When this server was started, and the panes with an agent in them,
-    /// each with the time since when it is that one (Unix milliseconds).
+    /// What an agent's hook has to know: when this server was started, and
+    /// the panes with an agent in them, each with the time since when it is
+    /// that one (Unix milliseconds); whether the files of turns are kept, and
+    /// for how long.
     fn agents_running(&self) -> Value {
         let panes: Vec<Value> = self
             .sessions
@@ -2071,7 +2141,63 @@ impl Server {
             .started
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        json!({ "started": u64::try_from(started).unwrap_or(u64::MAX), "panes": panes })
+        let agents = &self.config.agents;
+        json!({
+            "started": u64::try_from(started).unwrap_or(u64::MAX),
+            "panes": panes,
+            "undo": agents.undo && agents.undo_days > 0,
+            "undo_days": agents.undo_days,
+        })
+    }
+
+    /// What a request waits for, and how long at most, when it is one that
+    /// is answered later; the error when it cannot wait for that.
+    fn wait_for(&self, req: &Request) -> Option<Result<(On, Option<Duration>), RpcError>> {
+        match req.method.as_str() {
+            "pane.wait" => Some(self.pane_wait(req)),
+            _ => None,
+        }
+    }
+
+    fn pane_wait(&self, req: &Request) -> Result<(On, Option<Duration>), RpcError> {
+        #[derive(Deserialize)]
+        struct P {
+            pane: u64,
+            #[serde(default)]
+            session: Option<String>,
+            /// Until its program ends: `exit`.
+            #[serde(rename = "for")]
+            what: String,
+            /// In seconds.
+            #[serde(default)]
+            timeout: Option<f64>,
+        }
+        let p: P = req.params_as()?;
+        let pane = PaneId(p.pane);
+        let key = self.session_with(p.session.as_deref(), Some(p.pane))?;
+        let desktop = self.sessions.get(&key).map(|e| &e.desktop);
+        match desktop.and_then(|d| d.pane(pane)).map(|p| &p.kind) {
+            None => return Err(RpcError::not_found(format!("no pane {pane}"))),
+            Some(PaneKind::App(_)) => {
+                return Err(RpcError::invalid_params(format!(
+                    "pane {pane} is a window of TermOS: no program ends there"
+                )));
+            }
+            Some(PaneKind::Term { .. }) => {}
+        }
+        let limit = p
+            .timeout
+            .map(|t| {
+                Duration::try_from_secs_f64(t)
+                    .map_err(|_| RpcError::invalid_params("`timeout` is a number of seconds"))
+            })
+            .transpose()?;
+        match p.what.as_str() {
+            "exit" => Ok((On::Exit(pane), limit)),
+            other => Err(RpcError::invalid_params(format!(
+                "cannot wait for `{other}`: `exit`"
+            ))),
+        }
     }
 
     fn control(&mut self, req: &Request) -> Result<Value, RpcError> {
@@ -2262,6 +2388,21 @@ impl Server {
                 }
                 Ok(Value::Array(out))
             }
+            // Every agent, for scripts: what each does and where, not what it
+            // asks. There is no method to answer one.
+            "agents.list" => {
+                let session = target()
+                    .map(|n| self.target(Some(&n)))
+                    .transpose()?
+                    .map(|k| self.session_name(k));
+                let now = Instant::now();
+                let rows = self.opts.agents.rows();
+                let here = |r: &&Row| {
+                    let of = r.place.as_ref().map(|p| &p.session);
+                    session.is_none() || of == session.as_ref()
+                };
+                Ok(rows.iter().filter(here).map(|r| r.for_socket(now)).collect())
+            }
             "pane.send-text" | "pane.send-keys" | "pane.kill" => self.pane_method(req),
             "notify.send" => {
                 #[derive(Deserialize)]
@@ -2365,14 +2506,10 @@ impl Server {
                     .map_err(RpcError::not_found)?;
                 // Whether the hook keeps the files of the turn, and which
                 // turns are over without a word (D-141).
-                let agents = &e.desktop.config().agents;
-                let (undo, days) = (agents.undo && agents.undo_days > 0, agents.undo_days);
-                let mut answer = self.agents_running();
-                answer["undo"] = Value::from(undo);
-                answer["undo_days"] = Value::from(days);
-                Ok(answer)
+                Ok(self.agents_running())
             }
-            // Which agents are there, for the turns that nobody ended.
+            // The same without an event: for the turns that nobody ended, and
+            // for sessions that are in no pane.
             "agent.running" => Ok(self.agents_running()),
             // The files at a turn's begin or end were not kept: the hook has
             // no log of its own.
@@ -2410,7 +2547,7 @@ impl Server {
                     .get_mut(&key)
                     .ok_or_else(|| RpcError::not_found("no such session"))?;
                 e.desktop
-                    .focus_pane(Some(PaneId(p.pane)))
+                    .bring_to_front(PaneId(p.pane))
                     .map_err(RpcError::not_found)?;
                 Ok(json!({ "session": e.desktop.name() }))
             }
@@ -2439,7 +2576,9 @@ impl Server {
                 e.desktop
                     .focus_pane(p.pane.map(PaneId))
                     .map_err(RpcError::not_found)?;
-                e.desktop.run_as(client, cmd);
+                e.desktop
+                    .for_control(|d| d.run_as(client, cmd))
+                    .map_err(RpcError::forbidden)?;
                 Ok(json!({ "ran": text }))
             }
             "pane.open" => {
@@ -2610,19 +2749,24 @@ impl Server {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|err| RpcError::invalid_params(err.to_string()))?;
                 e.desktop
-                    .send_keys(pane, &keys)
+                    .for_control(|d| d.send_keys(pane, &keys))
+                    .map_err(RpcError::forbidden)?
                     .map_err(RpcError::not_found)?;
             }
             _ => {
                 let text = p
                     .text
                     .ok_or_else(|| RpcError::invalid_params("`text` is required"))?;
-                if p.paste {
-                    e.desktop.paste_text(pane, &text, p.enter)
-                } else {
-                    e.desktop.send_text(pane, &text)
-                }
-                .map_err(RpcError::not_found)?;
+                e.desktop
+                    .for_control(|d| {
+                        if p.paste {
+                            d.paste_text(pane, &text, p.enter)
+                        } else {
+                            d.send_text(pane, &text)
+                        }
+                    })
+                    .map_err(RpcError::forbidden)?
+                    .map_err(RpcError::not_found)?;
             }
         }
         Ok(json!({ "ok": true }))
@@ -2653,7 +2797,9 @@ impl Server {
         let client = self.clients_of(key).into_iter().max();
         let text = cmd.to_string();
         if let Some(e) = self.sessions.get_mut(&key) {
-            e.desktop.run_as(client, cmd);
+            e.desktop
+                .for_control(|d| d.run_as(client, cmd))
+                .map_err(RpcError::forbidden)?;
         }
         Ok(json!({ "ran": text }))
     }
@@ -2960,27 +3106,69 @@ async fn plugin_loop(
     writer.abort();
 }
 
-/// Newline-delimited JSON-RPC requests until the peer hangs up.
+/// Newline-delimited JSON-RPC requests until the peer hangs up, one after
+/// the other. While the answer to one is due, the connection is read on:
+/// a client that goes away waits for nothing any more.
 async fn control_loop(
     mut reader: BufReader<LocalRead>,
     mut write: LocalWrite,
     connector: Connector,
 ) {
-    while let Ok(Some(line)) = read_line(&mut reader).await {
+    /// The most requests taken in ahead of an answer.
+    const AHEAD: usize = 16;
+    // A task of its own: a line is not read by halves when an answer comes.
+    let (tx, mut lines) = mpsc::channel(AHEAD);
+    let full = Arc::new(tokio::sync::Notify::new());
+    let is_full = Arc::clone(&full);
+    let mut reading = tokio::spawn(async move {
+        while let Ok(Some(line)) = read_line(&mut reader).await {
+            let sent = match tx.try_send(line) {
+                Err(mpsc::error::TrySendError::Full(line)) => {
+                    is_full.notify_one();
+                    tx.send(line).await.is_ok()
+                }
+                other => other.is_ok(),
+            };
+            if !sent {
+                return;
+            }
+        }
+    });
+    let mut left = false;
+    while let Some(line) = lines.recv().await {
         if line.trim().is_empty() {
             continue;
         }
         let resp = match wire::parse_message(&line) {
-            Ok(Message::Request(req)) => connector.control(req).await,
+            Ok(Message::Request(req)) => {
+                let caller = Caller::fresh();
+                let mut answer = connector.request(caller, req);
+                loop {
+                    // With so much behind it nobody would notice that the
+                    // client goes away: no wait then either.
+                    if left || lines.len() == AHEAD {
+                        // What can be answered at once was, before this: a
+                        // client may close its end when it has asked.
+                        let _ = connector.events.send(Event::CallerLeft(caller));
+                        break answer.await.ok().flatten();
+                    }
+                    tokio::select! {
+                        r = &mut answer => break r.ok().flatten(),
+                        _ = &mut reading => left = true,
+                        () = full.notified() => {}
+                    }
+                }
+            }
             Ok(Message::Response(_)) => None,
             Err(e) => Some(Response::err(Value::Null, e)),
         };
         if let Some(r) = resp
             && write_response(&mut write, &r).await.is_err()
         {
-            return;
+            break;
         }
     }
+    reading.abort();
 }
 
 #[cfg(test)]

@@ -2053,6 +2053,23 @@ rewrite history.
 
 ---
 
+## D-144: M14e, its base: one list of agents, and only a person answers them
+- **Status:** Accepted · 2026-12-26 · amends D-093 (the registry of running agents), D-094 and D-095 ("the CLI asks before each call"), D-116 (`pane.send-*`, what clears a mark, prefix `j`) and D-132 (the order of waiting agents)
+- **Context:** M14e ([plan](docs/plans/m14-code-and-ai.md#m14e--status-and-waiting)) lets the user answer agents from one place. Reading the code for it found faults that are there today. The command center's keys approved whatever was asked at that moment, not what was on the screen. A click on a meter could approve, where a button lay hidden under it. Any program that reaches the control socket could type an answer into an agent's window. Codex runs `open_pane` without asking.
+- **Decision:**
+  - **One list,** `termos_core::agents`, in place of `termos_ai::registry`: TermOS's own agent, the CLIs in panes, the harness's plan and tasks. Writers hold a seat and take their rows with them; readers are woken once per change. The same order (asks, failed, finished unseen, working, idle; the longest first) serves the command center and prefix `j`, across sessions.
+  - **An answer names its question.** Ids are never used again; a question that changed or went gets no answer, and the user is told. Approve and Deny are only there when all of the question is on the screen.
+  - **A key that was meant for something else answers nothing:** half a second without any key has to pass, in the command center and in the windows of TermOS's own agent and the harness. Counting from the focus alone was not enough: a sentence typed on approved a call in its middle.
+  - **Only a person answers.** No control method, command, plugin or MCP tool can (a test walks them all). The socket types nothing into a pane whose agent asks, not even through `paste` or a snippet, until the agent goes on, also after the user's first key. This is a rule, not a wall: a program that runs as the user can attach as a client.
+  - **MCP hints:** `open_pane`, `send_to_pane` and `run_command` are destructive and open-world, so Codex asks for them. The documents and the audit log no longer say that the CLIs ask before each call.
+  - **What ends "working" and a question without a word from the agent:** the end of its command, its exit, or the shell in front again. A CLI without hooks is "running", not "idle".
+  - **Hooks** give up after a second. Claude Code's background sessions mark no pane; an agent that an agent starts does not take its row (it does on Windows and inside Codex, where they cannot be told apart).
+  - **Requests to the server can wait** for their answer (`pane.wait`): 64 at most, no polling, no timers of their own.
+- **Alternatives:** the registry kept, and a second list beside it (two orders, two truths); a delay from the focus only (see above); a confirmation for each answer (people confirm without reading).
+- **Known limits:** after the user's first key, scripts cannot type to that agent until its next event. A pane marked only by OSC 9 still takes text from the socket. Any process of the user can report an event for a pane. A Codex turn stopped with Esc counts as working until its next event.
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |

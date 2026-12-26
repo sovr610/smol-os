@@ -16,7 +16,6 @@
 //! - [`mcp`]: MCP servers over stdio (sandboxed) and streamable HTTP.
 //! - [`secrets`]: API keys in the OS keyring or an age file.
 //! - [`history`]: saved conversations; [`external`]: CLI agent presets.
-//! - [`registry`]: the live sessions, for the command center (D-093).
 //! - [`ui`]: the agent window, the audit viewer, and the launcher the
 //!   desktop opens them with.
 
@@ -29,7 +28,6 @@ pub mod mcp_server;
 pub mod policy;
 pub mod provider;
 pub use termos_core::redact;
-pub mod registry;
 pub mod sandbox;
 pub mod secrets;
 pub mod sse;

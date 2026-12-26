@@ -24,7 +24,17 @@ or a program sends a notification (OSC 9, 99 or 777, as `printf
 
 Typing into the pane answers it, and the marks go. So does the agent
 moving on, or you stopping it with Esc (in Claude Code, as far as
-[Limits](#limits) says).
+[Limits](#limits) says). An agent that ends without a word, because it was
+killed for example, loses its question too: the end of its command says so,
+or in a shell that marks no commands the next prompt.
+
+**Only you answer.** While an agent waits for you, TermOS types nothing into
+its pane that comes through its control socket: no text from another agent's
+tools, from `tos` or `termos msg`, and no pasted clipboard. Who tries gets an
+error that says why. Once you have begun to answer, that stays so until the
+agent asks again, ends its turn or ends: your key may have been the first of
+several. This is a rule of TermOS, not a wall: a program that
+runs as you, outside a sandbox, can do whatever you can.
 
 **TermOS's own agent and the harness** are marked the same way: an agent
 window that asks to run a command, a plan that waits for you, a run that
@@ -47,9 +57,12 @@ A **long command** that finishes out of sight gets a ✓ or a ✗ on its
 tab too, and a toast; see [links.md](links.md#when-a-long-command-finishes).
 
 **Prefix `j`** (`agent.waiting`, or the first item of ◆ Menu → AI agents
-while one waits) goes to the agent waiting longest: first those that
-need you, then finished turns. It switches workspace and brings back a
-minimized window.
+while one waits) goes to the agent that needs you most: one that asks, the
+longest first, then one that failed, then one that finished and that you have
+not looked at. That is the first agent of the
+[command center](center.md)'s list. It goes to another workspace or session
+if need be, brings back a minimized window, and minimizes a floating one that
+hides the agent.
 
 ### How TermOS hears from the agents
 
@@ -72,8 +85,14 @@ adds `termos agent event` to each account's settings:
   Mostly it is a few hundredths of a second, and never more than about two
   seconds: in a folder that takes longer it is not tried again for an hour.
   `[agents] undo = false` leaves it out.
+- **If TermOS does not answer** within a second, the hook gives up: the agent
+  goes on.
 - **Codex** asks you, once, whether to trust new hooks: say yes, or
   Codex will not run them.
+- **Claude Code's background sessions** are in no pane, so they mark none.
+- **An agent that an agent starts,** as `claude -p` in one of Claude Code's
+  commands, does not take the place of the one you talk to. On Windows, and
+  inside Codex, TermOS cannot tell them apart: there the newest counts.
 - **Outside TermOS** the command does nothing. It prints nothing and
   always succeeds, so it can never stop or change the agent's work.
 
@@ -163,7 +182,13 @@ error[E0425]: cannot find value `x` in this scope
   TermOS installed (2.1.335 or newer), and only when no other `claude` on
   your `PATH` shares its settings: an older one would show a warning at
   every start for a hook it does not know. In Codex, Gemini CLI and other
-  Claude Codes the mark stays until you type.
+  Claude Codes the mark stays until you type, and the list says "working"
+  until the next message or the program's end.
+- **A question you answer with the mouse** counts as open until the agent's
+  hooks speak again.
+- **A program that only sends a notification** (OSC 9, 99, 777) and has no
+  hooks of TermOS is marked, but TermOS cannot tell whether it asks
+  something: text from the control socket still gets there.
 - **System notifications** need a terminal that shows them (above).
   TermOS cannot tell what the terminal around tmux is.
 - **An agent restored in a shell** is typed into it with `tos`, which

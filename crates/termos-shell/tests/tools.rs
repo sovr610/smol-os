@@ -91,6 +91,7 @@ impl Harness {
         let (tx, pty_rx) = mpsc::channel(1024);
         let opts = DesktopOptions {
             clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
+            agents: termos_core::agents::Agents::default(),
             termos_exe,
             session_name: "test".into(),
             config_path: paths.config_file(),

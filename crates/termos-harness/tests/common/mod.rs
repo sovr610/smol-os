@@ -171,6 +171,7 @@ fi
         state_dir: dir.path().join("state"),
         data_dir: Some(dir.path().join("data")),
         sandbox: None,
+        list: None,
         journal: None,
         project: project.clone(),
     };

@@ -19,6 +19,8 @@
 //! - [`redact`]: keeping secrets out of logs, records and commits.
 //! - [`trust`]: which repositories may run their own commands. [`git`]:
 //!   looking at one that may not. [`project`]: whose settings count.
+//! - [`agents`]: every agent at work, in one list: who writes it, who shows
+//!   it, and how a person's answer finds its question.
 //! - [`app`]: the in-process [`app::App`] trait for windows drawn by Rust
 //!   code with ratatui widgets.
 //! - [`layouts`], [`snippets`], [`ssh_config`] and [`cast`]: layout files,
@@ -28,6 +30,7 @@
 //! The server event loop lives with the desktop state in `termos-shell`;
 //! see `ARCHITECTURE.md` §3 and §7.
 
+pub mod agents;
 pub mod app;
 pub mod cast;
 pub mod clipboard;

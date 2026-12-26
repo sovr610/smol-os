@@ -13,10 +13,14 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
+use termos_core::agents::{
+    Act, Agents, Answer as Said, Asks, Key, Kind, Place, Question, QuestionId, Row, Seat, State,
+    Used,
+};
 use termos_core::app::{AppAttention, AppWaker};
 use termos_core::config::agents::{AgentsConfig, Price, ProfileConfig, SecretStoreKind};
 use termos_core::journal::{self, Journal};
@@ -35,7 +39,6 @@ use crate::provider::{
     StopReason, Usage,
 };
 use crate::redact::Redactor;
-use crate::registry::Registry;
 use crate::sandbox;
 use crate::secrets::{SecretError, SecretStore};
 use crate::tools::{Call, Headless, Output, Preview, SandboxSetup, Toolbox};
@@ -68,6 +71,10 @@ pub struct View {
     /// The last turn finished in this window and nothing was asked since:
     /// the first line of its answer (not of a conversation resumed).
     pub finished: Option<String>,
+    /// The user has looked since it last came to where it is.
+    pub seen: bool,
+    /// The window's pane.
+    pub place: Option<Place>,
     /// Bumped on every change.
     pub generation: u64,
 }
@@ -87,6 +94,8 @@ impl View {
             sandbox: String::new(),
             session_id: String::new(),
             finished: None,
+            seen: false,
+            place: None,
             generation: 0,
         }
     }
@@ -102,6 +111,20 @@ impl View {
             Phase::Failed(why) => you(why.lines().next().unwrap_or_default()),
             Phase::Ready => self.finished.clone().map(AppAttention::Done),
             Phase::Starting | Phase::Busy => None,
+        }
+    }
+
+    /// What it is doing, for the list of agents.
+    fn state(&self) -> State {
+        match &self.phase {
+            Phase::Confirm(_)
+            | Phase::NeedPassphrase { .. }
+            | Phase::PickProvider { .. }
+            | Phase::PickModel { .. } => State::Asks,
+            Phase::Failed(_) if !self.seen => State::Failed,
+            Phase::Ready if self.finished.is_some() => State::Finished { seen: self.seen },
+            Phase::Failed(_) | Phase::Ready => State::Idle,
+            Phase::Starting | Phase::Busy => State::WORKING,
         }
     }
 
@@ -188,7 +211,7 @@ pub enum Phase {
     /// A turn is running.
     Busy,
     /// A tool call waits for the user.
-    Confirm(Pending),
+    Confirm(Box<Pending>),
     /// The session cannot go on.
     Failed(String),
 }
@@ -197,6 +220,8 @@ pub enum Phase {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pending {
     pub call_id: String,
+    /// The question in the list of agents; an answer names it.
+    pub question: Question,
     pub tool: String,
     /// One line about the call (`cargo test`, `edit src/lib.rs`).
     pub summary: String,
@@ -244,11 +269,15 @@ pub enum ToolState {
 #[derive(Debug)]
 pub enum Input {
     Send(String),
-    /// Approve the pending call (`remember`: for the rest of the session).
+    /// Approve the call that asks `question` (`remember`: for the rest of
+    /// the session). An answer to another question does nothing.
     Approve {
+        question: QuestionId,
         remember: bool,
     },
-    Deny,
+    Deny {
+        question: QuestionId,
+    },
     Cancel,
     Passphrase(SecretString),
     Provider(String),
@@ -278,8 +307,8 @@ pub struct Launch {
     /// The command center's history: usage, tool decisions, start and end
     /// (D-093).
     pub journal: Option<Arc<Journal>>,
-    /// Where the command center finds the session while it runs.
-    pub registry: Option<Arc<Registry>>,
+    /// The list of agents, in which it is while it runs.
+    pub list: Option<Agents>,
     /// The provider and model, over the profile's.
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -340,6 +369,7 @@ pub struct Handle {
     pub view: Arc<Mutex<View>>,
     pub input: mpsc::UnboundedSender<Input>,
     waker: Arc<Mutex<Option<AppWaker>>>,
+    listed: Option<Weak<Listed>>,
 }
 
 impl std::fmt::Debug for Handle {
@@ -359,8 +389,112 @@ impl Handle {
         let _ = self.input.send(input);
     }
 
-    pub(crate) fn waker_weak(&self) -> std::sync::Weak<Mutex<Option<AppWaker>>> {
-        Arc::downgrade(&self.waker)
+    /// The window's pane, for the list of agents.
+    pub fn placed(&self, place: &Place) {
+        if let Ok(mut v) = self.view.lock() {
+            v.place = Some(place.clone());
+        }
+        self.list();
+    }
+
+    /// The user looked at the window.
+    pub fn seen(&self) {
+        let new = self
+            .view
+            .lock()
+            .is_ok_and(|mut v| !std::mem::replace(&mut v.seen, true));
+        if new {
+            self.list();
+        }
+    }
+
+    fn list(&self) {
+        if let Some(l) = self.listed.as_ref().and_then(Weak::upgrade) {
+            l.write(&self.view);
+        }
+    }
+}
+
+/// The session's row in the list of agents, gone when the session is.
+struct Listed {
+    seat: Seat,
+    row: Mutex<Row>,
+}
+
+impl Listed {
+    fn new(agents: &Agents, input: &mpsc::UnboundedSender<Input>) -> Self {
+        // Weak: the session ends when its window is gone.
+        let input = input.downgrade();
+        let seat = agents.seat_with(move |act| {
+            let Some(input) = input.upgrade() else {
+                return false;
+            };
+            let sent = input.send(match act {
+                Act::Answer(question, Said::Allow) => Input::Approve {
+                    question,
+                    remember: false,
+                },
+                Act::Answer(question, Said::Deny) => Input::Deny { question },
+                Act::Stop(_) => Input::Cancel,
+            });
+            sent.is_ok()
+        });
+        Self {
+            seat,
+            row: Mutex::new(Row::new(
+                Key::fresh(),
+                Kind::Own,
+                "termos",
+                State::WORKING,
+                Instant::now(),
+            )),
+        }
+    }
+
+    /// Brings the row up to date. Whoever calls last has read last.
+    fn write(&self, view: &Mutex<View>) {
+        let Ok(mut row) = self.row.lock() else {
+            return;
+        };
+        let Ok(v) = view.lock() else {
+            return;
+        };
+        let state = v.state();
+        if state != row.state {
+            row.state = state;
+            row.since = Instant::now();
+        }
+        row.question = match (&v.phase, v.attention()) {
+            (Phase::Confirm(p), _) => Some(p.question.clone()),
+            (_, Some(AppAttention::NeedsYou(what))) if state == State::Asks => {
+                let now = Question::new(Asks::Other, &what);
+                let same = row.question.take().filter(|q| q.text() == now.text());
+                Some(same.unwrap_or(now))
+            }
+            _ => None,
+        };
+        row.account = Some(v.profile.clone());
+        row.conversation = Some(v.session_id.clone()).filter(|id| !id.is_empty());
+        row.place.clone_from(&v.place);
+        row.folder = Some(v.workspace.clone());
+        if !v.model.is_empty() {
+            row.model = format!("{}/{}", v.provider, v.model);
+        }
+        if row.title().is_empty()
+            && let Some(first) = v.items.iter().find_map(|i| match i {
+                Item::User(text) => Some(text),
+                _ => None,
+            })
+        {
+            row.set_title(first);
+        }
+        row.used = Some(Used {
+            tokens: v.usage.input + v.usage.output + v.usage.cache_read + v.usage.cache_write,
+            cost: v.cost,
+        });
+        row.can_stop = matches!(v.phase, Phase::Starting | Phase::Busy | Phase::Confirm(_));
+        drop(v);
+        self.seat.set(vec![row.clone()]);
     }
 }
 
@@ -372,10 +506,21 @@ pub fn start(launch: Launch) -> std::io::Result<Handle> {
     )));
     let (tx, rx) = mpsc::unbounded_channel();
     let waker: Arc<Mutex<Option<AppWaker>>> = Arc::new(Mutex::new(None));
-    let registry = launch.registry.clone();
-    let shared = Shared {
+    let listed = launch.list.as_ref().map(|a| {
+        let listed = Arc::new(Listed::new(a, &tx));
+        listed.write(&view);
+        listed
+    });
+    let handle = Handle {
         view: Arc::clone(&view),
+        input: tx,
         waker: Arc::clone(&waker),
+        listed: listed.as_ref().map(Arc::downgrade),
+    };
+    let shared = Shared {
+        view,
+        waker,
+        listed,
     };
     std::thread::Builder::new()
         .name("termos-agent".into())
@@ -392,14 +537,6 @@ pub fn start(launch: Launch) -> std::io::Result<Handle> {
             };
             rt.block_on(run(launch, shared, rx));
         })?;
-    let handle = Handle {
-        view,
-        input: tx,
-        waker,
-    };
-    if let Some(r) = registry {
-        r.register(&handle);
-    }
     Ok(handle)
 }
 
@@ -458,6 +595,7 @@ pub async fn ask(
     let shared = Shared {
         view: Arc::clone(&view),
         waker: Arc::new(Mutex::new(Some(waker))),
+        listed: None,
     };
     // Nothing is sent: a headless session waits for no answer. The sender
     // stays open, or the session would take its end for a closed window.
@@ -528,6 +666,7 @@ pub async fn ask(
 pub struct Shared {
     view: Arc<Mutex<View>>,
     waker: Arc<Mutex<Option<AppWaker>>>,
+    listed: Option<Arc<Listed>>,
 }
 
 impl Shared {
@@ -535,6 +674,9 @@ impl Shared {
         if let Ok(mut v) = self.view.lock() {
             f(&mut v);
             v.generation += 1;
+        }
+        if let Some(l) = &self.listed {
+            l.write(&self.view);
         }
         if let Ok(w) = self.waker.lock()
             && let Some(w) = w.as_ref()
@@ -546,6 +688,7 @@ impl Shared {
     fn phase(&self, phase: Phase, status: &str) {
         self.update(|v| {
             v.phase = phase;
+            v.seen = false;
             status.clone_into(&mut v.status);
         });
     }
@@ -1364,8 +1507,11 @@ impl Session {
                 });
             }
             Decision::Ask { why, remember } => {
+                let question = question(&summary, &why, &call.preview, &self.tools.redactor);
+                let asked = question.id();
                 let pending = Pending {
                     call_id: id.to_owned(),
+                    question,
                     tool: name.to_owned(),
                     summary: summary.clone(),
                     why: why.clone(),
@@ -1373,11 +1519,14 @@ impl Session {
                     preview: call.preview.clone(),
                 };
                 self.shared
-                    .phase(Phase::Confirm(pending), "waiting for your answer");
+                    .phase(Phase::Confirm(Box::new(pending)), "waiting for your answer");
                 let answer = loop {
                     match rx.recv().await {
-                        Some(Input::Approve { remember: r }) => break Some(r && remember),
-                        Some(Input::Deny) => break None,
+                        Some(Input::Approve {
+                            question,
+                            remember: r,
+                        }) if question == asked => break Some(r && remember),
+                        Some(Input::Deny { question }) if question == asked => break None,
                         Some(Input::Cancel) => {
                             self.finish_call(&call, "cancelled", "the user cancelled", None);
                             self.set_tool_state(id, ToolState::Cancelled);
@@ -1577,6 +1726,20 @@ fn tool_result(id: &str, out: Output) -> Block {
         tool_use_id: id.to_owned(),
         content: out.text,
         is_error: out.is_error,
+    }
+}
+
+/// What a call asks the user, for the list of agents: all there is to know
+/// of it.
+fn question(summary: &str, why: &str, preview: &Preview, redactor: &Redactor) -> Question {
+    let q = Question::new(Asks::Permission, summary)
+        .with("why", why)
+        .answerable(None);
+    match preview {
+        Preview::Diff { diff, .. } => q.with("change", &redactor.text(diff)),
+        Preview::Mcp { args, .. } => q.with("arguments", args),
+        // The summary has all of it.
+        Preview::Command { .. } | Preview::Fetch { .. } | Preview::None => q,
     }
 }
 

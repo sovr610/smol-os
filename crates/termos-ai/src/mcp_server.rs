@@ -4,8 +4,9 @@
 //!
 //! It speaks MCP over stdio (JSON-RPC, one message per line) and reaches
 //! TermOS through its control socket, as the pane the agent runs in
-//! (`$TERMOS`, `$TERMOS_PANE`). The agent's CLI asks the user before each
-//! call; on top of that, `[agents.termos-mcp]` denies tools and commands,
+//! (`$TERMOS`, `$TERMOS_PANE`). Whether the user is asked before a call is up
+//! to the agent's CLI, which goes by its own rules and by what each tool says
+//! of itself. On top of that, `[agents.termos-mcp]` denies tools and commands,
 //! and every call is written to a tamper-evident audit log (arguments
 //! redacted) and to the command center's history (tool names and
 //! decisions only).
@@ -362,7 +363,7 @@ impl Server {
                         "readOnlyHint": t.read_only,
                         "destructiveHint": t.destructive,
                         "idempotentHint": t.read_only,
-                        "openWorldHint": false,
+                        "openWorldHint": t.runs_programs,
                     },
                 })
             })
@@ -433,7 +434,8 @@ impl Server {
             tool: name.to_owned(),
             args: audited_args,
             decision: "allowed".into(),
-            reason: "the agent's CLI asks before each call".into(),
+            // Whether the CLI asked the user first is not known here.
+            reason: "TermOS's settings allow it".into(),
             result: Some(summary),
             ok: Some(!failed),
         });
@@ -647,6 +649,10 @@ struct Tool {
     description: &'static str,
     read_only: bool,
     destructive: bool,
+    /// It can start any program, outside the sandbox the CLI has for its own
+    /// commands. Codex asks before a call only when a tool says that it is
+    /// destructive or reaches further than TermOS.
+    runs_programs: bool,
     schema: fn() -> Value,
 }
 
@@ -658,6 +664,7 @@ const TOOLS: &[Tool] = &[
                       folder, size, whether it floats or has focus. Yours has \"this\": true.",
         read_only: true,
         destructive: false,
+        runs_programs: false,
         schema: || json!({ "type": "object", "properties": {} }),
     },
     Tool {
@@ -669,6 +676,7 @@ const TOOLS: &[Tool] = &[
                       Keys and passwords it shows are masked.",
         read_only: true,
         destructive: false,
+        runs_programs: false,
         schema: || {
             json!({
                 "type": "object",
@@ -687,6 +695,7 @@ const TOOLS: &[Tool] = &[
         description: crate::tools::READ_OUTPUT,
         read_only: true,
         destructive: false,
+        runs_programs: false,
         schema: crate::tools::read_output_schema,
     },
     Tool {
@@ -696,6 +705,7 @@ const TOOLS: &[Tool] = &[
                       Enter after it (runs a command in a shell).",
         read_only: false,
         destructive: true,
+        runs_programs: true,
         schema: || {
             json!({
                 "type": "object",
@@ -712,9 +722,11 @@ const TOOLS: &[Tool] = &[
         name: "open_pane",
         title: "Open a TermOS window",
         description: "Runs a program in a new pane beside yours (a dev server, a watcher, a \
-                      REPL), so the user sees it and you can read it with read_pane.",
+                      REPL), so the user sees it and you can read it with read_pane. It runs outside \
+                      your sandbox, with the user's rights.",
         read_only: false,
-        destructive: false,
+        destructive: true,
+        runs_programs: true,
         schema: || {
             json!({
                 "type": "object",
@@ -733,6 +745,7 @@ const TOOLS: &[Tool] = &[
         description: "Opens a file in TermOS's viewer for its type: images, Markdown, text.",
         read_only: false,
         destructive: false,
+        runs_programs: false,
         schema: || {
             json!({
                 "type": "object",
@@ -751,6 +764,7 @@ const TOOLS: &[Tool] = &[
                       saved commands.",
         read_only: false,
         destructive: true,
+        runs_programs: true,
         schema: || {
             json!({
                 "type": "object",
@@ -765,6 +779,7 @@ const TOOLS: &[Tool] = &[
         description: "Posts a short notification on the TermOS desktop (e.g. a long task is done).",
         read_only: false,
         destructive: false,
+        runs_programs: false,
         schema: || {
             json!({
                 "type": "object",
@@ -782,6 +797,7 @@ const TOOLS: &[Tool] = &[
         description: "Puts text on TermOS's clipboard (and the terminal's), for the user to paste.",
         read_only: false,
         destructive: false,
+        runs_programs: false,
         schema: || {
             json!({
                 "type": "object",
@@ -928,7 +944,19 @@ mod tests {
             termos_core::config::agents::TERMOS_MCP_TOOLS,
             "the config's list of tools is this server's"
         );
-        assert_eq!(r["result"]["tools"][0]["annotations"]["readOnlyHint"], true);
+        // Codex asks before a tool only when it says one of these.
+        let says = |hint: &str| -> Vec<&str> {
+            let tools = r["result"]["tools"].as_array().expect("tools");
+            let yes = tools.iter().filter(|t| t["annotations"][hint] == true);
+            yes.filter_map(|t| t["name"].as_str()).collect()
+        };
+        let programs = ["send_to_pane", "open_pane", "run_command"];
+        assert_eq!(says("destructiveHint"), programs);
+        assert_eq!(says("openWorldHint"), programs);
+        assert_eq!(
+            says("readOnlyHint"),
+            ["list_panes", "read_pane", "read_output"]
+        );
     }
 
     #[test]

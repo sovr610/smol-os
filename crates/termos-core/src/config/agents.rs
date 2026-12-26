@@ -116,8 +116,9 @@ pub const TERMOS_MCP_TOOLS: &[&str] = &[
 ];
 
 /// `[agents.termos-mcp]`: TermOS's MCP server, which `termos agent
-/// install` registers with Claude Code and Codex CLI (D-094). Their CLI
-/// asks you before each call; these rules are TermOS's own, on top.
+/// install` registers with Claude Code and Codex CLI (D-094). Whether you
+/// are asked before a call is up to them and what you allowed there; these
+/// rules are TermOS's own, on top.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct TermosMcpConfig {
@@ -145,6 +146,9 @@ pub const DENIED_COMMANDS: &[&str] = &[
     "workspace.sync",
     "pane.sync",
     "pane.record",
+    // With `copy_to_clipboard` it would type into the focused pane, which can
+    // be the agent's own or one that asks something.
+    "paste",
     "layout.open",
     "snippet.run",
     // A commit in the user's checkout, and their comments, are theirs to
@@ -510,6 +514,8 @@ mod tests {
         let d = TermosMcpConfig::default();
         assert!(!d.command_allowed("session.quit"));
         assert!(d.command_allowed("monitor.open"));
+        // Not even what the agent put on the clipboard.
+        assert!(!d.command_allowed("paste"));
         let err = toml::from_str::<AgentsConfig>("[termos-mcp]\ndeny = [\"rm_rf\"]\n")
             .expect_err("unknown tool");
         assert!(err.to_string().contains("no tool `rm_rf`"), "{err}");

@@ -2,14 +2,13 @@
 //! The windows the shell opens from crates it does not depend on
 //! (ARCHITECTURE.md §4): agent windows and audit logs (termos-ai) and the
 //! command center (termos-center, D-093), which share the journal and the
-//! live agent registry made here.
+//! list of agents made here.
 
 use std::sync::Arc;
 
-use termos_ai::registry::Registry;
 use termos_ai::ui::AgentLauncher;
-use termos_center::app::Agents;
 use termos_center::data::{Gather, Live};
+use termos_core::agents::Agents;
 use termos_core::app::WorktreeLayout;
 use termos_core::app::{AccountInfo, App, LaunchContext, LaunchKind, Launcher};
 use termos_core::config::worktrees::WorktreeAgent;
@@ -69,7 +68,7 @@ fn find_worktree(name: &str, ctx: &LaunchContext<'_>) -> Result<Worktree, String
 pub(crate) struct Windows {
     pub(crate) agents: AgentLauncher,
     pub(crate) journal: Arc<Journal>,
-    pub(crate) registry: Arc<Registry>,
+    pub(crate) list: Agents,
 }
 
 impl Windows {
@@ -104,6 +103,7 @@ impl Windows {
             state_dir: ctx.paths.state_dir.clone(),
             data_dir: Some(ctx.paths.data_dir.clone()),
             sandbox: None,
+            list: Some(self.list.clone()),
             journal: Some(Arc::clone(&self.journal)),
             project,
         };
@@ -125,12 +125,11 @@ impl Launcher for Windows {
                 let journal = Arc::clone(&self.journal);
                 let paths = ctx.paths.clone();
                 let config = ctx.config.clone();
-                let agents: Arc<dyn Agents> = Arc::clone(&self.registry) as Arc<dyn Agents>;
                 Ok(Box::new(termos_center::CommandCenter::open(
                     Box::new(move || {
                         Box::new(Live::new(socket, journal, paths, config)) as Box<dyn Gather>
                     }),
-                    agents,
+                    &self.list,
                 )))
             }
             LaunchKind::AgentDays => Ok(Box::new(termos_center::days_app::DaysApp::open(

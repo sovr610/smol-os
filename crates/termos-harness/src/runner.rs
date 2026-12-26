@@ -36,7 +36,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use termos_ai::audit::{self, AuditLog};
-use termos_core::app::AppWaker;
+use termos_core::agents::{self, Agents};
+use termos_core::app::{AppAttention, AppWaker};
 use termos_core::config::Config;
 use termos_core::config::agents::SandboxMode;
 use termos_core::config::harness::{BackendKind, TaskKind};
@@ -56,11 +57,13 @@ use crate::route::{self, Availability, Backend, Choice, Route};
 mod asking;
 pub mod best;
 mod checked;
+mod listed;
 mod setup;
 
 pub use asking::{Answer, Question};
 use checked::PlanChecks;
 pub use checked::{Checked, Failing};
+use listed::Listed;
 
 /// Everything the harness works with.
 #[derive(Clone)]
@@ -72,6 +75,8 @@ pub struct Context {
     /// Where the audit logs go (`<state>/audit`).
     pub state_dir: PathBuf,
     pub journal: Option<Arc<Journal>>,
+    /// The list of agents, for the plan and its tasks while they run.
+    pub list: Option<Agents>,
     /// The project folder.
     pub project: PathBuf,
     /// TermOS's data folder, where worktrees are recorded (`None`: tasks
@@ -108,6 +113,17 @@ impl TaskState {
     }
 }
 
+/// The agent that has a task now, or had it last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtWork {
+    /// `claude`, `codex` or `termos`.
+    pub who: &'static str,
+    pub account: Option<String>,
+    pub model: Option<String>,
+    /// Its session, once it has said which.
+    pub session: Option<String>,
+}
+
 /// A task and what happened to it.
 #[derive(Debug, Clone)]
 pub struct TaskView {
@@ -119,6 +135,7 @@ pub struct TaskView {
     pub by: Option<String>,
     /// That backend's name (`claude`).
     pub backend: Option<String>,
+    pub agent: Option<AtWork>,
     /// Earlier attempts that failed: backend and why.
     pub tried: Vec<String>,
     /// What it did, newest last.
@@ -193,6 +210,7 @@ impl TaskView {
             state: TaskState::Waiting,
             by: None,
             backend: None,
+            agent: None,
             tried: Vec::new(),
             log: VecDeque::new(),
             result: None,
@@ -286,6 +304,9 @@ pub struct RunView {
     pub unchecked: bool,
     /// The run waits for the user's answer ([`Harness::answer`]).
     pub question: Option<Question>,
+    /// The window asks whether the project's own commands may run, before
+    /// there is a plan ([`Harness::asks_trust`]).
+    pub asks_trust: bool,
     /// Bumped on every change.
     pub generation: u64,
 }
@@ -318,6 +339,7 @@ impl RunView {
             setting_up: None,
             unchecked: false,
             question: None,
+            asks_trust: false,
             generation: 0,
         }
     }
@@ -353,6 +375,40 @@ impl RunView {
                 .merged()
                 .flat_map(|c| &c.failing)
                 .any(|f| !at_end(&f.done.step))
+    }
+
+    /// The attempts at one prompt are there, and none is kept yet.
+    fn to_compare(&self) -> bool {
+        self.phase == Phase::Finished { failed: 0 } && self.best && self.kept.is_none()
+    }
+
+    /// What it wants the user for.
+    pub fn attention(&self) -> Option<AppAttention> {
+        let you = |m: String| Some(AppAttention::NeedsYou(m));
+        if self.asks_trust {
+            return you("asks whether the project's own commands may run".into());
+        }
+        let n = self.tasks.len();
+        match &self.phase {
+            _ if self.question.is_some() => {
+                you("asks whether this project's commands may run without a sandbox".into())
+            }
+            Phase::Review => you(format!("a plan of {n} tasks waits for you")),
+            _ if self.to_compare() => you("the attempts are ready to compare".into()),
+            Phase::Finished { failed: 0 } if self.failing() => {
+                you(format!("all {n} tasks finished, but the checks fail"))
+            }
+            Phase::Finished { failed: 0 } => {
+                let but = self.not_checked().map(|n| format!(", {n}"));
+                Some(AppAttention::Done(format!(
+                    "all {n} tasks finished{}",
+                    but.unwrap_or_default()
+                )))
+            }
+            Phase::Finished { failed } => you(format!("{failed} of {n} tasks did not finish")),
+            Phase::Failed(why) => you(why.lines().next().unwrap_or_default().to_owned()),
+            Phase::Idle | Phase::Planning(_) | Phase::Running => None,
+        }
     }
 
     /// The checks on what the tasks have merged.
@@ -415,6 +471,7 @@ pub struct Harness {
     ctx: Arc<Context>,
     tx: mpsc::UnboundedSender<Command>,
     waker: Arc<Mutex<Option<AppWaker>>>,
+    listed: Option<Arc<Listed>>,
 }
 
 impl std::fmt::Debug for Harness {
@@ -428,6 +485,7 @@ impl std::fmt::Debug for Harness {
 struct Shared {
     view: Arc<Mutex<RunView>>,
     waker: Arc<Mutex<Option<AppWaker>>>,
+    listed: Option<Arc<Listed>>,
 }
 
 impl Shared {
@@ -437,6 +495,9 @@ impl Shared {
             v.generation += 1;
             out
         });
+        if let Some(l) = &self.listed {
+            l.write(&self.view);
+        }
         if let Ok(w) = self.waker.lock()
             && let Some(w) = w.as_ref()
         {
@@ -472,9 +533,14 @@ impl Harness {
         let view = Arc::new(Mutex::new(RunView::new()));
         let waker: Arc<Mutex<Option<AppWaker>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::unbounded_channel();
+        let listed = ctx
+            .list
+            .as_ref()
+            .map(|a| Arc::new(Listed::new(a, &tx, &ctx.project)));
         let shared = Shared {
             view: Arc::clone(&view),
             waker: Arc::clone(&waker),
+            listed: listed.clone(),
         };
         shared.update(|v| *v = RunView::fresh(&ctx.config));
         let worker_ctx = Arc::clone(&ctx);
@@ -501,6 +567,7 @@ impl Harness {
             ctx,
             tx,
             waker,
+            listed,
         })
     }
 
@@ -514,7 +581,28 @@ impl Harness {
         Shared {
             view: Arc::clone(&self.view),
             waker: Arc::clone(&self.waker),
+            listed: self.listed.clone(),
         }
+    }
+
+    /// The window's pane, for the list of agents.
+    pub fn placed(&self, place: &agents::Place) {
+        if let Some(l) = &self.listed {
+            l.placed(place, &self.view);
+        }
+    }
+
+    /// The user has looked at what [`RunView::attention`] says.
+    pub fn seen(&self) {
+        if let Some(l) = &self.listed {
+            l.seen(&self.view);
+        }
+    }
+
+    /// The window asks about the project's own commands, or has its answer
+    /// ([`Harness::trust`]).
+    pub fn asks_trust(&self, asks: bool) {
+        self.shared().update(|v| v.asks_trust = asks);
     }
 
     pub fn project(&self) -> &Path {
@@ -1046,6 +1134,17 @@ async fn one_attempt(
             Progress::Tool { name, detail } => format!("· {name} {detail}"),
             Progress::Text(t) => format!("  {t}"),
             Progress::Note(t) => t,
+            Progress::Started { session, account } => {
+                if let Some(i) = index {
+                    progress_shared.update(|v| {
+                        if let Some(a) = &mut v.tasks[i].agent {
+                            a.session = Some(session);
+                            a.account = account;
+                        }
+                    });
+                }
+                return;
+            }
         };
         if let Some(i) = index {
             progress_shared.update(|v| v.tasks[i].note(line));
@@ -1176,6 +1275,16 @@ async fn attempt_all(
                 t.route = r.clone();
                 t.state = TaskState::Running;
                 t.by = Some(what.clone());
+                t.agent = Some(AtWork {
+                    who: match choice.backend.kind {
+                        BackendKind::Claude => "claude",
+                        BackendKind::Codex => "codex",
+                        BackendKind::Api => "termos",
+                    },
+                    account: choice.backend.account.clone(),
+                    model: choice.model.clone(),
+                    session: None,
+                });
                 t.started.get_or_insert_with(Instant::now);
                 t.note(format!("→ {what}"));
             });

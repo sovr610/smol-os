@@ -185,15 +185,26 @@ termos msg server.info
 | `client.list` | — | id, session, size |
 | `client.detach` | `session?` | how many were detached |
 | `pane.list` | `session?` | id, session, workspace, name, title, kind, cwd, size, floating, focused |
-| `pane.send-text` | `pane?`, `session?`, `text` | types text into a pane (default: the focused one) |
-| `pane.send-keys` | `pane?`, `session?`, `keys` | sends keys in config notation (`C-c`, `Enter`, `M-x`) |
+| `pane.send-text` | `pane?`, `session?`, `text` | types text into a pane (default: the focused one); forbidden while its agent [waits for your answer](attention.md#an-agent-needs-you) |
+| `pane.send-keys` | `pane?`, `session?`, `keys` | sends keys in config notation (`C-c`, `Enter`, `M-x`); the same rule |
+| `pane.wait` | `pane`, `for: "exit"`, `timeout?` (seconds) | answers when the pane's program has ended (below) |
+| `pane.focus` | `pane` | shows a pane in its session |
 | `pane.kill` | `pane` | closes a pane without asking |
+| `agents.list` | `session?` | every agent TermOS knows, those that need you first: `kind`, `cli`, `account`, `session`, `pane`, `folder`, `state` (`asking`, `failed`, `finished`, `working`, `idle`, or `running` where nothing tells), `seconds` in it, and in `asks` the kind of question. Not what it asks, and no method answers it |
 | `notify.send` | `text`, `level?`, `session?` | shows a notification |
 | `command.run` | `command`, `session?` | runs a named command |
 | `plugin.list` | — | plugins, their windows, commands and widgets |
 
 `session` is a name or an id (`$1`). Without it, a method acts on the
 session used most recently.
+
+**`pane.wait`** keeps the connection open until there is an answer, without
+asking again and again: `{"state": "exited", "exit": 3, "pane": 7,
+"seconds": 12.5}`. `state` is `closed` when somebody closed the pane, and
+`timeout` when the time is up. If the server stops, you get an error. Other
+requests need a connection of their own meanwhile. Closing the connection, or
+only its sending side, ends the wait, and so do more than 16 requests behind it
+on the same connection. At most 64 can wait at once.
 
 **Errors** are printed to stderr with a non-zero exit status. They are
 JSON-RPC errors with these codes:

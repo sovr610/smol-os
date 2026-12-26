@@ -1219,11 +1219,11 @@ undo-days = 7                 # for so many days, also when undo is switched off
 # sandbox = true
 # write-paths = ["~/.claude", "~/.claude.json"]
 # TermOS's MCP server for Claude Code and Codex CLI (`termos agent install`
-# registers it; their CLI asks you before each call).
+# registers it; when they ask you before a call: docs/agents.md).
 # [agents.termos-mcp]
 # register = true
 # deny = []                   # e.g. ["read_pane", "send_to_pane"]
-# deny-commands = ["session.quit", "client.detach", "workspace.kill", "pane.kill", "system.*", "session.lock", "clock.zone", "workspace.sync", "pane.sync", "pane.record", "layout.open", "snippet.run", "review.commit", "review.send"]
+# deny-commands = ["session.quit", "client.detach", "workspace.kill", "pane.kill", "system.*", "session.lock", "clock.zone", "workspace.sync", "pane.sync", "pane.record", "paste", "layout.open", "snippet.run", "review.commit", "review.send"]
 # Their hooks, which mark an agent that needs you or finished (docs/attention.md).
 # [agents.hooks]
 # register = true

@@ -334,7 +334,7 @@ impl Desktop {
     /// go into its question.
     pub(super) fn asks(&self, id: PaneId) -> bool {
         self.panes.get(&id).is_some_and(|p| match &p.kind {
-            PaneKind::Term { .. } => p.asked,
+            PaneKind::Term { .. } => p.heard.asked.is_some(),
             PaneKind::App(app) => matches!(app.attention(), Some(AppAttention::NeedsYou(_))),
         })
     }
@@ -414,7 +414,7 @@ impl Desktop {
 
     /// Goes to a pane, wherever it is.
     pub(super) fn show_pane(&mut self, id: PaneId) {
-        if self.focus_pane(Some(id)).is_err() {
+        if self.bring_to_front(id).is_err() {
             tracing::debug!("no pane {id} to show");
         }
     }

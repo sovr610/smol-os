@@ -122,6 +122,94 @@ fn a_hook_outside_termos_does_nothing() {
     assert!(out.stdout.is_empty());
 }
 
+/// A stand-in for Claude Code: it tells of `event` through its hook, waits
+/// for a line and ends without a word.
+#[cfg(unix)]
+fn stand_in(event: &str) -> String {
+    format!(
+        "#!/bin/sh\nprintf '%s' '{{\"hook_event_name\":\"{event}\",\"tool_name\":\"Bash\",\"session_id\":\"s1\"}}' | '{}' agent event --cli claude\necho \"told\"\nread line\n",
+        env!("CARGO_BIN_EXE_termos")
+    )
+}
+
+/// A session Claude Code runs in the background has the environment, and so
+/// the pane, of whoever started its service: that pane is not marked.
+#[cfg(unix)]
+#[test]
+fn a_background_session_marks_no_pane() {
+    let env = common::Env::new("");
+    let t = common::Termos::start_in(std::sync::Arc::clone(&env));
+    t.wait_ready();
+    let agent = env.path().join("asks");
+    common::write_script(&agent, &stand_in("PermissionRequest"));
+    let listed = || {
+        let out = env.run(&["msg", "agents.list"]);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for kind in ["CLAUDE_JOB_DIR=/tmp/job", "CLAUDE_CODE_SESSION_KIND=bg"] {
+        t.send(format!("{kind} {}\r", agent.display()).as_bytes());
+        t.wait_for("the hook", T, |s| s.contains("told"));
+        assert_eq!(listed().trim(), "[]");
+        t.send(b"\rclear\r");
+        t.wait_for("a clean screen", T, |s| !s.contains("told"));
+    }
+    // The same session in the pane.
+    t.send(format!("{}\r", agent.display()).as_bytes());
+    t.wait_for("the agent's mark", T, |s| s.contains("\u{25cf} needs you"));
+    let agents = listed();
+    assert!(
+        agents.contains("\"asking\"") && agents.contains("\"claude\""),
+        "{agents}"
+    );
+    assert!(
+        !agents.contains("Bash") && !agents.contains("s1"),
+        "{agents}"
+    );
+    // It ends without a word: its question goes with it.
+    t.send(b"\r");
+    t.wait_for("the mark to go", T, |s| !s.contains("\u{25cf} needs you"));
+    let end = std::time::Instant::now() + T;
+    while listed().trim() != "[]" {
+        assert!(
+            std::time::Instant::now() < end,
+            "still listed: {}",
+            listed()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A server that does not answer holds an agent up for a second, not for
+/// ever.
+#[cfg(unix)]
+#[test]
+fn a_hook_does_not_wait_for_a_server_that_hangs() {
+    use std::io::Write as _;
+    let env = common::Env::new("");
+    let socket = env.path().join("hangs.sock");
+    // It takes the connection and never says a word.
+    let _hangs = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+    let start = std::time::Instant::now();
+    let mut child = env
+        .command_in(env.path(), &["agent", "event", "--cli", "claude"])
+        .env("TERMOS", format!("{},1,$1", socket.display()))
+        .env("TERMOS_PANE", "1")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin
+        .write_all(br#"{"hook_event_name":"PermissionRequest","session_id":"s1"}"#)
+        .expect("write");
+    drop(stdin);
+    assert!(child.wait().expect("waits").success());
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
 /// A hook in a pane marks it: the toast, the tab's badge; typing into the
 /// pane answers it.
 #[test]
@@ -129,17 +217,20 @@ fn a_hooks_event_marks_its_pane_until_answered() {
     let env = common::Env::new("[notifications]\nsystem = false\n");
     let t = common::Termos::start_in(std::sync::Arc::clone(&env));
     t.wait_ready();
-    let exe = env!("CARGO_BIN_EXE_termos");
-    let line = if cfg!(windows) {
+    #[cfg(windows)]
+    t.send(
         format!(
-            "echo {{\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\",\"session_id\":\"s1\"}} | \"{exe}\" agent event --cli claude\r"
+            "echo {{\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\",\"session_id\":\"s1\"}} | \"{}\" agent event --cli claude\r",
+            env!("CARGO_BIN_EXE_termos")
         )
-    } else {
-        format!(
-            "echo '{{\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\",\"session_id\":\"s1\"}}' | '{exe}' agent event --cli claude\r"
-        )
-    };
-    t.send(line.as_bytes());
+        .as_bytes(),
+    );
+    #[cfg(unix)]
+    {
+        let agent = env.path().join("asks");
+        common::write_script(&agent, &stand_in("PermissionRequest"));
+        t.send(format!("{}\r", agent.display()).as_bytes());
+    }
     let screen = t.wait_for("the agent's mark", T, |s| s.contains("\u{25cf} needs you"));
     let tabs = screen.lines().last().unwrap_or_default().to_owned();
     assert!(tabs.contains('\u{25cf}'), "{tabs}");
