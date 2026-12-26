@@ -48,7 +48,7 @@ questions (DECISIONS.md, "Open questions").
 | M13g | Packages, a gallery, settings that move: Homebrew, winget, Scoop, .deb, .rpm, AUR, Nix; plugins, widgets and themes to install; settings export and import (D-117, D-125, D-126) | 🚧 |
 | M14a | Trust and repairs: a question before a repository's own commands run, a sandbox around `.git`, secrets found before a commit, the agent CLIs' changes (D-129 to D-132) | 🔍 |
 | M14b | Build, test and failing commands: a project's real tasks, whole outputs kept, a failing command handed to an agent, language servers for Claude Code (D-129, D-133, D-134) | 🔍 |
-| M14c | Review where you work: the review window on any git folder, commits in your own checkout, what the agents did each day (D-129, D-139) | 🔍 |
+| M14c | Review where you work: the review window on any git folder, commits in your own checkout, what the agents did each day (D-129, D-139) | ✅ |
 | M14d | Checks and undo: agents' work checked before it is merged, and taken back (D-129) | ⏳ |
 | M14e | Status and waiting: programs' own status on tabs, waiting for a command, one list of all agents, Allow and Deny in it (D-129) | ⏳ |
 | M14f | First use and local models: a start page, a fitting context size, conversations that survive a full context, `AGENTS.md` (D-129) | ⏳ |
@@ -1307,7 +1307,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14c — Review where you work
-**Status:** 🔍 done, awaiting review (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14c--review-where-you-work)) · Owner answers (D-139, the plan's recommendations): TermOS may commit in the user's own checkout, asking each time, with their hooks; the daily list shows titles and folders only, read when asked, and stores nothing. User guide: [docs/review.md](docs/review.md).
+**Status:** ✅ done, accepted by the owner (2026-12-26) (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14c--review-where-you-work)) · Owner answers (D-139, the plan's recommendations): TermOS may commit in the user's own checkout, asking each time, with their hooks; the daily list shows titles and folders only, read when asked, and stores nothing. User guide: [docs/review.md](docs/review.md).
 
 **Deliverables**
 - [x] The review window on any git folder, against the last commit or a base branch; it runs nothing of the folder's own and never takes git's lock.
