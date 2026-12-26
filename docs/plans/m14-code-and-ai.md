@@ -617,12 +617,12 @@ source. Read it before building.
 **Ask first:**
 1. **Holding permission requests** changes D-116's promise that TermOS's
    hook never affects the agent. Recommended: yes, as a setting that is
-   on, never without a person's answer.
+   on, never without a person's answer. **Answer (D-142): on.**
 2. **Sleep on battery** (D-123's 20 minutes)? Recommended: an agent at
-   work holds it back for 2 hours at most.
+   work holds it back for 2 hours at most. **Answer: 2 hours.**
 3. **The newer MCP version and its tasks** now? Recommended: no. Nothing
    is broken without them, and Claude Code moves long calls to the
-   background by itself.
+   background by itself. **Answer: yes, in M14e.**
 
 ---
 
@@ -666,7 +666,8 @@ are told plainly that agents will not work well.
 1. **Is TermOS's own agent used enough** to go before M14e? (Look at the
    command center's numbers.)
 2. **Shortening old results** changes D-059 (conversations only grow).
-   Recommended: yes, the full text stays on disk.
+   Recommended: yes, the full text stays on disk. **Answer (D-143):
+   yes; and M14f comes after M14e.**
 
 ---
 
@@ -693,7 +694,7 @@ are told plainly that agents will not work well.
     server the owner uses needs them.
 
 **Ask first:**
-1. **Which of the three trials?**
+1. **Which of the three trials?** **Answer (D-143): all three.**
 2. **Google's terms** for a program that runs its CLI: the owner reads
    them before the second trial.
 

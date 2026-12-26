@@ -50,7 +50,7 @@ questions (DECISIONS.md, "Open questions").
 | M14b | Build, test and failing commands: a project's real tasks, whole outputs kept, a failing command handed to an agent, language servers for Claude Code (D-129, D-133, D-134) | 🔍 |
 | M14c | Review where you work: the review window on any git folder, commits in your own checkout, what the agents did each day (D-129, D-139) | ✅ |
 | M14d | Checks and undo: agents' work checked before it is merged, and taken back (D-129, D-140, D-141) | 🔍 |
-| M14e | Status and waiting: programs' own status on tabs, waiting for a command, one list of all agents, Allow and Deny in it (D-129) | ⏳ |
+| M14e | Status and waiting: programs' own status on tabs, waiting for a command, one list of all agents, Allow and Deny in it (D-129, D-142) | 🚧 |
 | M14f | First use and local models: a start page, a fitting context size, conversations that survive a full context, `AGENTS.md` (D-129) | ⏳ |
 | M14g | Longer unattended work: a pull request's checks and comments followed, summaries, the harness's Claude Code in the sandbox (D-129) | ⏳ |
 | M9b | Platform gaps: the Windows agent sandbox and input, snapshots and sensors on macOS and Windows, Kitty keyboard flags, app windows in sessions, the KMS console's clipboard, bell and images (D-077, D-101–D-108) | 🔍 |
@@ -1330,7 +1330,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14e — Status and waiting
-**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14e--status-and-waiting)) · Ask first: holding permission requests (changes D-116); sleep on battery while an agent works; the newer MCP version now or later.
+**Status:** 🚧 in progress (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14e--status-and-waiting)) · Owner answers (D-142): Allow and Deny on, and can be turned off; an agent at work holds back the sleep on battery for two hours at most; the newer MCP version and its tasks in this milestone.
 
 **Deliverables**
 - [ ] Programs' own status (OSC 7501) on tabs, in the command center and passed on; `tos status`.
@@ -1342,7 +1342,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14f — First use and local models
-**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14f--first-use-and-local-models)) · Ask first: whether TermOS's own agent is used enough to go before M14e; shortening old results (changes D-059).
+**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14f--first-use-and-local-models)) · Owner answers (D-143): after M14e; old results of tools may be shortened, the full text stays on disk.
 
 **Deliverables**
 - [ ] A start page instead of an error: a CLI, an API key or a local model.
@@ -1354,7 +1354,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14g — Longer unattended work
-**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14g--longer-unattended-work)) · Ask first: which of the three trials; Google's terms for the second.
+**Status:** ⏳ proposed (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14g--longer-unattended-work)) · Owner answers (D-143): all three trials; the owner reads Google's terms before the second.
 
 **Deliverables**
 - [ ] Following a pull request's checks and comments, sent to the agent on request.

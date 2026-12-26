@@ -2029,6 +2029,30 @@ rewrite history.
 
 ---
 
+## D-142: M14e owner answers: Allow and Deny on, two hours on battery, the newer MCP version now
+- **Status:** Accepted (owner, 2026-12-26) · 2026-12-26 · amends D-116 (the hook never affects the agent) and D-123 (suspend after 20 minutes)
+- **Context:** M14e ([plan](docs/plans/m14-code-and-ai.md#m14e--status-and-waiting)): agents say what they do in the terminal itself, an agent can wait for a command, one list shows who needs you. The owner was asked the plan's three questions. M14e follows M14d without a review in between.
+- **Decision:**
+  - **Holding permission requests: on, and can be turned off.** TermOS's hook may hold a request of Claude Code or Codex so that it can be answered in the command center. Nothing is ever allowed without a person's key or click. Claude Code shows its own prompt meanwhile, and the first answer counts; Codex waits for TermOS only briefly, and only while nobody looks at its pane.
+  - **Sleep on battery:** an agent at work holds it back for two hours at most. Low battery and the lid still win.
+  - **The newer MCP version and its tasks: now,** in this milestone. (The plan had recommended to wait: nothing is broken without them.)
+- **What follows from the third answer:** with the newer version Codex can share one server process between its chats, while TermOS's server belongs to one pane. A request must not be taken for another pane's. Where that cannot be told, that client gets the older version, and the owner is told.
+- **Alternatives:** the setting off until turned on; only a way to the agent's pane; no hold on battery, or one without an end.
+
+---
+
+## D-143: M14f and M14g owner answers: old results may be shortened, all three trials
+- **Status:** Accepted (owner, 2026-12-26) · 2026-12-26 · amends D-059 (conversations only grow)
+- **Context:** the open questions of M14f ([plan](docs/plans/m14-code-and-ai.md#m14f--first-use-and-local-models)) and M14g ([plan](docs/plans/m14-code-and-ai.md#m14g--longer-unattended-work)), asked early so that the milestones can follow one another. The order is M14e, M14f, M14g.
+- **Decision:**
+  - **M14f comes after M14e:** whether TermOS's own agent is used enough to go first is settled by that.
+  - **Old results are shortened** when a conversation with TermOS's agent gets too long for the model: only the results of tools (files read, output of commands), never the user's messages or the agent's answers. The full text stays on disk.
+  - **M14g's trials: all three.** Codex on a local model; Google's Antigravity CLI; sign-in and questions of MCP servers in TermOS's own agent.
+  - **Google's terms** for a program that runs its CLI are read by the owner before the second trial. The rest of M14g does not wait for that.
+- **Alternatives:** asking each time a conversation is full; never shortening (a full conversation ends); fewer trials, or none.
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |
