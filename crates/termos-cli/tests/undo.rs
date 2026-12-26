@@ -484,7 +484,10 @@ fn a_turn_is_kept_in_time_without_its_line_counts_and_copies() {
 #[test]
 fn old_turns_go_in_slow_folders_and_with_undo_off() {
     let bin = tempfile::tempdir().expect("tempdir");
-    let path = slow_git(bin.path(), "", "0.1");
+    // Slow only from when the turn is kept: that has its limit.
+    let slow = bin.path().join("slow");
+    let secs = format!("$(test -e '{}' && echo 0.1 || echo 0)", slow.display());
+    let path = slow_git(bin.path(), "", &secs);
     let env = common::Env::with_vars("[notifications]\nsystem = false\n", vec![("PATH", path)]);
     let root = project(&env);
     let t = common::Termos::start_in(Arc::clone(&env));
@@ -510,6 +513,15 @@ fn old_turns_go_in_slow_folders_and_with_undo_off() {
             .collect()
     };
     until("the cleaning", || stamps().len() == 2);
+    std::fs::write(&slow, "").expect("write");
+    let again = || {
+        for s in stamps() {
+            std::fs::remove_file(s).expect("remove");
+        }
+    };
+    again();
+    env.run_in(&root, &["undo", "--clean", "7"]);
+    assert_eq!((stamps().len(), kept().len()), (2, 1));
     // The turn becomes an old one, and undo is switched off.
     let record = kept().remove(0);
     let body = std::fs::read_to_string(&record).expect("read");
@@ -526,9 +538,7 @@ fn old_turns_go_in_slow_folders_and_with_undo_off() {
     let config = env.paths().config_file();
     let settings = std::fs::read_to_string(&config).expect("read");
     std::fs::write(&config, format!("{settings}\n[agents]\nundo = false\n")).expect("write");
-    for s in stamps() {
-        std::fs::remove_file(s).expect("remove");
-    }
+    again();
     // The desktop has read it when nothing new is kept.
     until("the setting", || {
         t.send(b"clear\r");
