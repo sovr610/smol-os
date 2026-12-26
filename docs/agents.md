@@ -813,6 +813,8 @@ presets` lists them.
   agent said is not summarised: in the end that alone fills the model's context.
   Then start a new conversation.
 - The agent sees text, not images.
+- Where a file has a key, the agent reads `[redacted]`. It can change what is around
+  it, but not replace the whole file with that in the key's place: TermOS refuses.
 - An agent on a local model does not see characters without a shape, so it cannot find or
   change them. In a command it runs, it has to write a chat mark without the space
   itself.

@@ -25,12 +25,16 @@ use termos_core::skills::Skill;
 use crate::mcp;
 use crate::policy::{Action, Decision, Policy, SessionApprovals};
 use crate::provider::ToolSpec;
-use crate::redact::Redactor;
+use crate::redact::{MARK, Redactor};
 use crate::room;
 use crate::sandbox::{self, Capabilities};
 
 pub use skill::Skills;
 
+/// Said when the model would write over a key that it was not shown.
+const BESIDE_KEYS: &str = "`[redacted]` stands for a key in this file that you are not shown. \
+     Change the file with `edit_file`, and leave the parts with `[redacted]` out of `old_text` and \
+     `new_text`: they stay as they are.";
 /// Lines `read_file` returns unless asked for fewer.
 const READ_LINES: usize = 2000;
 /// Longest line `read_file` returns whole.
@@ -396,11 +400,13 @@ impl Toolbox {
                 let path = p.resolve(str_arg(args, "path")?);
                 let content = str_arg(args, "content")?;
                 let old = read_existing(&path)?;
+                let file = old.as_deref().unwrap_or_default();
                 let content = if self.breaks_marks {
-                    Seen::new(old.as_deref().unwrap_or_default()).write(content)
+                    Seen::new(file).write(content)
                 } else {
-                    content.to_owned()
+                    with_line_ends(file, content).into_owned()
                 };
+                self.keeps_keys(file, &content)?;
                 let preview = diff_preview(&self.show(&path), old.as_deref(), &content);
                 let expect = old.as_deref().map(|o| hash(o.as_bytes()));
                 (
@@ -432,11 +438,20 @@ impl Toolbox {
                 }
                 // The model can know it in another form than the file has.
                 let seen = self.breaks_marks.then(|| Seen::new(&old));
+                let (old_text, new_text) = match &seen {
+                    Some(_) => (old_text.into(), new_text.into()),
+                    None => (
+                        with_line_ends(&old, old_text),
+                        with_line_ends(&old, new_text),
+                    ),
+                };
+                let (old_text, new_text) = (&*old_text, &*new_text);
                 let count = match &seen {
                     Some(seen) => seen.count(old_text),
                     None => old.matches(old_text).count(),
                 };
                 let content = match (count, all) {
+                    (0, _) if old_text.contains(MARK) => return Err(BESIDE_KEYS.into()),
                     (0, _) => {
                         return Err(format!("`old_text` was not found in {}", self.show(&path)));
                     }
@@ -451,6 +466,7 @@ impl Toolbox {
                         ));
                     }
                 };
+                self.keeps_keys(&old, &content)?;
                 let preview = diff_preview(&self.show(&path), Some(&old), &content);
                 let expect = Some(hash(old.as_bytes()));
                 (
@@ -552,6 +568,22 @@ impl Toolbox {
             preview,
             kind,
         })
+    }
+
+    /// Refuses to write what stands for a key where the file has the key: the
+    /// model was not shown it.
+    fn keeps_keys(&self, old: &str, new: &str) -> Result<(), String> {
+        let marks = |t: &str| t.matches(MARK).count();
+        let had = marks(old);
+        if marks(new) <= had {
+            return Ok(());
+        }
+        let mut keys = KeyLines::default();
+        let shown: Vec<_> = old.lines().map(|l| keys.hide(l)).collect();
+        if marks(&self.redactor.text(&shown.join("\n"))) > had {
+            return Err(BESIDE_KEYS.into());
+        }
+        Ok(())
     }
 
     /// What the model means, that sees marks in another form.
@@ -1129,6 +1161,16 @@ fn read_existing(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// `text` with the line ends of `file`, where they are all Windows' ones: the
+/// model is not shown them.
+fn with_line_ends<'a>(file: &str, text: &'a str) -> Cow<'a, str> {
+    let windows = file.matches("\r\n").count();
+    if windows == 0 || windows != file.matches('\n').count() {
+        return text.into();
+    }
+    text.replace("\r\n", "\n").replace('\n', "\r\n").into()
+}
+
 fn read_file(shown: &str, path: &Path, offset: usize, limit: usize) -> Output {
     let text = match read_existing(path) {
         Ok(Some(t)) => t,
@@ -1660,6 +1702,66 @@ mod tests {
         assert!(!out.is_error, "{out:?}");
         let file = std::fs::read_to_string(dir.path().join("a.txt")).expect("read");
         assert_eq!(file, "<|b| >\n");
+    }
+
+    /// `read_file` shows `[redacted]` in a key's place: written back, it would
+    /// take that place.
+    #[test]
+    fn what_stands_for_a_key_is_not_written_over_it() {
+        const KEY: &str = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = |name: &str, text: &str| {
+            std::fs::write(dir.path().join(name), text).expect("write");
+        };
+        file("app.env", &format!("HOST=a\nAPI_KEY={KEY}\n"));
+        file("notes.md", "Keys are shown as [redacted].\n");
+        for breaks_marks in [false, true] {
+            let mut tb = toolbox(dir.path());
+            tb.breaks_marks = breaks_marks;
+            let write = |path: &str, content: &str| {
+                let args = json!({"path": path, "content": content});
+                tb.prepare("1", "write_file", &args).map(drop)
+            };
+            let edit = |old: &str, new: &str| {
+                let args = json!({"path": "app.env", "old_text": old, "new_text": new});
+                tb.prepare("1", "edit_file", &args).map(drop)
+            };
+            let says = |r: Result<(), String>| r.expect_err("an error").contains("[redacted]");
+            assert!(says(write("app.env", "HOST=b\nAPI_KEY=[redacted]\n")));
+            assert!(says(edit("HOST=a", "HOST=b\nAPI_KEY=[redacted]")));
+            assert!(says(edit("HOST=a\nAPI_KEY=[redacted]", "HOST=b")));
+            // Beside it, and where there is no key.
+            assert_eq!(edit("HOST=a", "HOST=b"), Ok(()));
+            assert_eq!(write("app.env", "HOST=b\n"), Ok(()));
+            let more = "Keys are shown as [redacted], also [redacted].\n";
+            assert_eq!(write("notes.md", more), Ok(()));
+            assert_eq!(write("new.md", more), Ok(()));
+        }
+    }
+
+    /// The model is not shown how lines end.
+    #[tokio::test(flavor = "current_thread")]
+    async fn lines_end_as_they_did_in_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = dir.path().join("a.txt");
+        let edit = json!({"path": "a.txt", "old_text": "one\ntwo", "new_text": "1\n2"});
+        let whole = json!({"path": "a.txt", "content": "1\n2\nthree\n"});
+        for breaks_marks in [false, true] {
+            let mut tb = toolbox(dir.path());
+            tb.breaks_marks = breaks_marks;
+            for (before, after) in [
+                ("one\r\ntwo\r\nthree\r\n", "1\r\n2\r\nthree\r\n"),
+                ("one\ntwo\nthree\n", "1\n2\nthree\n"),
+            ] {
+                for (tool, args) in [("edit_file", &edit), ("write_file", &whole)] {
+                    std::fs::write(&at, before).expect("write");
+                    let out = run(&tb, tool, args.clone()).await;
+                    assert!(!out.is_error, "{tool}: {out:?}");
+                    let file = std::fs::read_to_string(&at).expect("read");
+                    assert_eq!(file, after, "{tool}, {breaks_marks}");
+                }
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
