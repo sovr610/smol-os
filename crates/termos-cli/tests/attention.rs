@@ -269,7 +269,11 @@ fn tos_reads_the_last_command() {
         bash.display().to_string()
     ));
     let t = common::Termos::start_in(std::sync::Arc::clone(&env));
-    t.wait_ready();
+    // What is typed before the prompt stands on its line too, and leaves no
+    // room for the mark.
+    t.wait_for("the prompt", T, |s| {
+        s.lines().any(|l| l.trim_end().ends_with(['$', '#']))
+    });
     t.send(b"echo alpha; echo beta; false\r");
     // The failed mark: the command has ended, not only been typed.
     t.wait_for("the command", T, |s| s.contains("\u{2717} 1"));
