@@ -1314,7 +1314,8 @@ fn tokens_of_a_task_that_failed_are_counted_once() {
 
 // ------------------------------------------------------------ API models
 
-/// A provider that asks for one command in each turn, then answers.
+/// A provider that asks for one command in each turn, then answers, by either
+/// of OpenAI's APIs.
 fn provider(command: &'static str) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let base = format!("http://{}/v1", listener.local_addr().expect("addr"));
@@ -1342,24 +1343,42 @@ fn provider(command: &'static str) -> String {
                 }
             };
             let req: Value = serde_json::from_str(&body).unwrap_or_default();
-            let last = req["messages"].as_array().and_then(|m| m.last()).cloned();
-            let delta = if last.is_some_and(|m| m["role"] == "tool") {
-                json!({"content": "done"})
+            let arguments = json!({"command": command}).to_string();
+            let events = if let Some(items) = req["input"].as_array() {
+                let answered = items
+                    .last()
+                    .is_some_and(|i| i["type"] == "function_call_output");
+                let item = if answered {
+                    json!({"type": "message", "id": "m", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": "done", "annotations": []}]})
+                } else {
+                    json!({"type": "function_call", "id": format!("fc{}", items.len()), "status": "completed",
+                        "call_id": format!("c{}", items.len()), "name": "run_command", "arguments": arguments})
+                };
+                [
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+                    json!({"type": "response.completed", "response": {"output": [item], "usage":
+                        {"input_tokens": 100, "output_tokens": 10}}}),
+                ]
             } else {
-                json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function":
-                    {"name": "run_command", "arguments": json!({"command": command}).to_string()}}]})
-            };
-            let end = if delta.get("content").is_some() {
-                "stop"
-            } else {
-                "tool_calls"
+                let last = req["messages"].as_array().and_then(|m| m.last()).cloned();
+                let (delta, end) = if last.is_some_and(|m| m["role"] == "tool") {
+                    (json!({"content": "done"}), "stop")
+                } else {
+                    let call = json!({"index": 0, "id": "c1", "type": "function", "function":
+                        {"name": "run_command", "arguments": arguments}});
+                    (json!({"tool_calls": [call]}), "tool_calls")
+                };
+                [
+                    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": end}]}),
+                    json!({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 10}}),
+                ]
             };
             let _ = write!(
                 s,
                 "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n\
                  data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-                json!({"choices": [{"index": 0, "delta": delta, "finish_reason": end}]}),
-                json!({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 10}})
+                events[0], events[1]
             );
         }
     });
@@ -1370,10 +1389,16 @@ fn provider(command: &'static str) -> String {
 /// is a new one. Without a sandbox its commands need the same yes.
 #[test]
 fn an_api_task_goes_on_in_its_conversation() {
+    for api in ["chat", "responses"] {
+        goes_on_with(api);
+    }
+}
+
+fn goes_on_with(api: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
     let base = provider("cargo test");
     let config = config(&format!(
-        "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"{base}\"\n\
+        "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"{base}\"\napi = \"{api}\"\n\
          [agents.providers.lab.prices.fixture]\ninput = 1000.0\noutput = 1000.0\n\
          [agents.profiles.default]\nsandbox = \"off\"\n"
     ));

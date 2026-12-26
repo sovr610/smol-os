@@ -228,7 +228,8 @@ fn termos_mcp_tools<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::E
 pub enum ProviderKind {
     /// Anthropic's Messages API.
     Anthropic,
-    /// OpenAI's Chat Completions API.
+    /// OpenAI: its Responses API at its own address, else Chat Completions
+    /// ([`ProviderConfig::api`]).
     Openai,
     /// Moonshot's Kimi (OpenAI-compatible, its own address).
     Kimi,
@@ -256,6 +257,16 @@ impl fmt::Display for ProviderKind {
     }
 }
 
+/// The two APIs of OpenAI, which other servers speak too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OpenaiApi {
+    /// Chat Completions.
+    Chat,
+    /// The Responses API.
+    Responses,
+}
+
 /// `[agents.providers.<name>]`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -263,6 +274,9 @@ pub struct ProviderConfig {
     pub kind: ProviderKind,
     /// The API's address; each kind but `openai-compatible` has a default.
     pub base_url: Option<String>,
+    /// Which of OpenAI's APIs to use. By itself: Responses for `openai` at
+    /// OpenAI's own address, Chat Completions everywhere else.
+    pub api: Option<OpenaiApi>,
     /// The API key, as `keyring:<name>`.
     pub key: Option<SecretRef>,
     /// Most tokens one reply may have (default: what the provider lists
@@ -283,6 +297,7 @@ impl ProviderConfig {
         Self {
             kind,
             base_url: None,
+            api: None,
             key: None,
             max_tokens: None,
             context: None,
@@ -557,6 +572,20 @@ mod tests {
         for bad in ["context = 0", "context = -1", "context = \"32K\""] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_provider_can_say_which_of_openais_apis_it_has() {
+        let parse =
+            |line: &str| toml::from_str::<ProviderConfig>(&format!("kind = \"openai\"\n{line}\n"));
+        assert_eq!(parse("").expect("parses").api, None);
+        let api = |line: &str| parse(line).expect("parses").api;
+        assert_eq!(api("api = \"chat\""), Some(OpenaiApi::Chat));
+        assert_eq!(api("api = \"responses\""), Some(OpenaiApi::Responses));
+        let e = parse("api = \"completions\"").expect_err("no such API");
+        let e = e.to_string();
+        assert!(e.contains("`completions`"), "{e}");
+        assert!(e.contains("`chat`") && e.contains("`responses`"), "{e}");
     }
 
     #[test]

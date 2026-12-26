@@ -324,6 +324,85 @@ fn read_then_answer(req: &serde_json::Value) -> Vec<String> {
     }
 }
 
+/// The same by OpenAI's Responses API.
+fn read_then_answer_by_responses(req: &serde_json::Value) -> Vec<String> {
+    use serde_json::json;
+    let items = req["input"].as_array().cloned().unwrap_or_default();
+    let read = items.iter().find(|i| i["type"] == "function_call_output");
+    let thought =
+        json!({"type": "reasoning", "id": "rs", "summary": [], "encrypted_content": "sealed"});
+    let output = match read {
+        None => vec![
+            thought,
+            json!({"type": "function_call", "id": "fc", "call_id": "c1", "name": "read_file",
+                "arguments": "{\"path\":\"notes.txt\"}", "status": "completed"}),
+        ],
+        // Its own items, unchanged, before the result.
+        Some(o) if items.contains(&thought) && o.to_string().contains("needs zig") => {
+            let text = json!({"type": "output_text", "text": "It says the build needs zig.", "annotations": []});
+            vec![
+                json!({"type": "message", "id": "m", "role": "assistant", "status": "completed", "content": [text]}),
+            ]
+        }
+        Some(_) => Vec::new(),
+    };
+    let event = |v: serde_json::Value| format!("data: {v}\n\n");
+    let done = |(at, item)| {
+        event(json!({"type": "response.output_item.done", "output_index": at, "item": item}))
+    };
+    let mut all: Vec<String> = output.iter().enumerate().map(done).collect();
+    let usage = json!({"input_tokens": 40, "output_tokens": 7});
+    all.push(event(
+        json!({"type": "response.completed", "response": {"output": output, "usage": usage}}),
+    ));
+    all
+}
+
+#[test]
+fn an_openai_provider_can_use_the_responses_api() {
+    let (base, bodies) = mock_provider(read_then_answer_by_responses);
+    let config = |api: &str| {
+        format!(
+            "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"{base}/v1\"\n\
+             api = \"{api}\"\n"
+        )
+    };
+    let env = Env::new(&config("responses"));
+    let project = env.path().join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(project.join("notes.txt"), "the build needs zig\n").expect("notes");
+
+    let out = env.run(&["agent", "models", "lab"]);
+    let listed = String::from_utf8_lossy(&out.stdout);
+    assert!(listed.contains("fixture-model"), "{listed}");
+    let ask = [
+        "agent",
+        "ask",
+        "--model",
+        "fixture-model",
+        "--json",
+        "What do the notes say?",
+    ];
+    let out = env.run_in(&project, &ask);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(v["answer"], "It says the build needs zig.");
+    assert_eq!(v["tokens"]["output"], 14);
+    assert_eq!(bodies.lock().expect("lock").len(), 2);
+
+    // A name that is none of the two says which there are.
+    let env = Env::new(&config("completions"));
+    let out = env.run(&["config", "check"]);
+    let said = [out.stdout, out.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains("`chat`") && said.contains("`responses`"),
+        "{said}"
+    );
+}
+
 #[test]
 fn agent_ask_answers_on_stdout() {
     let (base, bodies) = mock_provider(read_then_answer);

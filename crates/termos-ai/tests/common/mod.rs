@@ -5,6 +5,8 @@
 
 #![allow(dead_code, unreachable_pub)]
 
+pub mod responses;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

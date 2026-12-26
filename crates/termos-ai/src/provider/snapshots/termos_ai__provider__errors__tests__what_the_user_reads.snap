@@ -98,6 +98,30 @@ a page, router:
   lab gave an answer that TermOS does not understand (HTTP 404: a web page). Its log is in TermOS's log folder (`models.log`).
   no window: lab gave an answer that TermOS does not understand (HTTP 404: a web page). Its log is in TermOS's log folder (`models.log`).
   listing: lab does not list its models (HTTP 404: a web page). Its log is in TermOS's log folder (`models.log`).
+the older API:
+  lab refused the request (HTTP 400: Function tools with reasoning_effort are not supported for fixture-model in /v1/chat/completions. To use function tools, use /v1/responses.). Set `api = "responses"` in [agents.providers.lab], then open the conversation again.
+  no window: lab refused the request (HTTP 400: Function tools with reasoning_effort are not supported for fixture-model in /v1/chat/completions. To use function tools, use /v1/responses.). Set `api = "responses"` in [agents.providers.lab].
+  listing: lab does not list its models (HTTP 400: Function tools with reasoning_effort are not supported for fixture-model in /v1/chat/completions. To use function tools, use /v1/responses.).
+only in the older API:
+  lab refused the request (HTTP 400: This model is only supported in v1/chat/completions and not in v1/responses.). Set `api = "chat"` in [agents.providers.lab], then open the conversation again.
+  no window: lab refused the request (HTTP 400: This model is only supported in v1/chat/completions and not in v1/responses.). Set `api = "chat"` in [agents.providers.lab].
+  listing: lab does not list its models (HTTP 400: This model is only supported in v1/chat/completions and not in v1/responses.).
+no such API:
+  lab gave an answer that TermOS does not understand (HTTP 404: Not Found). Is the `base-url` in [agents.providers.lab] right? If lab does not have OpenAI's Responses API, set `api = "chat"` in [agents.providers.lab], then open the conversation again.
+  no window: lab gave an answer that TermOS does not understand (HTTP 404: Not Found). Is the `base-url` in [agents.providers.lab] right? If lab does not have OpenAI's Responses API, set `api = "chat"` in [agents.providers.lab].
+  listing: lab does not list its models (HTTP 404: Not Found). Is the `base-url` in [agents.providers.lab] right?
+no such API, in other words:
+  lab refused the request (HTTP 404: Resource not found). If lab does not have OpenAI's Responses API, set `api = "chat"` in [agents.providers.lab], then open the conversation again.
+  no window: lab refused the request (HTTP 404: Resource not found). If lab does not have OpenAI's Responses API, set `api = "chat"` in [agents.providers.lab].
+  listing: lab does not list its models (HTTP 404: Resource not found).
+no such method:
+  lab refused the request (HTTP 405: Method Not Allowed). If lab does not have OpenAI's Responses API, set `api = "chat"` in [agents.providers.lab], then open the conversation again.
+  no window: lab refused the request (HTTP 405: Method Not Allowed). If lab does not have OpenAI's Responses API, set `api = "chat"` in [agents.providers.lab].
+  listing: lab does not list its models (HTTP 405: Method Not Allowed).
+no such model, newer API:
+  lab refused the request (HTTP 404: The model does not exist). `termos agent models lab` lists its models; open the agent again to use one.
+  no window: lab refused the request (HTTP 404: The model does not exist). `termos agent models lab` lists its models.
+  listing: lab does not list its models (HTTP 404: The model does not exist).
 set up wrong:
   provider lab needs `base-url`
   no window: provider lab needs `base-url`

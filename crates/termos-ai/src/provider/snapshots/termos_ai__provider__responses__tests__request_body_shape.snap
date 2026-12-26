@@ -1,0 +1,95 @@
+---
+source: crates/termos-ai/src/provider/responses.rs
+expression: "serde_json::to_string_pretty(&body).expect(\"json\")"
+---
+{
+  "input": [
+    {
+      "content": "be brief",
+      "role": "developer"
+    },
+    {
+      "content": "Use tabs.\n\nGo.",
+      "role": "user"
+    },
+    {
+      "encrypted_content": "gAAAAfixture-one",
+      "id": "rs_1",
+      "summary": [
+        {
+          "text": "**Where to look**\n\nThe tests come first.",
+          "type": "summary_text"
+        },
+        {
+          "text": "**Then**\n\nThe code.",
+          "type": "summary_text"
+        }
+      ],
+      "type": "reasoning"
+    },
+    {
+      "content": [
+        {
+          "annotations": [],
+          "logprobs": [],
+          "text": "I'll look at both.",
+          "type": "output_text"
+        }
+      ],
+      "id": "msg_1",
+      "phase": "commentary",
+      "role": "assistant",
+      "status": "completed",
+      "type": "message"
+    },
+    {
+      "arguments": "{\"path\": \"src/lib.rs\"}",
+      "call_id": "call_a",
+      "id": "fc_1",
+      "name": "read_file",
+      "status": "completed",
+      "type": "function_call"
+    },
+    {
+      "arguments": "{\"path\":\".\"}",
+      "call_id": "call_b",
+      "id": "fc_2",
+      "name": "list_dir",
+      "status": "completed",
+      "type": "function_call"
+    },
+    {
+      "call_id": "call_a",
+      "output": "a\nb",
+      "type": "function_call_output"
+    },
+    {
+      "call_id": "call_b",
+      "output": "error: no such folder",
+      "type": "function_call_output"
+    }
+  ],
+  "max_output_tokens": 2048,
+  "model": "fixture-model",
+  "reasoning": {
+    "summary": "auto"
+  },
+  "store": false,
+  "stream": true,
+  "tools": [
+    {
+      "description": "Read a file",
+      "name": "read_file",
+      "parameters": {
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    }
+  ]
+}

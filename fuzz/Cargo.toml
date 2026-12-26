@@ -238,6 +238,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "responses_events"
+path = "fuzz_targets/responses_events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "check_failures"
 path = "fuzz_targets/check_failures.rs"
 test = false

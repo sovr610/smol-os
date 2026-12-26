@@ -4,9 +4,9 @@
 //! The TermOS agent runtime (ARCHITECTURE.md §11, D-058 to D-064).
 //!
 //! - [`provider`]: the [`provider::Provider`] trait: Anthropic's Messages
-//!   API and the OpenAI-compatible family (OpenAI, Kimi, Ollama, vLLM, LM
-//!   Studio, OpenRouter, TermOS's own router), our own thin clients over
-//!   one [`sse`] parser. Models are listed, never hardcoded.
+//!   API, OpenAI's Responses API, and Chat Completions for the rest (Kimi,
+//!   Ollama, vLLM, LM Studio, OpenRouter, TermOS's own router), our own thin
+//!   clients over one [`sse`] parser. Models are listed, never hardcoded.
 //! - [`agent`]: a session's loop on its own thread: stream, ask, run,
 //!   repeat; cancellation, retries, token and cost accounting.
 //! - [`tools`]: files, code search, PTY-backed commands, fetch, MCP.

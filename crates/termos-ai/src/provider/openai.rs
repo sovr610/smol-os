@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The OpenAI Chat Completions API, which OpenAI, Moonshot's Kimi, Ollama,
-//! vLLM, LM Studio, OpenRouter and TermOS's own router (M7) all speak.
+//! The OpenAI Chat Completions API, which Moonshot's Kimi, Ollama, vLLM,
+//! LM Studio, OpenRouter and TermOS's own router (M7) all speak. OpenAI's own
+//! address gets [`super::responses`].
 //!
 //! - Models come from `GET <base>/models`. OpenRouter's list carries
 //!   prices and context lengths, Moonshot's context lengths; both are
@@ -70,14 +71,14 @@ impl OpenAi {
         req.max_tokens.or(self.max_tokens.map(u64::from))
     }
 
-    async fn turn(
+    /// Sends `body` to be answered, unless it is refused.
+    pub(super) async fn post(
         &self,
-        req: &ChatRequest,
-        on_delta: &mut (dyn FnMut(Delta) + Send),
-    ) -> Result<Reply, ProviderError> {
-        let body = request_body(req, self.kind, self.max_tokens(req));
+        path: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response, ProviderError> {
         let resp = self
-            .request(reqwest::Method::POST, "/chat/completions")?
+            .request(reqwest::Method::POST, path)?
             .header("content-type", "application/json")
             .body(body.to_string())
             .send()
@@ -86,6 +87,16 @@ impl OpenAi {
         if !resp.status().is_success() {
             return Err(status_error(resp).await);
         }
+        Ok(resp)
+    }
+
+    async fn turn(
+        &self,
+        req: &ChatRequest,
+        on_delta: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<Reply, ProviderError> {
+        let body = request_body(req, self.kind, self.max_tokens(req));
+        let resp = self.post("/chat/completions", &body).await?;
         let mut state = StreamState::new(self.kind);
         for_each_event(resp, |ev| state.event(&ev.event, &ev.data, on_delta)).await?;
         state.finish()

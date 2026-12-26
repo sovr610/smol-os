@@ -12,7 +12,7 @@ use std::time::Duration;
 use regex::Regex;
 use reqwest::header::HeaderMap;
 use serde_json::Value;
-use termos_core::config::agents::{ProviderConfig, ProviderKind};
+use termos_core::config::agents::{OpenaiApi, ProviderConfig, ProviderKind};
 
 /// The longest a server is waited for. When it asks for more, the user is
 /// told when to come back.
@@ -123,6 +123,14 @@ impl ProviderError {
 
     fn with_advice(&self, name: &str, cfg: &ProviderConfig, window: bool) -> String {
         let later = self.retry_after.filter(|w| *w > LONGEST_WAIT);
+        let other_api = |api: &str| {
+            let again = if window {
+                ", then open the conversation again"
+            } else {
+                ""
+            };
+            format!("`api = \"{api}\"` in [agents.providers.{name}]{again}.")
+        };
         let then = match (self.kind, later) {
             (ErrorKind::RateLimited, Some(w)) => {
                 format!("It takes requests again in {}.", in_words(w))
@@ -141,6 +149,15 @@ impl ProviderError {
                     "Ask for less at once"
                 };
                 format!("{less}{more}.")
+            }
+            (ErrorKind::Request, _) if self.names_the_other_api(cfg) => {
+                let newer = super::uses_responses(cfg);
+                let other = other_api(if newer { "chat" } else { "responses" });
+                format!("Set {other}")
+            }
+            _ if self.may_be_the_api(cfg) => {
+                let other = other_api("chat");
+                format!("If {name} does not have OpenAI's Responses API, set {other}")
             }
             (ErrorKind::Request, _) if self.status == Some(403) => {
                 "Say it in other words, or use another model.".to_owned()
@@ -237,6 +254,30 @@ impl ProviderError {
             ),
             ErrorKind::Config => self.message.clone(),
         }
+    }
+
+    /// OpenAI, asked by one of its APIs for what only the other one does, says
+    /// where to go.
+    fn names_the_other_api(&self, cfg: &ProviderConfig) -> bool {
+        let other = if super::uses_responses(cfg) {
+            "v1/chat/completions"
+        } else {
+            "v1/responses"
+        };
+        !matches!(cfg.kind, ProviderKind::Anthropic | ProviderKind::Local)
+            && self.message.contains(other)
+    }
+
+    /// Whether the server may not have the API that the config says it has.
+    fn may_be_the_api(&self, cfg: &ProviderConfig) -> bool {
+        let no_address = matches!(self.status, Some(404 | 405 | 501));
+        let of_the_model = self.message.to_lowercase().contains("model");
+        cfg.api == Some(OpenaiApi::Responses)
+            && match self.kind {
+                ErrorKind::Protocol => true,
+                ErrorKind::Request => no_address && !of_the_model,
+                _ => false,
+            }
     }
 
     fn overloaded(&self) -> bool {
@@ -462,6 +503,10 @@ fn kind(status: Option<u16>, names: &[&str], words: &str, error: &Value) -> Erro
         "overloaded_error",
         "engine_overloaded_error",
     ]);
+    // LM Studio, with a status of 200.
+    if says(&["unexpected endpoint or method"]) {
+        return ErrorKind::Protocol;
+    }
     match status {
         Some(401) => return ErrorKind::Auth,
         Some(403) => {
@@ -478,7 +523,8 @@ fn kind(status: Option<u16>, names: &[&str], words: &str, error: &Value) -> Erro
         // Of the address, not of a model: `/v1` is missing in it, mostly.
         Some(404)
             if named(&["unknown_url"])
-                || ["not found", "file not found", "404 page not found"].contains(&words) =>
+                || ["not found", "file not found", "404 page not found"].contains(&words)
+                || words.starts_with("invalid url") =>
         {
             return ErrorKind::Protocol;
         }
@@ -516,6 +562,7 @@ fn kind(status: Option<u16>, names: &[&str], words: &str, error: &Value) -> Erro
         }
         None if names.iter().any(|n| {
             n.starts_with("invalid_")
+                || n.starts_with("unsupported_")
                 || n.contains("policy")
                 || [
                     "BadRequestError",
@@ -524,6 +571,7 @@ fn kind(status: Option<u16>, names: &[&str], words: &str, error: &Value) -> Erro
                     "model_not_found",
                     "not_supported_error",
                     "content_filter",
+                    "data_residency_mismatch",
                 ]
                 .contains(n)
         }) =>
@@ -977,6 +1025,11 @@ mod tests {
             ),
             (
                 404,
+                r#"{"error":{"message":"Invalid URL (POST /responses)","type":"invalid_request_error","param":null,"code":null}}"#,
+                Protocol,
+            ),
+            (
+                404,
                 r#"{"error":{"message":"Unknown request URL: POST /chat/completions.","type":"invalid_request_error","code":"unknown_url"}}"#,
                 Protocol,
             ),
@@ -1220,6 +1273,15 @@ mod tests {
         assert_eq!(shown.chars().count(), SHOWN + 1);
     }
 
+    /// LM Studio answers 200, and would do so each time.
+    #[test]
+    fn an_address_nobody_has_is_not_tried_again() {
+        let e = in_stream(&serde_json::json!({
+            "error": "Unexpected endpoint or method. (POST /v1/responses)"
+        }));
+        assert_eq!(e.kind, ErrorKind::Protocol);
+    }
+
     /// Every kind says what to do.
     #[test]
     fn what_the_user_reads() {
@@ -1229,6 +1291,10 @@ mod tests {
         let mut own = ProviderConfig::new(ProviderKind::OpenaiCompatible);
         own.base_url = Some("http://192.168.1.5:8080/v1".into());
         let router = ProviderConfig::new(ProviderKind::Local);
+        let mut proxy = ProviderConfig::new(ProviderKind::Openai);
+        proxy.base_url = Some("https://proxy.example/v1".into());
+        let mut newer = proxy.clone();
+        newer.api = Some(OpenaiApi::Responses);
         let with = |status: u16, all: &[(&'static str, &str)], body: &str| {
             refused(status, &headers(all), body)
         };
@@ -1368,6 +1434,52 @@ mod tests {
                 with(403, &[], "<html><title>Sign in</title></html>"),
             ),
             ("a page, router", &router, with(404, &[], "<html></html>")),
+            (
+                "the older API",
+                &proxy,
+                with(
+                    400,
+                    &[],
+                    r#"{"error":{"message":"Function tools with reasoning_effort are not supported for fixture-model in /v1/chat/completions. To use function tools, use /v1/responses."}}"#,
+                ),
+            ),
+            (
+                "only in the older API",
+                &cloud,
+                with(
+                    400,
+                    &[],
+                    r#"{"error":{"message":"This model is only supported in v1/chat/completions and not in v1/responses."}}"#,
+                ),
+            ),
+            (
+                "no such API",
+                &newer,
+                with(404, &[], r#"{"error":{"message":"Not Found"}}"#),
+            ),
+            (
+                "no such API, in other words",
+                &newer,
+                with(
+                    404,
+                    &[],
+                    r#"{"error":{"code":"404","message":"Resource not found"}}"#,
+                ),
+            ),
+            (
+                "no such method",
+                &newer,
+                with(405, &[], r#"{"detail":"Method Not Allowed"}"#),
+            ),
+            (
+                "no such model, newer API",
+                &newer,
+                with(
+                    404,
+                    &[],
+                    r#"{"error":{"message":"The model does not exist"}}"#,
+                ),
+            ),
             (
                 "set up wrong",
                 &own,

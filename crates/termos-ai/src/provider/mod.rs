@@ -7,15 +7,16 @@
 //!
 //! The conversation is provider-neutral ([`Message`], [`Block`]), except
 //! for [`Block::Opaque`]: blocks a provider needs back unchanged on later
-//! turns (Anthropic's `thinking` blocks with their signatures), kept
-//! verbatim. Histories are append-only, so what was sent once is sent the
-//! same way again.
+//! turns (Anthropic's `thinking` blocks with their signatures, the items of
+//! OpenAI's Responses API), kept verbatim. Histories are append-only, so what
+//! was sent once is sent the same way again.
 
 pub mod anthropic;
 pub mod errors;
 pub mod http;
 pub mod local;
 pub mod openai;
+pub mod responses;
 mod windows;
 
 pub use errors::{ErrorKind, LONGEST_WAIT, ProviderError, TooLong};
@@ -28,7 +29,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use termos_core::config::agents::{Price, ProviderConfig, ProviderKind};
+use termos_core::config::agents::{OpenaiApi, Price, ProviderConfig, ProviderKind};
 use termos_core::redact::Redactor;
 
 use windows::Windows;
@@ -91,7 +92,8 @@ pub enum Block {
     },
     /// A provider-specific block sent back exactly as received.
     Opaque {
-        /// The provider kind that produced it (`anthropic`, `kimi`…).
+        /// What produced it: a provider kind (`anthropic`, `kimi`…), or an API
+        /// of its own (`openai-responses`).
         provider: String,
         raw: Value,
         /// Readable text for the window (a reasoning summary), if any.
@@ -378,6 +380,47 @@ pub fn uses_router(cfg: &ProviderConfig) -> bool {
     cfg.kind == ProviderKind::Local && cfg.base_url.is_none()
 }
 
+/// The address of `cfg`'s API.
+fn base_url(cfg: &ProviderConfig) -> Option<&str> {
+    let own = cfg.base_url.as_deref().map(|u| u.trim_end_matches('/'));
+    own.or_else(|| default_base_url(cfg.kind))
+}
+
+/// Whether `cfg` is spoken to by OpenAI's Responses API.
+fn uses_responses(cfg: &ProviderConfig) -> bool {
+    match cfg.api {
+        Some(api) => api == OpenaiApi::Responses,
+        None => cfg.kind == ProviderKind::Openai && base_url(cfg).is_some_and(is_openais_own),
+    }
+}
+
+/// Whether the provider `name` can have the `api` that `cfg` says.
+fn check_api(name: &str, cfg: &ProviderConfig) -> Result<(), ProviderError> {
+    let why_not = match (cfg.kind, cfg.api) {
+        (ProviderKind::Anthropic, Some(_)) => "Anthropic has one API, and it is neither of them",
+        (ProviderKind::Local, Some(OpenaiApi::Responses)) => {
+            "a local provider has `api = \"chat\"` only"
+        }
+        _ => return Ok(()),
+    };
+    Err(ProviderError::new(
+        ErrorKind::Config,
+        format!(
+            "provider {name}: {why_not}. Take `api` out of [agents.providers.{name}], or give it \
+             the `kind` of its server (`openai`, `openai-compatible`)"
+        ),
+    ))
+}
+
+/// OpenAI's address, or one of its addresses for a region
+/// (`eu.api.openai.com`).
+fn is_openais_own(base: &str) -> bool {
+    let url = reqwest::Url::parse(base).ok();
+    url.as_ref()
+        .and_then(reqwest::Url::host_str)
+        .is_some_and(|h| h == "api.openai.com" || h.ends_with(".api.openai.com"))
+}
+
 /// Builds the provider `name` from its config, with its key (if it has
 /// one) already read from the secret store.
 pub fn build(
@@ -385,19 +428,15 @@ pub fn build(
     cfg: &ProviderConfig,
     key: Option<SecretString>,
 ) -> Result<Arc<dyn Provider>, ProviderError> {
-    let base = match (&cfg.base_url, default_base_url(cfg.kind)) {
-        (Some(url), _) => url.trim_end_matches('/').to_owned(),
-        (None, Some(url)) => url.to_owned(),
-        (None, None) => {
-            return Err(ProviderError::new(
-                ErrorKind::Config,
-                format!(
-                    "provider {name}: a {} provider needs `base-url` in [agents.providers.{name}]",
-                    cfg.kind
-                ),
-            ));
-        }
-    };
+    let base = base_url(cfg).map(str::to_owned).ok_or_else(|| {
+        ProviderError::new(
+            ErrorKind::Config,
+            format!(
+                "provider {name}: a {} provider needs `base-url` in [agents.providers.{name}]",
+                cfg.kind
+            ),
+        )
+    })?;
     if base.starts_with("https://") && !http::tls_available() {
         return Err(ProviderError::new(
             ErrorKind::Config,
@@ -408,18 +447,23 @@ pub fn build(
     if let Some(key) = &key {
         redactor.add(key);
     }
-    let api: Box<dyn Api> = match cfg.kind {
-        ProviderKind::Anthropic => {
-            let key = key.ok_or_else(|| missing_key(name))?;
-            Box::new(anthropic::Anthropic::new(cfg, base, key))
+    check_api(name, cfg)?;
+    let key = match (cfg.kind, key) {
+        (ProviderKind::Anthropic | ProviderKind::Openai | ProviderKind::Kimi, None) => {
+            return Err(missing_key(name));
         }
-        ProviderKind::Openai | ProviderKind::Kimi => {
-            let key = key.ok_or_else(|| missing_key(name))?;
-            Box::new(openai::OpenAi::new(cfg, base, Some(key)))
+        (_, key) => key,
+    };
+    let api: Box<dyn Api> = match (cfg.kind, key) {
+        (ProviderKind::Anthropic, Some(key)) => Box::new(anthropic::Anthropic::new(cfg, base, key)),
+        (_, key) if uses_responses(cfg) => {
+            let own = is_openais_own(&base);
+            Box::new(responses::Responses::new(
+                openai::OpenAi::new(cfg, base, key),
+                own,
+            ))
         }
-        ProviderKind::OpenaiCompatible | ProviderKind::Local => {
-            Box::new(openai::OpenAi::new(cfg, base, key))
-        }
+        (_, key) => Box::new(openai::OpenAi::new(cfg, base, key)),
     };
     Ok(Arc::new(Client {
         name: name.to_owned(),
@@ -530,6 +574,59 @@ mod tests {
             content: vec![text("Do"), text("ne.")],
         };
         assert_eq!(answer.text(), "Done.");
+    }
+
+    #[test]
+    fn openais_own_address_gets_responses() {
+        let chosen = |kind, base: Option<&str>, api| {
+            let mut cfg = ProviderConfig::new(kind);
+            cfg.api = api;
+            cfg.base_url = base.map(str::to_owned);
+            check_api("lab", &cfg).map(|()| uses_responses(&cfg))
+        };
+        let own = ProviderKind::Openai;
+        for base in [
+            None,
+            Some("https://api.openai.com/v1"),
+            Some("https://API.OpenAI.com"),
+            Some("https://eu.api.openai.com/v1"),
+            Some("https://api.openai.com:443/v1/"),
+        ] {
+            assert_eq!(chosen(own, base, None), Ok(true), "{base:?}");
+            assert_eq!(chosen(own, base, Some(OpenaiApi::Chat)), Ok(false));
+        }
+        for base in [
+            "https://proxy.example/v1",
+            "https://name.openai.azure.com/openai/v1",
+            "https://api.openai.com.example/v1",
+            "https://api.openai.com@box/v1",
+            "https://box/api.openai.com/v1",
+            "https://notapi.openai.com/v1",
+        ] {
+            assert_eq!(chosen(own, Some(base), None), Ok(false), "{base}");
+            let said = chosen(own, Some(base), Some(OpenaiApi::Responses));
+            assert_eq!(said, Ok(true), "{base}");
+        }
+        for kind in [ProviderKind::OpenaiCompatible, ProviderKind::Kimi] {
+            let openais = Some("https://api.openai.com/v1");
+            assert_eq!(chosen(kind, openais, None), Ok(false));
+            assert_eq!(chosen(kind, None, Some(OpenaiApi::Responses)), Ok(true));
+        }
+        for (kind, api) in [
+            (ProviderKind::Anthropic, OpenaiApi::Chat),
+            (ProviderKind::Anthropic, OpenaiApi::Responses),
+            (ProviderKind::Local, OpenaiApi::Responses),
+        ] {
+            let e = chosen(kind, None, Some(api)).expect_err("no such API");
+            assert_eq!(e.kind, ErrorKind::Config);
+            assert!(e.message.contains("[agents.providers.lab]"), "{e}");
+        }
+        assert_eq!(chosen(ProviderKind::Anthropic, None, None), Ok(false));
+        assert_eq!(chosen(ProviderKind::Local, None, None), Ok(false));
+        assert_eq!(
+            chosen(ProviderKind::Local, None, Some(OpenaiApi::Chat)),
+            Ok(false)
+        );
     }
 
     #[test]

@@ -2156,6 +2156,21 @@ rewrite history.
 - **Decision:** b13171, the newest build whose files are there for every system TermOS names, Intel Macs included. All 38 names were tried on GitHub. What TermOS relies on (the flags, the rules for each kind of layer) is the same in both sources. A new pin is chosen by its files, never by its tag; the `models` job checks names and SHA-256 sums on every run.
 - **Alternatives:** the newest build of all (nothing for Intel Macs since b13263); another build for each system (two versions to test against).
 
+## D-151: M14f: OpenAI by its Responses API
+- **Status:** Accepted · 2026-12-26 · amends D-058 (which API OpenAI is spoken to by) and D-149 (what errors advise)
+- **Context:** OpenAI's current models refuse tools on Chat Completions as TermOS calls it, so an agent with them could do nothing. The list of models does not say which API a model needs, and TermOS keeps no names of models.
+- **Decision:**
+  - **OpenAI's own address gets the Responses API,** its regional addresses too. Every other server stays on Chat Completions. `api = "chat" | "responses"` in the provider's table says otherwise.
+  - **Nothing is to be stored there** (`store: false`): each request has the whole conversation, the system prompt as its first item.
+  - **What the model gave is kept as it came,** its encrypted reasoning too, and sent back unchanged and in order. The text and the calls stand beside it, so a conversation goes on when the provider's API, address or key changes.
+  - **Only the last event ends an answer,** and only if the reply does not say itself that it was stopped. No call runs before it. The calls of a reply that was cut off (the token limit, or a full window) are given back to the model as not run. A stream that breaks off is asked for again only when nothing of it was shown.
+  - **A refusal of the model is no answer:** the window says that it declined, and `termos agent ask` ends with an error.
+  - **Two things are given up when the server refuses them,** and the request is sent once more: earlier reasoning it cannot read, and the summary of the reasoning.
+  - **Where a server has only the other API,** the error says what to set.
+  - **No effort and no sampling settings:** each model's own default applies.
+- **Alternatives:** choosing by the model's name (out of date with each release); trying Chat Completions first (a refused request each time); the server's own memory, `previous_response_id` (the conversation would be kept at OpenAI, and end when it is deleted there); `instructions` for the system prompt (on newer models reported to stand behind the conversation, at the full price each time); the Responses API for every server (few have all of it, and Ollama does not say when a reply was cut off).
+- **Known limits:** checked against the specification and stand-ins, not the real API. The summary comes only for organizations OpenAI has verified. A saved conversation is larger, as each reply is in it twice. On newer models OpenAI drops reasoning after an old result was shortened; that is only logged. OpenAI's list does not say how much a model takes. What a server cannot take back is mostly known by its words, which can change. TermOS's own router has Chat Completions only.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

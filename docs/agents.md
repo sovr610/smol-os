@@ -94,6 +94,7 @@ are kept in `~/.local/state/termos/agents/` (mode 0600, tool output redacted);
 kind = "anthropic"        # anthropic | openai | kimi | openai-compatible | local
 key = "keyring:<secret>"  # not needed for local servers
 base-url = "…"            # each kind but openai-compatible has one (local: the model router)
+api = "responses"         # only for servers with OpenAI's APIs: chat | responses (see below)
 max-tokens = 32000        # most tokens per reply (default: the model's limit, at most 64000)
 context = 32768           # tokens its models take, where the server does not say
 
@@ -107,7 +108,7 @@ cache-write = 3.75        # optional
 | `kind` | API | Default address |
 | --- | --- | --- |
 | `anthropic` | Messages API (version 2026-10-21), prompt caching on | `https://api.anthropic.com` |
-| `openai` | Chat Completions | `https://api.openai.com/v1` |
+| `openai` | Responses at OpenAI's own address, Chat Completions at any other | `https://api.openai.com/v1` |
 | `kimi` | Chat Completions; its reasoning is sent back with its tool calls | `https://api.moonshot.ai/v1` |
 | `openai-compatible` | Chat Completions: Ollama, vLLM, LM Studio, OpenRouter… | none: set `base-url` |
 | `local` | TermOS's [model router](models.md), started when needed | found by itself (or set `base-url`) |
@@ -124,6 +125,34 @@ kind = "openai-compatible"
 base-url = "https://openrouter.ai/api/v1"
 key = "keyring:openrouter"
 ```
+
+**OpenAI's two APIs.** OpenAI's current models use tools only through its newer
+API, Responses, so a provider of kind `openai` uses that one at OpenAI's own
+address (`api.openai.com`, and those of its regions, such as
+`eu.api.openai.com`). Everything else gets Chat Completions, which nearly every
+server has. `api` says otherwise, for example for a proxy in front of OpenAI.
+Leave the servers on your own machine on Chat Completions: by the newer API,
+Ollama does not say that a reply was cut off.
+
+```toml
+[agents.providers.work]
+kind = "openai"
+base-url = "https://proxy.example.com/v1"
+api = "responses"
+key = "keyring:work"
+```
+
+- **Nothing to be stored:** TermOS tells the server not to keep the
+  conversation (`store: false`), and sends all of it each time.
+- **The model's reasoning** comes back encrypted. It is saved with your
+  conversation and sent back with it, so that the model can go on with its work.
+  The window shows a summary of it, where OpenAI gives one: it does for
+  organizations it has verified.
+- **When you change `api`, `base-url` or `key`** of a provider, its conversations
+  go on: open them again. The text and the tool calls go with them; the reasoning
+  stays behind where the new server cannot read it.
+- **Costs:** tokens of reasoning count as output. Newer models of OpenAI also
+  charge for what is written to the cache: set `cache-write` in `prices`.
 
 **Models you downloaded** with `termos model pull` need no entry: as soon as there
 is a chat model, agent windows and `termos agent ask` have the provider `local`.
@@ -155,7 +184,7 @@ The window says what is wrong and what to do.
 | the key is missing, wrong, or may not do this | stops. Store the right key, then open the conversation again (`C-b A`) |
 | no credit left, or a spending limit reached | stops: asking again would not help |
 | the conversation is too long for the model | stops. Start a new conversation |
-| an answer TermOS does not understand, such as a web page | stops. The `base-url` is wrong, or something else answered: a proxy, or a network that wants you to sign in |
+| an answer TermOS does not understand, such as a web page | stops. The `base-url` is wrong, the server does not have the API you set with `api`, or something else answered: a proxy, or a network that wants you to sign in |
 
 A turn that ends this way counts as failed: the window asks for you, and
 `termos agent ask` ends with status 1, also when a part of the answer was
