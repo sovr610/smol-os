@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Takes images, graphics queries, notifications and command marks out of
-//! a program's output before the terminal emulator sees it (ARCHITECTURE.md
-//! §5.8).
+//! Takes images, graphics queries, notifications, command marks and programs'
+//! own status out of a program's output before the terminal emulator sees it
+//! (ARCHITECTURE.md §5.8).
 //!
 //! `alacritty_terminal` drops Kitty graphics (APC) and Sixel (DCS) on the
 //! floor, does not answer the cell-size or XTSMGRAPHICS queries that image
@@ -17,6 +17,8 @@
 //! here; the newer ConPTY the Windows zip ships beside `termos.exe` passes
 //! them on (D-107, [`crate::pty::bundled_conpty`]).
 
+use crate::program_status;
+
 /// Largest image sequence accepted.
 pub const MAX_SEQUENCE: usize = 32 * 1024 * 1024;
 
@@ -27,9 +29,13 @@ pub const MAX_OSC: usize = 64 * 1024;
 const MAX_CSI: usize = 64;
 
 /// The OSC numbers taken out: notifications (9: iTerm2's, 99: kitty's,
-/// 777: rxvt's `notify`) and shell marks (133: FinalTerm's, 633: VS
-/// Code's).
-const OSC_TAKEN: &[u16] = &[9, 99, 133, 633, 777];
+/// 777: rxvt's `notify`), shell marks (133: FinalTerm's, 633: VS Code's) and
+/// what a program says it is doing (7501).
+const OSC_TAKEN: &[u16] = &[9, 99, 133, 633, 777, program_status::NUMBER];
+
+/// CAN and SUB break a sequence off.
+const CAN: u8 = 0x18;
+const SUB: u8 = 0x1a;
 
 /// One piece of program output, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,8 +51,14 @@ pub enum Piece {
     /// XTSMGRAPHICS `CSI ? item ; action ; value S`.
     GraphicsAttr { item: u32, action: u32 },
     /// An OSC in [`OSC_TAKEN`]: its number and what follows `number;` up
-    /// to the terminator.
-    Osc { number: u16, body: Vec<u8> },
+    /// to the terminator; `bel`: that was BEL, and an answer ends the same.
+    Osc {
+        number: u16,
+        body: Vec<u8>,
+        bel: bool,
+    },
+    /// `ESC c`, a full reset, which the emulator gets too.
+    Reset,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -134,10 +146,13 @@ impl Interceptor {
                     self.state = State::OscNumber;
                     self.held.clear();
                 }
-                0x1b => pass.push(0x1b),
+                // The first one began nothing. Passed on before a sequence that is
+                // taken out, it would swallow the character after that.
+                0x1b => {}
                 _ => {
                     pass.extend_from_slice(&[0x1b, b]);
                     self.state = State::Ground;
+                    return (b == b'c').then_some(Piece::Reset);
                 }
             },
             State::ApcStart => {
@@ -240,17 +255,26 @@ impl Interceptor {
                     return Some(Piece::Osc {
                         number: self.osc,
                         body: std::mem::take(&mut self.held),
+                        bel: true,
                     });
                 }
                 0x1b => self.state = State::StringEsc(Inner::Osc),
-                _ if self.held.len() >= MAX_OSC => {
+                CAN | SUB => {
+                    self.held.clear();
+                    self.state = State::Ground;
+                }
+                // Emulators leave control characters out of an OSC; so
+                // `base64`, which breaks its lines, can be used for a report.
+                // The others clean up their texts themselves.
+                0x00..0x20 if self.osc == program_status::NUMBER => {}
+                _ if self.held.len() >= self.longest_osc() => {
                     self.held = Vec::new();
                     self.state = State::OscDiscard;
                 }
                 _ => self.held.push(b),
             },
             State::OscDiscard => match b {
-                0x07 => self.state = State::Ground,
+                0x07 | CAN | SUB => self.state = State::Ground,
                 0x1b => self.state = State::StringEsc(Inner::Discard),
                 _ => {}
             },
@@ -272,6 +296,7 @@ impl Interceptor {
                         Inner::Osc => Some(Piece::Osc {
                             number: self.osc,
                             body: held,
+                            bel: false,
                         }),
                         Inner::Discard => None,
                     };
@@ -284,6 +309,14 @@ impl Interceptor {
             }
         }
         None
+    }
+
+    fn longest_osc(&self) -> usize {
+        if self.osc == program_status::NUMBER {
+            program_status::MAX_BODY
+        } else {
+            MAX_OSC
+        }
     }
 
     /// The query in `held` (`CSI` … final byte), if it is one of ours.
@@ -334,9 +367,96 @@ mod tests {
 
     #[test]
     fn ordinary_output_passes_through_unchanged() {
-        let text: &[u8] = b"hi \x1b[1;31mred\x1b[0m \x1b]0;t\x07 \x1bP$qm\x1b\\ \x1b_Xother\x1b\\ \x1b[?1049h \x1bc";
+        let text: &[u8] = b"hi \x1b[1;31mred\x1b[0m \x1b]0;t\x07 \x1bP$qm\x1b\\ \x1b_Xother\x1b\\ \x1b[?1049h \x1b7";
         assert_eq!(run(text), vec![Piece::Bytes(text.to_vec())]);
         assert_eq!(run_bytewise(text), vec![Piece::Bytes(text.to_vec())]);
+    }
+
+    fn osc(number: u16, body: &str, bel: bool) -> Piece {
+        Piece::Osc {
+            number,
+            body: body.as_bytes().to_vec(),
+            bel,
+        }
+    }
+
+    fn both(input: &[u8], want: &[Piece]) {
+        let text = String::from_utf8_lossy(input).into_owned();
+        assert_eq!(run(input), want, "{text:?}");
+        assert_eq!(run_bytewise(input), want, "{text:?}");
+    }
+
+    #[test]
+    fn status_reports_come_out_as_they_ended() {
+        let bytes = |b: &[u8]| Piece::Bytes(b.to_vec());
+        both(
+            b"a\x1b]7501;?\x07\x1b[cb\x1b]7501;?\x1b\\",
+            &[
+                bytes(b"a"),
+                osc(7501, "?", true),
+                bytes(b"\x1b[cb"),
+                osc(7501, "?", false),
+            ],
+        );
+        // `base64` breaks its lines.
+        both(
+            b"\x1b]7501;state=done:msg=UGxh\r\nbg==\x07",
+            &[osc(7501, "state=done:msg=UGxhbg==", true)],
+        );
+        // Other numbers are not ours.
+        both(
+            b"\x1b]75010;state=idle\x07\x1b]750;x\x07",
+            &[bytes(b"\x1b]75010;state=idle\x07\x1b]750;x\x07")],
+        );
+        // One that is too long is skipped to its end.
+        let mut long = b"\x1b]7501;".to_vec();
+        long.extend(std::iter::repeat_n(b'x', program_status::MAX_BODY));
+        let whole = [&long[..], b"\x07"].concat();
+        assert!(matches!(&run(&whole)[..], [Piece::Osc { .. }]));
+        both(&[&long[..], b"x\x07b"].concat(), &[bytes(b"b")]);
+        both(&[&long[..], b"x\x18b"].concat(), &[bytes(b"b")]);
+    }
+
+    /// Broken off, a sequence is not acted on, and what follows is output
+    /// again: it was swallowed up to the next BEL.
+    #[test]
+    fn an_osc_that_is_broken_off_is_dropped() {
+        for start in ["9;half", "133;D", "99;i=1;x", "7501;state=clear"] {
+            for end in ["\x18", "\x1a"] {
+                let input = format!("\x1b]{start}{end}after\x07");
+                both(input.as_bytes(), &[Piece::Bytes(b"after\x07".to_vec())]);
+            }
+            let input = format!("\x1b]{start}\x1b[1mafter");
+            both(input.as_bytes(), &[Piece::Bytes(b"\x1b[1mafter".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn a_second_escape_begins_anew() {
+        let bytes = |b: &[u8]| Piece::Bytes(b.to_vec());
+        both(
+            b"\x1b\x1b]7501;state=done\x07c",
+            &[osc(7501, "state=done", true), bytes(b"c")],
+        );
+        both(b"\x1b\x1b[1m", &[bytes(b"\x1b[1m")]);
+    }
+
+    #[test]
+    fn a_full_reset_is_told_and_passed_on() {
+        both(
+            b"a\x1bcb",
+            &[
+                Piece::Bytes(b"a\x1bc".to_vec()),
+                Piece::Reset,
+                Piece::Bytes(b"b".to_vec()),
+            ],
+        );
+        // Not the `c` of another sequence, and also where it breaks one off.
+        both(b"\x1b[c\x1b(c", &[Piece::Bytes(b"\x1b[c\x1b(c".to_vec())]);
+        both(
+            b"\x1b]9;x\x1bc",
+            &[Piece::Bytes(b"\x1bc".to_vec()), Piece::Reset],
+        );
     }
 
     #[test]
@@ -365,29 +485,14 @@ mod tests {
         let input: &[u8] = b"a\x1b]133;A\x07$ \x1b]133;B\x1b\\ls\x1b]0;title\x07\x1b]9;done\x07\x1b]777;notify;T;B\x1b\\\x1b]8;;http://x\x1b\\z\x1b]1337;x\x07\x1b]99;i=1;hi\x1b\\";
         let want = vec![
             Piece::Bytes(b"a".to_vec()),
-            Piece::Osc {
-                number: 133,
-                body: b"A".to_vec(),
-            },
+            osc(133, "A", true),
             Piece::Bytes(b"$ ".to_vec()),
-            Piece::Osc {
-                number: 133,
-                body: b"B".to_vec(),
-            },
+            osc(133, "B", false),
             Piece::Bytes(b"ls\x1b]0;title\x07".to_vec()),
-            Piece::Osc {
-                number: 9,
-                body: b"done".to_vec(),
-            },
-            Piece::Osc {
-                number: 777,
-                body: b"notify;T;B".to_vec(),
-            },
+            osc(9, "done", true),
+            osc(777, "notify;T;B", false),
             Piece::Bytes(b"\x1b]8;;http://x\x1b\\z\x1b]1337;x\x07".to_vec()),
-            Piece::Osc {
-                number: 99,
-                body: b"i=1;hi".to_vec(),
-            },
+            osc(99, "i=1;hi", false),
         ];
         assert_eq!(run(input), want);
         assert_eq!(run_bytewise(input), want);

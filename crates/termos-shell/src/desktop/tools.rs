@@ -548,7 +548,7 @@ impl Desktop {
 
     // ----- typing into several panes ---------------------------------------
 
-    fn is_term(&self, id: PaneId) -> bool {
+    pub(super) fn is_term(&self, id: PaneId) -> bool {
         matches!(
             self.panes.get(&id).map(|p| &p.kind),
             Some(PaneKind::Term { .. })
@@ -564,7 +564,7 @@ impl Desktop {
         let here = self.focused().filter(|id| self.sync.contains(id));
         let asks = here
             .and_then(|id| self.panes.get(&id))
-            .is_some_and(|p| p.heard.asked.is_some() || p.answering);
+            .is_some_and(Self::is_the_users);
         Some(if asks { "SYNC PAUSED" } else { "SYNC" })
     }
 
@@ -575,6 +575,7 @@ impl Desktop {
         if !self.by_control {
             for p in self.panes.values_mut() {
                 p.answering = false;
+                p.heard.unanswered = false;
             }
         }
         self.dirty = true;
@@ -629,7 +630,7 @@ impl Desktop {
     /// None while the agent in `id` itself asks or is being answered: that
     /// is for it.
     pub(super) fn sync_targets(&self, id: PaneId) -> Vec<PaneId> {
-        let asks = |p: &Pane| p.heard.asked.is_some() || p.answering;
+        let asks = Self::is_the_users;
         if !self.sync.contains(&id) || self.panes.get(&id).is_none_or(asks) {
             return Vec::new();
         }

@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use termos_core::proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
+use termos_core::status::Status;
 use termos_core::transport::ClientEnd;
 use termos_render::caps::Caps;
 use termos_render::encode::{Encoder, osc52_copy, set_title};
 use termos_render::probe::Replies;
+use termos_term::program_status::{MAX_MSG, Message, Record, plain};
 
 use crate::term_input::{self, Incoming, KITTY_POP, KITTY_PUSH, MODES_OFF, MODES_ON};
 
@@ -18,6 +20,7 @@ use crate::term_input::{self, Incoming, KITTY_POP, KITTY_PUSH, MODES_OFF, MODES_
 /// unwinding from a panic).
 pub(crate) struct TerminalGuard {
     kitty_keyboard: bool,
+    program_status: bool,
 }
 
 impl TerminalGuard {
@@ -50,17 +53,29 @@ impl TerminalGuard {
             out.write_all(KITTY_PUSH)?;
         }
         out.flush()?;
-        Ok((Self { kitty_keyboard }, replies))
+        let guard = Self {
+            kitty_keyboard,
+            program_status: replies.program_status,
+        };
+        Ok((guard, replies))
     }
 
     pub(crate) fn kitty_keyboard(&self) -> bool {
         self.kitty_keyboard
     }
+
+    pub(crate) fn program_status(&self) -> bool {
+        self.program_status
+    }
 }
 
 /// Undoes everything [`TerminalGuard::enter`] did; safe to call twice.
-pub(crate) fn restore_terminal(kitty_keyboard: bool) {
+/// `program_status`: the terminal was told of the agents.
+pub(crate) fn restore_terminal(kitty_keyboard: bool, program_status: bool) {
     let mut out = io::stdout();
+    if program_status {
+        let _ = out.write_all(status_sequence(None).as_bytes());
+    }
     if kitty_keyboard {
         let _ = out.write_all(KITTY_POP);
     }
@@ -75,8 +90,24 @@ pub(crate) fn restore_terminal(kitty_keyboard: bool) {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        restore_terminal(self.kitty_keyboard);
+        restore_terminal(self.kitty_keyboard, self.program_status);
     }
+}
+
+/// What TermOS says of itself to the terminal around it (OSC 7501).
+fn status_sequence(status: Option<Status>) -> String {
+    match status {
+        None => Message::Clear(None),
+        Some(s) => {
+            let mut r = Record::new(s.state);
+            r.kind = s.kind;
+            r.progress = s.progress;
+            r.app = Some("termos".into());
+            r.msg = Some(plain(&s.text, MAX_MSG)).filter(|m| !m.is_empty());
+            Message::Set(None, r)
+        }
+    }
+    .sequence()
 }
 
 /// Terminal size changes: SIGWINCH on Unix; on Windows they come with the
@@ -234,7 +265,18 @@ pub(crate) async fn run(
                 Some(ServerMsg::Open { url }) => crate::opener::open(&url),
                 // The host system locks and sleeps a terminal's machine
                 // (D-123); the desktop sends these only to a console.
-                Some(ServerMsg::Lock | ServerMsg::Suspend | ServerMsg::Reconfigure) => {}
+                Some(
+                    ServerMsg::Lock
+                    | ServerMsg::Suspend
+                    | ServerMsg::Reconfigure
+                    | ServerMsg::KeepAwake(_),
+                ) => {}
+                Some(ServerMsg::Status(s)) => {
+                    if caps.program_status {
+                        out.write_all(status_sequence(s).as_bytes())?;
+                        out.flush()?;
+                    }
+                }
                 Some(ServerMsg::Title(t)) => {
                     out.write_all(&set_title(&t))?;
                     out.flush()?;
@@ -253,5 +295,27 @@ pub(crate) async fn run(
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_terminal_is_told_in_its_own_protocol() {
+        use termos_core::status::{Kind, State};
+        let said = status_sequence(Some(Status {
+            state: State::Blocked,
+            kind: Some(Kind::Permission),
+            progress: None,
+            text: "claude in 1:api needs you".into(),
+        }));
+        assert_eq!(
+            said,
+            "\x1b]7501;state=blocked:app=termos:kind=permission:\
+             msg=Y2xhdWRlIGluIDE6YXBpIG5lZWRzIHlvdQ==\x1b\\"
+        );
+        assert_eq!(status_sequence(None), "\x1b]7501;state=clear\x1b\\");
     }
 }

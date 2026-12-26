@@ -1,0 +1,34 @@
+---
+source: crates/termos-center/src/app.rs
+expression: screen
+---
+  Overview   AI   System   History                                                             ↻ 12:00:00
+──────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Agents  1-8 of 48 · 2 asking · 1 failed · 1 finished · 50 working · 6 idle
+ ›● asking   claude@work      Fix the login                                    app-3                  21m
+     account work
+     │ cargo test --workspace -- --nocapture and some more
+     · runs outside the sandbox
+     · the agent calls it: Runs all the tests
+     · in: /home/user/projects/app
+     3 more after this
+     [Allow] [Deny] [Go] [Review]
+  ● asking   claude@work      Fix the login                                    app-0                  now
+  ✗ failed   codex            Add retries to the client                        app-4                  28m
+  ✓ finished claude@work      Fix the login                                    app-6                  42m
+  ⋯ working  harness@work     Fix the login                                    app-57                  3h
+  ⋯ working  claude           Tidy up                                          app-56                  3h
+  ⋯ working  harness@work     Fix the login                                    app-27                  3h
+  ⋯ working  claude           Add retries to the client                        app-55                  3h
+
+ Usage · last 24 h
+   fixture/fixture-coder                   1 turns  in   12.0k  out     800     $0.42
+ Tool calls  allowed 1 · approved 1 · refused 1
+ Most used   run_command 3
+ Audit       3 logs, every chain verified [Open]
+ Models      router not running · org/fixture-gguf 4.0G
+ MCP servers files (mcp-files)
+ CLI agents  [claude (1 open)]
+
+
+ ↑↓ choose · a allow · d deny · Enter go · v review · s stop

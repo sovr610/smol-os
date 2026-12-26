@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use termos_ai::ui::AgentLauncher;
 use termos_center::data::{Gather, Live};
-use termos_core::agents::Agents;
+use termos_core::agents::{Agents, Answer, Row};
 use termos_core::app::WorktreeLayout;
 use termos_core::app::{AccountInfo, App, LaunchContext, LaunchKind, Launcher};
 use termos_core::config::worktrees::WorktreeAgent;
@@ -69,6 +69,7 @@ pub(crate) struct Windows {
     pub(crate) agents: AgentLauncher,
     pub(crate) journal: Arc<Journal>,
     pub(crate) list: Agents,
+    pub(crate) answers: crate::answers::Answers,
 }
 
 impl Windows {
@@ -125,12 +126,17 @@ impl Launcher for Windows {
                 let journal = Arc::clone(&self.journal);
                 let paths = ctx.paths.clone();
                 let config = ctx.config.clone();
-                Ok(Box::new(termos_center::CommandCenter::open(
+                let sessions = crate::background::ClaudeSessions {
+                    paths: paths.clone(),
+                    termos: crate::coding_agents::termos_exe().ok(),
+                };
+                let center = termos_center::CommandCenter::open(
                     Box::new(move || {
                         Box::new(Live::new(socket, journal, paths, config)) as Box<dyn Gather>
                     }),
                     &self.list,
-                )))
+                );
+                Ok(Box::new(center.with_sessions(Arc::new(sessions))))
             }
             LaunchKind::AgentDays => Ok(Box::new(termos_center::days_app::DaysApp::open(
                 ctx.paths.clone(),
@@ -265,6 +271,10 @@ impl Launcher for Windows {
             // It changed since it was found: nothing to say yes to.
             None => Some(false),
         }
+    }
+
+    fn note_answer(&self, row: &Row, answer: Answer) -> Result<(), String> {
+        self.answers.note(row, answer)
     }
 
     fn checks_running(&self, dir: &std::path::Path, ctx: &LaunchContext<'_>) -> Option<String> {

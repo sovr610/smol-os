@@ -10,7 +10,9 @@
 //! (`$TERMOS_PANE`), waits for a second at most, and returns; outside TermOS
 //! it does nothing.
 //! It prints nothing and always succeeds, so it can never block or
-//! change the agent's work.
+//! change the agent's work. With one exception: the user's answer to a
+//! request for a permission, given in the command center
+//! ([`crate::permission`]).
 //!
 //! Where a turn begins and ends it also keeps the project's files, so that
 //! the turn can be taken back (D-141): the agent waits for that, at most as
@@ -26,19 +28,19 @@ use serde_json::{Value, json};
 use termos_core::paths::Paths;
 use termos_core::turns::{Moment, Turn};
 use termos_devkit::accounts::Account;
-use termos_devkit::cli_agents::{self as ca, Tool};
+use termos_devkit::cli_agents::{self as ca, HookForm, Tool};
 use termos_devkit::turns::Agents;
 
 use crate::coding_agents::{accounts, describe, env, home, say};
 use crate::undo_cmd;
 
 /// The most of a hook's JSON read.
-const MAX_INPUT: u64 = 1024 * 1024;
+const MAX_INPUT: u64 = 16 * 1024 * 1024;
 /// The longest last message passed on whole.
 const MAX_SAID: usize = 64 * 1024;
 /// How long the server may take to answer: the agent waits for its hook, and
 /// a server that hangs must not hang it too.
-const ANSWER: Duration = Duration::from_secs(1);
+pub(crate) const ANSWER: Duration = Duration::from_secs(1);
 
 /// What a hook reported, for the server's `agent.event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +56,8 @@ pub(crate) struct Reported {
     /// Where a turn begins or ends, and the CLI's own id for it.
     pub moment: Option<Moment>,
     pub turn: Option<String>,
+    /// It only reminds of a request that was told already.
+    pub reminder: bool,
 }
 
 /// Where a turn begins or ends, for the undo. What a sub-agent does belongs
@@ -80,7 +84,7 @@ fn moment(v: &Value, kind: &str) -> Option<Moment> {
     }
 }
 
-fn text(v: &Value, key: &str) -> Option<String> {
+pub(crate) fn text(v: &Value, key: &str) -> Option<String> {
     v.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -203,7 +207,10 @@ pub(crate) fn translate(cli: &str, v: &Value) -> Option<Reported> {
         })
         .flatten()
         .filter(|s| s.len() <= MAX_SAID);
+    // Claude Code sends this one when nobody has answered for some seconds.
+    let reminder = text(v, "notification_type").is_some_and(|t| t == "permission_prompt");
     Some(Reported {
+        reminder,
         moment: moment(v, kind),
         turn: text(v, "prompt_id").or_else(|| text(v, "turn_id")),
         kind,
@@ -218,21 +225,22 @@ pub(crate) fn translate(cli: &str, v: &Value) -> Option<Reported> {
 /// that such a one started. It has the environment of whoever started Claude
 /// Code's service first, and `$TERMOS_PANE` with it: that pane is not where
 /// it is.
-fn in_background(env: impl Fn(&str) -> Option<String>) -> bool {
+pub(crate) fn in_background(env: impl Fn(&str) -> Option<String>) -> bool {
     env("CLAUDE_JOB_DIR").is_some_and(|d| !d.is_empty())
         || env("CLAUDE_CODE_SESSION_KIND").is_some_and(|k| k == "bg")
 }
 
-/// `termos agent event --cli NAME [JSON]`: what a hook runs.
-pub(crate) fn event(cli: &str, json_arg: Option<&str>) -> ExitCode {
-    if let Err(e) = report(cli, json_arg) {
+/// `termos agent event --cli NAME [waits|JSON]`: what a hook runs.
+pub(crate) fn event(cli: &str, arg: Option<&str>) -> ExitCode {
+    let waits = arg == Some(ca::WAITS);
+    if let Err(e) = report(cli, waits, arg.filter(|_| !waits)) {
         // Never in the agent's way: the log only.
         tracing::debug!("agent event from {cli}: {e:#}");
     }
     ExitCode::SUCCESS
 }
 
-fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
+fn report(cli: &str, waits: bool, json_arg: Option<&str>) -> anyhow::Result<()> {
     let until = Instant::now() + undo_cmd::hook_time();
     let inside = crate::inside_termos().zip(crate::tos::pane_id());
     // `TERMOS_HOOK_LOG`: also write what the hook reported to that file
@@ -272,6 +280,11 @@ fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
     let Some(((socket, session), pane)) = inside else {
         return Ok(());
     };
+    let t = crate::Target {
+        socket,
+        name: String::new(),
+        session: None,
+    };
     let pane = (!in_background(|k| std::env::var(k).ok())).then_some(pane);
     let tool = Tool::from_name(cli);
     let account = tool
@@ -282,6 +295,28 @@ fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
         .ok()
         .filter(|_| cli == "claude")
         .or_else(|| r.cwd.clone());
+    let pid = std::env::var("CLAUDE_PID").ok();
+    let pid = pid
+        .and_then(|p| p.parse::<u32>().ok())
+        .filter(|_| cli == "claude");
+    if text(&v, "hook_event_name").as_deref() == Some("PermissionRequest")
+        && matches!(tool, Some(Tool::Claude | Tool::Codex))
+    {
+        let mut whose = json!({ "pane": pane, "cli": cli, "session": session });
+        for (key, value) in [
+            ("conversation", &r.conversation),
+            ("account", &account),
+            ("cwd", &r.cwd),
+        ] {
+            if let Some(value) = value {
+                whose[key] = Value::from(value.as_str());
+            }
+        }
+        if let Some(pid) = pid {
+            whose["pid"] = Value::from(pid);
+        }
+        return crate::permission::asked(cli, waits, &v, &t, whose);
+    }
     // An agent can run this too: whatever it calls itself is no name for the
     // list of turns.
     let turn = tool.and(folder).map(|f| Turn {
@@ -298,7 +333,12 @@ fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
         "kind": r.kind,
         "message": r.message,
         "session": session,
+        "of_subagent": text(&v, "agent_id").is_some(),
+        "reminder": r.reminder,
     });
+    if let Some(pid) = pid {
+        params["pid"] = Value::from(pid);
+    }
     if let Some(c) = r.conversation {
         params["conversation"] = Value::from(c);
     }
@@ -311,16 +351,11 @@ fn report(cli: &str, json_arg: Option<&str>) -> anyhow::Result<()> {
     if let Some(s) = r.said {
         params["said"] = Value::from(s);
     }
-    let t = crate::Target {
-        socket,
-        name: String::new(),
-        session: None,
-    };
-    // Without a pane there is nothing to mark. The files of its turns are
-    // kept all the same.
-    let told = match pane {
-        Some(_) => crate::call_within(&t, "agent.event", Some(params), ANSWER),
-        None => crate::call_within(&t, "agent.running", None, ANSWER),
+    // Without a pane there is nothing to mark, but what it asked can be over.
+    let told = match crate::call_within(&t, "agent.event", Some(params), ANSWER) {
+        // A server that still runs an older TermOS wants a pane here.
+        Err(_) if pane.is_none() => crate::call_within(&t, "agent.running", None, ANSWER),
+        told => told,
     };
     let answer = match (told, r.moment) {
         (Ok(a), _) => a,
@@ -401,14 +436,14 @@ fn write(file: &Path, text: &str) -> anyhow::Result<()> {
     std::fs::rename(&tmp, file).with_context(|| format!("cannot replace {}", file.display()))
 }
 
-/// Whether every Claude Code that reads `account`'s settings (`file`) knows
-/// the `Interrupt` hook: an older one warns at each start about a hook it
-/// does not know. TermOS's own says its version; the default account's
-/// settings, which other accounts can share by a link, are also read by one
-/// the user installed.
-fn knows_interrupt(account: &Account, file: &Path) -> bool {
+/// What every Claude Code that reads `account`'s settings (`file`) knows: an
+/// older one warns at each start about a hook it does not know, and runs a
+/// program without the arguments it does not read. TermOS's own says its
+/// version; the default account's settings, which other accounts can share by
+/// a link, are also read by one the user installed.
+fn form_for(account: &Account, file: &Path) -> HookForm {
     if account.tool != Tool::Claude {
-        return false;
+        return HookForm::default();
     }
     let data = Paths::detect().data_dir;
     let ours = ca::installed(&data, Tool::Claude);
@@ -416,8 +451,11 @@ fn knows_interrupt(account: &Account, file: &Path) -> bool {
         .map(|d| d.join(ca::hooks_file(Tool::Claude)));
     let shared = account.is_default()
         || theirs.is_some_and(|t| std::fs::canonicalize(&t).unwrap_or(t) == file);
-    ours.is_some_and(|i| ca::has_interrupt_hook(&i.version))
-        && !(shared && crate::shim::another_on_path(&data, Tool::Claude))
+    if shared && crate::shim::another_on_path(&data, Tool::Claude) {
+        return HookForm::default();
+    }
+    ours.map(|i| HookForm::of_claude(&i.version))
+        .unwrap_or_default()
 }
 
 /// Adds TermOS's hooks to `account`'s settings (replacing older ones);
@@ -426,11 +464,11 @@ pub(crate) fn register(account: &Account) -> anyhow::Result<(bool, String)> {
     let termos = crate::coding_agents::termos_exe()?;
     let file = file_of(account).context("cannot find your home folder")?;
     let before = read(&file)?;
-    let interrupt = knows_interrupt(account, &file);
-    if ca::hooks_registered(account.tool, &before, &termos, interrupt) {
+    let form = form_for(account, &file);
+    if ca::hooks_registered(account.tool, &before, &termos, form) {
         return Ok((false, format!("{} has TermOS's hooks", describe(account))));
     }
-    let after = ca::with_hooks(account.tool, &before, &termos, interrupt)?;
+    let after = ca::with_hooks(account.tool, &before, &termos, form)?;
     write(&file, &after)?;
     let mut how = format!(
         "added TermOS's hooks to {} (in {})",
@@ -438,7 +476,10 @@ pub(crate) fn register(account: &Account) -> anyhow::Result<(bool, String)> {
         file.display()
     );
     if account.tool == Tool::Codex {
-        how.push_str("; Codex asks you to trust them when it next starts");
+        how.push_str(
+            "; Codex asks you to trust new or changed hooks when it next starts, \
+             and runs them only then",
+        );
     }
     Ok((true, how))
 }
@@ -473,6 +514,33 @@ pub(crate) fn ensure(config: &termos_core::config::Config, account: &Account) {
             "termos: could not add TermOS's hooks to {}: {e:#}",
             describe(account)
         ),
+    }
+}
+
+/// Brings TermOS's hooks up to date where an earlier TermOS has put them, when
+/// the server starts: who types `claude` in a shell opens no agent window.
+/// Where there are none it adds none, and those of another TermOS that is
+/// still there stay: two that start in turn would else change them each time,
+/// and Codex asks for the user's trust after each change.
+pub(crate) fn refresh(paths: &Paths, config: &termos_core::config::Config) {
+    if !config.agents.hooks.register {
+        return;
+    }
+    let (Ok(all), Ok(termos)) = (accounts(paths), crate::coding_agents::termos_exe()) else {
+        return;
+    };
+    let is_another = |p: &std::path::PathBuf| *p != termos && p.exists();
+    for account in Tool::ALL.iter().flat_map(|t| all.list(*t)) {
+        let has = file_of(&account).and_then(|f| read(&f).ok());
+        let programs = has.map(|text| ca::hook_programs(&text)).unwrap_or_default();
+        if programs.is_empty() || programs.iter().any(is_another) {
+            continue;
+        }
+        match register(&account) {
+            Ok((true, how)) => tracing::info!("{how}"),
+            Ok((false, _)) => {}
+            Err(e) => tracing::warn!("the hooks of {}: {e:#}", describe(&account)),
+        }
     }
 }
 

@@ -230,3 +230,169 @@ fn a_projects_layout_asks_in_a_window_and_then_opens() {
     assert!(run(&["trust"]).contains("saved command tests"));
     assert!(run(&["snippet", "run", "tests"]).contains("not trusted"));
 }
+
+/// `tos ARGS` as the shell of `pane` would start it.
+fn tos(env: &common::Env, pane: u64, args: &[&str]) -> std::process::Command {
+    let name = if cfg!(windows) { "tos.exe" } else { "tos" };
+    let mut cmd = std::process::Command::new(env.paths().data_dir.join("bin").join(name));
+    let session = env.run(&["msg", "session.list"]).stdout;
+    let session: Value = serde_json::from_slice(&session).expect("sessions");
+    let session = session[0]["id"].as_str().expect("an id").to_owned();
+    cmd.args(args)
+        .env("TERMOS", format!("{},1,{session}", env.socket().display()))
+        .env("TERMOS_PANE", format!("%{pane}"))
+        .stdin(std::process::Stdio::null());
+    cmd
+}
+
+/// A session with one pane, and that pane.
+fn with_a_pane() -> (std::sync::Arc<common::Env>, u64) {
+    let env = common::Env::new("");
+    let out = env.run(&["new", "-d"]);
+    assert!(out.status.success(), "{out:?}");
+    wait("the first pane", || !panes(&env).is_empty());
+    let first = panes(&env)[0]["id"].as_u64().expect("an id");
+    (env, first)
+}
+
+/// The end of a process within the time.
+fn end_of(what: &str, mut child: std::process::Child) -> std::process::Output {
+    wait(what, || child.try_wait().expect("status").is_some());
+    child.wait_with_output().expect("its output")
+}
+
+fn piped(cmd: &mut std::process::Command) -> std::process::Child {
+    let pipe = std::process::Stdio::piped;
+    cmd.stdout(pipe()).stderr(pipe()).spawn().expect("starts")
+}
+
+#[test]
+fn tos_run_ends_as_the_command_did() {
+    let (env, pane) = with_a_pane();
+    let run = |args: &[&str]| {
+        let out = end_of("tos run", piped(&mut tos(&env, pane, args)));
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), said)
+    };
+    let shell = |line| {
+        if cfg!(windows) {
+            ["run", "--wait", "cmd.exe", "/C", line]
+        } else {
+            ["run", "--wait", "/bin/sh", "-c", line]
+        }
+    };
+    assert_eq!(run(&shell("exit 0")), (Some(0), String::new()));
+    assert_eq!(run(&shell("exit 3")), (Some(3), String::new()));
+    assert_eq!(panes(&env).len(), 1, "they close, as without --wait");
+    let (code, said) = run(&["run", "--wait", "no-such-program-here"]);
+    assert_eq!(code, Some(1));
+    assert!(said.contains("cannot start it"), "{said}");
+    // It stays when that is asked for.
+    let mut keep = shell("exit 3").to_vec();
+    keep.insert(1, "--keep");
+    assert_eq!(run(&keep).0, Some(3));
+    assert!(panes(&env).iter().any(|p| p["exit"] == 3));
+    let list = tos(&env, pane, &["panes"]).output().expect("runs");
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    assert!(list.contains(" exit 3 "), "{list}");
+    // With the number that its workspace has on its tab.
+    assert!(list.starts_with(&format!("*{pane:<4} 0 ")), "{list}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ending_tos_run_ends_only_the_waiting() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let (env, pane) = with_a_pane();
+    let start = |args: &[&str]| piped(&mut tos(&env, pane, args));
+    // By a signal, and with something left running that has the terminal.
+    let out = end_of(
+        "a signal",
+        start(&["run", "-w", "sh", "-c", "kill -TERM $$"]),
+    );
+    assert_eq!(out.status.code(), Some(143));
+    let file = env.path().join("left");
+    let left = format!(
+        "trap '' HUP; sleep 600 & echo $! > '{}'; exit 4",
+        file.display()
+    );
+    let out = end_of(
+        "the program's end",
+        start(&["run", "-w", "sh", "-c", &left]),
+    );
+    let left = std::fs::read_to_string(&file).expect("its id");
+    let left = Pid::from_raw(left.trim().parse().expect("a number")).expect("an id");
+    assert_eq!(kill_process(left, Signal::KILL), Ok(()));
+    assert_eq!(out.status.code(), Some(4));
+
+    // Ctrl+C.
+    let child = start(&["run", "-p", "--wait", "sleep", "600"]);
+    wait("the pane", || panes(&env).len() == 2);
+    let id = panes(&env)[1]["id"].as_u64().expect("an id");
+    std::thread::sleep(Duration::from_millis(300));
+    let tos = Pid::from_child(&child);
+    kill_process(tos, Signal::INT).expect("sent");
+    let out = end_of("the waiting", child);
+    assert_eq!(out.status.code(), None, "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), id.to_string());
+    assert!(panes(&env).iter().any(|p| p["id"] == id), "it goes on");
+
+    // Closed while somebody waits, and before.
+    let id = id.to_string();
+    let child = start(&["wait", &id]);
+    std::thread::sleep(Duration::from_millis(300));
+    env.run(&["msg", "pane.kill", &format!("{{\"pane\": {id}}}")]);
+    for child in [child, start(&["wait", &id])] {
+        let out = end_of("the pane's end", child);
+        assert_eq!(out.status.code(), Some(125), "{out:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tos_waits_for_a_text_an_agent_and_no_longer_than_told() {
+    let (env, pane) = with_a_pane();
+    let run = |args: &[&str]| {
+        let out = end_of("tos wait", piped(&mut tos(&env, pane, args)));
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let own = pane.to_string();
+    let (code, _, said) = run(&["wait", &own]);
+    assert!(
+        code == Some(1) && said.contains("wait for itself"),
+        "{said}"
+    );
+
+    let script = "echo; echo Listening on 4000; read -r x; exit 2";
+    let (_, id, _) = run(&["run", "-p", "sh", "-c", script]);
+    let on = run(&["wait", &id, "--text", r"on \d+"]);
+    assert_eq!(on.0, Some(0));
+    assert_eq!(on.1, "Listening on 4000");
+    let (code, _, said) = run(&["wait", &id, "--timeout", "0.3"]);
+    assert!(code == Some(124) && said.contains("time is up"), "{said}");
+    let never = piped(&mut tos(&env, pane, &["wait", &id, "--text", "never"]));
+    let ended = piped(&mut tos(&env, pane, &["wait", &id]));
+    std::thread::sleep(Duration::from_millis(500));
+    type_line(&env, id.parse().expect("an id"), "");
+    assert_eq!(end_of("its end", ended).status.code(), Some(2));
+    assert_eq!(end_of("its end", never).status.code(), Some(1));
+
+    // The first pane's agent, seen from another pane.
+    let (_, other, _) = run(&["run", "-p", "sh", "-c", "read -r x"]);
+    let other: u64 = other.parse().expect("an id");
+    let agent = || {
+        let out = end_of(
+            "tos",
+            piped(&mut tos(&env, other, &["wait", &own, "--agent"])),
+        );
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (out.status.code(), text)
+    };
+    assert_eq!(agent().0, Some(1), "there is none");
+    for (kind, code, word) in [("done", 0, "finished"), ("needs-you", 1, "asking")] {
+        let event = serde_json::json!({ "pane": pane, "cli": "codex", "kind": kind });
+        env.run(&["msg", "agent.event", &event.to_string()]);
+        assert_eq!(agent(), (Some(code), word.to_owned()));
+    }
+}

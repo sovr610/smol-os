@@ -35,6 +35,14 @@ pub struct AgentsConfig {
     pub skills: SkillsConfig,
     /// The coding CLIs' hooks that tell TermOS an agent needs you (D-116).
     pub hooks: HooksConfig,
+    /// Claude Code asks before each call of TermOS's MCP server that can
+    /// start a program, also where "don't ask again" was said and in its auto
+    /// mode. (Codex always asks before `run_in_pane`.)
+    pub ask_each_run: bool,
+    /// Hold the permission requests of Claude Code and Codex, so that they can
+    /// be answered in the command center. Only a person's key or click there
+    /// answers one. Off, they are only shown.
+    pub answer_from_center: bool,
     /// Let Codex's window use its shared background server (`codex
     /// agents`). Its hooks and MCP servers then report as the pane that
     /// started the server (D-132).
@@ -94,6 +102,8 @@ impl Default for AgentsConfig {
             termos_mcp: TermosMcpConfig::default(),
             skills: SkillsConfig::default(),
             hooks: HooksConfig::default(),
+            ask_each_run: false,
+            answer_from_center: true,
             codex_daemon: false,
             claude_lsp: false,
             undo: true,
@@ -109,6 +119,8 @@ pub const TERMOS_MCP_TOOLS: &[&str] = &[
     "read_output",
     "send_to_pane",
     "open_pane",
+    "run_in_pane",
+    "wait_for_pane",
     "open_file",
     "run_command",
     "notify",
@@ -168,6 +180,20 @@ impl Default for TermosMcpConfig {
 }
 
 impl TermosMcpConfig {
+    /// The entry of `deny` that forbids `tool`, if there is one. Who may not
+    /// open a pane, or not type a command into one, may not run one in a new
+    /// pane either; who may not read a pane is not told its last lines.
+    pub fn denied_by(&self, tool: &str) -> Option<&str> {
+        let implied: &[&str] = match tool {
+            "run_in_pane" => &["open_pane", "send_to_pane"],
+            "wait_for_pane" => &["read_pane"],
+            _ => &[],
+        };
+        let denied = self.deny.iter().map(String::as_str);
+        let mut denied = denied.filter(|d| *d == tool || implied.contains(d));
+        denied.next()
+    }
+
     /// Whether `run_command` may run `command` (its name, before any
     /// argument).
     pub fn command_allowed(&self, command: &str) -> bool {
@@ -506,6 +532,18 @@ mod tests {
         )
         .expect("parses");
         assert_eq!(c.termos_mcp.deny, ["read_pane"]);
+        assert_eq!(c.termos_mcp.denied_by("read_pane"), Some("read_pane"));
+        assert_eq!(c.termos_mcp.denied_by("run_in_pane"), None);
+        // The new tools are no way around a rule that was there before them.
+        assert_eq!(c.termos_mcp.denied_by("wait_for_pane"), Some("read_pane"));
+        for old in ["open_pane", "send_to_pane"] {
+            let rules = TermosMcpConfig {
+                deny: vec![old.into()],
+                ..TermosMcpConfig::default()
+            };
+            assert_eq!(rules.denied_by("run_in_pane"), Some(old));
+            assert_eq!(rules.denied_by("wait_for_pane"), None);
+        }
         assert!(c.termos_mcp.register);
         assert!(!c.termos_mcp.command_allowed("session.new"));
         assert!(!c.termos_mcp.command_allowed("pane.kill"));

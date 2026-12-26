@@ -48,7 +48,10 @@ fn hooks_are_added_to_every_cli_and_taken_out() {
     }
     assert!(read(&claude).contains("PermissionRequest") && read(&claude).contains("\"Stop\""));
     assert!(read(&gemini).contains("AfterAgent"));
-    assert!(text.contains("Codex asks you to trust them"), "{text}");
+    assert!(
+        text.contains("Codex asks you to trust new or changed hooks"),
+        "{text}"
+    );
     // Again: nothing to change.
     let again = run_home(&env, &["agent", "hooks", "claude"]);
     assert!(String::from_utf8_lossy(&again.stdout).contains("has TermOS's hooks"));
@@ -58,6 +61,54 @@ fn hooks_are_added_to_every_cli_and_taken_out() {
     for file in [&claude, &codex, &gemini] {
         assert!(!read(file).contains("agent event"), "{}", file.display());
     }
+}
+
+/// What an earlier TermOS registered is brought up to date when the server
+/// starts, in its place; where the user took the hooks out, none come back.
+#[test]
+fn older_hooks_are_renewed_when_the_server_starts() {
+    let env = common::Env::new("");
+    let hooks = env.path().join(".codex/hooks.json");
+    let theirs = serde_json::json!({ "hooks": [{ "type": "command", "command": "say hello" }] });
+    let old = serde_json::json!({ "hooks": { "PermissionRequest": [
+        { "hooks": [{ "type": "command", "command": "/old/termos agent event --cli codex", "timeout": 3 }] },
+        theirs,
+    ]}});
+    std::fs::create_dir_all(env.path().join(".codex")).expect("mkdir");
+    std::fs::write(&hooks, old.to_string()).expect("write");
+    std::fs::create_dir_all(env.path().join(".claude")).expect("mkdir");
+    std::fs::write(env.path().join(".claude/settings.json"), "{}").expect("write");
+    let mut start = env.command_in(env.path(), &["new-session", "-d"]);
+    start.env("USERPROFILE", env.path());
+    assert!(start.output().expect("starts").status.success());
+    let now: serde_json::Value = serde_json::from_str(&read(&hooks)).expect("json");
+    let groups = &now["hooks"]["PermissionRequest"];
+    assert_eq!(groups[1], theirs, "in its place");
+    let ours = &groups[0]["hooks"][0];
+    let command = ours["command"].as_str().expect("a command");
+    assert!(
+        command.ends_with("agent event --cli codex waits"),
+        "{command}"
+    );
+    assert_eq!(ours["timeout"], 600);
+    assert_eq!(read(&env.path().join(".claude/settings.json")), "{}");
+
+    // Those of another TermOS that is there stay, or two that start in turn
+    // would change them each time.
+    let env = common::Env::new("");
+    let hooks = env.path().join(".codex/hooks.json");
+    let another = env.path().join("another-termos");
+    std::fs::write(&another, "").expect("write");
+    let another = another.display().to_string().replace('\\', "/");
+    let theirs = old
+        .to_string()
+        .replace("/old/termos", &format!("\\\"{another}\\\""));
+    std::fs::create_dir_all(env.path().join(".codex")).expect("mkdir");
+    std::fs::write(&hooks, &theirs).expect("write");
+    let mut start = env.command_in(env.path(), &["new-session", "-d"]);
+    start.env("USERPROFILE", env.path());
+    assert!(start.output().expect("starts").status.success());
+    assert_eq!(read(&hooks), theirs);
 }
 
 /// `Interrupt` is only for a Claude Code that knows it: not in settings

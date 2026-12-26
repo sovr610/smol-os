@@ -2070,6 +2070,58 @@ rewrite history.
 
 ---
 
+## D-145: M14e: what programs say of themselves (OSC 7501)
+- **Status:** Accepted · 2026-12-26 · amends D-116 (what marks a pane, the tab's signs), D-123 and D-124 (idle suspend) and D-132 (the order of waiting agents)
+- **Context:** Only the three CLIs with hooks told TermOS how they stand, and only on this machine. There is now a shared sequence for it, the Program Status Protocol (revision 0.4): a program prints that it works, is blocked, is done, failed or is idle, with its progress and a line of text. Codex (from 0.163) and newer Claude Codes send it; kitty 0.50, iTerm2 3.7.5 and zellij 0.46 show it.
+- **Decision:**
+  - **Two sources, one state.** That an agent needs the user, or failed: whichever of the two says so. That its turn is over: its hooks, where they speak, because a command it started can run for days. Without hooks the program alone counts: agents over SSH, build scripts, `tos status`.
+  - **A program that reports gets a row in the list,** under the agent's name, else its `app` or the process name. Never its title, which holds what the work is called.
+  - **Signs on tabs** for needs you, failed, finished and at work, the same in the command center and in every icon set. They stand still. A count shows who needs the user where the tabs have no room.
+  - **It ends** with the shell's next marked prompt, a full reset, the end of the program, or its own word. In a shell without marks: with the next output once the shell has the terminal again.
+  - **It cannot shout:** a pane's program calls the user at most every 3 s.
+  - **Passed on** to a terminal around TermOS that knows the sequence: the most urgent agent of the session it shows and of those that nobody else shows, without its texts, taken back at detach. Not to TermOS's own pane when it runs in one, which would hold the state up for ever.
+  - **No idle sleep** on the console while a known agent is in the middle of a turn, for two hours at most (D-142; `[power] agent-hours`, 0 switches it off). A bare claim, or a command that an agent left running, does not count.
+  - **Protocol 8:** `Status` and `KeepAwake` for clients.
+- **Alternatives:** hooks only (blind over SSH and for scripts); the program's word alone (says "working" while a command it started runs); titles as names (they leak what the work is about).
+- **Known limits:** any program in a pane can claim a state, and end a hook's question by printing `blocked` and then `working`: the row says "working", the CLI asks in its own window, and the socket types nothing there until its hooks speak. A report that is broken off by CAN, SUB or another escape is dropped, where Ghostty and the coming tmux apply it. It is not known whether Windows' ConPTY or mosh let the sequence through. A remote program that is killed while blocked stays marked until a marked prompt or the end of the connection. A client ended by a signal leaves its last state in the terminal around it.
+
+---
+
+## D-146: M14e: waiting for commands, texts and agents, and agents' commands in panes
+- **Status:** Accepted · 2026-12-26 · amends D-025 (when a program counts as ended), D-063 (how TermOS opens MCP servers), D-085 (`tos run`), D-095 (tools and versions of TermOS's MCP server, one call at a time), D-098 (no way to wait), D-134 (whose output is kept) and D-144 (`pane.wait` only for the end)
+- **Context:** An agent that started a server or a long test in a pane had to look at it again and again, and the pane was gone with its status when the command ended.
+- **Decision:**
+  - **`pane.wait`** for a program's end, a shell's command, a text or an agent; `tos run --wait` and `tos wait` with the command's exit status (124 when the time is up, 125 when the pane is gone). Nothing polls: the end, a shell mark, a line or a change in the list answers. A question for a password is told once.
+  - **The program's own end counts,** not that of what it left behind, with 128 and the signal's number for one that was killed.
+  - **Panes that stay** (`keep`) show how the program ended until somebody closes them, or the next one takes the place of one that was read: 8 at most for each pane they were opened from. There only the program's end counts, because a program can print a shell's marks. One in which the user left the focus is never replaced.
+  - **A pane an agent opens does not take the focus** or shrink the agent's window below use; it floats instead.
+  - **`run_in_pane` and `wait_for_pane`** in TermOS's MCP server. The first line of the answer says how it stands; the output is kept as a run. Codex asks before every `run_in_pane` (it leaves its sandbox); Claude Code's own rules decide, and `[agents] ask-each-run` (off) makes it ask each time before each of the four tools that can start a program.
+  - **Side by side:** at most 16 calls wait at once, as futures on one thread; a call taken back ends alone.
+  - **The version of 2026-07-28 beside the older ones,** for Codex too: it starts one MCP server for each session (TermOS starts it with `--no-daemon`), so a server still belongs to one pane. A call of more than 5 s becomes a task for clients that know tasks, which may then wait an hour.
+  - **TermOS's own MCP client** tries the new way first and remembers which servers need the old one.
+  - **A flood of output** no longer keeps the server from its other work: it reads for 8 ms at a time.
+- **Alternatives:** the agent asks again and again (turns and tokens for nothing); a thread for each wait; the end by the shell's marks alone (a program can print them); a daemon for all MCP clients (it could not know whose pane a call is from).
+- **Known limits:** a shell without marks cannot be waited for by command. Several lines sent at once: the wait ends with the first. Codex's "allow for this session" on `open_pane` still covers any program. A made-up slow pattern can make the desktop slow for a second or so. On macOS and on Linux before 5.3 the end still comes with the output's end.
+
+---
+
+## D-147: M14e: Allow and Deny for Claude Code and Codex, and one list to do it in
+- **Status:** Accepted · 2026-12-26 · amends D-093 (the command center's AI tab), D-116 (the hook prints nothing; which events are registered) and D-144 (its limits "Codex stopped with Esc" and focus moved by a program)
+- **Context:** The owner chose Allow and Deny in the command center, on unless switched off (D-142). A wrong yes is worse than none.
+- **Decision:**
+  - **The hook of a permission request waits** for the answer while the question is in the list, and prints it for its CLI. Whatever goes wrong, it prints nothing, ends with 0, and the CLI asks itself: no server, a server that hangs, an odd answer, the time is up.
+  - **Claude Code** shows its own prompt beside it, so both can answer. **Codex** asks only after its hook, so its hook waits only while the user is elsewhere, a minute at most.
+  - **What can be allowed is shown whole:** every line, with a bar before the agent's words, a different one where a line only goes on. A request that was cut, or whose masked part could hide shell code, gets no Allow. A long one is opened and can be allowed when every line has been on the screen. A terminal that shows only a part of the session answers nothing.
+  - **Written down first,** in a chained audit log (`answers-<id>`): who asked what, and the answer. Without it nothing is allowed.
+  - **One list,** a line for each agent, with the choice, what is asked and the buttons below the chosen one. It follows the agent, not the line. With Claude Code's background sessions, asked for when the window opens and with `r`, never on a timer.
+  - **Stop** sends Esc to a CLI in the middle of a turn, and nothing in a question or at its prompt.
+  - **`[agents] answer-from-center`** (on; Settings, Developer) switches it off, and lets go what waits.
+  - **Hooks of older TermOS versions are renewed** when the server starts; none are added. Codex asks for trust in them once more. Hooks of another TermOS that still exists stay.
+- **Alternatives:** answers typed into the CLI's window (which question is it by then?); the CLIs' remote-control protocols (M12e: a bigger step, and the vendors' own to change); Allow for a request shown in part.
+- **Known limits:** a program that runs as the user can attach a client of its own, also in a pane and through the MCP tools `open_pane` and `send_to_pane`, and press the keys there. The server does not try to tell such a client from a person's: `ssh`, `script` or its own words over the socket would get around it. The agent CLI's own rules decide whether it may use those tools. That Claude Code's prompt stands beside the waiting hook, and the form of `claude agents --json`, come from documents and sources; the daily check with the real CLIs has yet to show them. On Windows a killed Claude Code's hook ends only with its window or its limit. A `claude -p` inside a background session cannot be told from it.
+
+---
+
 ## Open questions (the owner will be asked before the milestone that needs each one)
 
 | ID | Question | Needed by | Current lean |

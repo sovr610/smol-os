@@ -320,6 +320,11 @@ pub enum Job {
         name: String,
     },
     ClosePane(u64),
+    /// Shows a program in a window of its own, in `cwd`.
+    OpenPane {
+        argv: Vec<String>,
+        cwd: Option<PathBuf>,
+    },
 }
 
 /// What the thread answers.
@@ -336,6 +341,7 @@ pub trait Gather {
     fn snapshot(&mut self, range: Range, journal: bool) -> Snapshot;
     fn end_process(&mut self, pid: u32, name: &str) -> Result<String, String>;
     fn close_pane(&mut self, id: u64) -> Result<String, String>;
+    fn open_pane(&mut self, argv: Vec<String>, cwd: Option<PathBuf>) -> Result<String, String>;
 }
 
 /// Answers `job` with `gather`.
@@ -350,6 +356,7 @@ pub fn answer(gather: &mut dyn Gather, job: Job) -> Done {
         }
         Job::EndProcess { pid, name } => message(gather.end_process(pid, &name)),
         Job::ClosePane(id) => message(gather.close_pane(id)),
+        Job::OpenPane { argv, cwd } => message(gather.open_pane(argv, cwd)),
     }
 }
 
@@ -646,6 +653,12 @@ impl Gather for Live {
         let what = format!("closed pane %{id}");
         self.journal.record(Event::Action { what: what.clone() });
         Ok(what)
+    }
+
+    fn open_pane(&mut self, argv: Vec<String>, cwd: Option<PathBuf>) -> Result<String, String> {
+        let params = json!({ "argv": argv, "cwd": cwd, "where": "float" });
+        self.call("pane.open", Some(params))?;
+        Ok("it is in a window of its own".to_owned())
     }
 }
 

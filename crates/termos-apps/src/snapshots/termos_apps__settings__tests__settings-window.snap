@@ -2,7 +2,6 @@
 source: crates/termos-apps/src/settings.rs
 expression: snap
 ---
-   Reduced motion              off
    Images                      auto
 
  Status line
@@ -20,6 +19,7 @@ expression: snap
 
  Developer
    Editor                      auto
+   Allow and Deny              on
    Servers in Claude Code      off
    Undo for agents' turns      on
 

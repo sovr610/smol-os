@@ -364,6 +364,11 @@ Only servers the profile lists start, when a session starts, and they stop
 with it. Local servers run in the sandbox, like commands. Their tools appear
 to the model as `mcp__<server>__<tool>` and follow the `mcp` rule.
 
+TermOS speaks MCP's version 2026-07-28 with them, and the older ones since
+2024-11-05 with servers that do not know it. It asks in the new way first, and
+starts an old server that ends at that once more. One that says nothing makes
+the first window ten seconds later. TermOS remembers both until it ends.
+
 ## Claude Code and Codex CLI
 
 TermOS installs both, runs them in its windows, lets them work with its
@@ -428,6 +433,22 @@ use the server anyway:
 codex-daemon = true
 ```
 
+### Allow and Deny from one place
+
+When Claude Code or Codex asks for a permission, you can answer in its window
+or in the command center (`C-b C`): what it wants stands there, with **[Allow]**
+and **[Deny]**. What can be answered there, and what is only shown:
+[the list of agents](center.md#the-list-of-agents). It works through the CLIs'
+[hooks](attention.md#how-termos-hears-from-the-agents), and is on:
+
+```toml
+[agents]
+answer-from-center = true   # false: only shown there (Settings → Developer)
+```
+
+TermOS allows one call at a time. It never changes a call, and never adds a
+rule to the CLI's settings: "don't ask again" is only in the CLI's own window.
+
 ### Sign in
 
 The first start asks you to sign in: Claude Code with your Claude account or
@@ -441,11 +462,13 @@ so they can work with your desktop:
 
 | Tool | What it does |
 | --- | --- |
-| `list_panes` | Every window: id, title, folder, size, which is focused, which is the agent's own |
+| `list_panes` | Every window: id, title, folder, size, how an agent there stands, which is focused, which is the agent's own |
 | `read_pane` | The last lines of a terminal window (a build's or a server's output); keys it shows are masked |
 | `read_output` | Any part of the whole output of a command TermOS ran, or the lines with some text in them, by the run's id |
 | `send_to_pane` | Types into another terminal window, optionally pressing Enter |
 | `open_pane` | Runs a program in a new window beside the agent's (a dev server, a watcher) |
+| `run_in_pane` | Runs a command in a new window, [waits for its end](#commands-you-can-watch) and gets its exit status and last lines |
+| `wait_for_pane` | Waits for another window: the end of its command, a text it prints, or the end of another agent's turn |
 | `open_file` | Shows a file in TermOS's viewer (images, Markdown, text) |
 | `run_command` | Runs a TermOS command, as from the palette (`layout.select tiled`, `monitor.open`) |
 | `notify` | Posts a notification on the desktop |
@@ -455,15 +478,28 @@ so they can work with your desktop:
   - Claude Code asks before a call, unless a rule of yours, its auto mode or
     its bypass mode decides.
   - Codex asks before the tools that can start programs: `send_to_pane`,
-    `open_pane` and `run_command`.
+    `open_pane`, `run_in_pane` and `run_command`.
   - **"Don't ask again" covers the whole tool,** in Claude Code, Codex and
     Gemini CLI. If you say it once for a harmless command, the agent may run
     any other the same way.
+  - **Codex asks before every `run_in_pane`:** TermOS sets that in Codex's
+    settings. [Change it there](#codexs-settings) if you want to.
+  - **Claude Code** can be made to ask before each call of these four tools,
+    also in its auto and bypass modes, without offering "don't ask again":
+
+    ```toml
+    [agents]
+    ask-each-run = true
+    ```
+
+    With `claude -p`, where nobody can answer, they are then refused.
   - What runs in a window runs with your rights, outside the sandbox the CLI
     has for its own commands.
 - **Your answers stay yours:** while an agent waits for your answer, nothing
   can be typed into its window through TermOS's control socket: not by
-  another agent's tools, and not by a script with `tos` or `termos msg`.
+  another agent's tools, and not by a script with `tos` or `termos msg`. And
+  only your own key or click answers one in the
+  [command center](center.md#the-list-of-agents).
 - **TermOS's own rules,** on top:
 
   ```toml
@@ -480,13 +516,60 @@ so they can work with your desktop:
   ```
 
   A denied tool is not offered at all; `deny-commands` takes names, and
-  `name.*` covers a group. Your list replaces the default one.
+  `name.*` covers a group. Your list replaces the default one. Denying
+  `open_pane` or `send_to_pane` denies `run_in_pane` too, and denying
+  `read_pane` denies `wait_for_pane`, which gives a window's last lines.
 - **Recorded:** every call goes to an audit log like the agent windows'
   (`termos audit list` shows `mcp-…` logs, with arguments redacted), and to
-  the command center's history (tool names and decisions only).
+  the command center's history (tool names and decisions only). A command in a
+  window is there before it starts, and again when it has ended.
 - **Installed them yourself?** `termos mcp register` (or `register claude`)
   adds the server to the ones on your `PATH`; `termos mcp unregister` takes
   it out.
+
+#### Commands you can watch
+
+With `run_in_pane` an agent runs a build or its tests where you see them, and
+goes on when they have ended.
+
+- **The window** opens beside the agent's without taking you there. It floats
+  when there is no room. It stays when the command has ended, with its exit
+  status, until you close it or the agent's next one takes its place
+  ([sessions.md](sessions.md#panes-that-stay)).
+- **The agent gets** the exit status and the last 100 lines, with keys masked.
+  TermOS keeps the whole output, of the last 50 runs and for 7 days, so the
+  agent can search it with `read_output`.
+- **A password** is yours to type. When the command asks for one, the window is
+  marked as one that needs you, and the agent is told to leave it to you.
+- **It runs with your rights,** outside the sandbox the CLI has for its own
+  commands, and in TermOS's environment: not with the variables of the agent's
+  shell.
+- **If you stop the agent,** or it waits no longer, the command goes on.
+  Close its window to end it. What a command leaves in the background with `&`
+  usually ends with it.
+- **How long it waits:** 4 minutes, unless the agent asks for less or more. Then
+  it is told that the command still runs, and can wait again. Claude Code and
+  Codex can fetch a result later (MCP's tasks); for them it can be an hour. In
+  other CLIs one call ends after 280 seconds.
+- **At the same time:** an agent and its subagents can make 16 calls that wait.
+  They do not hold each other up.
+
+#### Codex's settings
+
+TermOS adds a table to Codex's `config.toml`, and keeps what you change in it:
+
+```toml
+[mcp_servers.termos]
+tool_timeout_sec = 600           # how long Codex waits for one call
+
+[mcp_servers.termos.tools.run_in_pane]
+approval_mode = "prompt"         # ask before every command
+```
+
+Only `command`, `args` and TermOS's names in `env_vars` are put right when they
+are not. A table of an older TermOS gets the rest when a Codex window opens.
+Codex starts the server without its own environment; `TERMOS_PANE` in
+`env_vars` tells the server which window it works for.
 
 ### Skills
 
@@ -553,7 +636,7 @@ description = "My agent"
 In the sandbox they keep their environment (their own keys) but see the system
 read-only, can write only the workspace, their own settings folders and the
 folder of the account in use, and do not see your other credentials and
-accounts. TermOS's own tools only read there (list and read panes): what they do
+accounts. TermOS's own tools only read there (list, read and wait for panes): what they do
 is written to an audit log, which the sandbox cannot write. `termos agent
 presets` lists them.
 

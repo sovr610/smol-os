@@ -145,6 +145,8 @@ pub struct HarnessApp {
     ask: Option<(termos_devkit::trust::Check, Then)>,
     /// Since a question came up, or the keys to this window.
     calm: Calm,
+    /// Something lies over a part of the window, of a question perhaps.
+    covered: bool,
     started: Instant,
 }
 
@@ -266,6 +268,7 @@ impl HarnessApp {
             message: None,
             ask: None,
             calm: Calm::starts(Instant::now()),
+            covered: false,
             started: Instant::now(),
         };
         if !goal.trim().is_empty() {
@@ -1292,6 +1295,13 @@ impl App for HarnessApp {
         self.calm = Calm::starts(Instant::now());
     }
 
+    fn covered(&mut self, covered: bool) {
+        // Free again, the question counts from now.
+        if std::mem::replace(&mut self.covered, covered) && !covered {
+            self.calm = Calm::starts(Instant::now());
+        }
+    }
+
     fn placed(&mut self, place: &Place) {
         self.h.placed(place);
     }
@@ -1344,7 +1354,7 @@ impl App for HarnessApp {
         if self.asking() {
             return match k.code {
                 // It may be a letter of a goal that is being typed.
-                KeyCode::Char('y' | 'n') if !calm => {
+                KeyCode::Char('y' | 'n') if !calm || self.covered => {
                     self.say("This has just come up: read it, then press again", false);
                     AppEffect::Redraw
                 }
@@ -1616,6 +1626,13 @@ mod tests {
         a.focused();
         a.handle_key(KeyEvent::ch('n'));
         assert!(render(&mut a).contains("read it, then press again"));
+        assert!(a.ask.is_some() && a.h.trust().unanswered());
+        // Nor does what is under another window get an answer.
+        a.covered(true);
+        rest(&mut a);
+        a.handle_key(KeyEvent::ch('y'));
+        a.covered(false);
+        a.handle_key(KeyEvent::ch('y'));
         assert!(a.ask.is_some() && a.h.trust().unanswered());
         rest(&mut a);
         a.handle_key(KeyEvent::ch('y'));

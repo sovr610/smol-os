@@ -4,7 +4,8 @@
 //! Each pane gets two threads that sleep in the kernel while idle:
 //! - a reader that forwards output chunks to the server over a bounded
 //!   channel (backpressure: a flooding child is slowed, not buffered without
-//!   limit) and reports the exit status when the PTY closes;
+//!   limit) and reports the exit status when the program has ended
+//!   ([`crate::ending`]);
 //! - a writer that delivers input, so a child that stops reading can never
 //!   block the desktop.
 
@@ -14,15 +15,17 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use termos_core::ids::PaneId;
+use termos_core::runs::RunLog;
 use tokio::sync::mpsc;
 
 /// What a pane's PTY reports to the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtyEvent {
     Output(PaneId, Vec<u8>),
-    /// The child exited (exit code if known) and the PTY closed.
+    /// The pane's program ended, and all it wrote came before this. Its exit
+    /// status, if known: 128 and the signal's number when a signal ended it.
     Exited(PaneId, Option<u32>),
     /// An app pane's background work finished: draw it again. (App panes
     /// have no PTY; their wakeups travel the same way to the desktop.)
@@ -30,7 +33,7 @@ pub enum PtyEvent {
 }
 
 /// How to start a pane's program.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SpawnSpec {
     pub program: String,
     pub args: Vec<String>,
@@ -42,6 +45,17 @@ pub struct SpawnSpec {
     pub env_remove: Vec<String>,
     pub cols: u16,
     pub rows: u16,
+}
+
+impl std::fmt::Debug for SpawnSpec {
+    // A command and its environment can hold keys (D-017).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpawnSpec")
+            .field("program", &self.program)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SpawnSpec {
@@ -66,12 +80,30 @@ const READ_CHUNK: usize = 64 * 1024;
 /// once the child exits.
 type SharedMaster = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
 
+#[cfg(unix)]
+use crate::ending::Killer;
+/// Ends the program, by a handle that is never another one's.
+#[cfg(not(unix))]
+type Killer = Arc<Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>>;
+
+/// How a pane's program takes what is typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Typing {
+    Shown,
+    /// By lines, which are not shown: how most programs ask for a password.
+    HiddenLines,
+    /// Key by key, none shown by the terminal: a shell's prompt, an editor,
+    /// and some that ask for a password.
+    Keys,
+}
+
 /// A running child on a PTY.
 pub struct PtyPane {
     id: PaneId,
     master: SharedMaster,
-    input: std_mpsc::Sender<Vec<u8>>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
+    /// `None`: let go of ([`PtyPane::release`]).
+    input: Option<std_mpsc::Sender<Vec<u8>>>,
+    killer: Killer,
     pid: Option<u32>,
     /// The last look at the foreground program, reused for a second: tabs
     /// ask on every frame, and asking the OS costs more here than reading
@@ -96,6 +128,17 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 impl PtyPane {
     /// Starts `spec` on a new PTY. Output and exit arrive on `events`.
     pub fn spawn(id: PaneId, spec: &SpawnSpec, events: mpsc::Sender<PtyEvent>) -> io::Result<Self> {
+        Self::spawn_logged(id, spec, events, None)
+    }
+
+    /// The same; `log` gets all it prints too, and is complete when its exit
+    /// arrives. Masking takes time: it slows this program, not the server.
+    pub fn spawn_logged(
+        id: PaneId,
+        spec: &SpawnSpec,
+        events: mpsc::Sender<PtyEvent>,
+        mut log: Option<RunLog>,
+    ) -> io::Result<Self> {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: spec.rows.max(1),
@@ -121,16 +164,17 @@ impl PtyPane {
         // Close our copy of the slave so EOF arrives when the child exits.
         drop(pair.slave);
         let pid = child.process_id();
-        let killer = child.clone_killer();
+        let killer: Killer = Arc::new(Mutex::new(Some(child.clone_killer())));
         let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
         let mut writer = pair.master.take_writer().map_err(io_err)?;
+        #[cfg(target_os = "linux")]
+        let mut watch = crate::ending::Watch::new(pair.master.as_ref(), pid);
         let master: SharedMaster = Arc::new(Mutex::new(Some(pair.master)));
 
-        // How the reader learns the exit code once output ends. On Unix
-        // output ends when the child (and everything holding the terminal)
-        // exits, then the reader waits for the child. A ConPTY keeps its
-        // output open until the pseudo-console is closed: a waiter thread
-        // waits for the child, then closes it, which ends the output.
+        // How the reader learns the exit code. On Unix it waits for the
+        // child when there is no more to read. A ConPTY keeps its output
+        // open until the pseudo-console is closed: a waiter thread waits for
+        // the child, then closes it, which ends the output.
         #[cfg(windows)]
         let exit_code = {
             let (tx, rx) = std_mpsc::channel::<Option<u32>>();
@@ -147,16 +191,26 @@ impl PtyPane {
             move || rx.recv().ok().flatten()
         };
         #[cfg(not(windows))]
-        let mut exit_code = move || child.wait().ok().map(|s| s.exit_code());
+        let mut exit_code = {
+            let killer = Arc::clone(&killer);
+            move || crate::ending::status(child.as_mut(), &killer)
+        };
 
         thread::Builder::new()
             .name(format!("pty-read-{}", id.0))
             .spawn(move || {
                 let mut buf = vec![0u8; READ_CHUNK];
                 loop {
+                    #[cfg(target_os = "linux")]
+                    if watch.as_mut().is_some_and(|w| !w.has_more()) {
+                        break;
+                    }
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
+                            if let Some(log) = &mut log {
+                                log.write(&buf[..n]);
+                            }
                             if events
                                 .blocking_send(PtyEvent::Output(id, buf[..n].to_vec()))
                                 .is_err()
@@ -164,10 +218,21 @@ impl PtyPane {
                                 // The server is gone.
                                 return;
                             }
+                            #[cfg(target_os = "linux")]
+                            if watch.as_mut().is_some_and(|w| !w.took(n)) {
+                                break;
+                            }
                         }
                     }
                 }
-                let _ = events.blocking_send(PtyEvent::Exited(id, exit_code()));
+                let status = exit_code();
+                if let Some(log) = log {
+                    let how = status.map_or("exit status unknown".to_owned(), |s| {
+                        format!("exit status {s}")
+                    });
+                    log.finish(&how, 0);
+                }
+                let _ = events.blocking_send(PtyEvent::Exited(id, status));
             })?;
 
         let (input, input_rx) = std_mpsc::channel::<Vec<u8>>();
@@ -188,7 +253,7 @@ impl PtyPane {
         Ok(Self {
             id,
             master,
-            input,
+            input: Some(input),
             killer,
             pid,
             #[cfg(any(target_os = "macos", windows))]
@@ -209,7 +274,7 @@ impl PtyPane {
         let bytes = bytes.into();
         if !bytes.is_empty() {
             // If the writer thread ended, the child is exiting; drop input.
-            let _ = self.input.send(bytes);
+            let _ = self.input.as_ref().map(|i| i.send(bytes));
         }
     }
 
@@ -257,7 +322,46 @@ impl PtyPane {
         {
             let _ = rustix::process::kill_process_group(group, rustix::process::Signal::HUP);
         }
-        let _ = self.killer.kill();
+        if let Ok(mut k) = self.killer.lock()
+            && let Some(k) = k.as_mut()
+        {
+            let _ = k.kill();
+        }
+    }
+
+    /// The program has ended, and the pane stays: lets go of the terminal
+    /// and of the process id, which another program can get. What is typed
+    /// or asked later goes nowhere.
+    pub fn release(&mut self) {
+        if let Ok(mut m) = self.master.lock() {
+            m.take();
+        }
+        if let Ok(mut k) = self.killer.lock() {
+            k.take();
+        }
+        self.input = None;
+        self.pid = None;
+    }
+
+    /// How the program takes what is typed now; `None` where the system does
+    /// not say (Windows).
+    pub fn typing(&self) -> Option<Typing> {
+        #[cfg(unix)]
+        {
+            use rustix::termios::{LocalModes, tcgetattr};
+            let master = self.master.lock().ok()?;
+            let tty = crate::ending::with_tty(master.as_ref()?.as_ref(), |fd| tcgetattr(fd).ok());
+            let modes = tty.flatten()?.local_modes;
+            Some(if modes.contains(LocalModes::ECHO) {
+                Typing::Shown
+            } else if modes.contains(LocalModes::ICANON) {
+                Typing::HiddenLines
+            } else {
+                Typing::Keys
+            })
+        }
+        #[cfg(not(unix))]
+        None
     }
 
     /// The PID of the PTY's foreground process group leader (the program
@@ -366,6 +470,8 @@ impl PtyPane {
         let mut cache = self.foreground.lock().ok()?;
         if let Some((at, fg)) = cache.as_ref()
             && now.duration_since(*at) < std::time::Duration::from_secs(1)
+            // macOS says at once when another one has the terminal.
+            && (cfg!(windows) || fg.as_ref().map(|f| f.pid) == self.foreground_pid())
         {
             return fg.clone();
         }
@@ -590,6 +696,136 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn sh(script: &str) -> SpawnSpec {
+        SpawnSpec {
+            args: vec!["-c".into(), script.into()],
+            ..SpawnSpec::shell("/bin/sh", 80, 5)
+        }
+    }
+
+    /// A signal's number is not lost.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_ended_by_a_signal_says_which() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let pane = PtyPane::spawn(PaneId(1), &sh("kill -TERM $$"), tx).expect("spawn");
+        assert_eq!(collect(&pane, &mut rx).await.1, Some(128 + 15));
+    }
+
+    /// What it left running holds the terminal, and may even write there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_programs_own_end_counts() {
+        for left in ["sleep 600", "while :; do echo noise; sleep 0.01; done"] {
+            let (tx, mut rx) = mpsc::channel(16);
+            let script = format!("trap '' HUP; {left} & echo \"left $! here\"; exit 3");
+            let pane = PtyPane::spawn(PaneId(1), &sh(&script), tx).expect("spawn");
+            let (out, code) = collect(&pane, &mut rx).await;
+            let out = String::from_utf8_lossy(&out).into_owned();
+            let left = out.split("left ").nth(1).expect("its id");
+            let left: i32 = left
+                .split(' ')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .expect("a number");
+            let left = rustix::process::Pid::from_raw(left).expect("a process");
+            let ended = rustix::process::kill_process(left, rustix::process::Signal::KILL);
+            assert_eq!(code, Some(3), "{out}");
+            // macOS may have ended it with the terminal.
+            assert!(ended.is_ok() || cfg!(target_os = "macos"), "{ended:?}");
+        }
+    }
+
+    /// Also when more comes than the server takes in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_flood_left_behind_does_not_hide_the_end() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let script = "trap '' HUP; yes noise & echo \"left $! here\"; exit 3";
+        let _pane = PtyPane::spawn(PaneId(1), &sh(script), tx).expect("spawn");
+        let (mut out, mut end) = (Vec::new(), None);
+        let start = std::time::Instant::now();
+        while end.is_none() && start.elapsed() < Duration::from_secs(20) {
+            match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+                Ok(Some(PtyEvent::Output(_, b))) => out.extend(b),
+                Ok(Some(PtyEvent::Exited(_, code))) => end = Some(code),
+                _ => break,
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let out = String::from_utf8_lossy(&out);
+        let left = out.split("left ").nth(1).and_then(|s| s.split(' ').next());
+        let left: i32 = left.expect("its id").parse().expect("a number");
+        let left = rustix::process::Pid::from_raw(left).expect("a process");
+        let _ = rustix::process::kill_process(left, rustix::process::Signal::KILL);
+        assert_eq!(end, Some(Some(3)));
+    }
+
+    /// All a program wrote comes before its end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_written_before_the_end_is_lost() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let script = "i=0; while [ $i -lt 3000 ]; do echo line$i; i=$((i+1)); done; printf last";
+        let pane = PtyPane::spawn(PaneId(1), &sh(script), tx).expect("spawn");
+        let (out, code) = collect(&pane, &mut rx).await;
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.contains("line2999\r\n") && out.ends_with("last"));
+        assert_eq!(code, Some(0));
+    }
+
+    #[test]
+    fn debug_output_has_no_command_and_no_environment() {
+        let mut spec = SpawnSpec::shell("sh", 10, 10);
+        spec.args = vec!["-c".into(), "login a-secret".into()];
+        spec.env = vec![("KEY".into(), "a-secret".into())];
+        let debug = format!("{spec:?}");
+        assert!(debug.contains("sh") && !debug.contains("secret"), "{debug}");
+    }
+
+    /// A pane that stays after its program's end has nothing that could
+    /// reach another program.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_released_pane_reaches_nobody() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut pane = PtyPane::spawn(PaneId(1), &sh("exit 0"), tx).expect("spawn");
+        assert!(pane.pid().is_some());
+        collect(&pane, &mut rx).await;
+        assert!(pane.killer.lock().expect("lock").is_none(), "already");
+        pane.release();
+        assert_eq!((pane.pid(), pane.foreground_pid()), (None, None));
+        assert_eq!((pane.foreground_name(), pane.typing()), (None, None));
+        pane.write(b"x".to_vec());
+        pane.resize(10, 10, None).expect("nothing to resize");
+        pane.kill();
+    }
+
+    /// How passwords are read, from outside.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn how_a_program_takes_what_is_typed() {
+        for (modes, wanted) in [
+            ("sane", Typing::Shown),
+            ("-echo", Typing::HiddenLines),
+            ("-echo -icanon", Typing::Keys),
+        ] {
+            let (tx, mut rx) = mpsc::channel(16);
+            let script = format!("stty {modes}; echo ready; read -r line");
+            let pane = PtyPane::spawn(PaneId(1), &sh(&script), tx).expect("spawn");
+            let mut out = Vec::new();
+            while !String::from_utf8_lossy(&out).contains("ready") {
+                let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+                match ev.expect("in time") {
+                    Some(PtyEvent::Output(_, b)) => out.extend(b),
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(pane.typing(), Some(wanted), "{modes}");
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn input_reaches_the_child_and_size_is_applied() {
         let (tx, mut rx) = mpsc::channel(16);
@@ -644,7 +880,7 @@ mod tests {
         let spec = SpawnSpec::shell("cmd.exe", 60, 5);
         let pane = PtyPane::spawn(PaneId(4), &spec, tx).expect("spawn");
         // Answer ConPTY's cursor query, and keep the channel drained.
-        let writer = pane.input.clone();
+        let writer = pane.input.clone().expect("open");
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 if let PtyEvent::Output(_, bytes) = ev

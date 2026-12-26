@@ -438,6 +438,8 @@ pub struct AgentWindow {
     calm: Calm,
     /// A key came too soon to answer it.
     hasty: bool,
+    /// Something lies over a part of the window, of the question perhaps.
+    covered: bool,
     waker: Option<AppWaker>,
     place: Option<Place>,
     /// The transcript's height at the last draw (for paging).
@@ -482,6 +484,7 @@ impl AgentWindow {
             asked: None,
             calm: Calm::starts(Instant::now()),
             hasty: false,
+            covered: false,
             waker: None,
             place: None,
             page: 10,
@@ -588,6 +591,10 @@ impl App for AgentWindow {
         self.calm = Calm::starts(Instant::now());
     }
 
+    fn covered(&mut self, covered: bool) {
+        self.covered = covered;
+    }
+
     fn placed(&mut self, place: &Place) {
         if let Some(h) = &self.handle {
             h.placed(place);
@@ -689,9 +696,11 @@ impl App for AgentWindow {
         let cancel = k == KeyEvent::plain(KeyCode::Esc) || k == KeyEvent::ctrl('c');
         match phase {
             Phase::Confirm(p) => match k.code {
-                KeyCode::Char(c @ ('y' | 'a' | 'n')) if c != 'a' || p.remember => {
+                KeyCode::Char(c @ ('y' | 'a' | 'n'))
+                    if k.mods.is_empty() && (c != 'a' || p.remember) =>
+                {
                     let question = p.question.id();
-                    self.hasty = !calm;
+                    self.hasty = !calm || self.covered;
                     if calm && self.asked == Some(question) {
                         self.confirm_scroll = 0;
                         self.send(match c {
@@ -1038,7 +1047,7 @@ impl App for AgentWindow {
                 let lines = transcript(&view, theme, mid.width);
                 draw_bottom(buf, top, &lines, 0);
                 let panel = TuiRect::new(mid.x, mid.y + mid.height - panel_h, mid.width, panel_h);
-                self.asked = Some(p.question.id());
+                self.asked = (!self.covered).then(|| p.question.id());
                 if self.asked != before {
                     self.calm = Calm::starts(Instant::now());
                     self.hasty = false;

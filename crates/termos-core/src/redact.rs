@@ -75,13 +75,21 @@ fn is_code(sep: &str, value: &str) -> bool {
     sep != "=" && !sep.ends_with(['"', '\'']) && CODE.is_match(value)
 }
 
-/// `--password VALUE`: the next word goes.
+/// An option whose value is a secret.
+const OPTION: &str =
+    r"--?(?:[a-z0-9]+[_\-])*(?:api[_\-]?key|secret|token|password|passwd|passphrase)";
+
+/// `--password VALUE`: the next word goes, also as an argument of its own
+/// (`["--password", "VALUE"]`).
 static FLAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(^|\s)(--?(?:[a-z0-9]+[_\-])*(?:api[_\-]?key|secret|token|password|passwd|passphrase))([ \t]+["']?)([^\s"',;<\[\-][^\s"',;]{5,})"#,
-    )
+    Regex::new(&format!(
+        r#"(?i)(^|[\s"'])({OPTION})([ \t]+["']?|["'],?[ \t]*["'])([^\s"',;<\[\-][^\s"',;]{{5,}})"#,
+    ))
     .expect("a valid built-in pattern")
 });
+
+static ONLY_OPTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("(?i)^{OPTION}$")).expect("a valid built-in pattern"));
 
 /// A password in a place of its own: in an address
 /// (`postgres://user:PASSWORD@host`, up to the last `@` of it), in a header
@@ -366,16 +374,37 @@ impl Redactor {
         out
     }
 
-    /// Every string inside `v`, redacted.
+    /// Every string inside `v`, redacted. What is called `command` is one, and
+    /// a list can be a program's arguments.
     pub fn value(&self, v: &Value) -> Value {
         match v {
             Value::String(s) => Value::String(self.text(s)),
-            Value::Array(a) => Value::Array(a.iter().map(|x| self.value(x)).collect()),
+            Value::Array(a) => Value::Array(self.arguments(a)),
             Value::Object(o) => {
-                Value::Object(o.iter().map(|(k, x)| (k.clone(), self.value(x))).collect())
+                let masked = |(k, x): (&String, &Value)| match x {
+                    Value::String(s) if k == "command" => Value::String(self.command(s)),
+                    x => self.value(x),
+                };
+                Value::Object(o.iter().map(|e| (e.0.clone(), masked(e))).collect())
             }
             other => other.clone(),
         }
+    }
+
+    /// The one after `--password` is known by its place only.
+    fn arguments(&self, all: &[Value]) -> Vec<Value> {
+        let mut named = false;
+        let mask = |v: &Value| {
+            let text = v.as_str().unwrap_or_default();
+            let is_secret = named && !text.is_empty() && !text.starts_with(['-', '$']);
+            named = ONLY_OPTION.is_match(text);
+            if is_secret {
+                Value::from(MARK)
+            } else {
+                self.value(v)
+            }
+        };
+        all.iter().map(mask).collect()
     }
 }
 
@@ -656,6 +685,30 @@ mod tests {
         assert_eq!(r.text(pem), "[redacted]\nrest");
         let v = r.value(&serde_json::json!({"command": "echo plain-looking-canary", "n": 3}));
         assert_eq!(v, serde_json::json!({"command": "echo [redacted]", "n": 3}));
+        // One argument for each.
+        for (args, masked) in [
+            (
+                r#"["mysql","--password","sword fish","-v"]"#,
+                r#"["mysql","--password","[redacted]","-v"]"#,
+            ),
+            (
+                r#"["x","--token","$MY_TOKEN","--api-key","--quiet"]"#,
+                r#"["x","--token","$MY_TOKEN","--api-key","--quiet"]"#,
+            ),
+            (
+                r#"["see --password","printed"]"#,
+                r#"["see --password","printed"]"#,
+            ),
+        ] {
+            let args: Value = serde_json::from_str(args).expect("json");
+            assert_eq!(r.value(&args).to_string(), masked);
+        }
+        assert_eq!(
+            r.text(r#"["mysql", "--password", "hunter22x"] and '--token' 'abc123def'"#),
+            r#"["mysql", "--password", "[redacted]"] and '--token' '[redacted]'"#
+        );
+        let run = serde_json::json!({"command": "mysql --password swordfish"});
+        assert_eq!(r.value(&run)["command"], "mysql --password [redacted]");
         assert!(!format!("{r:?}").contains("canary"));
     }
 

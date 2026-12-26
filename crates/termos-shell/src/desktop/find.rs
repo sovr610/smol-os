@@ -20,7 +20,7 @@ use crate::notify::Level;
 use crate::search::{Hit as Found, PaneText, SearchAction, SearchBox};
 
 /// What the KMS console calls its terminal (`Caps::term`).
-pub(super) const CONSOLE_TERM: &str = "termos-kms";
+pub(crate) const CONSOLE_TERM: &str = "termos-kms";
 
 /// Paths looked for are remembered this long.
 const PATH_FRESH: Duration = Duration::from_secs(10);

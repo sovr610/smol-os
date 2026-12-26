@@ -12,6 +12,7 @@
 //!   by the user only.
 
 use std::collections::VecDeque;
+use std::fs::TryLockError;
 use std::io::{self, BufRead as _, BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -148,6 +149,11 @@ impl Plain {
         }
     }
 
+    /// The line that has not ended yet, as far as it has come.
+    pub fn unfinished(&self) -> &str {
+        self.line.trim_end()
+    }
+
     /// The last line, when nothing ended it.
     pub fn finish(&mut self, line: &mut dyn FnMut(&str)) {
         if !self.line.trim_end().is_empty() {
@@ -271,17 +277,32 @@ fn is_base64(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
 }
 
-/// Whether a long piece of base64 is in the line. A path has more slashes,
-/// a hash no capitals.
+/// Whether a long piece of base64 is in the line.
 fn is_key_line(l: &str) -> bool {
-    l.split(|c| !is_base64(c)).any(|w| {
-        let has = |f: fn(&char) -> bool| w.chars().any(|c| f(&c));
-        w.len() >= 24
-            && has(char::is_ascii_uppercase)
-            && has(char::is_ascii_lowercase)
-            && (has(char::is_ascii_digit) || w.len() >= 60)
-            && w.matches('/').count() * 10 <= w.len()
-    })
+    l.split(|c| !is_base64(c)).any(is_key_piece)
+}
+
+/// A path has more slashes, a hash no capitals.
+fn is_key_piece(w: &str) -> bool {
+    let has = |f: fn(&char) -> bool| w.chars().any(|c| f(&c));
+    w.len() >= 24
+        && has(char::is_ascii_uppercase)
+        && has(char::is_ascii_lowercase)
+        && (has(char::is_ascii_digit) || w.len() >= 60)
+        && w.matches('/').count() * 10 <= w.len()
+}
+
+/// Masks one line of which nobody knows what stands above it: it can be out
+/// of the middle of a private key, so what looks like a piece of one goes.
+pub fn mask_alone(mask: &Redactor, l: &str) -> String {
+    static PIECE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("[A-Za-z0-9+/=]{24,}").expect("a valid built-in pattern"));
+    let l = mask.text(l);
+    let hide = |c: &regex::Captures<'_>| {
+        let piece = &c[0];
+        if is_key_piece(piece) { MARK } else { piece }.to_owned()
+    };
+    PIECE.replace_all(&l, hide).into_owned()
 }
 
 /// The folder of the runs' logs.
@@ -317,6 +338,7 @@ impl RunLogs {
             tracing::warn!("no log of a run in {}: {e}", self.dir.display());
         }
         let (id, file) = made.ok().unzip();
+        let own = format!("$ {}   (in {})", mask.command(command), cwd.display());
         let path = id.as_deref().map(|id| self.file(id));
         let mut log = RunLog {
             id,
@@ -330,7 +352,6 @@ impl RunLogs {
             end: VecDeque::new(),
             end_size: 0,
         };
-        let own = format!("$ {command}   (in {})", cwd.display());
         log.line(Stream::Out, &own, &mut |_, _| {});
         log
     }
@@ -353,7 +374,11 @@ impl RunLogs {
                 open.mode(0o600);
             }
             match open.open(self.file(&id).with_extension(RUNNING)) {
-                Ok(f) => return Ok((id, f)),
+                Ok(f) => {
+                    // For as long as the run goes on ([`RunLogs::prune`]).
+                    let _ = f.try_lock();
+                    return Ok((id, f));
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
                 Err(e) => return Err(e),
             }
@@ -379,9 +404,14 @@ impl RunLogs {
             .into_iter()
             .filter(|(_, p)| is(p, "log") || is(p, RUNNING))
             .partition(|(_, p)| is(p, "log"));
-        // Left by a TermOS that ended before the run did.
+        // Left by a TermOS that ended before the run did; but a server in a
+        // pane can also be quiet for days.
+        let goes_on = |p: &Path| {
+            let file = std::fs::File::options().write(true).open(p);
+            file.is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
+        };
         for (at, path) in going {
-            if at.elapsed().is_ok_and(|a| a > LEFT_AGE) {
+            if at.elapsed().is_ok_and(|a| a > LEFT_AGE) && !goes_on(&path) {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -406,6 +436,11 @@ impl RunLogs {
         let file = match std::fs::File::open(self.file(id)) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if self.file(id).with_extension(RUNNING).exists() {
+                    return Err(format!(
+                        "run {id} goes on: its output can be read here when it has ended"
+                    ));
+                }
                 return Err(format!(
                     "there is no output of a run {id}: TermOS keeps the last {KEPT}, for {} days",
                     MAX_AGE.as_secs() / 86400
@@ -488,7 +523,7 @@ impl RunLogs {
     }
 }
 
-/// A log that nothing was written to for so long is of no run that goes on.
+/// How long a log that nothing is written to stays when nobody finished it.
 const LEFT_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A run's file while it goes on.
@@ -739,6 +774,18 @@ mod tests {
         assert_eq!(got, ["a\u{fffd}b"]);
     }
 
+    /// The command line stands above its output, without the password in it.
+    #[test]
+    fn the_command_of_a_run_is_masked_as_one() {
+        let (_dir, logs) = logs();
+        let line = "mysql --password swordfish";
+        let log = logs.start(line, Path::new("/p"), Redactor::new());
+        let id = log.id.clone().expect("an id");
+        log.finish("exit status 0", 0);
+        let text = std::fs::read_to_string(logs.file(&id)).expect("read");
+        assert!(text.starts_with("$ mysql --password [redacted] "), "{text}");
+    }
+
     /// Whoever looks on sees what is kept, not what the program wrote.
     #[test]
     fn what_is_shown_is_masked_too() {
@@ -772,6 +819,9 @@ mod tests {
         }
         log.write(b"db is plain-looking-");
         log.write(b"canary\n-----BEGIN PRIVATE KEY-----\nMIIabcdef\nxyz\n-----END PRIVATE KEY-----\nError: No");
+        let going = log.id.clone().expect("a file");
+        let why = logs.read(&going, &Query::default()).expect_err("not yet");
+        assert!(why.contains("goes on"), "{why}");
         let kept = log.finish("exit status 2", 3);
         assert_eq!(kept.tail, ["db is [redacted]", "[redacted]", "Error: No"]);
         assert_eq!(kept.lines, 305);
@@ -1083,5 +1133,39 @@ mod tests {
             .expect("mtime");
         assert!(logs.read(last, &q).expect_err("gone").contains("7 days"));
         assert_eq!(left(), KEPT - 1);
+
+        // One that goes on stays, however long it has printed nothing; one
+        // that nobody will finish goes.
+        let quiet = start(&logs, Redactor::new());
+        let of_nobody = dir.path().join("runs/leftover.part");
+        std::fs::write(&of_nobody, "").expect("write");
+        let id = quiet.id.clone().expect("a file");
+        for file in [dir.path().join(format!("runs/{id}.part")), of_nobody] {
+            let file = std::fs::File::options().write(true).open(file);
+            let old = SystemTime::now() - LEFT_AGE - Duration::from_secs(60);
+            file.expect("open").set_modified(old).expect("mtime");
+        }
+        assert!(logs.read(&id, &q).expect_err("not yet").contains("goes on"));
+        assert!(!dir.path().join("runs/leftover.part").exists());
+        quiet.finish("exit status 1", 0);
+        assert!(logs.read(&id, &q).is_ok());
+    }
+
+    /// Where only this line is known, a piece of a key is masked by its look.
+    #[test]
+    fn a_line_out_of_a_key_is_masked_alone() {
+        let alone = |l: &str| mask_alone(&Redactor::new(), l);
+        assert_eq!(
+            alone("12\tb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAA"),
+            "12\t[redacted]"
+        );
+        assert_eq!(alone("password=hunter2hunter2 x"), "password=[redacted] x");
+        for plain in [
+            "Local: http://localhost:5173/",
+            "at 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822c",
+            "/home/ana/Projects/App2/target/debug/build/App2",
+        ] {
+            assert_eq!(alone(plain), plain);
+        }
     }
 }

@@ -146,6 +146,19 @@ fn answered_in_its_window(handle: &agent::Handle) -> termos_ai::ui::AgentWindow 
     window.focused();
     window.handle_key(KeyEvent::ch('n'));
     std::thread::sleep(Calm::TIME);
+    // Nor what lies under another window.
+    window.covered(true);
+    screen(&mut window);
+    window.handle_key(KeyEvent::ch('y'));
+    window.covered(false);
+    screen(&mut window);
+    window.handle_key(KeyEvent::ch('y'));
+    std::thread::sleep(Calm::TIME);
+    // Ctrl-A goes to the start of a line elsewhere, and is no `a`.
+    for c in ['a', 'y', 'n'] {
+        window.handle_key(KeyEvent::ctrl(c));
+    }
+    std::thread::sleep(Calm::TIME);
     assert!(asks(handle), "nothing was answered");
     window.handle_key(KeyEvent::ch('y'));
     window

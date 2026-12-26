@@ -221,6 +221,14 @@ const SETTINGS: &[Setting] = &[
     s(
         "Developer",
         "agents",
+        "answer-from-center",
+        "Allow and Deny",
+        "for Claude Code and Codex, in the command center",
+        Kind::Bool,
+    ),
+    s(
+        "Developer",
+        "agents",
         "claude-lsp",
         "Servers in Claude Code",
         "language servers: type errors after edits; much memory",
@@ -312,6 +320,18 @@ const SETTINGS: &[Setting] = &[
             min: 0,
             max: 240,
             step: 5,
+        },
+    ),
+    s(
+        "Lock and power",
+        "power",
+        "agent-hours",
+        "Unless agents work (h)",
+        "for this long without input at most; 0: suspend all the same",
+        Kind::Number {
+            min: 0,
+            max: 24,
+            step: 1,
         },
     ),
     s(

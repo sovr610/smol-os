@@ -82,6 +82,10 @@ impl Placement {
 pub const MIN_FLOAT_W: u16 = 12;
 pub const MIN_FLOAT_H: u16 = 4;
 
+/// What a program's output needs to be read, in a pane that nobody placed.
+const READABLE_W: u16 = 40;
+const READABLE_H: u16 = 8;
+
 /// A virtual desktop.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
@@ -243,19 +247,76 @@ impl Workspace {
     /// Returns `false` (and changes nothing) if there is no space, like
     /// tmux's "no space for new pane".
     pub fn add_split(&mut self, new: PaneId, how: SplitHow, area: Rect) -> bool {
-        let anchor = self.tiled_anchor();
-        let dir = match how {
-            SplitHow::Right => Some(Dir::Horizontal),
-            SplitHow::Down => Some(Dir::Vertical),
-            SplitHow::Auto => self.layout.auto_dir(anchor, area),
-        };
-        let Some(dir) = dir.filter(|d| self.layout.split_fits(anchor, *d, area)) else {
+        if !self.split_at(self.tiled_anchor(), new, how, area) {
             return false;
-        };
-        self.layout.split(anchor, new, dir);
+        }
         self.zoomed = None;
         self.set_focus(new);
         true
+    }
+
+    fn split_at(&mut self, at: Option<PaneId>, new: PaneId, how: SplitHow, area: Rect) -> bool {
+        let dir = match how {
+            SplitHow::Right => Some(Dir::Horizontal),
+            SplitHow::Down => Some(Dir::Vertical),
+            SplitHow::Auto => self.layout.auto_dir(at, area),
+        };
+        let Some(dir) = dir.filter(|d| self.layout.split_fits(at, *d, area)) else {
+            return false;
+        };
+        self.layout.split(at, new, dir);
+        true
+    }
+
+    /// Adds `new` as a tiled pane next to `beside`. The focus stays where it
+    /// is, and so does a zoom. `false`: there is no space; with `Auto`, none
+    /// that leaves both enough to be read, as nobody chose this place.
+    pub fn add_beside(
+        &mut self,
+        new: PaneId,
+        beside: Option<PaneId>,
+        how: SplitHow,
+        area: Rect,
+    ) -> bool {
+        let at = beside
+            .filter(|p| self.layout.contains(*p))
+            .or_else(|| self.tiled_anchor());
+        let how = match (how, at) {
+            (SplitHow::Auto, Some(p)) => {
+                let Some(r) = self.layout.geometry(area).rect_of(p) else {
+                    return false;
+                };
+                let across = r.w / 2 > READABLE_W && r.h >= READABLE_H;
+                let down = r.h / 2 > READABLE_H && r.w >= READABLE_W;
+                match self.layout.auto_dir(at, area) {
+                    Some(Dir::Horizontal) if across => SplitHow::Right,
+                    Some(_) if down => SplitHow::Down,
+                    Some(_) if across => SplitHow::Right,
+                    _ => return false,
+                }
+            }
+            (how, _) => how,
+        };
+        self.split_at(at, new, how, area)
+    }
+
+    /// Adds `new` as a floating window that takes no focus: behind the
+    /// window the user is in, if that floats.
+    pub fn add_float_behind(&mut self, new: PaneId, area: Rect) {
+        let rect = self.default_float_rect(area);
+        let at = self
+            .floats
+            .iter()
+            .position(|f| Some(f.pane) == self.focus)
+            .unwrap_or(self.floats.len());
+        self.floats.insert(
+            at,
+            Floating {
+                pane: new,
+                rect,
+                minimized: false,
+            },
+        );
     }
 
     /// Adds `new` as a floating window and focuses it.
@@ -916,5 +977,37 @@ mod tests {
         assert!(s.active().focus().is_some_and(|f| s.active().contains(f)));
         let placement = s.active().placement(AREA);
         assert!(placement.tiled.iter().all(|(_, r)| r.w > 0));
+    }
+
+    /// A pane that comes from elsewhere changes nothing for the user.
+    #[test]
+    fn a_pane_beside_another_takes_neither_focus_nor_zoom() {
+        let mut ws = Workspace::new("w", p(1));
+        ws.toggle_zoom();
+        assert!(ws.add_beside(p(2), Some(p(1)), SplitHow::Auto, AREA));
+        assert_eq!((ws.focus(), ws.zoomed()), (Some(p(1)), Some(p(1))));
+        assert_eq!(ws.placement(AREA).tiled, [(p(1), AREA)]);
+        ws.toggle_zoom();
+        // 80 columns in two are too narrow, so it is below, and there is no
+        // third place that leaves both readable.
+        let rects = ws.placement(AREA).tiled;
+        assert_eq!((rects[0].1.w, rects[1].1.w), (80, 80));
+        assert!(!ws.add_beside(p(3), Some(p(1)), SplitHow::Auto, AREA));
+        assert!(!ws.contains(p(3)));
+        assert!(ws.add_beside(p(3), Some(p(1)), SplitHow::Right, AREA));
+        // Of floating windows, the one the user is in stays in front.
+        ws.add_float(p(4), AREA);
+        ws.add_float_behind(p(5), AREA);
+        let floats: Vec<PaneId> = ws.floats.iter().map(|f| f.pane).collect();
+        assert_eq!((ws.focus(), floats), (Some(p(4)), vec![p(5), p(4)]));
+        ws.set_focus(p(1));
+        ws.add_float_behind(p(6), AREA);
+        assert_eq!(ws.floats.last().map(|f| f.pane), Some(p(6)));
+        assert_eq!(ws.focus(), Some(p(1)));
+        // With floating windows only, it gets the layer below them.
+        let mut ws = Workspace::new("w", p(1));
+        ws.toggle_float(p(1), AREA);
+        assert!(ws.add_beside(p(2), Some(p(1)), SplitHow::Auto, AREA));
+        assert_eq!(ws.focus(), Some(p(1)));
     }
 }

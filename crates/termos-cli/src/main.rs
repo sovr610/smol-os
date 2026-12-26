@@ -12,6 +12,8 @@
 mod accounts_cmd;
 mod agent_hooks;
 mod agents;
+mod answers;
+mod background;
 mod check_cmd;
 mod client;
 mod coding_agents;
@@ -28,6 +30,7 @@ mod machine;
 mod models;
 mod opener;
 mod password;
+mod permission;
 mod pkg_cmd;
 mod probe;
 mod review_cmd;
@@ -35,12 +38,14 @@ mod review_cmd;
 mod shadow;
 mod shim;
 mod skills_cmd;
+mod status_cmd;
 mod term_input;
 mod tos;
 mod trust_cmd;
 mod tryboot;
 mod undo_cmd;
 mod update;
+mod waiting;
 mod wifi;
 mod worktree_cmd;
 
@@ -449,6 +454,12 @@ fn inside_termos() -> Option<(PathBuf, String)> {
     session
         .starts_with('$')
         .then(|| (PathBuf::from(socket), session.to_owned()))
+}
+
+/// The process of the server whose pane this runs in.
+fn server_of_pane() -> Option<u32> {
+    let value = std::env::var("TERMOS").ok()?;
+    value.rsplit(',').nth(1)?.parse().ok()
 }
 
 fn resolve_target(cli: &Cli, paths: &Paths) -> anyhow::Result<Target> {
@@ -1534,6 +1545,9 @@ fn attach(
     let (guard, replies) =
         client::TerminalGuard::enter(&mut stdout, probe).context("cannot set up the terminal")?;
     caps.apply_replies(&replies);
+    // In a pane of the same server, which knows its agents: what this said of
+    // them would be a state of that pane too, and hold itself up for ever.
+    caps.program_status &= t.session.is_none();
     if let Ok((cols, rows)) = crossterm::terminal::size() {
         caps.derive_cell_px(cols, rows);
     }
@@ -1544,10 +1558,10 @@ fn attach(
         caps
     );
     let typeahead = probe::typeahead(&replies);
-    let kitty = guard.kitty_keyboard();
+    let (kitty, status) = (guard.kitty_keyboard(), guard.program_status());
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        client::restore_terminal(kitty);
+        client::restore_terminal(kitty, status);
         default_hook(info);
     }));
     let ended = {
@@ -1674,6 +1688,9 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
     opts.pane_env.extend(pane_path(paths));
     shim::ensure(paths);
     skills_cmd::ensure(paths, &config);
+    if config_error.is_none() {
+        agent_hooks::refresh(paths, &config);
+    }
     // Agent windows and audit logs (termos-ai), which the shell opens
     // without depending on it (ARCHITECTURE.md §4).
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -1700,6 +1717,7 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
             &config,
             &t.socket,
         )),
+        answers: answers::Answers::new(paths.state_dir.clone(), std::sync::Arc::clone(&journal)),
         journal,
         list: opts.agents.clone(),
     }));

@@ -23,9 +23,11 @@ tos notify --level warn "the build is slow today"
 | Command | What it does |
 | --- | --- |
 | `tos split [auto\|right\|down] [-- COMMAND…]` | Splits this pane; with a command, runs it in the new pane |
-| `tos run [--float] COMMAND…` | Runs a command in a new pane beside this one, or in a floating window |
+| `tos run [--float] [--keep] COMMAND…` | Runs a command in a new pane beside this one, or in a floating window. The pane closes when the command has ended; with `--keep` it stays, with its exit status |
+| `tos run --wait COMMAND…` | The same, and waits until the command has ended: its exit status is that of `tos` |
+| `tos wait ID` | Waits until the command in another pane has ended ([below](#waiting)) |
 | `tos float [-- COMMAND…]` | Floats this pane (or tiles it again); with a command, opens a floating window running it |
-| `tos panes` | Lists this session's panes: id, workspace, kind, title, folder (`*` marks this one) |
+| `tos panes` | Lists this session's panes: id, workspace (its number on the tab), kind, how an agent or a program there stands (`working 42%`, `asking`), title, folder (`*` marks this one) |
 | `tos read [ID] [-n LINES]` | Prints the last lines of a pane's text (this pane's without an id), its scrollback and screen, with keys and passwords masked |
 | `tos read [ID] --command` | Prints the pane's last command, its output and its exit status, where the shell marks commands ([attention.md](attention.md#command-blocks)) |
 | `tos zoom` | Zooms this pane, or unzooms it |
@@ -76,6 +78,77 @@ tos read "$id" -n 40
 ```
 
 Coding agents use these through TermOS's skills ([skills.md](skills.md)).
+
+## What a script is doing
+
+A script can say how it stands, as coding agents do: on its tab, in the
+[command center](center.md), and with a toast when it needs you or fails
+([attention.md](attention.md#what-programs-say-themselves)).
+
+```bash
+tos status working --progress 40 --msg "Copying photos"
+```
+
+| Command | What it says |
+| --- | --- |
+| `tos status working` | It works. `--progress N`: how far it is, in percent |
+| `tos status blocked` | It waits for you. `--kind permission\|question\|auth`: for what |
+| `tos status done`, `tos status error` | How it ended. Shown until you have seen it |
+| `tos status idle` | It has nothing to do |
+| `tos status clear` | Takes back what was said |
+
+- `--title T` is what the work is called, `--msg M` one line about it. TermOS
+  shows both, after the name of the program that runs there.
+- `--id ID` speaks of a part of the work, such as `deploy/eu`. Parts show only
+  while they are blocked, or failed and you have not seen it; the rest is said
+  without an id.
+  `tos status clear --id deploy` takes back `deploy` and all below it.
+- `working`, `blocked` and `idle` end with the shell's next prompt. So put it
+  into the script, or on the same line: `tos status working; make`.
+- It writes a few bytes to the terminal it runs in and asks no server. It
+  works in other terminals that read them too, and over SSH where `tos` is
+  installed. Elsewhere this does the same:
+
+```sh
+printf '\033]7501;state=working:msg=%s\033\\' "$(printf %s Copying | base64)"
+```
+
+- On Windows it is not known yet whether the console lets it through.
+
+## Waiting
+
+`tos run --wait` lets a script see a command work in a pane of its own, and
+go on when it has ended:
+
+```bash
+tos run --wait make test && tos notify "the tests pass"
+```
+
+`tos wait ID` does the same for a pane that is there already, and ends with the
+status of the command that runs in it, or ran last. When that is a shell, it has
+to mark its commands ([attention.md](attention.md#command-blocks)): bash, zsh,
+fish and PowerShell do in TermOS.
+
+| With | Waits until |
+| --- | --- |
+| `--text PATTERN` | a line matches this regular expression, and prints the line |
+| `--agent` | the agent there has ended its turn or needs you, and prints `finished`, `idle`, `failed`, `asking` or `ended`; the status is 0 for the first two |
+| `--timeout SECONDS` | the time is up, at the latest |
+
+```bash
+id=$(tos run -p npm run dev)
+tos wait "$id" --text 'Local: .*http' --timeout 60 && tos open http://localhost:5173
+```
+
+- **Exit status:** 124 when the time was up, 125 when the pane is gone, and 1
+  when the command ended without the text or nothing says how it ended. A
+  command that a signal ended has 128 and the signal's number.
+- **Ctrl+C** ends only the waiting; the command goes on.
+- **A password:** when the command asks for one, `tos` says in which pane to
+  type it, and waits on.
+
+How it works, and what else can be waited for:
+[sessions.md](sessions.md#waiting-for-a-pane).
 
 ## AI agents
 

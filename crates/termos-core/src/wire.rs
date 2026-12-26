@@ -359,6 +359,7 @@ mod tests {
     use super::*;
     use crate::input::KeyEvent;
     use crate::proto::{ClientMsg, FrameUpdate, ServerMsg};
+    use crate::status::{Kind, State, Status};
     use termos_render::cell::Style;
     use termos_render::diff::full;
     use termos_render::grid::Grid;
@@ -404,6 +405,14 @@ mod tests {
             ServerMsg::Lock,
             ServerMsg::Suspend,
             ServerMsg::Reconfigure,
+            ServerMsg::Status(Some(Status {
+                state: State::Blocked,
+                kind: Some(Kind::Permission),
+                progress: None,
+                text: "claude in 1:api needs you".into(),
+            })),
+            ServerMsg::Status(None),
+            ServerMsg::KeepAwake(true),
             ServerMsg::Bell,
             ServerMsg::Notify {
                 title: "claude needs you".into(),

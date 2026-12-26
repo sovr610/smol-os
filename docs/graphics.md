@@ -8,9 +8,10 @@ gradients, the wallpaper, charts, and the animations.
 ## What your terminal can do
 
 When you attach, TermOS asks your terminal a few questions: its name, whether
-it speaks the Kitty graphics protocol or Sixel, its cell size in pixels and
-its background colour. This takes a few milliseconds and you won't see it. To
-see what was found:
+it speaks the Kitty graphics protocol or Sixel, its cell size in pixels, its
+background colour, and whether it shows
+[how programs stand](attention.md#what-programs-say-themselves). This takes a
+few milliseconds and you won't see it. To see what was found:
 
 ```bash
 termos debug caps
@@ -123,7 +124,8 @@ gradients = true      # gradients in title bars (terminals with true colour)
 - `nerd` uses Nerd Font glyphs. They need a [Nerd Font](https://www.nerdfonts.com)
   set as your terminal's font, or they show as boxes.
 - `ascii` uses plain characters (`*`, `>`, `/`).
-- `none` shows no icons.
+- `none` shows no icons. The [signs on tabs](attention.md#an-agent-needs-you)
+  are plain characters then.
 
 The focused floating window has a filled title bar in the theme's accent
 colour; other windows keep a plain border. On terminals with true colour,

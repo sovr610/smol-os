@@ -3,14 +3,19 @@
 //! ([`termos_core::agents`]), the way to one of them, and who may type into
 //! one that asks.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
-use termos_core::agents::{Key, Kind, Place, Question, Row, State, order};
+use termos_core::agents::{Asks, Calm, Key, Kind, Note, Place, Question, Row, State, order};
 use termos_core::ids::{ClientId, PaneId};
+use termos_wm::workspace::Workspace;
 
-use super::{Desktop, Pane, PaneKind, SessionRequest};
-use crate::attention::{Attention, Need};
+use super::permission::Held;
+use super::{Desktop, Pane, PaneKind, PaneStatus, SessionRequest};
+use crate::attention::{AgentEvent, Attention, Hooked, Need};
 use crate::notify::Level;
+use crate::permission::Hold;
+use crate::status::AtWork;
 
 /// How the turn of a pane's agent stands, as its hooks said last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +37,16 @@ pub(super) struct Heard {
     /// It asked, and has no answer yet. Unlike the mark, looking around in
     /// the question does not end it.
     pub(super) asked: Option<(Question, Instant)>,
+    /// A message was sent to it from the control socket since its hooks
+    /// spoke: it will begin to work.
+    pub(super) sent: bool,
+    /// What it asked whose hooks wait for an answer from the list, the oldest
+    /// first.
+    pub(super) held: Vec<Held>,
+    /// A program in the pane said that a question is over, and nobody was seen
+    /// to answer it. Any program can say so: until the hooks speak it can
+    /// still be there.
+    pub(super) unanswered: bool,
 }
 
 impl Heard {
@@ -41,6 +56,9 @@ impl Heard {
             turn: Turn::Idle,
             since: Instant::now(),
             asked: None,
+            sent: false,
+            held: Vec::new(),
+            unanswered: false,
         }
     }
 
@@ -52,8 +70,12 @@ impl Heard {
         }
     }
 
-    /// It asks. The same question again (a reminder) stays the same one.
-    pub(super) fn asks(&mut self, question: Question) {
+    /// It asks; `hold`: its hook waits for the answer. The same question again
+    /// (a reminder) stays the same one.
+    pub(super) fn asks(&mut self, question: Question, ev: &AgentEvent, hold: Option<Hold>) {
+        if let Some(hold) = hold {
+            return self.is_held(question, ev, hold);
+        }
         let since = match self.asked.take() {
             Some((old, since)) if old.text() == question.text() => {
                 self.asked = Some((old, since));
@@ -90,6 +112,16 @@ pub(super) struct Wanting {
     pub(super) place: Place,
 }
 
+/// What the terminal around TermOS is told of: an agent, how it stands, what
+/// kind of question it has, and where it is (`1:api`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Urgent {
+    pub(crate) who: String,
+    pub(crate) state: State,
+    pub(crate) asks: Option<Asks>,
+    pub(crate) place: String,
+}
+
 impl Desktop {
     /// Where a pane of this session is.
     pub(super) fn place(&self, pane: PaneId) -> Place {
@@ -112,16 +144,19 @@ impl Desktop {
 
     /// What the agent CLI in a pane is doing, and since when; `reports`: its
     /// hooks have spoken.
-    fn agent_state(p: &Pane, reports: bool) -> (State, Instant) {
-        if let Some((_, since)) = &p.heard.asked {
-            return (State::Asks, *since);
+    pub(super) fn agent_state(p: &Pane, reports: bool) -> (State, Instant) {
+        if let Some((_, since)) = p.heard.open() {
+            return (State::Asks, since);
+        }
+        if let Some(own) = Self::own_word(p, reports) {
+            return own;
         }
         let state = match (p.heard.turn, &p.attention) {
             // Its program called, and its hooks have not spoken since: they
             // do not tell of everything it asks.
             (_, Some(a)) if p.noticed && a.need == Need::You => return (State::Asks, a.since),
             _ if !reports => State::Unknown,
-            (Turn::Working, _) => State::WORKING,
+            (Turn::Working, _) => p.reported.working(),
             (Turn::Finished, mark) => State::Finished {
                 seen: mark.is_none(),
             },
@@ -132,16 +167,25 @@ impl Desktop {
     }
 
     /// The row of a pane with an agent CLI in it: its own window, or one its
-    /// hooks told of. `last`: the pane's title and row before.
-    fn agent_row(&self, p: &Pane, last: Option<&(String, Row)>) -> Option<(String, Row)> {
+    /// hooks told of; or with a program that says itself what it does.
+    /// `last`: the pane's title and row before.
+    pub(super) fn agent_row(
+        &self,
+        p: &Pane,
+        last: Option<&(String, Row)>,
+    ) -> Option<(String, Row)> {
         if !matches!(p.kind, PaneKind::Term { .. }) {
             return None;
         }
-        let hooked = p.hooked.as_ref().filter(|h| h.running);
+        // Another agent in this pane can have ended, and one still asks.
+        let is_there = |h: &&Hooked| h.running || p.heard.is_open();
+        let hooked = p.hooked.as_ref().filter(is_there);
         let window = p.agent.as_ref();
+        let own = p.reported.said.as_ref();
         let who = hooked
             .map(|h| &h.cli)
-            .or_else(|| window.map(|w| &w.preset))?;
+            .or_else(|| window.map(|w| &w.preset))
+            .or_else(|| own.map(|s| &s.who))?;
         let (state, since) = Self::agent_state(p, hooked.is_some());
         let mut row = Row::new(p.heard.key, Kind::Cli, who, state, since);
         row.account = hooked
@@ -149,8 +193,24 @@ impl Desktop {
             .or_else(|| window.and_then(|w| w.account.clone()));
         row.conversation = hooked.and_then(|h| h.conversation.clone());
         row.place = Some(self.place(p.id));
-        row.folder = hooked.and_then(|h| h.cwd.clone()).or_else(|| p.cwd.clone());
-        row.question = p.heard.asked.as_ref().map(|(q, _)| q.clone());
+        row.pid = hooked.and_then(|h| h.pid);
+        // Not the folder it was in before it went to another machine.
+        let here = || p.cwd.clone().filter(|_| p.remote.is_none());
+        row.folder = hooked.and_then(|h| h.cwd.clone()).or_else(here);
+        match (p.heard.held.first(), &p.heard.asked) {
+            (Some(held), _) => held.write_in(&mut row),
+            (None, Some((q, _))) => row.question = Some(q.clone()),
+            (None, None) => row.question = own.and_then(|s| s.question.clone()),
+        }
+        // What it called the user for, where nothing else says what it asks.
+        let called = || p.attention.as_ref().filter(|a| a.need == Need::You);
+        row.note = match (state, &row.question) {
+            (State::Asks, None) => called().and_then(|a| Note::new(&a.message)),
+            _ => own.and_then(|s| s.note.clone()),
+        };
+        row.behind = p.heard.behind();
+        let known = hooked.is_some() || window.is_some() || own.is_some_and(|s| s.is_agent);
+        row.can_stop = known && Self::can_stop(p, who, state);
         let title = p.name.as_ref().unwrap_or(&p.title);
         let title = without_sign(title);
         match last {
@@ -165,6 +225,7 @@ impl Desktop {
     /// after each turn of its loop: it looks at what is known here, and asks
     /// the system nothing.
     pub fn list_agents(&mut self) {
+        self.forget_seen_reports();
         let now: Vec<(String, Row)> = self
             .panes
             .values()
@@ -176,6 +237,25 @@ impl Desktop {
         if now != self.listed {
             self.seat.set(now.iter().map(|(_, r)| r.clone()).collect());
             self.listed = now;
+        }
+        self.see_who_works();
+    }
+
+    /// Who works in this session, for the tabs: the CLIs, TermOS's own agent,
+    /// the harness. They are drawn again when that changes.
+    fn see_who_works(&mut self) {
+        let mut at_work: BTreeMap<PaneId, AtWork> = BTreeMap::new();
+        for r in self.opts.agents.rows().iter() {
+            if let (State::Working { progress }, Some(at)) = (r.state, &r.place)
+                && at.session == self.session.name
+            {
+                let known = at_work.entry(at.pane).or_default();
+                known.progress = known.progress.or(progress);
+            }
+        }
+        if at_work != self.at_work {
+            self.at_work = at_work;
+            self.dirty = true;
         }
     }
 
@@ -198,7 +278,7 @@ impl Desktop {
             return;
         };
         let worked = p.heard.turn == Turn::Working;
-        let asked = p.heard.asked.is_some();
+        let asked = p.heard.is_open();
         p.answering = false;
         p.heard = Heard::nothing();
         if let Some(h) = &mut p.hooked {
@@ -211,6 +291,38 @@ impl Desktop {
         if worked {
             self.tell_reviews();
         }
+    }
+
+    /// The work that goes on in a workspace. How far it is only when that is
+    /// said of one pane.
+    pub(super) fn work_in(&self, ws: &Workspace) -> Option<AtWork> {
+        let panes = ws.panes();
+        let mut all = panes.iter().filter_map(|p| self.at_work.get(p));
+        let first = all.next()?;
+        Some(all.next().map_or(*first, |_| AtWork::default()))
+    }
+
+    /// What the list says of the agent or the program in each pane of this
+    /// session, for `pane.list`: no text of it.
+    pub(super) fn listed_states(&self) -> BTreeMap<PaneId, PaneStatus> {
+        let now = Instant::now();
+        let mut out = BTreeMap::new();
+        for r in self.opts.agents.rows().iter() {
+            let here = |p: &&Place| p.session == self.session.name;
+            if let Some(at) = r.place.as_ref().filter(here) {
+                // The most urgent of a plan and its tasks comes first.
+                out.entry(at.pane).or_insert_with(|| PaneStatus {
+                    state: r.state.word(),
+                    asks: r.question.as_ref().map(|q| q.kind().word()),
+                    progress: match r.state {
+                        State::Working { progress } => progress,
+                        _ => None,
+                    },
+                    seconds: now.saturating_duration_since(r.since).as_secs(),
+                });
+            }
+        }
+        out
     }
 
     // ----- to the one that needs the user -----------------------------------
@@ -227,12 +339,19 @@ impl Desktop {
             };
             Some((r.since, wanting))
         });
+        agents
+            .chain(self.unlisted(&rows))
+            .min_by(|(a, x), (b, y)| order((x.state, *a), (y.state, *b)))
+            .map(|(_, w)| w)
+    }
+
+    /// The marked panes of this session whose program is no agent.
+    fn unlisted(&self, rows: &[Row]) -> Vec<(Instant, Wanting)> {
         let listed = |id: PaneId| {
             let here = self.place(id);
             rows.iter().any(|r| r.place.as_ref() == Some(&here))
         };
-        let others = self
-            .waiting()
+        self.waiting()
             .into_iter()
             .filter(|(id, _)| !listed(*id))
             .map(|(id, a)| {
@@ -242,20 +361,57 @@ impl Desktop {
                     place: self.place(id),
                 };
                 (a.since, wanting)
+            })
+            .collect()
+    }
+
+    /// The first of this session's agents, and of its panes that want the
+    /// user, for the terminal around TermOS: also one that only works. With
+    /// since when it is so.
+    pub(crate) fn most_urgent(&self) -> Option<(Instant, Urgent)> {
+        let rows = self.opts.agents.rows();
+        let is_here = |r: &&Row| {
+            let place = r.place.as_ref();
+            place.is_some_and(|p| p.session == self.session.name)
+        };
+        let urgent = |who: &str, state: State, asks: Option<Asks>, pane: PaneId| Urgent {
+            who: who.to_owned(),
+            state,
+            asks,
+            place: self.place_of(pane),
+        };
+        let agents = rows
+            .iter()
+            .filter(is_here)
+            .filter(|r| r.state.wants_you() || matches!(r.state, State::Working { .. }))
+            .filter_map(|r| {
+                let asks = r.question.as_ref().map(Question::kind);
+                let pane = r.place.as_ref()?.pane;
+                Some((r.since, urgent(r.name(), r.state, asks, pane)))
             });
+        let others = self.unlisted(&rows).into_iter();
+        let others = others.map(|(t, w)| (t, urgent(&w.who, w.state, None, w.place.pane)));
         agents
             .chain(others)
             .min_by(|(a, x), (b, y)| order((x.state, *a), (y.state, *b)))
-            .map(|(_, w)| w)
     }
 
     /// Goes to the agent that needs the user most (`agent.waiting`).
     pub(super) fn jump_to_waiting(&mut self) {
         self.list_agents();
-        match self.first_wanting() {
-            Some(w) => self.go_to(&w.place),
-            None => self.notify(Level::Info, "no agent is waiting"),
+        if let Some(w) = self.first_wanting() {
+            return self.go_to(&w.place);
         }
+        // One in the background has no pane.
+        let rows = self.opts.agents.rows();
+        let text = match rows.iter().find(|r| r.state.wants_you()) {
+            Some(r) => format!(
+                "{} in the background needs you: see the command center",
+                r.name()
+            ),
+            None => "no agent is waiting".to_owned(),
+        };
+        self.notify(Level::Info, text);
     }
 
     /// Shows a pane, also one of another session: the client goes there.
@@ -283,6 +439,9 @@ impl Desktop {
         if let Err(e) = self.bring_to_front(pane) {
             self.notify(Level::Warn, e);
         }
+        // They asked to go there.
+        self.tell_focus(true);
+        self.ui.moved = None;
         self.leave();
     }
 
@@ -332,16 +491,18 @@ impl Desktop {
             return false;
         }
         let asks = self.asks(id);
-        let Some(p) = self.panes.get(&id).filter(|p| asks || p.answering) else {
+        let Some(p) = self.panes.get(&id).filter(|p| Self::is_the_users(p)) else {
             return false;
         };
-        let who = p
-            .hooked
-            .as_ref()
-            .map_or_else(|| p.display_name(), |h| h.cli.clone());
+        let own = p.reported.said.as_ref().filter(|_| p.reported.is_blocked());
+        let own = own.map(|s| s.who.clone());
+        let hooked = || p.hooked.as_ref().map(|h| h.cli.clone());
+        let who = own.or_else(hooked).unwrap_or_else(|| p.display_name());
         let place = self.place_of(id);
         let why = if asks {
             format!("{who} in {place} waits for the user's answer")
+        } else if p.heard.unanswered {
+            format!("{who} in {place} may still wait for the user's answer")
         } else {
             format!("the user is answering {who} in {place}, which has not gone on yet")
         };
@@ -354,8 +515,9 @@ impl Desktop {
     // ----- who gets the keys ----------------------------------------------------
 
     /// Tells a window that the keys of the served client come to it now:
-    /// what is typed next may still be meant for another.
-    pub(super) fn tell_focus(&mut self) {
+    /// what is typed next may still be meant for another. `by_user`: this
+    /// client's own input has brought them there.
+    pub(super) fn tell_focus(&mut self, by_user: bool) {
         let ui = &self.ui;
         let over = ui.prompt.is_some()
             || ui.palette.is_some()
@@ -368,9 +530,61 @@ impl Desktop {
             return;
         }
         self.ui.keys_to = now;
+        self.ui.moved = (!by_user).then(|| Calm::starts(Instant::now()));
         let pane = now.and_then(|id| self.panes.get_mut(&id));
         if let Some(PaneKind::App(app)) = pane.map(|p| &mut p.kind) {
             app.focused();
+        }
+    }
+
+    /// `client` was taken here from another session, by whom is not known:
+    /// what it types next may be meant for there.
+    pub fn was_moved_here(&mut self, client: ClientId) {
+        if let Some(ui) = self.clients.get_mut(&client) {
+            ui.moved = Some(Calm::starts(Instant::now()));
+        }
+    }
+
+    /// Whether a key or a click is kept from the terminal `id`: something
+    /// else than the user has just brought the keys there, a program through
+    /// the control socket perhaps, and its agent asks. Who types on would
+    /// answer it. Where nothing is asked, nothing is lost.
+    pub(super) fn is_too_soon(&mut self, id: PaneId) -> bool {
+        if self.by_control {
+            return false;
+        }
+        let Some(moved) = &mut self.ui.moved else {
+            return false;
+        };
+        if moved.key(Instant::now()) {
+            self.ui.moved = None;
+            return false;
+        }
+        if !self.asks(id) {
+            return false;
+        }
+        let place = self.place_of(id);
+        self.notify(
+            Level::Warn,
+            format!("{place} has just come forward and asks something: read it, then press again"),
+        );
+        true
+    }
+
+    /// The program in the terminal `id` got a click. In a pane that had the
+    /// keys before, it counts as a key does: it can be the answer. The click
+    /// that brings the user there can be one too, but mostly is not.
+    pub(super) fn clicked_in(&mut self, id: PaneId) {
+        let was_there = self.ui.keys_to == Some(id);
+        let Some(p) = self.panes.get_mut(&id).filter(|p| p.heard.is_open()) else {
+            return;
+        };
+        if was_there {
+            p.heard.answered();
+            p.answering = true;
+            self.dirty |= p.attention.take().is_some();
+        } else {
+            p.heard.let_go(|_| true);
         }
     }
 }

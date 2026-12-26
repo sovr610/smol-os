@@ -194,7 +194,7 @@ fn go_shows_the_agent_that_asks() {
     t.wait_for("the command center", T, |s| s.contains("Overview"));
     t.send(b"2");
     let screen = t.wait_for("its agent", T, |s| {
-        s.contains("asks: wants to use Bash") && s.contains("[Go]")
+        s.contains("Usage") && s.contains("\u{2502} wants to use Bash") && s.contains("[Go]")
     });
     let (x, y) = screen
         .lines()
@@ -204,7 +204,7 @@ fn go_shows_the_agent_that_asks() {
     let (cx, cy) = (x + 2, y + 1);
     t.send(format!("\x1b[<0;{cx};{cy}M\x1b[<0;{cx};{cy}m").as_bytes());
     t.wait_for("the pane without the window over it", T, |s| {
-        !s.contains("Running agents") && s.contains("\u{25cf} needs you")
+        !s.contains("Overview") && s.contains("\u{25cf} needs you")
     });
     let focused = |p: &&Value| p["focused"] == true;
     assert_eq!(

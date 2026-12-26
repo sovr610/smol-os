@@ -4,18 +4,18 @@ expression: screen
 ---
   Overview   AI   System   History
 ──────────────────────────────────
- Running agents
-   claude     Fix the… asking
-     asks: wants to use Bash
-     [Go]
-   default    fixture… asking
-     asks: cargo test number 1 of
-     the whole workspace —
-     commands ask in this profile
-     [Approve] [Deny] [Stop]
+ Agents  2 asking · 1 working
+ ›● asking   default fixtu…   now
+     12.8k tokens · $0.42
+     │ cargo test number 1 of
+     ┆ the whole workspace
+     · why:
+     │ commands ask in this
+     ┆ profile
+     [Allow] [Deny] [Stop]
      [Audit]
-   default    fixture… working
-     [Stop] [Audit]
+  ● asking   claude  Fix t…   now
+  ⋯ working  default fixtu…   now
 
  Usage · last 24 h
    fixture/fixture-coder         …
@@ -31,4 +31,4 @@ expression: screen
 
 
 
- 1-4 tabs · a approve · d deny · …
+ ↑↓ · a allow · d deny · Enter go

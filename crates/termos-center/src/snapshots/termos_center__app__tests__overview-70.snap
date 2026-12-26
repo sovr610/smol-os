@@ -5,11 +5,14 @@ expression: screen
   Overview   AI   System   History                         ↻ 12:00:00
 ──────────────────────────────────────────────────────────────────────
  AI                                 System
- Agents     3 running · 2 asking    CPU      ███████············  37%
-   ⚠ claude: wants to use Bash      Memory   █████▋········· 6.0G/16G
-   ⚠ default: cargo test number 1   Network ↓ 2.0K/s ↑ 512B/s
-   of the whole workspace           Busiest runaway 97% · editor 3%
-   [Approve] [Deny]                 Sessions 1 · panes 2 · terminals…
+ Agents     2 asking · 1 working    CPU      ███████············  37%
+   ● default asks                   Memory   █████▋········· 6.0G/16G
+   │ cargo test number 1 of the     Network ↓ 2.0K/s ↑ 512B/s
+   ┆ whole workspace                Busiest runaway 97% · editor 3%
+   [Allow] [Deny]                   Sessions 1 · panes 2 · terminals…
+   ● claude asks
+   │ wants to use Bash
+   [Go]
  24 h       12.8k tokens · $0.42
  Tool calls 3 (1 refused)
  Audit      3 logs, all verified
@@ -20,9 +23,7 @@ expression: screen
 
 
 
-
-                                                                   ⢰⣶
-                                                                   ⠉⠉
+                                                                   ⣰⣶
 
 
 
@@ -30,5 +31,4 @@ expression: screen
                                                                     █
                                                                     █
                                                                     █
-                                                                    █
- 1-4 tabs · a approve · d deny · s stop · r refresh · q close
+ 1-4 tabs · a allow · d deny · r refresh · q close

@@ -50,7 +50,7 @@ questions (DECISIONS.md, "Open questions").
 | M14b | Build, test and failing commands: a project's real tasks, whole outputs kept, a failing command handed to an agent, language servers for Claude Code (D-129, D-133, D-134) | 🔍 |
 | M14c | Review where you work: the review window on any git folder, commits in your own checkout, what the agents did each day (D-129, D-139) | ✅ |
 | M14d | Checks and undo: agents' work checked before it is merged, and taken back (D-129, D-140, D-141) | 🔍 |
-| M14e | Status and waiting: programs' own status on tabs, waiting for a command, one list of all agents, Allow and Deny in it (D-129, D-142) | 🚧 |
+| M14e | Status and waiting: programs' own status on tabs, waiting for a command, one list of all agents, Allow and Deny in it (D-129, D-142) | 🔍 |
 | M14f | First use and local models: a start page, a fitting context size, conversations that survive a full context, `AGENTS.md` (D-129) | ⏳ |
 | M14g | Longer unattended work: a pull request's checks and comments followed, summaries, the harness's Claude Code in the sandbox (D-129) | ⏳ |
 | M9b | Platform gaps: the Windows agent sandbox and input, snapshots and sensors on macOS and Windows, Kitty keyboard flags, app windows in sessions, the KMS console's clipboard, bell and images (D-077, D-101–D-108) | 🔍 |
@@ -1330,14 +1330,14 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14e — Status and waiting
-**Status:** 🚧 in progress (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14e--status-and-waiting)) · Owner answers (D-142): Allow and Deny on, and can be turned off; an agent at work holds back the sleep on battery for two hours at most; the newer MCP version and its tasks in this milestone.
+**Status:** 🔍 done, awaiting review (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14e--status-and-waiting)) · Owner answers (D-142): Allow and Deny on, and can be turned off; an agent at work holds back the sleep on battery for two hours at most; the newer MCP version and its tasks in this milestone. Design: D-144 to D-147. User guides: [docs/attention.md](docs/attention.md), [docs/center.md](docs/center.md#the-list-of-agents), [docs/sessions.md](docs/sessions.md#waiting-for-a-pane), [docs/tos.md](docs/tos.md), [docs/agents.md](docs/agents.md).
 
 **Deliverables**
-- [ ] Programs' own status (OSC 7501) on tabs, in the command center and passed on; `tos status`.
-- [ ] `tos run --wait`, `tos wait`, and the MCP tools `run_in_pane` and `wait_for_pane`; panes agents open stay until read.
-- [ ] One list of every agent in the command center, sorted by who needs you.
-- [ ] Allow and Deny for Claude Code and Codex from the command center, only ever by a person.
-- [ ] No idle sleep while an agent works.
+- [x] Programs' own status (OSC 7501) on tabs, in the command center and passed on; `tos status`.
+- [x] `tos run --wait`, `tos wait`, and the MCP tools `run_in_pane` and `wait_for_pane`; panes agents open stay, with their exit status. The newer MCP version, with tasks.
+- [x] One list of every agent in the command center, sorted by who needs you, with Claude Code's background sessions.
+- [x] Allow and Deny for Claude Code and Codex from the command center, only ever by a person.
+- [x] No idle sleep while an agent works, for two hours at most.
 
 ---
 

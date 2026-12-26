@@ -1,6 +1,6 @@
 ---
 name: termos
-description: Use the TermOS terminal desktop you are running in (the TERMOS environment variable is set). Use it to start dev servers, watchers, log tails and REPLs in their own TermOS pane instead of blocking your shell, to read those panes' output later, to show the user a file, picture or Markdown document, to post a desktop notification when long work finishes, and to copy text to the user's clipboard.
+description: Use the TermOS terminal desktop you are running in (the TERMOS environment variable is set). Use it to start dev servers, watchers, log tails and REPLs in their own TermOS pane instead of blocking your shell, to run a build or a test in a pane the user can watch and wait for its exit status, to wait for a text or for another agent, to read those panes' output later, to show the user a file, picture or Markdown document, to post a desktop notification when long work finishes, and to copy text to the user's clipboard.
 ---
 
 # Working inside TermOS
@@ -11,13 +11,16 @@ its own. First check that `TERMOS` is set in your environment
 (`TERMOS_PANE` is the id of your own pane). If it is not, you are not in
 TermOS and nothing here applies.
 
-You reach TermOS in two ways. Use whichever you have:
+You reach TermOS in two ways:
 
 - **Its MCP server** (named `termos`), when it is registered with you: the
-  tools `list_panes`, `read_pane`, `open_pane`, `send_to_pane`, `open_file`,
-  `run_command`, `notify` and `copy_to_clipboard`.
+  tools `list_panes`, `read_pane`, `read_output`, `open_pane`, `run_in_pane`,
+  `wait_for_pane`, `send_to_pane`, `open_file`, `run_command`, `notify` and
+  `copy_to_clipboard`. Prefer these: they work also when your shell is in a
+  sandbox.
 - **The `tos` command**, in any shell inside TermOS. `tos --help` lists every
-  verb; every `termos` subcommand works through it too.
+  verb; every `termos` subcommand works through it too. In a sandboxed shell it
+  cannot reach TermOS.
 
 ## Long-running programs get their own pane
 
@@ -34,9 +37,39 @@ yours, where the user can watch it, and read its output when you need it.
 | Type into a pane (a REPL, a prompt) | `send_to_pane` with `pane`, `text` and `enter: true` | (none) |
 
 Keys and passwords a pane shows come back masked. Read a pane again after a
-change (a rebuild, a restart) rather than assuming what it shows. A pane
-closes when its program exits, so its output is gone after that: for a build
-or a test run that finishes, run it in your own shell instead.
+change (a rebuild, a restart) rather than assuming what it shows. A pane that
+was opened this way closes when its program exits, and its output is gone after
+that. For a command that ends, use the next section.
+
+## Commands the user can watch, and waiting
+
+Run a build, a test run or a deployment in a pane when the user should see it,
+when it takes minutes, or when it may ask them for a password. For anything
+short, your own shell is simpler.
+
+| To | MCP tool | Shell |
+| --- | --- | --- |
+| Run a command in a pane and get its exit status | `run_in_pane` with `command: "make test"` | `tos run --wait make test` (its status is that of the command) |
+| Wait for a server to be ready | `wait_for_pane` with `pane` and `text: "listening on"` (a regular expression) | `tos wait ID --text 'listening on'` |
+| Wait for the command in a pane | `wait_for_pane` with `pane` | `tos wait ID` |
+| Wait for another agent's turn to end | `wait_for_pane` with `pane` and `for: "agent"` | `tos wait ID --agent` |
+
+- `run_in_pane` runs outside your sandbox, with the user's rights and
+  environment: not with what you set in your shell, such as a virtual
+  environment. Use it for what the user asked for, not to get around a refusal.
+- The first line of the answer says how it stands: `exited`, `finished`,
+  `text found`, `still running`, `needs input`, `closed`. On `still running`,
+  call `wait_for_pane` again. The end of the output comes with it;
+  `read_output` with the `run` has the rest.
+- On `needs input`, tell the user to type the password into that pane. Never
+  ask them for it, and never type one yourself.
+- Never put `&` at the end of a command. For a server or a watcher, and for
+  several commands at once, pass `wait_seconds: 0` and wait for each pane
+  afterwards.
+- Do not read a pane again and again to see whether something has ended: wait
+  for it.
+- In a shell pane, type one command at a time with `send_to_pane` and wait for
+  its `block`: of several lines, only the end of the first is waited for.
 
 Never type into a pane that you did not start, unless the user asked you to.
 Never close the user's panes.

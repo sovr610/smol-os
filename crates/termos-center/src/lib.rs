@@ -14,12 +14,15 @@
 //! - [`sampler`]: records the machine's load in the journal every minute.
 //! - [`data`]: what the window shows, gathered on a thread of its own, and
 //!   the history's charts and totals.
-//! - [`app`]: the window.
+//! - [`background`]: Claude Code's sessions in the background.
+//! - [`app`]: the window; its list of agents is in `list`.
 
 pub mod app;
+pub mod background;
 pub mod data;
 pub mod days;
 pub mod days_app;
+mod list;
 pub mod sampler;
 pub mod theirs;
 pub mod usage;

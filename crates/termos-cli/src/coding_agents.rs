@@ -102,6 +102,7 @@ pub(crate) fn install_tool(
     // The hooks that mark an agent needing you (D-116).
     for account in accounts(paths)?.list(tool) {
         crate::agent_hooks::ensure(config, &account);
+        refresh(&account);
     }
     Ok(got)
 }
@@ -235,9 +236,42 @@ pub(crate) fn register_tool(program: &Path, account: &Account) -> anyhow::Result
     }
 }
 
+/// Brings TermOS's table in Codex's settings up to date, where it is: an
+/// older TermOS wrote it without the limit of time and without the question
+/// before each command. Without a table nothing is added.
+pub(crate) fn refresh(account: &Account) {
+    if account.tool != Tool::Codex {
+        return;
+    }
+    let renew = || -> anyhow::Result<()> {
+        let Some(dir) = account.home(&env, home().as_deref()) else {
+            return Ok(());
+        };
+        let file = dir.join(settings_file(Tool::Codex));
+        let Ok(before) = std::fs::read_to_string(&file) else {
+            return Ok(());
+        };
+        if ca::registered(Tool::Codex, &before) {
+            let after = ca::codex_config(&before, &termos_exe()?)?;
+            if after != before {
+                write_replacing(&file, &after)?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = renew() {
+        eprintln!(
+            "termos: could not bring TermOS's MCP server up to date in {}: {e:#}",
+            describe(account)
+        );
+    }
+}
+
 /// Writes `file` through a temporary file beside it, keeping its
-/// permissions.
+/// permissions, and a link to it that somebody keeps elsewhere.
 fn write_replacing(file: &Path, text: &str) -> anyhow::Result<()> {
+    let real = file.canonicalize();
+    let file = real.as_deref().unwrap_or(file);
     let tmp = file.with_extension(format!("toml.termos-{}", std::process::id()));
     std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
     if let Ok(meta) = std::fs::metadata(file) {
@@ -387,16 +421,16 @@ pub(crate) fn serve(paths: &Paths, config_path: &Path) -> anyhow::Result<ExitCod
         config.center.keep_days,
     ));
     let mut server = Server::new(
-        Box::new(Socket::new(socket)?),
+        Box::new(Socket::new(socket)),
         context,
-        config.agents.termos_mcp,
+        &config.agents,
         Some(&paths.state_dir),
         Some(journal),
     );
     tracing::info!("MCP connection {} started", server.id());
-    let mut input = std::io::stdin().lock();
+    let input = std::io::BufReader::new(std::io::stdin());
     let mut output = std::io::stdout().lock();
-    server.serve(&mut input, &mut output)?;
+    server.serve(input, &mut output)?;
     Ok(ExitCode::SUCCESS)
 }
 

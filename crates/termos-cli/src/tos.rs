@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use termos_core::paths::Paths;
 
 use crate::Target;
+use crate::waiting::{self, For};
 
 /// The name the binary answers to as the pane command.
 pub(crate) const NAME: &str = "tos";
@@ -68,6 +69,13 @@ enum TosCmd {
     Run {
         #[arg(long)]
         float: bool,
+        /// Wait until the command has ended, and end with its status. Ctrl+C
+        /// ends only the waiting.
+        #[arg(short, long)]
+        wait: bool,
+        /// Leave the pane open when the command has ended, with its status.
+        #[arg(short, long)]
+        keep: bool,
         /// Print the new pane's id (for `tos read`).
         #[arg(short = 'p', long)]
         print_id: bool,
@@ -83,8 +91,8 @@ enum TosCmd {
         #[arg(last = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
-    /// The panes of this session: id, workspace, title, folder (`*`: this
-    /// one).
+    /// The panes of this session: id, workspace, kind, what an agent or a
+    /// program there is doing, title, folder (`*`: this one).
     Panes,
     /// Print the last lines of a pane's text: its scrollback and screen
     /// (keys and passwords it shows are masked). With --command, its last
@@ -99,6 +107,23 @@ enum TosCmd {
         /// pane's shell marks commands, D-116).
         #[arg(short, long)]
         command: bool,
+    },
+    /// Wait until the command in a pane has ended, and end with its status
+    /// (124: the time was up, 125: the pane is gone).
+    Wait {
+        /// The pane's id (`tos panes`, `tos run -p`).
+        pane: u64,
+        /// Wait until it prints a line that matches this regular expression
+        /// instead, and print that line.
+        #[arg(long, value_name = "PATTERN", conflicts_with = "agent")]
+        text: Option<String>,
+        /// Wait until its agent has ended its turn or needs you instead, and
+        /// print which: finished, idle, failed, asking or ended.
+        #[arg(long)]
+        agent: bool,
+        /// Wait so many seconds at most.
+        #[arg(long, value_name = "SECONDS", value_parser = waiting::seconds)]
+        timeout: Option<std::time::Duration>,
     },
     /// Zoom this pane, or unzoom.
     Zoom,
@@ -170,6 +195,9 @@ enum TosCmd {
         #[arg(required_unless_present = "when_done")]
         text: Vec<String>,
     },
+    /// Say what a script is doing, as coding agents do: on its tab, in the
+    /// command center, and in other terminals that read it. Over SSH too.
+    Status(crate::status_cmd::StatusArgs),
     /// Pick a theme: dark, light, high-contrast or auto.
     Theme { name: String },
     /// Arrange the panes: tiled, even-horizontal, even-vertical,
@@ -235,6 +263,22 @@ fn last_command_text(last: Option<&Value>) -> String {
         _ => out.push_str("[exit status unknown]\n"),
     }
     out
+}
+
+/// How the agent or the program in a pane stands: `working 42%`, `asking`.
+/// Of a pane that is only marked, why.
+fn how_it_stands(pane: &Value) -> String {
+    let status = pane.get("status");
+    let state = status.and_then(|s| s.get("state")).and_then(Value::as_str);
+    let progress = status.and_then(|s| s.get("progress"));
+    match (state, progress.and_then(Value::as_u64)) {
+        (Some(state), Some(p)) => format!("{state} {p}%"),
+        (Some(state), None) => state.to_owned(),
+        (None, _) => {
+            let waiting = pane.get("waiting").and_then(Value::as_str);
+            waiting.unwrap_or_default().to_owned()
+        }
+    }
 }
 
 /// The pane this runs in.
@@ -319,13 +363,21 @@ fn open_url(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Opens `argv` in a new pane: `where` is right, down, auto or float.
-fn open_program(t: &Target, place: &str, argv: &[String], print_id: bool) -> anyhow::Result<()> {
+/// Opens `argv` in a new pane and gives its id: `where` is right, down, auto
+/// or float; `keep`: it stays when the program has ended.
+fn open_program(
+    t: &Target,
+    place: &str,
+    argv: &[String],
+    print_id: bool,
+    keep: bool,
+) -> anyhow::Result<u64> {
     let cwd = std::env::current_dir().ok();
     let mut params = json!({
         "session": t.session,
         "where": place,
         "argv": argv,
+        "keep": keep,
     });
     if let Some(p) = pane_id() {
         params["pane"] = Value::from(p);
@@ -334,10 +386,12 @@ fn open_program(t: &Target, place: &str, argv: &[String], print_id: bool) -> any
         params["cwd"] = Value::from(c.display().to_string());
     }
     let opened = crate::call(t, "pane.open", Some(params))?;
-    if print_id && let Some(id) = opened.get("pane").and_then(Value::as_u64) {
+    let id = opened.get("pane").and_then(Value::as_u64);
+    let id = id.context("the server did not say which pane it opened")?;
+    if print_id {
         println!("{id}");
     }
-    Ok(())
+    Ok(id)
 }
 
 /// The `tos` command line (its own `main`).
@@ -383,11 +437,16 @@ fn run(tos: Tos) -> anyhow::Result<ExitCode> {
     if let Some(args) = termos {
         return crate::run_cli(std::iter::once("termos".to_owned()).chain(args));
     }
+    if let TosCmd::Status(args) = &cmd {
+        // To the terminal, whichever it is: no server is asked.
+        crate::status_cmd::run(args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let t = target()?;
     let named = |name: &str| on_pane(&t, name);
     match cmd {
         // Handled above.
-        TosCmd::Termos(_) => {}
+        TosCmd::Termos(_) | TosCmd::Status(_) => {}
         TosCmd::Menu => named("menu")?,
         TosCmd::Split {
             side,
@@ -402,21 +461,43 @@ fn run(tos: Tos) -> anyhow::Result<ExitCode> {
             if command.is_empty() {
                 named(&format!("pane.split-{place}"))?;
             } else {
-                open_program(&t, place, &command, print_id)?;
+                open_program(&t, place, &command, print_id, false)?;
             }
         }
         TosCmd::Run {
             float,
+            wait,
+            keep,
             print_id,
             command,
         } => {
-            open_program(&t, if float { "float" } else { "auto" }, &command, print_id)?;
+            let place = if float { "float" } else { "auto" };
+            let pane = open_program(&t, place, &command, print_id, keep)?;
+            if wait {
+                return waiting::wait(&t, pane, &For::Exit, None);
+            }
+        }
+        TosCmd::Wait {
+            pane,
+            text,
+            agent,
+            timeout,
+        } => {
+            if Some(pane) == pane_id() {
+                bail!("this is pane {pane}: it would wait for itself");
+            }
+            let what = match text {
+                Some(pattern) => For::Text(pattern),
+                None if agent => For::Agent,
+                None => For::Command,
+            };
+            return waiting::wait(&t, pane, &what, timeout);
         }
         TosCmd::Float { print_id, command } => {
             if command.is_empty() {
                 named("pane.float")?;
             } else {
-                open_program(&t, "float", &command, print_id)?;
+                open_program(&t, "float", &command, print_id, false)?;
             }
         }
         TosCmd::Panes => {
@@ -425,14 +506,21 @@ fn run(tos: Tos) -> anyhow::Result<ExitCode> {
             for p in panes.as_array().into_iter().flatten() {
                 let id = p.get("id").and_then(Value::as_u64).unwrap_or_default();
                 let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-                let workspace = p.get("workspace").and_then(Value::as_u64).unwrap_or(0) + 1;
+                // By its number, as on its tab.
+                let workspace = p.get("workspace").and_then(Value::as_u64).unwrap_or(0);
                 let mark = if Some(id) == me { "*" } else { " " };
+                // One that stayed when its program had ended.
+                let kind = match (p.get("ended"), p.get("exit")) {
+                    (None, _) => text("kind"),
+                    (_, Some(exit)) => format!("exit {exit}"),
+                    (_, None) => "ended".to_owned(),
+                };
                 let title = Some(text("name"))
                     .filter(|n| !n.is_empty())
                     .unwrap_or_else(|| text("title"));
                 println!(
-                    "{mark}{id:<4} {workspace:<3} {:<9} {title:<30} {}",
-                    text("kind"),
+                    "{mark}{id:<4} {workspace:<3} {kind:<9} {:<12} {title:<30} {}",
+                    how_it_stands(p),
                     text("cwd")
                 );
             }
@@ -737,6 +825,12 @@ mod tests {
         assert!(
             matches!(t.cmd, Some(TosCmd::Run { float: false, ref command, .. }) if command.len() == 2)
         );
+        let t = Tos::try_parse_from(["tos", "run", "-w", "make", "-w"]).expect("parses");
+        assert!(matches!(
+            t.cmd,
+            Some(TosCmd::Run { wait: true, keep: false, ref command, .. }) if command == &["make", "-w"]
+        ));
+        assert!(Tos::try_parse_from(["tos", "wait", "7", "--text", "x", "--agent"]).is_err());
         // Anything else is a termos subcommand.
         let t = Tos::try_parse_from(["tos", "lang", "install", "go"]).expect("parses");
         assert!(matches!(t.cmd, Some(TosCmd::Termos(ref a)) if a == &["lang", "install", "go"]));

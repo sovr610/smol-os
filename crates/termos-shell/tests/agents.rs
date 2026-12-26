@@ -8,11 +8,11 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use termos_core::agents::{Act, Agents, Asks, Gone, Key, Kind, Place, Question, Row, State};
+use termos_core::agents::{Act, Agents, Asks, Calm, Gone, Key, Kind, Place, Question, Row, State};
 use termos_core::app::{App, AppAttention, AppEffect};
 use termos_core::config::Config;
 use termos_core::ids::{ClientId, PaneId};
-use termos_core::input::{KeyCode, KeyEvent};
+use termos_core::input::{KeyCode, KeyEvent, Mods, MouseButton, MouseEvent, MouseKind};
 use termos_core::paths::Paths;
 use termos_core::proto::{ClientMsg, PROTOCOL_VERSION};
 use termos_render::caps::Caps;
@@ -30,6 +30,7 @@ const ROWS: u16 = 30;
 /// What an app window heard from the desktop.
 #[derive(Default)]
 struct Heard {
+    covered: bool,
     wants: Option<AppAttention>,
     pasted: String,
     placed: Option<Place>,
@@ -59,6 +60,9 @@ impl App for Window {
     fn focused(&mut self) {
         self.read(|h| h.focused += 1);
     }
+    fn covered(&mut self, covered: bool) {
+        self.read(|h| h.covered = covered);
+    }
     fn seen(&mut self) {
         self.read(|h| h.seen += 1);
     }
@@ -86,6 +90,15 @@ impl termos_core::app::Launcher for Window {
         _: &termos_core::app::LaunchContext<'_>,
     ) -> Result<Box<dyn App>, String> {
         Ok(Box::new(self.clone()))
+    }
+}
+
+fn hello() -> ClientMsg {
+    ClientMsg::Hello {
+        version: PROTOCOL_VERSION,
+        caps: Caps::default(),
+        cols: COLS,
+        rows: ROWS,
     }
 }
 
@@ -134,15 +147,7 @@ impl Harness {
             power: false,
         };
         let mut desktop = Desktop::new(opts, config, tx, COLS, ROWS).expect("desktop starts");
-        desktop.handle_client(
-            C,
-            ClientMsg::Hello {
-                version: PROTOCOL_VERSION,
-                caps: Caps::default(),
-                cols: COLS,
-                rows: ROWS,
-            },
-        );
+        desktop.handle_client(C, hello());
         let mut h = Self {
             desktop,
             agents,
@@ -153,6 +158,11 @@ impl Harness {
         };
         h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
         h
+    }
+
+    /// As if the user had looked at where the keys go now.
+    async fn rest(&self) {
+        tokio::time::sleep(Calm::TIME).await;
     }
 
     fn run(&mut self, command: &str) {
@@ -207,6 +217,9 @@ impl Harness {
                 account: Some("work".into()),
                 cwd: Some("/w/app".into()),
                 said: None,
+                pid: None,
+                of_subagent: false,
+                reminder: false,
             })
             .expect("a pane");
     }
@@ -500,6 +513,8 @@ async fn only_the_user_types_into_a_question() {
     // may have been a stray key, or the first of several: until the agent
     // goes on, the rest is theirs too.
     h.desktop.focus_pane(Some(pane)).expect("the pane");
+    let _ = h.screen();
+    h.rest().await;
     h.desktop.handle_client(C, ClientMsg::Paste(": yes".into()));
     let rows = h.rows();
     assert!(rows.iter().all(|r| r.state != State::Asks), "{rows:?}");
@@ -513,6 +528,307 @@ async fn only_the_user_types_into_a_question() {
     h.type_text("y");
     h.event(pane, EventKind::Working, "");
     assert_eq!(send(&mut h), Ok(Ok(())));
+}
+
+/// Something else than the user brings the keys to a pane that asks: a
+/// program through the control socket, or another pane that closes. Who types
+/// on answers nothing there; where nothing is asked, no key is lost.
+#[tokio::test(flavor = "current_thread")]
+async fn a_key_meant_for_another_pane_answers_nothing() {
+    let mut h = Harness::new().await;
+    let asks = h.desktop.focused().expect("a pane");
+    h.run("pane.split-right");
+    let shell = h.desktop.focused().expect("a pane");
+    h.type_text("echo on");
+    // The user is in the middle of a sentence. A program shows the agent.
+    let to = |h: &mut Harness, pane: PaneId| {
+        let shown = h.desktop.for_control(|d| d.bring_to_front(pane));
+        shown.expect("not refused").expect("the pane");
+    };
+    let typed = |h: &Harness, pane: PaneId| -> String {
+        h.desktop.read_pane(Some(pane), 50).expect("text").concat()
+    };
+    to(&mut h, asks);
+    h.type_text("exxxe");
+    h.wait_for("the keys", |_, d| {
+        let text = d.read_pane(Some(asks), 50).expect("text").concat();
+        text.contains("exxxe")
+    })
+    .await;
+    // Now it asks, and it happens again.
+    to(&mut h, shell);
+    h.type_text("e");
+    h.event(asks, EventKind::NeedsYou, "wants to use Bash");
+    to(&mut h, asks);
+    let start = Instant::now();
+    while start.elapsed() < Calm::TIME * 2 {
+        h.type_text("y");
+        h.desktop.handle_client(C, ClientMsg::Paste("yy".into()));
+        let _ = h.screen();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(h.screen().contains("just come forward"), "{}", h.screen());
+    assert!(!typed(&h, asks).contains('y'));
+    assert_eq!(h.desktop.waiting().len(), 1);
+    // The user has seen it: this one is meant.
+    h.rest().await;
+    h.type_text("y");
+    assert!(h.desktop.waiting().is_empty());
+
+    // Who goes there with a key or a click of their own knows it.
+    h.event(asks, EventKind::NeedsYou, "wants to use Edit");
+    to(&mut h, shell);
+    h.rest().await;
+    h.type_text("x");
+    h.run("pane.focus-left");
+    assert_eq!(h.desktop.focused(), Some(asks));
+    h.type_text("y");
+    assert!(h.desktop.waiting().is_empty());
+}
+
+/// A click in the window of an agent that reads the mouse can be the answer,
+/// as a key can.
+#[tokio::test(flavor = "current_thread")]
+async fn a_click_in_the_window_of_an_agent_can_answer() {
+    let mut h = Harness::new().await;
+    let pane = h.desktop.focused().expect("a pane");
+    // One in front that shows what it gets. A shell with line editing (macOS)
+    // takes a click for a key of its own.
+    #[cfg(unix)]
+    {
+        h.type_text("cat\n");
+        let runs = |d: &Desktop| d.pane(pane).expect("the pane").display_name() == "cat";
+        h.wait_for("the agent", |_, d| runs(d)).await;
+    }
+    h.run("pane.split-right");
+    let shell = h.desktop.focused().expect("a pane");
+    let mouse = b"\x1b[?1000h\x1b[?1006h".to_vec();
+    h.desktop.on_pty(PtyEvent::Output(pane, mouse));
+    let click = |h: &mut Harness, x: u16, kind: MouseKind| {
+        let m = MouseEvent {
+            kind,
+            x,
+            y: 5,
+            mods: Mods::empty(),
+        };
+        h.desktop.handle_client(C, ClientMsg::Mouse(m));
+    };
+    let left = MouseKind::Down(MouseButton::Left);
+    h.event(pane, EventKind::NeedsYou, "wants to use Bash");
+    // The click that goes there mostly only does that; and the wheel turns.
+    click(&mut h, 3, left);
+    assert_eq!(h.desktop.focused(), Some(pane));
+    assert_eq!(h.state(), State::Asks);
+    click(&mut h, 3, MouseKind::ScrollUp);
+    click(&mut h, 3, MouseKind::Up(MouseButton::Left));
+    assert_eq!(h.state(), State::Asks);
+    click(&mut h, 3, left);
+    assert_eq!(h.state(), State::WORKING);
+    assert!(h.desktop.waiting().is_empty());
+    // What it needs next is told again.
+    h.event(pane, EventKind::NeedsYou, "wants to use Bash");
+    assert_eq!(h.state(), State::Asks);
+    // A program brings it under the pointer: that click is not for it.
+    click(&mut h, 80, left);
+    assert_eq!(h.desktop.focused(), Some(shell));
+    let shown = h.desktop.for_control(|d| d.bring_to_front(pane));
+    shown.expect("not refused").expect("the pane");
+    let _ = h.screen();
+    // Nor does the program hear that the button was let go again: that alone
+    // is a click to some.
+    #[cfg(unix)]
+    let heard = {
+        let seen = |d: &Desktop| {
+            let text = d.read_pane(Some(pane), 200).expect("text").concat();
+            text.matches("[<0;").count()
+        };
+        // Presses and releases that did get there, as the terminal echoes them.
+        h.wait_for("the clicks before", |_, d| seen(d) == 3).await;
+        seen
+    };
+    click(&mut h, 3, left);
+    click(&mut h, 3, MouseKind::Up(MouseButton::Left));
+    assert_eq!(h.state(), State::Asks);
+    #[cfg(unix)]
+    {
+        h.rest().await;
+        h.type_text("zq");
+        h.wait_for("a key after it", |_, d| {
+            let text = d.read_pane(Some(pane), 200).expect("text").concat();
+            text.contains("zq")
+        })
+        .await;
+        assert_eq!(heard(&h.desktop), 3);
+    }
+}
+
+/// Stop is Esc in the agent's window, only in the middle of its turn: in a
+/// question it would be an answer.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn stop_presses_esc_while_an_agent_works() {
+    let mut h = Harness::new().await;
+    let pane = h.desktop.focused().expect("a pane");
+    let runs = |d: &Desktop| d.pane(pane).expect("the pane").display_name() == "cat";
+    h.type_text("cat -v\n");
+    h.wait_for("the agent", |_, d| runs(d)).await;
+    h.event(pane, EventKind::Started, "");
+    let row = h.rows()[0].clone();
+    assert!(!row.can_stop, "it has nothing to stop");
+    assert_eq!(h.agents.stop(row.key), Err(Gone));
+    h.event(pane, EventKind::Working, "");
+    assert!(h.rows()[0].can_stop);
+    assert_eq!(h.agents.stop(row.key), Ok(()));
+    // It has begun to ask by the time the word gets here.
+    h.event(pane, EventKind::NeedsYou, "wants to use Bash");
+    let done = h.desktop.take_answers();
+    assert!(
+        matches!(&done[..], [Err(why)] if why.contains("not working any more")),
+        "{done:?}"
+    );
+    assert!(!h.rows()[0].can_stop);
+    assert_eq!(h.agents.stop(row.key), Err(Gone));
+    h.event(pane, EventKind::Working, "");
+    h.rows();
+    assert_eq!(h.agents.stop(row.key), Ok(()));
+    assert_eq!(h.desktop.take_answers(), []);
+    // It called in another way, and the user has pressed a key there: nobody
+    // knows what that was. What cannot be done is not offered.
+    h.desktop
+        .on_pty(PtyEvent::Output(pane, b"\x1b]9;Look here\x07".to_vec()));
+    h.type_text("z");
+    assert_eq!(h.state(), State::WORKING);
+    assert!(!h.rows()[0].can_stop);
+    h.event(pane, EventKind::Working, "");
+    assert!(h.rows()[0].can_stop);
+    // One Esc: the terminal shows it, and `cat` with the end of the line.
+    h.type_text("|\n");
+    let screen = h.wait_for("the key", |s, _| s.matches('|').count() == 2);
+    let screen = screen.await;
+    assert_eq!(screen.matches("^[").count(), 2, "{screen}");
+    h.desktop
+        .handle_client(C, ClientMsg::Key(KeyEvent::ctrl('c')));
+    h.wait_for("the shell", |_, d| !runs(d)).await;
+}
+
+/// One in the background has no pane to go to: that it waits is said.
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_in_the_background_is_no_place_to_go() {
+    let mut h = Harness::new().await;
+    h.run("agent.waiting");
+    assert!(h.screen().contains("no agent is waiting"), "{}", h.screen());
+    let seat = h.agents.seat();
+    let now = Instant::now();
+    let row = |state| Row::new(Key::fresh(), Kind::Background, "claude", state, now);
+    seat.set(vec![row(State::Asks)]);
+    h.run("agent.waiting");
+    let screen = h.screen();
+    assert!(
+        screen.contains("claude in the background needs"),
+        "{screen}"
+    );
+}
+
+/// A window hears when something is drawn over it, before it draws itself.
+#[tokio::test(flavor = "current_thread")]
+async fn a_window_hears_what_lies_over_it() {
+    let mut h = Harness::new().await;
+    h.run("center.open");
+    let covered = |h: &mut Harness| {
+        let _ = h.screen();
+        h.window.read(|w| w.covered)
+    };
+    assert!(!covered(&mut h));
+    // A message has its place in the status line.
+    h.desktop
+        .post(termos_shell::notify::Level::Warn, "x".repeat(300));
+    assert!(!covered(&mut h));
+    for box_over in ["palette", "keys", "search.all", "menu"] {
+        h.run(box_over);
+        assert!(covered(&mut h), "{box_over}");
+        h.desktop
+            .handle_client(C, ClientMsg::Key(KeyEvent::plain(KeyCode::Esc)));
+        assert!(!covered(&mut h), "{box_over}");
+    }
+    // The logo that greets who attaches: a key takes it away, and counts.
+    let config = h._dir.path().join("config/config.toml");
+    let text = std::fs::read_to_string(&config).expect("read");
+    let text = text.replace("animations = false", "animations = true");
+    let text = text.replace("splash = false", "splash = true");
+    std::fs::write(&config, text).expect("write");
+    h.desktop.reload_config();
+    h.desktop.handle_client(C, hello());
+    assert!(covered(&mut h), "the logo");
+    h.desktop
+        .handle_client(C, ClientMsg::Key(KeyEvent::plain(KeyCode::Down)));
+    assert!(!covered(&mut h));
+    // Another window over it, though the keys stay with the first.
+    let window = h.desktop.focused().expect("the window");
+    h.run("pane.float");
+    assert!(!covered(&mut h), "it is a tile now");
+    h.run("pane.new-float");
+    assert!(covered(&mut h));
+    h.desktop.focus_pane(Some(window)).expect("the window");
+    assert!(covered(&mut h));
+}
+
+/// While a larger terminal is in use, a smaller one shows a part of the
+/// session. What comes from there answers nothing: its user reads the rest
+/// first.
+#[tokio::test(flavor = "current_thread")]
+async fn who_sees_a_part_answers_nothing() {
+    const SMALL: ClientId = ClientId(2);
+    let mut h = Harness::new().await;
+    let pane = h.desktop.focused().expect("a pane");
+    let attach = |h: &mut Harness| {
+        let small = ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            caps: Caps::default(),
+            cols: 40,
+            rows: 10,
+        };
+        h.desktop.handle_client(SMALL, small);
+    };
+    let key = |h: &mut Harness, client: ClientId| {
+        h.desktop
+            .handle_client(client, ClientMsg::Key(KeyEvent::ch('y')));
+    };
+    attach(&mut h);
+    key(&mut h, C);
+    assert_eq!(h.desktop.cols(), COLS);
+    h.event(pane, EventKind::NeedsYou, "wants to use Bash");
+    h.rest().await;
+    key(&mut h, SMALL);
+    assert_eq!(h.desktop.waiting().len(), 1, "it was no answer");
+    assert_eq!(h.desktop.cols(), 40, "but shows all from now on");
+    h.rest().await;
+    key(&mut h, SMALL);
+    assert!(h.desktop.waiting().is_empty());
+
+    // A window that counts from when the keys came to it.
+    h.run("center.open");
+    let focused = |h: &Harness| h.window.read(|w| w.focused);
+    key(&mut h, C);
+    let before = focused(&h);
+    key(&mut h, C);
+    assert_eq!(focused(&h), before, "it sees all of it");
+    key(&mut h, SMALL);
+    assert!(focused(&h) > before);
+    let before = focused(&h);
+    key(&mut h, SMALL);
+    assert_eq!(focused(&h), before);
+    // Where it never shows more, no key there is an answer.
+    let config = h._dir.path().join("config/config.toml");
+    let mut text = std::fs::read_to_string(&config).expect("read");
+    text.push_str("[session]\nwindow-size = \"largest\"\n");
+    std::fs::write(&config, text).expect("write");
+    h.desktop.reload_config();
+    key(&mut h, C);
+    for _ in 0..3 {
+        let before = focused(&h);
+        key(&mut h, SMALL);
+        assert!(focused(&h) > before);
+    }
 }
 
 /// The key goes where the first row of the list is, and shows it.

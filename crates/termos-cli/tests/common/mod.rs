@@ -53,6 +53,16 @@ struct Shared {
     closed: bool,
 }
 
+/// What Claude Code says of itself to its hooks: the tests can run in one.
+const OF_CLAUDE_CODE: &[&str] = &[
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_KIND",
+    "CLAUDE_JOB_DIR",
+    "CLAUDE_PID",
+    "CLAUDE_PROJECT_DIR",
+];
+
 /// An isolated home, config, state and runtime directory. Dropping it
 /// stops the server started in it.
 pub struct Env {
@@ -153,6 +163,9 @@ impl Env {
             .env_remove("TERMOS")
             .env_remove("TERMOS_PANE")
             .env_remove("TMUX");
+        for var in OF_CLAUDE_CODE {
+            cmd.env_remove(var);
+        }
         for (k, v) in self.vars() {
             cmd.env(k, v);
         }
@@ -201,10 +214,15 @@ impl Termos {
 
     /// `termos ARGS` on a terminal in an environment made beforehand.
     pub fn spawn(env: Arc<Env>, args: &[&str]) -> Self {
+        Self::spawn_sized(env, args, (COLS, ROWS))
+    }
+
+    /// The same on a terminal of this size.
+    pub fn spawn_sized(env: Arc<Env>, args: &[&str], (cols, rows): (u16, u16)) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
-                rows: ROWS,
-                cols: COLS,
+                rows,
+                cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -215,6 +233,9 @@ impl Termos {
         cmd.env_remove("TMUX");
         // Run from an SSH session or not, the terminal here is local.
         for var in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
+            cmd.env_remove(var);
+        }
+        for var in OF_CLAUDE_CODE {
             cmd.env_remove(var);
         }
         for (k, v) in env.vars() {
@@ -228,7 +249,7 @@ impl Termos {
         let nz = |v: u16| NonZeroU16::new(v).expect("non-zero");
         let shared = Arc::new((
             Mutex::new(Shared {
-                parser: vt100::Parser::new(nz(ROWS), nz(COLS), 0),
+                parser: vt100::Parser::new(nz(rows), nz(cols), 0),
                 raw: Vec::new(),
                 generation: 0,
                 closed: false,
@@ -257,8 +278,9 @@ impl Termos {
                 // attributes (crossterm's keyboard-protocol probe), and the
                 // cursor position (ConPTY asks when it starts and holds
                 // back all output until it gets the answer).
-                // Like kitty: graphics, its keyboard protocol and a 10×20
-                // cell, in the order the capability probe asks, DA1 last.
+                // Like kitty: graphics, its keyboard protocol, a 10×20 cell
+                // and programs' own status, in the order the capability probe
+                // asks, DA1 last.
                 let mut answer = Vec::new();
                 if chunk.windows(7).any(|w| w == b"\x1b_Gi=31") {
                     answer.extend_from_slice(b"\x1b_Gi=31;OK\x1b\\");
@@ -269,6 +291,9 @@ impl Termos {
                 }
                 if chunk.windows(5).any(|w| w == b"\x1b[16t") {
                     answer.extend_from_slice(b"\x1b[6;20;10t");
+                }
+                if chunk.windows(9).any(|w| w == b"\x1b]7501;?\x1b") {
+                    answer.extend_from_slice(b"\x1b]7501;?:states=idle,working\x1b\\");
                 }
                 if chunk.windows(3).any(|w| w == b"\x1b[c") {
                     answer.extend_from_slice(b"\x1b[?62;22c");

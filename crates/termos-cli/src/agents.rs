@@ -128,7 +128,8 @@ pub(crate) enum AgentCmd {
         #[arg(long)]
         cli: String,
         /// The event's JSON (Codex's `notify` passes it here); else it
-        /// is read from standard input.
+        /// is read from standard input. `waits`: read there, and the CLI
+        /// gives this hook the time to wait for the user's answer.
         json: Option<String>,
     },
     /// Run an external agent preset here (what `agent.external` opens).
@@ -1007,6 +1008,7 @@ fn external_command(
         // accounts made before TermOS had hooks.
         if let Some(a) = &launch.account {
             crate::agent_hooks::ensure(config, a);
+            crate::coding_agents::refresh(a);
         }
         chosen = Some(launch);
     }

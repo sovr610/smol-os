@@ -12,7 +12,7 @@ own models.
 
 | Skill | What it teaches |
 | --- | --- |
-| `termos` | Working inside TermOS: servers, watchers and REPLs in panes of their own (`open_pane`, `tos run -p`), reading them (`read_pane`, `tos read`), opening files for you, notifications, the clipboard, TermOS's commands |
+| `termos` | Working inside TermOS: servers, watchers and REPLs in panes of their own (`open_pane`, `tos run -p`), reading them (`read_pane`, `tos read`), builds and tests that you can watch (`run_in_pane`, `tos run --wait`), waiting for a pane (`wait_for_pane`, `tos wait`), opening files for you, notifications, the clipboard, TermOS's commands |
 | `termos-dev` | Languages through `termos lang`, project templates, a project's build, run and test tasks, your editor and the Git UI (as panes, for you) |
 | `termos-agents` | Asking TermOS's own agent or a local model with `termos agent ask`; your accounts and usage, which only you switch |
 

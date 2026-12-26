@@ -114,6 +114,9 @@ pub struct Caps {
     /// shows a workspace of its own, laid out at its own size, instead of
     /// the session's.
     pub own_workspace: bool,
+    /// The terminal said that it reads what programs say they are doing
+    /// (OSC 7501).
+    pub program_status: bool,
 }
 
 impl Default for Caps {
@@ -133,6 +136,7 @@ impl Default for Caps {
             remote: false,
             reduced_motion: false,
             own_workspace: false,
+            program_status: false,
         }
     }
 }
@@ -259,6 +263,8 @@ impl Caps {
         self.cell_px = r.cell_px.or(self.cell_px);
         self.window_px = r.window_px.or(self.window_px);
         self.background = r.background.or(self.background);
+        // tmux answers for itself, when it reads them.
+        self.program_status = r.program_status;
     }
 
     /// Fills in the cell size from the text-area size when the terminal
@@ -530,6 +536,16 @@ mod tests {
             probed("windows-terminal").background,
             Some(Rgb::new(12, 12, 12))
         );
+    }
+
+    #[test]
+    fn only_a_terminal_that_answered_reads_reports() {
+        assert!(FIXTURES.iter().all(|(n, _, _)| !probed(n).program_status));
+        let mut caps = detect(&[("TERM", "tmux-256color")]);
+        caps.apply_replies(&crate::probe::parse_replies(
+            b"\x1b]7501;?\x1b\\\x1b[?1;2;4c",
+        ));
+        assert!(caps.in_tmux && caps.program_status);
     }
 
     #[test]

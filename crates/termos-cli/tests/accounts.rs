@@ -313,6 +313,40 @@ fn a_conversation_continues_under_another_account() {
     );
 }
 
+/// The table an older TermOS wrote into Codex's settings gets what it lacks
+/// when a Codex window opens. Where TermOS's server is not registered, it
+/// stays that way.
+#[test]
+fn a_codex_window_brings_its_mcp_table_up_to_date() {
+    let w = world();
+    let env = &w.env;
+    let file = env.path().join(".codex/config.toml");
+    let open = || {
+        let out = env.run(&["agent", "external", "codex"]);
+        assert!(out.status.success(), "{out:?}");
+        std::fs::read_to_string(&file).expect("config")
+    };
+    assert_eq!(open(), "model = \"fixture-model\"\n");
+    let old = "model = \"fixture-model\"\n\n[mcp_servers.termos]\ncommand = \"/old/termos\"\nargs = [\"mcp\", \"serve\"]\n\n[mcp_servers.termos.tools.read_pane]\napproval_mode = \"approve\"\n";
+    // Kept elsewhere, as many keep their settings.
+    let kept = env.path().join("dotfiles.toml");
+    std::fs::write(&kept, old).expect("write");
+    std::fs::remove_file(&file).expect("remove");
+    std::os::unix::fs::symlink(&kept, &file).expect("link");
+    let new = open();
+    assert_eq!(std::fs::read_to_string(&kept).expect("read"), new);
+    for part in [
+        "tool_timeout_sec = 600",
+        "\"TERMOS_PANE\"",
+        "[mcp_servers.termos.tools.run_in_pane]\napproval_mode = \"prompt\"",
+        "[mcp_servers.termos.tools.read_pane]\napproval_mode = \"approve\"",
+    ] {
+        assert!(new.contains(part), "{part}: {new}");
+    }
+    assert!(!new.contains("/old/termos"), "{new}");
+    assert_eq!(open(), new);
+}
+
 /// Claude Code's plan limits reach TermOS through its status line: TermOS's
 /// command keeps them per account and still shows the user's own line.
 #[test]

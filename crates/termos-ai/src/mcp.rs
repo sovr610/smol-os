@@ -9,13 +9,16 @@
 //! secret store. Its tools reach the model as `mcp__<server>__<tool>`,
 //! and every call goes through the permission engine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
-use rmcp::model::{CallToolRequestParams, ContentBlock};
-use rmcp::service::RunningService;
-use rmcp::{RoleClient, ServiceExt as _};
+use rmcp::RoleClient;
+use rmcp::model::{
+    CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, Implementation,
+    ProtocolVersion,
+};
+use rmcp::service::{ClientLifecycleMode, ClientServiceExt as _, RunningService};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use termos_core::config::agents::{McpServerConfig, SandboxMode};
@@ -23,7 +26,7 @@ use termos_core::config::agents::{McpServerConfig, SandboxMode};
 use crate::provider::ToolSpec;
 use crate::sandbox::{self, Capabilities, Spec};
 
-type Client = RunningService<RoleClient, ()>;
+type Client = RunningService<RoleClient, ClientConfig>;
 
 /// Prefix of MCP tool names as the model sees them.
 pub const PREFIX: &str = "mcp__";
@@ -73,8 +76,14 @@ impl Hub {
                 continue;
             };
             let started = match (&cfg.url, cfg.command.is_empty()) {
-                (Some(url), true) => connect_http(url, cfg, keys.get(name)).await,
-                (None, false) => spawn_stdio(cfg, launch).await,
+                (Some(url), true) => {
+                    let start = |how| connect_http(url, cfg, keys.get(name), how);
+                    connect(url, start).await
+                }
+                (None, false) => {
+                    let start = |how| spawn_stdio(cfg, launch, how);
+                    connect(&cfg.command.join("\0"), start).await
+                }
                 (Some(_), false) => Err("give either `command` or `url`, not both".into()),
                 (None, true) => Err("needs a `command` or a `url`".into()),
             };
@@ -116,6 +125,20 @@ impl Hub {
     /// The tools to offer the model.
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools.iter().map(|(_, _, s)| s.clone()).collect()
+    }
+
+    /// One that knows a tool, and no server to call.
+    #[cfg(test)]
+    pub(crate) fn with_tool(server: &str, tool: &str) -> Self {
+        let spec = ToolSpec {
+            name: format!("{PREFIX}{server}__{tool}"),
+            description: String::new(),
+            schema: serde_json::json!({}),
+        };
+        Self {
+            tools: vec![(server.to_owned(), tool.to_owned(), spec)],
+            ..Self::default()
+        }
     }
 
     /// Server and tool behind a model-facing name.
@@ -168,7 +191,61 @@ impl Hub {
     }
 }
 
-async fn spawn_stdio(cfg: &McpServerConfig, launch: &Launch<'_>) -> Result<Client, String> {
+/// Servers that spoke only an older version of MCP: they are asked in that
+/// first the next time, until TermOS ends.
+static OLDER: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Mutex::default);
+
+/// Connects to the server `key`, which `start` starts anew each time.
+///
+/// Since 2026-07-28 MCP has no opening. An older server says so when it is
+/// asked in the new way, or says nothing for ten seconds, and is then opened
+/// as before on the same connection. Some end instead, or answer too late:
+/// those are started once more and opened as before.
+async fn connect<F: Future<Output = Result<Client, String>>>(
+    key: &str,
+    start: impl Fn(ClientLifecycleMode) -> F,
+) -> Result<Client, String> {
+    let newest = ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+    };
+    let is_older = OLDER.lock().is_ok_and(|o| o.contains(key));
+    let (first, second) = if is_older {
+        (ClientLifecycleMode::Initialize, newest)
+    } else {
+        (newest, ClientLifecycleMode::Initialize)
+    };
+    let client = match start(first).await {
+        Ok(client) => client,
+        Err(_) => {
+            tracing::debug!("an MCP server is started once more, for another version of MCP");
+            start(second).await?
+        }
+    };
+    let version = client.peer_info().map(|i| i.protocol_version.clone());
+    if let (Some(version), Ok(mut older)) = (version, OLDER.lock()) {
+        if version.has_initialize() {
+            older.insert(key.to_owned());
+        } else {
+            older.remove(key);
+        }
+    }
+    Ok(client)
+}
+
+/// How TermOS introduces itself: a server that is opened is asked for the
+/// newest version that has an opening.
+fn introduction() -> ClientConfig {
+    let termos = Implementation::new("termos", env!("CARGO_PKG_VERSION"));
+    ClientConfig::new(ClientCapabilities::default(), termos)
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+}
+
+async fn spawn_stdio(
+    cfg: &McpServerConfig,
+    launch: &Launch<'_>,
+    how: ClientLifecycleMode,
+) -> Result<Client, String> {
     let spec = Spec {
         workspace: launch.workspace.to_owned(),
         writable: cfg.write_paths.clone(),
@@ -197,9 +274,9 @@ async fn spawn_stdio(cfg: &McpServerConfig, launch: &Launch<'_>) -> Result<Clien
         .map_err(|e| format!("cannot start {}: {e}", cfg.command[0]))?;
     // Read for as long as it runs, so it never waits for a full pipe; the
     // last lines say why it did not start.
-    let said = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let said = Arc::new(Mutex::new(std::collections::VecDeque::new()));
     let reader = stderr.map(|s| tokio::spawn(last_lines(s, Arc::clone(&said))));
-    match ().serve(transport).await {
+    match introduction().serve_with_lifecycle(transport, how).await {
         Ok(client) => Ok(client),
         Err(e) => {
             if let Some(r) = reader {
@@ -222,7 +299,7 @@ async fn spawn_stdio(cfg: &McpServerConfig, launch: &Launch<'_>) -> Result<Clien
 /// Keeps the last few lines of `from`, without control characters.
 async fn last_lines(
     from: impl tokio::io::AsyncRead + Unpin,
-    into: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    into: Arc<Mutex<std::collections::VecDeque<String>>>,
 ) {
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
     const LINES: usize = 3;
@@ -258,6 +335,7 @@ async fn connect_http(
     url: &str,
     cfg: &McpServerConfig,
     key: Option<&SecretString>,
+    how: ClientLifecycleMode,
 ) -> Result<Client, String> {
     use rmcp::transport::StreamableHttpClientTransport;
     use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -270,44 +348,82 @@ async fn connect_http(
     let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
     config.auth_header = key.map(|k| k.expose_secret().to_owned());
     let transport = StreamableHttpClientTransport::with_client(client, config);
-    ().serve(transport).await.map_err(|e| e.to_string())
+    let client = introduction().serve_with_lifecycle(transport, how).await;
+    client.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    /// What an old server does with a request it does not know, before it is
+    /// opened.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Unknown {
+        Refuses,
+        /// Says nothing at all.
+        IsSilent,
+        /// Ends, as those made with older versions of rmcp do.
+        Ends,
+        /// It is no old server: it has no `initialize`.
+        IsNew,
+    }
+
+    /// Its starts, and the methods that came.
+    type Heard = Arc<Mutex<Vec<String>>>;
+
     /// A minimal MCP server speaking JSON-RPC lines on a duplex pipe.
-    async fn fake_server(stream: tokio::io::DuplexStream) {
+    async fn fake_server(stream: tokio::io::DuplexStream, kind: Unknown, heard: Heard) {
         let (r, mut w) = tokio::io::split(stream);
         let mut lines = BufReader::new(r).lines();
+        let mut opened = kind == Unknown::IsNew;
         while let Ok(Some(line)) = lines.next_line().await {
             let msg: Value = serde_json::from_str(&line).expect("json");
+            let method = msg["method"].as_str().unwrap_or_default().to_owned();
+            heard.lock().expect("lock").push(method.clone());
             let Some(id) = msg.get("id").cloned() else {
                 continue;
             };
-            let result = match msg["method"].as_str() {
-                Some("initialize") => serde_json::json!({
-                    "protocolVersion": msg["params"]["protocolVersion"],
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "fake", "version": "1"}
-                }),
-                Some("tools/list") => serde_json::json!({"tools": [{
+            let version = &msg["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"];
+            let unknown = json!({"error": {"code": -32601, "message": "unknown"}});
+            let mut reply = match (method.as_str(), opened) {
+                (_, true) if kind == Unknown::IsNew && version != "2026-07-28" => unknown,
+                ("server/discover", true) => json!({"result": {
+                    "supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}},
+                    "ttlMs": 0, "cacheScope": "private"
+                }}),
+                ("initialize", false) => {
+                    opened = true;
+                    assert_eq!(msg["params"]["protocolVersion"], "2025-11-25");
+                    assert_eq!(msg["params"]["clientInfo"]["name"], "termos");
+                    json!({"result": {
+                        "protocolVersion": msg["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "fake", "version": "1"}
+                    }})
+                }
+                ("tools/list", true) => json!({"result": {"tools": [{
                     "name": "shout",
                     "description": "Upper-cases text",
                     "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}
-                }]}),
-                Some("tools/call") => {
-                    let text = msg["params"]["arguments"]["text"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_uppercase();
-                    serde_json::json!({"content": [{"type": "text", "text": text}], "isError": false})
+                }], "ttlMs": 0, "cacheScope": "private"}}),
+                ("tools/call", true) => {
+                    let text = msg["params"]["arguments"]["text"].as_str().unwrap_or("");
+                    json!({"result": {
+                        "content": [{"type": "text", "text": text.to_uppercase()}], "isError": false
+                    }})
                 }
-                _ => serde_json::json!({}),
+                (_, false) if kind == Unknown::IsSilent => continue,
+                (_, false) if kind == Unknown::Ends => return,
+                _ => unknown,
             };
-            let reply = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result});
+            reply["jsonrpc"] = json!("2.0");
+            reply["id"] = id;
+            if kind == Unknown::IsNew && reply["result"].is_object() {
+                reply["result"]["resultType"] = json!("complete");
+            }
             let mut out = serde_json::to_vec(&reply).expect("json");
             out.push(b'\n');
             if w.write_all(&out).await.is_err() {
@@ -316,12 +432,27 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn tools_are_listed_named_and_called() {
-        let (ours, theirs) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(fake_server(theirs));
-        let (r, w) = tokio::io::split(ours);
-        let client = ().serve((r, w)).await.expect("initialize");
+    /// Connects to a server of this kind, and says what it heard until then.
+    async fn open(kind: Unknown, key: &str) -> (Client, Vec<String>) {
+        let heard = Heard::default();
+        let start = |how| {
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            heard.lock().expect("lock").push("start".into());
+            tokio::spawn(fake_server(theirs, kind, heard.clone()));
+            async move {
+                let client = introduction().serve_with_lifecycle(tokio::io::split(ours), how);
+                client.await.map_err(|e| e.to_string())
+            }
+        };
+        let client = connect(key, start).await.expect("a connection");
+        let heard = heard.lock().expect("lock").clone();
+        let requests = heard
+            .into_iter()
+            .filter(|m| !m.starts_with("notifications"));
+        (client, requests.collect())
+    }
+
+    async fn is_usable(client: Client) {
         let mut hub = Hub::default();
         hub.add("demo", client).await.expect("tools");
         let specs = hub.specs();
@@ -333,12 +464,53 @@ mod tests {
                 .starts_with("[MCP server demo] Upper-cases")
         );
         assert_eq!(hub.lookup("mcp__demo__shout"), Some(("demo", "shout")));
-        let (text, failed) = hub
-            .call("demo", "shout", &serde_json::json!({"text": "hi"}))
-            .await;
+        let (text, failed) = hub.call("demo", "shout", &json!({"text": "hi"})).await;
         assert_eq!((text.as_str(), failed), ("HI", false));
-        let (text, failed) = hub.call("nope", "x", &serde_json::json!({})).await;
+        let (text, failed) = hub.call("nope", "x", &json!({})).await;
         assert!(failed && text.contains("not connected"));
         hub.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_new_server_is_not_opened() {
+        for _ in 0..2 {
+            let (client, heard) = open(Unknown::IsNew, "new").await;
+            assert_eq!(heard, ["start", "server/discover"]);
+            is_usable(client).await;
+        }
+    }
+
+    /// However an old server takes the new way to ask, it is opened in the
+    /// end, and at once the next time.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn old_servers_are_opened_as_before() {
+        let once: &[&str] = &["start", "server/discover", "initialize"];
+        let twice: &[&str] = &["start", "server/discover", "start", "initialize"];
+        for (kind, first) in [
+            (Unknown::Refuses, once),
+            (Unknown::IsSilent, once),
+            (Unknown::Ends, twice),
+        ] {
+            let key = format!("{kind:?}");
+            let (client, heard) = open(kind, &key).await;
+            assert_eq!(heard, first, "{kind:?}");
+            is_usable(client).await;
+            let (client, heard) = open(kind, &key).await;
+            assert_eq!(heard, ["start", "initialize"], "{kind:?}");
+            is_usable(client).await;
+        }
+        // One that was brought up to date in between.
+        let (client, heard) = open(Unknown::IsNew, "Refuses").await;
+        assert_eq!(heard, ["start", "initialize", "start", "server/discover"]);
+        is_usable(client).await;
+        let (_, heard) = open(Unknown::IsNew, "Refuses").await;
+        assert_eq!(heard, ["start", "server/discover"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_server_that_does_not_start_says_why() {
+        let start = |_| async { Err("no such program".to_owned()) };
+        let why = connect("none", start).await.expect_err("no server");
+        assert_eq!(why, "no such program");
     }
 }

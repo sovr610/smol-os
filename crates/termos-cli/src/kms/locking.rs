@@ -11,7 +11,8 @@
 //!   back through a channel to the console's loop.
 //! - **Idle suspend:** on battery, after `[power] suspend-after-minutes`
 //!   without input. A machine with no battery never arms it; on mains
-//!   power it looks again after the same time.
+//!   power it looks again after the same time, and so it does while an agent
+//!   is at work ([`super::idle`]).
 //! - **Brightness:** the keys write the backlight (the group `video` may).
 
 use std::io;
@@ -58,6 +59,8 @@ pub(super) struct Done {
 pub(super) struct Settings {
     pub(super) lock_after: Option<Duration>,
     pub(super) suspend_after: Option<Duration>,
+    /// For how long without input an agent at work holds that back.
+    pub(super) agent_hold: Duration,
     pub(super) lid: LidAction,
     pub(super) has_battery: bool,
     pub(super) time_format: TimeFormat,
@@ -77,10 +80,10 @@ pub(super) struct Settings {
 
 impl Settings {
     pub(super) fn new(cfg: &Config, state_dir: &Path) -> Self {
-        let minutes = |m: u32| (m > 0).then(|| Duration::from_secs(u64::from(m) * 60));
-        Self {
-            lock_after: minutes(cfg.lock.after_minutes),
-            suspend_after: minutes(cfg.power.suspend_after_minutes),
+        let mut settings = Self {
+            lock_after: None,
+            suspend_after: None,
+            agent_hold: Duration::ZERO,
             lid: cfg.power.lid,
             has_battery: !termos_hw::power::read().batteries.is_empty(),
             time_format: cfg.clock.time_format,
@@ -90,7 +93,19 @@ impl Settings {
             boottest: Path::new("/run/termos/boottest").exists(),
             nolock: std::fs::read_to_string("/proc/cmdline")
                 .is_ok_and(|c| c.split_whitespace().any(|w| w == "termos.nolock")),
-        }
+        };
+        settings.follow(cfg);
+        settings
+    }
+
+    /// Takes over what a config says, also one that was changed since.
+    pub(super) fn follow(&mut self, cfg: &Config) {
+        let minutes = |m: u32| (m > 0).then(|| Duration::from_secs(u64::from(m) * 60));
+        self.lock_after = minutes(cfg.lock.after_minutes);
+        self.suspend_after = minutes(cfg.power.suspend_after_minutes);
+        self.agent_hold = Duration::from_secs(u64::from(cfg.power.agent_hours) * 60 * 60);
+        self.lid = cfg.power.lid;
+        self.time_format = cfg.clock.time_format;
     }
 }
 
@@ -213,7 +228,7 @@ impl Console {
                 let _ = std::fs::remove_file(f);
             }
         }
-        self.last_input = Instant::now();
+        self.idle.last_input = Instant::now();
         for o in &mut self.outputs {
             o.screen.repaint();
             if was_locked {
@@ -293,8 +308,7 @@ impl Console {
             Job::VtLock => return Ok(()),
             Job::Suspend => {
                 self.suspending = false;
-                self.last_input = now;
-                self.suspend_checked = now;
+                self.idle.woke(now);
                 tracing::info!("awake again");
                 // The displays may have lost their modes while asleep.
                 for o in &mut self.outputs {
@@ -401,13 +415,13 @@ impl Console {
             && !self.settings.nolock
             && let Some(d) = self.settings.lock_after
         {
-            t.push(self.last_input + d);
+            t.push(self.idle.last_input + d);
         }
         if self.settings.has_battery
             && !self.suspending
             && let Some(d) = self.settings.suspend_after
         {
-            t.push(self.last_input.max(self.suspend_checked) + d);
+            t.push(self.idle.next_look(d));
         }
         if let Some(l) = &self.lock {
             t.extend(l.deadline());
@@ -433,20 +447,38 @@ impl Console {
             && self
                 .settings
                 .lock_after
-                .is_some_and(|d| now >= self.last_input + d)
+                .is_some_and(|d| now >= self.idle.last_input + d)
         {
             self.lock_now()?;
         }
         if self.settings.has_battery
             && !self.suspending
             && let Some(d) = self.settings.suspend_after
-            && now >= self.last_input.max(self.suspend_checked) + d
+            && now >= self.idle.next_look(d)
+            && self.idle.is_over(now, self.settings.agent_hold)
+            && termos_hw::power::read().on_battery()
         {
-            self.suspend_checked = now;
-            if termos_hw::power::read().on_battery() {
-                self.suspend_now()?;
-            }
+            self.suspend_now()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_config_counts_at_once() {
+        let mut cfg = Config::default();
+        let mut s = Settings::new(&cfg, Path::new("/nonexistent"));
+        assert_eq!(s.agent_hold, Duration::from_secs(2 * 60 * 60));
+        cfg.power.agent_hours = 0;
+        cfg.power.suspend_after_minutes = 5;
+        cfg.lock.after_minutes = 0;
+        s.follow(&cfg);
+        assert_eq!(s.agent_hold, Duration::ZERO);
+        assert_eq!(s.suspend_after, Some(Duration::from_secs(5 * 60)));
+        assert_eq!(s.lock_after, None);
     }
 }

@@ -151,6 +151,11 @@ pub trait App: Send {
     }
     /// The keys come to this window now; before, they went somewhere else.
     fn focused(&mut self) {}
+    /// Whether something else will be drawn over a part of this window. Told
+    /// before each [`App::render`]: what cannot be seen must not be answered.
+    fn covered(&mut self, covered: bool) {
+        let _ = covered;
+    }
     /// The folder an agent's window works in; `None` for everything else.
     /// Text for the agent can then be pasted into it (`pane.ask-agent`).
     fn works_in(&self) -> Option<std::path::PathBuf> {
@@ -304,6 +309,19 @@ pub trait Launcher: Send + Sync {
     /// `dir` just now (D-141).
     fn checks_running(&self, _dir: &std::path::Path, _ctx: &LaunchContext<'_>) -> Option<String> {
         None
+    }
+
+    /// Writes the user's answer to an agent's question ([`Row::question`]) into
+    /// an audit log, before it is given. What cannot be written down is not
+    /// allowed.
+    ///
+    /// [`Row::question`]: crate::agents::Row::question
+    fn note_answer(
+        &self,
+        _row: &crate::agents::Row,
+        _answer: crate::agents::Answer,
+    ) -> Result<(), String> {
+        Err("there is no audit log here".into())
     }
 
     /// What a new pane in `dir` gets when `dir` is in a worktree: its

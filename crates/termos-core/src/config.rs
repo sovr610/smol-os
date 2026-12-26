@@ -485,6 +485,9 @@ pub struct PowerConfig {
     /// On battery, suspend after this many minutes without input (0:
     /// never).
     pub suspend_after_minutes: u32,
+    /// Not while an agent is at work, for at most this many hours without
+    /// input (0: also then).
+    pub agent_hours: u32,
     /// At this charge (percent) the image suspends, after a 30-second
     /// countdown (0: never). A toast comes at 20% and a notification at
     /// 10% before it.
@@ -498,6 +501,7 @@ impl Default for PowerConfig {
         Self {
             lid: LidAction::Suspend,
             suspend_after_minutes: 20,
+            agent_hours: 2,
             critical: 5,
             brightness: None,
         }
@@ -1129,6 +1133,7 @@ at-start = false         # start locked, like a login
 [power]
 lid = "suspend"          # suspend | lock | nothing, when a laptop's lid closes
 suspend-after-minutes = 20   # on battery, suspend after this long without input (0: never)
+agent-hours = 2          # an agent at work holds that back, for this long without input (0: it does not)
 critical = 5             # percent: suspend after a 30-second countdown (0: never)
 # brightness = 70        # percent, at start
 
@@ -1182,8 +1187,10 @@ editor = "auto"
 # AI agents in windows (see docs/agents.md): palette → "agent", or prefix a.
 default-profile = "default"   # the profile agent.open uses
 history = true                # keep conversations (mode 0600) to resume them
+answer-from-center = true     # Allow and Deny for Claude Code and Codex in the command center
 claude-lsp = false            # Claude Code windows get TermOS's language servers (much memory)
 codex-daemon = false          # let Codex windows share its background server
+ask-each-run = false          # Claude Code asks before every command it runs in a window of TermOS
 undo = true                   # keep each turn's files in the repository, to take a turn back
 undo-days = 7                 # for so many days, also when undo is switched off (docs/undo.md)
 # Providers. API keys are never written here: name them as keyring:<name>
@@ -1509,7 +1516,7 @@ position = "top"
     fn lock_power_and_clock() {
         let c = parse(
             "[lock]\nafter-minutes = 0\nat-start = true\n\
-             [power]\nlid = \"lock\"\ncritical = 0\nbrightness = 40\n\
+             [power]\nlid = \"lock\"\ncritical = 0\nbrightness = 40\nagent-hours = 0\n\
              [clock]\nntp-servers = [\"time.example.org\"]\ntime-format = \"12h\"\n",
         )
         .expect("valid");
@@ -1517,6 +1524,8 @@ position = "top"
         assert!(c.lock.at_start);
         assert_eq!(c.power.lid, LidAction::Lock);
         assert_eq!(c.power.suspend_after_minutes, 20);
+        assert_eq!(c.power.agent_hours, 0);
+        assert_eq!(Config::default().power.agent_hours, 2);
         assert_eq!(c.power.critical, 0);
         assert_eq!(c.power.brightness, Some(40));
         assert_eq!(c.clock.ntp_servers, ["time.example.org"]);

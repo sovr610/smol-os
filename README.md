@@ -8,25 +8,24 @@ toolchains, editor and LSP/DAP built in, and AI-native, with sandboxed agents
 and local model inference.
 
 TermOS runs in two modes:
-- **Hosted:** a normal program inside any terminal emulator on Linux, macOS or WSL2.
+- **Hosted:** a normal program inside any terminal on Linux, macOS or Windows.
 - **Bare metal:** a Linux + Buildroot image that boots straight into TermOS and draws to the display through DRM/KMS. Targets are x86_64, aarch64 and Raspberry Pi.
 
 ## Status
 
-**Milestone M1: a tmux-style desktop in hosted mode.** You get:
-- panes with splits and layout presets;
-- floating windows you can drag, resize and snap;
-- workspaces;
-- a command palette, key hints and copy mode;
-- full mouse support;
-- live-reloading configuration.
+Most of the plan up to milestone M14e is built. You get:
+- panes, floating windows, workspaces and layouts, with keys or the mouse;
+- sessions that go on when you detach, and come back after a restart;
+- a command palette, key hints, copy mode, and settings that apply at once;
+- Claude Code, Codex, Gemini CLI and TermOS's own agent in windows, and one
+  list that says which of them needs you.
 
-Detach and reattach come next, in M3. See [ROADMAP.md](ROADMAP.md).
+[ROADMAP.md](ROADMAP.md) says what is done and what comes next.
 
 ## Try it
 
 TermOS needs the Rust toolchain pinned in `rust-toolchain.toml`; rustup
-installs it automatically. It runs on Linux, macOS or WSL2.
+installs it automatically.
 
 ```bash
 cargo run --release -p termos-cli
@@ -59,7 +58,10 @@ That checks the latency, idle-CPU and memory budgets on a release build
 ## Documentation
 
 - [docs/getting-started.md](docs/getting-started.md): using TermOS.
-- [docs/agents.md](docs/agents.md): AI agents: providers, keys, permissions, the sandbox, audit logs.
+- [docs/sessions.md](docs/sessions.md): detaching, SSH, restoring sessions, scripting with `termos msg`, waiting for a pane.
+- [docs/tos.md](docs/tos.md): the `tos` command in every pane.
+- [docs/agents.md](docs/agents.md): AI agents: providers, keys, permissions, the sandbox, audit logs; Claude Code and Codex in TermOS's windows.
+- [docs/skills.md](docs/skills.md): what TermOS teaches the coding CLIs that run in it.
 - [docs/installing.md](docs/installing.md): packages for each system, shell completions, moving your settings to another machine.
 - [docs/gallery.md](docs/gallery.md): themes, layouts and widgets to install, signed.
 - [docs/bare-metal.md](docs/bare-metal.md): TermOS as the whole system: installing from the live ISO, updates, Wi-Fi, building images, booting them in QEMU, the console.
@@ -71,6 +73,7 @@ That checks the latency, idle-CPU and memory budgets on a release build
 - [docs/checks.md](docs/checks.md): the project's tests and linter run by TermOS, in the sandbox, and what a result says about the code.
 - [docs/review.md](docs/review.md): reviewing what changed in any git folder, answering the agent that did it, committing; what the agents did each day.
 - [docs/worktrees.md](docs/worktrees.md): a git worktree per task, with its own branch, ports and workspace; merging it or opening a pull request.
+- [docs/center.md](docs/center.md): the command center: every agent in one list, Allow and Deny, costs, the machine.
 - [docs/attention.md](docs/attention.md): the agent that needs you marked and one key away, agents continuing after a restore, command blocks (jump between prompts, copy one command's output, failed commands marked).
 - [ARCHITECTURE.md](ARCHITECTURE.md): how the system is put together.
 - [ROADMAP.md](ROADMAP.md): milestones M0–M14g and open work.

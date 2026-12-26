@@ -362,6 +362,40 @@ impl Icon {
     ];
 }
 
+/// How an agent or a program in a pane stands, as one sign on its tab. Unlike
+/// icons, which only decorate, it is there in every set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mark {
+    /// Waits for the user.
+    NeedsYou,
+    Failed,
+    /// Finished, and not seen yet.
+    Done,
+    /// At work. It stands still: a turning one would draw frames for as long
+    /// as an agent works.
+    Working,
+}
+
+impl Mark {
+    pub const ALL: [Mark; 4] = [Mark::NeedsYou, Mark::Failed, Mark::Done, Mark::Working];
+
+    /// One cell in every set; plain text with no icons, as for a spinner. No
+    /// `!`, which is a tab's sign for a bell.
+    pub fn glyph(self, set: IconSet) -> &'static str {
+        let [unicode, nerd, ascii] = match self {
+            Mark::NeedsYou => ["\u{25cf}", "\u{f111}", "?"],
+            Mark::Failed => ["\u{2717}", "\u{f00d}", "X"],
+            Mark::Done => ["\u{2713}", "\u{f00c}", "+"],
+            Mark::Working => ["\u{22ef}", "\u{f141}", "~"],
+        };
+        match set {
+            IconSet::Unicode => unicode,
+            IconSet::Nerd => nerd,
+            IconSet::Ascii | IconSet::None => ascii,
+        }
+    }
+}
+
 /// How often a spinner moves on (D-090).
 pub const SPINNER_FRAME: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -427,6 +461,23 @@ mod tests {
             assert_eq!(set.to_string().parse::<IconSet>(), Ok(set));
         }
         assert!("emoji".parse::<IconSet>().is_err());
+    }
+
+    #[test]
+    fn every_mark_is_one_cell_and_another_in_every_set() {
+        for set in IconSet::ALL {
+            let glyphs: std::collections::BTreeSet<&str> =
+                Mark::ALL.iter().map(|m| m.glyph(set)).collect();
+            assert_eq!(glyphs.len(), Mark::ALL.len(), "{set}");
+            for g in glyphs {
+                assert_eq!((g.chars().count(), g.width()), (1, 1), "{set}: {g:?}");
+                assert!(!g.chars().any(emoji_prone), "{set}: {g:?}");
+                let plain = matches!(set, IconSet::Ascii | IconSet::None);
+                assert_eq!(g.is_ascii(), plain, "{set}: {g:?}");
+                // A tab's other signs.
+                assert!(!["*", "-", "!", "Z"].contains(&g), "{set}: {g:?}");
+            }
+        }
     }
 
     #[test]

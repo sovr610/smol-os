@@ -178,6 +178,42 @@ pub async fn connect_frontend(
     ))
 }
 
+/// A control client's connection, for who has to know that the server is
+/// there before it waits for an answer.
+#[derive(Debug)]
+pub struct Control {
+    reader: BufReader<LocalRead>,
+    write: LocalWrite,
+}
+
+impl Control {
+    pub async fn open(path: &Path) -> Result<Self, ConnectError> {
+        let (_, reader, write) = handshake(path, &Hello::new(ConnKind::Control)).await?;
+        Ok(Self { reader, write })
+    }
+
+    /// One request and its answer, which can take as long as the method says.
+    pub async fn call(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, ConnectError> {
+        let req = Request::new(1, method, params);
+        self.write.write_all(wire::to_line(&req).as_bytes()).await?;
+        let line = read_line(&mut self.reader)
+            .await?
+            .ok_or_else(|| ConnectError::Protocol("the server closed the connection".into()))?;
+        match wire::parse_message(&line) {
+            Ok(Message::Response(resp)) => resp.into_result().map_err(ConnectError::Rpc),
+            Ok(Message::Request(r)) => Err(ConnectError::Protocol(format!(
+                "expected a response, got `{}`",
+                r.method
+            ))),
+            Err(e) => Err(ConnectError::Protocol(e.message)),
+        }
+    }
+}
+
 /// Makes one control call (`termos msg`): hello as a control client, one
 /// request, one response.
 pub async fn control_call(
@@ -185,20 +221,7 @@ pub async fn control_call(
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, ConnectError> {
-    let (_, mut reader, mut write) = handshake(path, &Hello::new(ConnKind::Control)).await?;
-    let req = Request::new(1, method, params);
-    write.write_all(wire::to_line(&req).as_bytes()).await?;
-    let line = read_line(&mut reader)
-        .await?
-        .ok_or_else(|| ConnectError::Protocol("the server closed the connection".into()))?;
-    match wire::parse_message(&line) {
-        Ok(Message::Response(resp)) => resp.into_result().map_err(ConnectError::Rpc),
-        Ok(Message::Request(r)) => Err(ConnectError::Protocol(format!(
-            "expected a response, got `{}`",
-            r.method
-        ))),
-        Err(e) => Err(ConnectError::Protocol(e.message)),
-    }
+    Control::open(path).await?.call(method, params).await
 }
 
 #[cfg(test)]

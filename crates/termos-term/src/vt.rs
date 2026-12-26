@@ -40,6 +40,19 @@ pub enum VtEvent {
     /// A command the shell marked finished (OSC 133 `D` after `C`),
     /// with how long it ran (D-118).
     Finished(crate::blocks::Finished),
+    /// The shell shows its prompt (OSC 133 `A`).
+    Prompt,
+    /// OSC 7501: what the program says it is doing.
+    Status(crate::program_status::Message),
+    /// The program asks whether that is read here (`bel`: how the question
+    /// ended). Who reads it answers with [`crate::program_status::answer`],
+    /// in the order of the other replies: a program that sees the one to DA1
+    /// first takes this as unsupported.
+    AsksStatus {
+        bel: bool,
+    },
+    /// The terminal was reset (`ESC c`): nothing said before stands.
+    Reset,
 }
 
 /// Terminal modes the desktop needs for routing input.
@@ -114,6 +127,34 @@ pub trait VtBackend: Send {
     /// when it has marked nothing, so there is no telling (D-118).
     fn command_running(&self) -> Option<bool> {
         None
+    }
+    /// How the first command from block `from` on stands, or without it the
+    /// last one (OSC 133).
+    fn command(&self, _from: Option<u64>) -> Option<crate::blocks::Command> {
+        None
+    }
+    /// The block that what is typed now belongs to; `None` when the shell
+    /// marks nothing.
+    fn typed_into(&self) -> Option<u64> {
+        None
+    }
+    /// Whether to keep what is printed for [`VtBackend::take_printed`], and
+    /// whether all of it: else, where the shell marks its commands, without
+    /// prompts and command lines.
+    fn collect(&mut self, _on: bool, _all: bool) {}
+    /// What was printed since the last call, as it came.
+    fn take_printed(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+    /// The lines on the screen that commands from block `from` on printed
+    /// (`None`: all of them), wherever the view is.
+    fn printed_on_screen(&self, _from: Option<u64>) -> Vec<String> {
+        Vec::new()
+    }
+    /// The line the cursor is in, also while it is hidden: its end, when it
+    /// goes over many rows.
+    fn cursor_line(&self) -> String {
+        String::new()
     }
     /// When a synchronized update (DEC 2026) started by the program must be
     /// flushed even if it never ends it.
@@ -191,6 +232,10 @@ pub struct AlacrittyVt {
     blocks: crate::blocks::Tracker,
     /// kitty notifications (OSC 99) being assembled.
     notices: crate::signals::KittyNotices,
+    /// What was printed, while somebody collects it, and whether prompts and
+    /// command lines are wanted too.
+    printed: Option<Vec<u8>>,
+    prints_all: bool,
 }
 
 impl std::fmt::Debug for AlacrittyVt {
@@ -266,6 +311,8 @@ impl AlacrittyVt {
             defaults: (default_rgb(256), default_rgb(257)),
             blocks: crate::blocks::Tracker::default(),
             notices: crate::signals::KittyNotices::default(),
+            printed: None,
+            prints_all: false,
         }
     }
 
@@ -278,6 +325,7 @@ impl AlacrittyVt {
         self.term = Term::new(term_config(self.scrollback), &size, self.listener.clone());
         self.parser = Processor::new();
         self.guard = crate::kbguard::KeyboardStackGuard::default();
+        self.pending.push(VtEvent::Reset);
     }
 
     fn drain_listener(&mut self) {
@@ -542,7 +590,10 @@ impl VtBackend for AlacrittyVt {
         for piece in pieces {
             match piece {
                 crate::intercept::Piece::Bytes(b) => self.output(&b),
-                crate::intercept::Piece::Osc { number, body } => self.osc(number, &body),
+                crate::intercept::Piece::Osc { number, body, bel } => {
+                    self.osc(number, &body, bel);
+                }
+                crate::intercept::Piece::Reset => self.pending.push(VtEvent::Reset),
                 crate::intercept::Piece::Kitty(body) => self.kitty(&body),
                 crate::intercept::Piece::Sixel { data, .. } => self.sixel(&data),
                 crate::intercept::Piece::CellSizeQuery => {
@@ -835,6 +886,47 @@ impl VtBackend for AlacrittyVt {
             .then(|| self.blocks.phase() == crate::blocks::Phase::Output)
     }
 
+    fn command(&self, from: Option<u64>) -> Option<crate::blocks::Command> {
+        self.blocks.command(from)
+    }
+
+    fn typed_into(&self) -> Option<u64> {
+        self.blocks.typed_into()
+    }
+
+    fn collect(&mut self, on: bool, all: bool) {
+        self.printed = on.then(|| self.printed.take().unwrap_or_default());
+        self.prints_all = all;
+    }
+
+    fn take_printed(&mut self) -> Vec<u8> {
+        self.printed
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    fn printed_on_screen(&self, from: Option<u64>) -> Vec<String> {
+        self.scan_printed(from)
+    }
+
+    fn cursor_line(&self) -> String {
+        /// A question is not longer; a line without an end can fill the
+        /// whole history.
+        const ROWS: i32 = 8;
+        let g = self.term.grid();
+        let top = -i32::try_from(g.history_size()).unwrap_or(0);
+        let last = g.cursor.point.line.0;
+        let top = top.max(last - ROWS + 1);
+        let mut line = last;
+        let mut text = self.row_text(line).0;
+        while line > top && self.row_text(line - 1).1 {
+            line -= 1;
+            text.insert_str(0, &self.row_text(line).0);
+        }
+        text.trim_end().to_owned()
+    }
+
     fn sync_deadline(&self) -> Option<Instant> {
         self.parser.sync_timeout().sync_timeout()
     }
@@ -903,13 +995,27 @@ impl AlacrittyVt {
             bytes = &bytes[i + 1..];
         }
         if !bytes.is_empty() {
+            if self.prints()
+                && let Some(printed) = &mut self.printed
+            {
+                printed.extend_from_slice(bytes);
+            }
             self.parse(bytes);
         }
     }
 
-    /// A notification or a shell mark.
-    fn osc(&mut self, number: u16, body: &[u8]) {
+    /// A notification, a shell mark or a status report.
+    fn osc(&mut self, number: u16, body: &[u8], bel: bool) {
+        use crate::program_status::{self, Message};
         use crate::signals::{Mark, Signal};
+        if number == program_status::NUMBER {
+            match program_status::parse(body) {
+                Some(Message::Query) => self.pending.push(VtEvent::AsksStatus { bel }),
+                Some(m) => self.pending.push(VtEvent::Status(m)),
+                None => {}
+            }
+            return;
+        }
         if number == 99 {
             if let Some(n) = self.notices.feed(body) {
                 self.pending.push(VtEvent::Notify(n));
@@ -919,6 +1025,14 @@ impl AlacrittyVt {
         match crate::signals::parse(number, body) {
             Some(Signal::Notify(n)) => self.pending.push(VtEvent::Notify(n)),
             Some(Signal::Mark(m)) => {
+                let prompt = m == Mark::PromptStart;
+                // The command's last line ends with it.
+                if matches!(m, Mark::PromptStart | Mark::Finished(_))
+                    && self.prints()
+                    && let Some(printed) = &mut self.printed
+                {
+                    printed.push(b'\n');
+                }
                 let feed = match m {
                     Mark::PromptStart => Some(self.blocks.prompt_start()),
                     Mark::InputStart => self.blocks.input_start(),
@@ -934,6 +1048,9 @@ impl AlacrittyVt {
                 }
                 for f in self.blocks.take_finished() {
                     self.pending.push(VtEvent::Finished(f));
+                }
+                if prompt {
+                    self.pending.push(VtEvent::Prompt);
                 }
             }
             None => {}
@@ -994,6 +1111,56 @@ impl AlacrittyVt {
 
     fn block_of(c: &VtCell) -> Option<(u64, crate::blocks::Part)> {
         c.hyperlink().and_then(|l| crate::blocks::anchor(l.uri()))
+    }
+
+    /// Whether what comes now is collected: a program's output, as far as
+    /// the shell says it.
+    fn prints(&self) -> bool {
+        self.prints_all
+            || !self.blocks.marked()
+            || self.blocks.phase() == crate::blocks::Phase::Output
+    }
+
+    /// The text on the screen that is of no prompt or command line, from
+    /// where block `from` begins. When not even the prompt of an older one is
+    /// there, it all came later.
+    fn scan_printed(&self, from: Option<u64>) -> Vec<String> {
+        let g = self.term.grid();
+        let mut out = Vec::new();
+        let mut current = String::new();
+        let mut counts = true;
+        let mut begun = false;
+        for line in 0..i32::from(self.rows) {
+            let row = &g[Line(line)];
+            for x in 0..usize::from(self.cols) {
+                let c = &row[Column(x)];
+                if let Some((id, _)) = Self::block_of(c) {
+                    counts = from.is_none_or(|f| id >= f);
+                    // What stands above it is older.
+                    if !counts || (from == Some(id) && !begun) {
+                        begun = counts;
+                        out.clear();
+                        current.clear();
+                    }
+                    continue;
+                }
+                if !c
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    current.push(c.c);
+                    current.extend(c.zerowidth().into_iter().flatten());
+                }
+            }
+            let wraps = self.row_text(line).1 && line + 1 < i32::from(self.rows);
+            if !counts {
+                current.clear();
+            } else if !wraps {
+                out.push(current.trim_end().to_owned());
+                current.clear();
+            }
+        }
+        out
     }
 
     /// Finds the blocks in the history and on screen.
@@ -1976,6 +2143,40 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_asks_about_its_status_keeps_its_place() {
+        let mut vt = AlacrittyVt::new(20, 3, 0);
+        vt.advance(b"\x1b]7501;?\x07\x1b]7501;?\x1b\\\x1b[c\x1b]7501;?:x\x07");
+        assert_eq!(
+            vt.take_events(),
+            [
+                VtEvent::AsksStatus { bel: true },
+                VtEvent::AsksStatus { bel: false },
+                VtEvent::Reply(b"\x1b[?62;4;22c".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_prompts_and_resets_come_in_order() {
+        use crate::program_status::{Message, Record, State};
+        let mut vt = AlacrittyVt::new(20, 3, 0);
+        // Split anywhere.
+        for b in b"\x1b]7501;state=working\x07\x1b]133;A\x07\x1b]133;A;k=s\x07\x1b[!p\x1bc\x1b]7501;state=clear\x1b\\"
+        {
+            vt.advance(&[*b]);
+        }
+        assert_eq!(
+            vt.take_events(),
+            [
+                VtEvent::Status(Message::Set(None, Record::new(State::Working))),
+                VtEvent::Prompt,
+                VtEvent::Reset,
+                VtEvent::Status(Message::Clear(None)),
+            ]
+        );
+    }
+
+    #[test]
     fn notifications_become_events() {
         let mut vt = AlacrittyVt::new(10, 2, 0);
         vt.advance(b"\x1b]9;Build done\x07\x1b]777;notify;Codex;Approve?\x1b\\\x1b]99;i=1:d=0;Hi\x1b\\\x1b]99;i=1:p=body;there\x1b\\\x1b]9;4;1;20\x07");
@@ -2006,5 +2207,93 @@ mod tests {
         let b = vt.blocks();
         assert_eq!(b.len(), 1, "{b:?}");
         assert_eq!(b[0].state, crate::blocks::BlockState::Prompt);
+    }
+
+    const PROMPT: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07";
+
+    /// Who waits for a command learns how it stands, by its block.
+    #[test]
+    fn how_a_command_stands() {
+        use crate::blocks::Command;
+        let stands = |vt: &AlacrittyVt, from| {
+            vt.command(from).map(|c| match c {
+                Command::Running { block } => (block, None),
+                Command::Finished { block, exit, .. } => (block, Some(exit)),
+            })
+        };
+        let mut vt = AlacrittyVt::new(20, 5, 100);
+        assert_eq!((vt.command(None), vt.typed_into()), (None, None));
+        vt.advance(PROMPT);
+        assert_eq!((vt.command(None), vt.typed_into()), (None, Some(0)));
+        vt.advance(b"false\r\n\x1b]133;C\x07");
+        assert_eq!(stands(&vt, None), Some((0, None)));
+        assert_eq!(vt.typed_into(), Some(0), "the program reads it");
+        vt.advance(b"\x1b]133;D;1\x07");
+        assert_eq!(stands(&vt, None), Some((0, Some(Some(1)))));
+        // The next prompt is not there yet, but what is typed is for it.
+        assert_eq!((vt.typed_into(), vt.command(Some(1))), (Some(1), None));
+        // An empty line, and one given up with Ctrl-C, are no commands.
+        vt.advance(PROMPT);
+        vt.advance(b"\r\n\x1b]133;D;1\x07");
+        vt.advance(PROMPT);
+        vt.advance(b"make^C\r\n\x1b]133;D;130\x07");
+        vt.advance(PROMPT);
+        assert_eq!(stands(&vt, None), Some((0, Some(Some(1)))));
+        assert_eq!(vt.command(Some(1)), None);
+        vt.advance(b"make\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+        assert_eq!(stands(&vt, Some(1)), Some((3, Some(Some(0)))));
+        // Bash before 4.4 does not say that a command runs, nor how it ended.
+        let mut vt = AlacrittyVt::new(20, 5, 100);
+        vt.advance(PROMPT);
+        vt.advance(b"\r\n\x1b]133;D;0\x07");
+        vt.advance(PROMPT);
+        vt.advance(b"make\r\n");
+        assert_eq!(stands(&vt, None), Some((1, None)));
+        vt.advance(b"\x1b]133;D;0\x07");
+        assert_eq!(stands(&vt, None), Some((1, Some(None))));
+    }
+
+    /// What somebody looks for is not found in the line that was typed.
+    #[test]
+    fn what_commands_print_is_told_from_what_is_typed() {
+        let mut vt = AlacrittyVt::new(20, 6, 100);
+        vt.collect(true, false);
+        vt.advance(b"motd\r\n");
+        vt.advance(PROMPT);
+        vt.advance(b"echo old\r\n\x1b]133;C\x07old\r\n\x1b]133;D;0\x07");
+        assert_eq!(vt.take_printed(), b"motd\r\n\nold\r\n\n");
+        vt.advance(PROMPT);
+        vt.advance(b"echo ready");
+        assert_eq!(vt.take_printed(), b"");
+        vt.advance(b"\r\n\x1b]133;C\x07rea");
+        vt.advance(b"dy");
+        assert_eq!(vt.take_printed(), b"ready");
+        assert_eq!(vt.printed_on_screen(Some(1)), ["", "ready", ""]);
+        assert_eq!(vt.printed_on_screen(Some(2)), [""; 0]);
+        assert!(vt.printed_on_screen(None).contains(&"old".to_owned()));
+        // The command's last line ends with it, and the next prompt is none.
+        vt.advance(b"\x1b]133;D;0\x07");
+        vt.advance(PROMPT);
+        assert_eq!(vt.take_printed(), b"\n");
+        // Its own line has scrolled away: all of the screen is its output.
+        vt.advance(b"x\r\n\x1b]133;C\x07");
+        vt.advance(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\nabcdefghijklmnopqrstuvwxyz");
+        let screen = vt.printed_on_screen(Some(2));
+        assert_eq!(screen, ["3", "4", "5", "6", "abcdefghijklmnopqrstuvwxyz"]);
+        assert_eq!(vt.cursor_line(), "abcdefghijklmnopqrstuvwxyz");
+        // A line without an end: what is right before the cursor.
+        vt.advance(&[b'x'; 20 * 50]);
+        vt.advance(b"Password:");
+        let line = vt.cursor_line();
+        assert_eq!((line.len(), line.ends_with("xPassword:")), (155, true));
+        // Where marks say nothing of what counts, all of it does.
+        vt.advance(b"\x1b]133;D;0\x07");
+        vt.take_printed();
+        vt.collect(true, true);
+        vt.advance(b"still here");
+        assert_eq!(vt.take_printed(), b"still here");
+        vt.collect(false, false);
+        vt.advance(b"more");
+        assert_eq!(vt.take_printed(), b"");
     }
 }

@@ -3,7 +3,6 @@
 //! context menus, what the pointer is over (for hover highlights), double
 //! clicks, and clicks in the palette and the key list.
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use termos_core::agents::State;
@@ -703,51 +702,6 @@ impl Desktop {
         self.session.active_mut().set_focus(id);
         self.after_focus_change();
         Ok(())
-    }
-
-    /// Opens `argv` in a new pane beside `pane` (`right`, `down`, `auto`)
-    /// or in a floating window (`float`).
-    pub fn open_program(
-        &mut self,
-        pane: Option<PaneId>,
-        place: &str,
-        argv: Vec<String>,
-        cwd: Option<PathBuf>,
-    ) -> Result<PaneId, String> {
-        let how = match place {
-            "right" => Some(SplitHow::Right),
-            "down" => Some(SplitHow::Down),
-            "auto" => Some(SplitHow::Auto),
-            "float" => None,
-            other => return Err(format!("`{other}`: right, down, auto or float")),
-        };
-        let mut argv = argv.into_iter();
-        let program = argv.next().ok_or("no command to run")?;
-        self.focus_pane(pane)?;
-        let area = self.layout_area();
-        let cwd = cwd.or_else(|| self.focused_cwd());
-        let size = match how {
-            Some(_) => (area.w / 2, area.h / 2),
-            None => (area.w * 7 / 10, area.h * 7 / 10),
-        };
-        let id = self
-            .spawn_pane(cwd, size, Some((program, argv.collect())))
-            .map_err(|e| format!("cannot start it: {e}"))?;
-        match how {
-            Some(how) => {
-                if !self.session.active_mut().add_split(id, how, area) {
-                    self.close_pane(id);
-                    return Err("no space for a new pane".into());
-                }
-            }
-            None => {
-                self.session.active_mut().add_float(id, area);
-                self.animate(crate::anim::Kind::FloatOpen(id), Instant::now());
-            }
-        }
-        self.layout_changed = true;
-        self.dirty = true;
-        Ok(id)
     }
 
     /// Names `pane` (empty: its program's title again).

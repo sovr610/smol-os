@@ -74,6 +74,20 @@ pub struct Finished {
     pub ran: Duration,
 }
 
+/// How a command stands, for who waits for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Running {
+        block: u64,
+    },
+    Finished {
+        block: u64,
+        /// `None`: the shell did not say.
+        exit: Option<i32>,
+        ran: Option<Duration>,
+    },
+}
+
 /// Which part of a block a hidden link marks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Part {
@@ -118,6 +132,8 @@ pub(crate) struct Info {
     pub(crate) typed: Option<String>,
     /// When its output started (`C`).
     pub(crate) started: Option<Instant>,
+    /// How long it ran, once it has ended.
+    pub(crate) took: Option<Duration>,
 }
 
 /// The marks seen so far.
@@ -131,6 +147,8 @@ pub(crate) struct Tracker {
     failed: usize,
     /// Commands that finished since [`Tracker::take_finished`].
     done: Vec<Finished>,
+    /// The shell says when a command runs (`C`). Bash before 4.4 does not.
+    says_runs: bool,
 }
 
 fn open(id: u64, part: &str) -> Vec<u8> {
@@ -164,6 +182,7 @@ impl Tracker {
             && !info.finished
         {
             info.finished = true;
+            info.took = info.started.map(|s| s.elapsed());
             info.exit = if info.ran { exit } else { None };
             if info.exit.is_some_and(|e| e != 0) {
                 self.failed += 1;
@@ -180,6 +199,38 @@ impl Tracker {
             }
         }
         self.phase = Phase::Idle;
+    }
+
+    /// The first command from block `from` on; without it, the last one. An
+    /// empty line is none, nor one the user gave up.
+    pub(crate) fn command(&self, from: Option<u64>) -> Option<Command> {
+        let stands = |(id, i): (&u64, &Info)| {
+            let line = i.typed.is_some() || i.command.is_some();
+            let runs = i.ran || (line && !self.says_runs);
+            let block = *id;
+            if i.finished {
+                runs.then_some(Command::Finished {
+                    block,
+                    exit: i.exit,
+                    ran: i.took,
+                })
+            } else {
+                (runs && self.phase == Phase::Output).then_some(Command::Running { block })
+            }
+        };
+        match from {
+            Some(from) => self.info.range(from..).find_map(stands),
+            None => self.info.iter().rev().find_map(stands),
+        }
+    }
+
+    /// The block that what is typed now belongs to: of the command line, or
+    /// of the command that runs and reads it.
+    pub(crate) fn typed_into(&self) -> Option<u64> {
+        match self.phase {
+            Phase::Idle => self.marked().then_some(self.next),
+            _ => self.current,
+        }
     }
 
     /// The commands that finished since the last call.
@@ -223,6 +274,7 @@ impl Tracker {
     pub(crate) fn output_start(&mut self, explicit: bool) -> Option<Vec<u8>> {
         let id = self.current?;
         if explicit && let Some(info) = self.info.get_mut(&id) {
+            self.says_runs = true;
             info.ran = true;
             info.started.get_or_insert_with(Instant::now);
         }

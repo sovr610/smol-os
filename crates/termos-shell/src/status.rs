@@ -9,8 +9,9 @@ use termos_render::cell::Cell;
 use termos_render::grid::{Grid, Rect};
 use termos_render::theme::Theme;
 
-use termos_render::icons::Icon;
+use termos_render::icons::{Icon, IconSet, Mark};
 
+use crate::attention::Need;
 use crate::notify::Level;
 use crate::ui::{cut, truncate, width};
 
@@ -28,6 +29,54 @@ pub struct TabInfo {
     /// An agent there needs the user (`You`), or finished a turn not
     /// seen yet (`Done`) (D-115).
     pub attention: Option<crate::attention::Need>,
+    /// How many there need the user.
+    pub asking: usize,
+    /// An agent, or a program that says so, is at work there.
+    pub working: Option<AtWork>,
+}
+
+/// Work that goes on in a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AtWork {
+    /// In percent, where it says so.
+    pub progress: Option<u8>,
+}
+
+impl TabInfo {
+    /// The one sign for what goes on there: what the user has to do or to see
+    /// comes before what still runs (D-115).
+    fn mark(&self) -> Option<Mark> {
+        match self.attention {
+            Some(Need::You) => Some(Mark::NeedsYou),
+            Some(Need::Failed) => Some(Mark::Failed),
+            Some(Need::Done) => Some(Mark::Done),
+            None => self.working.map(|_| Mark::Working),
+        }
+    }
+
+    /// ` 1:api*⋯42% `; `percent`: there is room for how far it is.
+    fn text(&self, set: IconSet, percent: bool) -> String {
+        let mut flag = String::new();
+        if self.active {
+            flag.push('*');
+        } else if self.last {
+            flag.push('-');
+        }
+        if self.bell {
+            flag.push('!');
+        }
+        if self.zoomed {
+            flag.push('Z');
+        }
+        let mark = self.mark();
+        flag.push_str(mark.map_or("", |m| m.glyph(set)));
+        if let (Some(Mark::Working), Some(p)) = (mark, self.working.and_then(|w| w.progress))
+            && percent
+        {
+            flag.push_str(&format!("{p}%"));
+        }
+        format!(" {}:{}{flag} ", self.index, truncate(&self.name, 16))
+    }
 }
 
 /// Everything the status line shows.
@@ -63,7 +112,8 @@ pub struct StatusInfo<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StatusRegions {
     pub y: u16,
-    /// `(x_start, x_end_exclusive, workspace index)`.
+    /// `(x_start, x_end_exclusive, workspace index)`. The count of those that
+    /// need the user out of sight is one too: of the first of them.
     pub tabs: Vec<(u16, u16, usize)>,
     pub minimized: Vec<(u16, u16, PaneId)>,
     /// `(x_start, x_end_exclusive, widget index)`: where each widget is.
@@ -279,36 +329,58 @@ pub fn draw(
         theme.status_message,
         left_limit,
     );
+    // Where each tab ends. How far work is only where all are in sight with it.
+    let ends = |percent: bool| -> Vec<u16> {
+        let widths = info
+            .tabs
+            .iter()
+            .map(|t| width(&t.text(theme.icons, percent)));
+        widths
+            .scan(x, |end, w| {
+                *end = end.saturating_add(w);
+                Some(*end)
+            })
+            .collect()
+    };
+    let plus = if info.start_button { 3 } else { 0 };
+    let percent = ends(true)
+        .last()
+        .is_none_or(|end| *end + plus <= left_limit);
+    let ends = ends(percent);
+    // Tabs that need the user and do not fit are counted at the right.
+    let asking: usize = info.tabs.iter().map(|t| t.asking).sum();
+    let count = |n: usize| format!(" {}{n} ", Mark::NeedsYou.glyph(theme.icons));
+    let short_limit = left_limit.saturating_sub(width(&count(asking)));
+    let unseen: Vec<&TabInfo> = info
+        .tabs
+        .iter()
+        .zip(&ends)
+        // The sign has a space after it, which nobody misses.
+        .filter(|(t, end)| t.asking > 0 && **end > short_limit + 1)
+        .map(|(t, _)| t)
+        .collect();
+    let cut = ends.last().is_some_and(|end| *end > left_limit);
+    let n = unseen.iter().map(|t| t.asking).sum();
+    let from = left_limit.saturating_sub(width(&count(n)));
+    let left_limit = match unseen.first() {
+        Some(first) if cut && from >= x => {
+            let end = grid.put_str(from, y, &count(n), theme.status_prefix, left_limit);
+            regions.tabs.push((from, end, first.index));
+            from
+        }
+        _ => left_limit,
+    };
     for tab in &info.tabs {
-        let mut flag = String::new();
-        if tab.active {
-            flag.push('*');
-        } else if tab.last {
-            flag.push('-');
-        }
-        if tab.bell {
-            flag.push('!');
-        }
-        if tab.zoomed {
-            flag.push('Z');
-        }
-        // An agent waiting: a dot; a finished turn: a tick (D-115).
-        match tab.attention {
-            Some(crate::attention::Need::You) => flag.push('\u{25cf}'),
-            Some(crate::attention::Need::Done) => flag.push('\u{2713}'),
-            Some(crate::attention::Need::Failed) => flag.push('\u{2717}'),
-            None => {}
-        }
-        let text = format!(" {}:{}{} ", tab.index, truncate(&tab.name, 16), flag);
+        let text = tab.text(theme.icons, percent);
         let mut style = if tab.active || hovered(x, x + width(&text)) {
             theme.status_tab_active
         } else {
             theme.status_tab
         };
-        if tab.attention == Some(crate::attention::Need::You) && !tab.active {
+        if tab.attention == Some(Need::You) && !tab.active {
             style = style.fg(theme.colors.warn);
         }
-        if tab.attention == Some(crate::attention::Need::Failed) && !tab.active {
+        if tab.attention == Some(Need::Failed) && !tab.active {
             style = style.fg(theme.colors.error);
         }
         let start = x;
@@ -384,6 +456,8 @@ mod tests {
             last: false,
             bell: false,
             attention: None,
+            asking: 0,
+            working: None,
             zoomed: false,
         };
         let mut info = StatusInfo {
@@ -434,6 +508,8 @@ mod tests {
             last: false,
             bell: false,
             attention: None,
+            asking: 0,
+            working: None,
             zoomed: false,
         };
         let info = StatusInfo {
@@ -463,6 +539,141 @@ mod tests {
         insta::assert_snapshot!(out);
     }
 
+    /// Tabs called `work`, with what goes on in them; the first is active.
+    fn work(all: &[(Option<Need>, Option<u8>)]) -> StatusInfo<'static> {
+        let tabs = all
+            .iter()
+            .enumerate()
+            .map(|(index, (need, percent))| TabInfo {
+                index,
+                name: "work".into(),
+                active: index == 0,
+                last: false,
+                bell: false,
+                zoomed: false,
+                attention: *need,
+                asking: usize::from(*need == Some(Need::You)),
+                working: percent.map(|p| AtWork {
+                    progress: (p > 0).then_some(p),
+                }),
+            });
+        StatusInfo {
+            session: "main",
+            tabs: tabs.collect(),
+            clock: Some("12:34".into()),
+            start_button: true,
+            ..StatusInfo::default()
+        }
+    }
+
+    #[test]
+    fn what_goes_on_is_one_sign_in_every_set() {
+        use std::fmt::Write as _;
+        let you = Some(Need::You);
+        let info = work(&[
+            (None, Some(0)),
+            (you, Some(7)),
+            (Some(Need::Failed), None),
+            (Some(Need::Done), Some(7)),
+            (None, Some(42)),
+            (None, None),
+        ]);
+        let mut out = String::new();
+        let mut line = |cols: u16, icons: IconSet, info: &StatusInfo<'_>| {
+            let theme = Theme {
+                icons,
+                ..Theme::default()
+            };
+            let mut g = Grid::new(cols, 1);
+            draw(&mut g, 0, &theme, info);
+            writeln!(out, "{cols:<4}{icons:<8}{}", g.row_text(0)).expect("a line");
+        };
+        for icons in IconSet::ALL {
+            line(100, icons, &info);
+        }
+        // How far it is goes first when there is less room, and then what
+        // needs the user is counted.
+        for cols in [106, 77, 70, 34] {
+            line(cols, IconSet::Unicode, &info);
+        }
+        let many = work(&[(None, None), (None, Some(0)), (you, None), (you, None)]);
+        for cols in [60, 41, 40, 34, 10] {
+            line(cols, IconSet::Unicode, &many);
+        }
+        insta::assert_snapshot!(out);
+    }
+
+    /// The count at the right stands for tabs out of sight: a click goes to
+    /// the first of them.
+    #[test]
+    fn who_needs_the_user_out_of_sight_is_counted() {
+        let you = Some(Need::You);
+        let info = work(&[(you, None), (None, None), (you, None), (you, None)]);
+        let mut g = Grid::new(44, 1);
+        let (regions, _) = draw(&mut g, 0, &Theme::default(), &info);
+        let text = g.row_text(0);
+        assert!(text.trim_end().ends_with("\u{25cf}2  12:34"), "{text:?}");
+        let at = u16::try_from(text.chars().position(|c| c == '2').expect("the count"));
+        assert_eq!(regions.tab_at(at.expect("narrow"), 0), Some(2));
+        // In sight, each has its own sign.
+        let mut g = Grid::new(80, 1);
+        draw(&mut g, 0, &Theme::default(), &info);
+        assert!(!g.row_text(0).contains("\u{25cf}2"));
+    }
+
+    /// At every width each of those that need the user has its sign in sight or
+    /// is counted, as long as there is room for the count, and no two things
+    /// to click on share a cell.
+    #[test]
+    fn nobody_who_needs_the_user_is_lost_at_any_width() {
+        let you = Some(Need::You);
+        let all = [
+            (None, Some(42)),
+            (you, None),
+            (None, None),
+            (you, Some(7)),
+            (Some(Need::Failed), None),
+            (you, None),
+        ];
+        for icons in IconSet::ALL {
+            let theme = Theme {
+                icons,
+                ..Theme::default()
+            };
+            let sign = Mark::NeedsYou.glyph(icons);
+            for tabs in 1..=all.len() {
+                let mut info = work(&all[..tabs]);
+                info.tabs[tabs - 1].name = "\u{5b89}\u{5168}-work".into();
+                let asking: usize = info.tabs.iter().map(|t| t.asking).sum();
+                for cols in 1..=120 {
+                    let mut g = Grid::new(cols, 1);
+                    let (r, _) = draw(&mut g, 0, &theme, &info);
+                    let at = |x: u16| g.get(x, 0).map_or("", |c| c.symbol.as_str());
+                    let row = g.row_text(0);
+                    let mut seen = 0;
+                    let mut next = r.start.map_or(0, |(_, end)| end);
+                    let mut spans = r.tabs.clone();
+                    spans.sort_unstable();
+                    for (from, to, index) in spans {
+                        assert!(next <= from && from <= to && to <= cols, "{cols}: {row:?}");
+                        next = to;
+                        let Some(x) = (from..to).find(|x| at(*x) == sign) else {
+                            continue;
+                        };
+                        let digit = at(x + 1).parse::<usize>().ok().filter(|_| x + 1 < to);
+                        seen += digit.unwrap_or(info.tabs[index].asking);
+                    }
+                    let room = r.tabs.iter().any(|(from, to, _)| to - from >= 4);
+                    assert!(
+                        seen == asking || (seen == 0 && !room),
+                        "{cols}: {seen} of {asking}: {row:?} {:?}",
+                        r.tabs
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn tabs_badges_and_regions() {
         let mut g = Grid::new(60, 1);
@@ -476,6 +687,8 @@ mod tests {
                     last: true,
                     bell: true,
                     attention: None,
+                    asking: 0,
+                    working: None,
                     zoomed: false,
                 },
                 TabInfo {
@@ -485,6 +698,8 @@ mod tests {
                     last: false,
                     bell: false,
                     attention: None,
+                    asking: 0,
+                    working: None,
                     zoomed: true,
                 },
             ],

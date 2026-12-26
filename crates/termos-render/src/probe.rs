@@ -29,9 +29,25 @@ pub const QUERIES: &str = concat!(
     "\x1b[14t",
     // Background colour.
     "\x1b]11;?\x1b\\",
+    // Does it read what programs say they are doing (OSC 7501)?
+    "\x1b]7501;?\x1b\\",
     // Primary device attributes: the terminator.
     "\x1b[c",
 );
+
+/// Asks whether the terminal reads what programs say they are doing.
+const STATUS_QUERY: &str = "\x1b]7501;?\x1b\\";
+
+/// [`QUERIES`] for the terminal the environment tells of (`get` looks a
+/// variable up). VTE before 0.54 prints an OSC it does not know.
+pub fn queries(get: impl Fn(&str) -> Option<String>) -> String {
+    let vte = get("VTE_VERSION").and_then(|v| v.parse::<u32>().ok());
+    if vte.is_some_and(|v| v < 5400) {
+        QUERIES.replace(STATUS_QUERY, "")
+    } else {
+        QUERIES.to_owned()
+    }
+}
 
 /// What the replies said. `None` means "no reply", which for every query
 /// but DA1 means the terminal does not support it.
@@ -52,6 +68,8 @@ pub struct Replies {
     pub cell_px: Option<PxSize>,
     pub window_px: Option<PxSize>,
     pub background: Option<Rgb>,
+    /// It reads programs' status reports (OSC 7501).
+    pub program_status: bool,
     /// Bytes that were not replies, in order (keys typed meanwhile, and
     /// anything after the DA1 reply).
     pub other: Vec<u8>,
@@ -210,6 +228,11 @@ fn apply(r: &mut Replies, kind: Kind, seq: &[u8]) -> bool {
                     }
                     None => false,
                 },
+                // With or without the lists of what it knows.
+                b']' if body == b"7501;?" || body.starts_with(b"7501;?:") => {
+                    r.program_status = true;
+                    true
+                }
                 b']' => match body.strip_prefix(b"11;").and_then(parse_osc_color) {
                     Some(rgb) => {
                         r.background = Some(rgb);
@@ -383,6 +406,26 @@ mod tests {
         let r = parse_replies(full);
         assert_eq!(r.background, Some(Rgb::new(255, 255, 255)));
         assert!(r.complete());
+    }
+
+    #[test]
+    fn a_terminal_that_reads_status_reports() {
+        for reply in [
+            "\x1b]7501;?\x1b\\",
+            "\x1b]7501;?:states=idle,working:kinds=permission\x07",
+        ] {
+            let r = parse_replies(format!("{reply}\x1b[?62c").as_bytes());
+            assert!(r.program_status && r.complete(), "{reply:?}");
+            assert!(r.other.is_empty(), "it is typed nowhere");
+        }
+        // Another program's report is no answer.
+        let r = parse_replies(b"\x1b]7501;state=idle\x07\x1b]7501;?x\x07\x1b[?62c");
+        assert!(!r.program_status);
+        let asked = |vte: Option<&str>| queries(|_| vte.map(str::to_owned)).find(STATUS_QUERY);
+        let da1 = QUERIES.find("\x1b[c").expect("DA1");
+        assert!(asked(None).expect("asked") < da1, "DA1 ends the answers");
+        assert!(asked(Some("7600")).is_some());
+        assert_eq!(asked(Some("5202")), None);
     }
 
     #[test]

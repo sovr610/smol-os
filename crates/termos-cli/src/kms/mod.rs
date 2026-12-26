@@ -29,6 +29,7 @@
 
 mod damage;
 mod display;
+mod idle;
 mod keyboard;
 mod latency;
 mod lock;
@@ -255,10 +256,9 @@ struct Console {
     /// When the lock screen's clock changes.
     lock_minute: Option<Instant>,
     settings: locking::Settings,
-    /// The last key, click or move (the lock screen's keys count).
-    last_input: Instant,
-    /// When idle suspend last looked.
-    suspend_checked: Instant,
+    /// The last key, click or move (the lock screen's keys count), and when
+    /// idle suspend looks.
+    idle: idle::Idle,
     suspending: bool,
     /// Where root jobs (`sudo termos system …`) answer.
     root_tx: tokio::sync::mpsc::UnboundedSender<locking::Done>,
@@ -470,7 +470,7 @@ impl Console {
         self.input.dispatch()?;
         while let Some(ev) = self.input.next() {
             if !matches!(ev, InputEvent::Switch(_)) {
-                self.last_input = Instant::now();
+                self.idle.last_input = Instant::now();
             }
             let mods = self.keyboard.mods();
             match ev {
@@ -639,6 +639,12 @@ impl Console {
             ServerMsg::Title(_) | ServerMsg::Notify { .. } => {}
             // The console's keyboard reports neither repeats nor releases.
             ServerMsg::KeyboardFlags(_) => {}
+            // Nothing around this one.
+            ServerMsg::Status(_) => {}
+            ServerMsg::KeepAwake(works) => {
+                self.idle
+                    .agent_works(works, Instant::now(), self.settings.agent_hold);
+            }
             // The desktop copies addresses for a console instead: there
             // is no browser to open them in (D-118).
             ServerMsg::Open { .. } => {}
@@ -918,8 +924,7 @@ pub(crate) async fn run(
         lock: None,
         lock_minute: None,
         settings: locking::Settings::new(config, state_dir),
-        last_input: Instant::now(),
-        suspend_checked: Instant::now(),
+        idle: idle::Idle::new(Instant::now()),
         suspending: false,
         root_tx,
     };
@@ -979,6 +984,7 @@ pub(crate) async fn run(
                                         "mirror or extend changed: the console starts again".into(),
                                     ));
                                 }
+                                c.settings.follow(&new);
                                 c.config = new;
                             }
                             Err(e) => tracing::warn!("the console keeps its displays: {e}"),

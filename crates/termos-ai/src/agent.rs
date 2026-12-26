@@ -1507,7 +1507,7 @@ impl Session {
                 });
             }
             Decision::Ask { why, remember } => {
-                let question = question(&summary, &why, &call.preview, &self.tools.redactor);
+                let question = question(&call, &self.tools, &why);
                 let asked = question.id();
                 let pending = Pending {
                     call_id: id.to_owned(),
@@ -1730,17 +1730,27 @@ fn tool_result(id: &str, out: Output) -> Block {
 }
 
 /// What a call asks the user, for the list of agents: all there is to know
-/// of it.
-fn question(summary: &str, why: &str, preview: &Preview, redactor: &Redactor) -> Question {
-    let q = Question::new(Asks::Permission, summary)
+/// of it. [`Question`] masks it, and has to see what that hides: here only
+/// the secrets go that TermOS itself keeps.
+pub(crate) fn question(call: &Call, tools: &Toolbox, why: &str) -> Question {
+    let known = |text: &str| tools.redactor.text_known(text);
+    let text = match &call.preview {
+        Preview::Command { line, network } => known(&command_line(line, *network)),
+        _ => summarize(call, tools),
+    };
+    let q = Question::new(Asks::Permission, &text)
         .with("why", why)
         .answerable(None);
-    match preview {
-        Preview::Diff { diff, .. } => q.with("change", &redactor.text(diff)),
+    match &call.preview {
+        Preview::Diff { diff, .. } => q.with("change", &known(diff)),
         Preview::Mcp { args, .. } => q.with("arguments", args),
-        // The summary has all of it.
+        // The text has all of it.
         Preview::Command { .. } | Preview::Fetch { .. } | Preview::None => q,
     }
+}
+
+fn command_line(line: &str, network: bool) -> String {
+    format!("$ {line}{}", if network { "  (network)" } else { "" })
 }
 
 /// One line about a call, for the transcript and the confirmation.
@@ -1775,11 +1785,7 @@ fn summarize(call: &Call, tools: &Toolbox) -> String {
                 .get("network")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            format!(
-                "$ {}{}",
-                tools.redactor.text(arg("command")),
-                if net { "  (network)" } else { "" }
-            )
+            command_line(&tools.redactor.text(arg("command")), net)
         }
         "fetch_url" => format!("fetch {}", arg("url")),
         other => match &call.preview {

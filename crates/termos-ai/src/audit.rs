@@ -150,6 +150,19 @@ impl AuditLog {
         Ok(log)
     }
 
+    /// A log that takes nothing any more, as on a full disk.
+    #[cfg(test)]
+    pub(crate) fn unwritable() -> Self {
+        let path = std::env::current_exe().expect("this program");
+        Self {
+            file: File::open(&path).expect("a file to read"),
+            path,
+            session: "s".into(),
+            seq: 0,
+            prev: GENESIS.to_owned(),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

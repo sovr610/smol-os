@@ -16,7 +16,7 @@ use termos_core::runs::LineMask;
 use termos_term::blocks::Block;
 use termos_wm::workspace::SplitHow;
 
-use super::{Desktop, PaneKind, encode_paste, first_prompt_args};
+use super::{Desktop, Pane, PaneKind, encode_paste, first_prompt_args};
 use crate::attention::short;
 use crate::commands::Command;
 use crate::menu::Entry;
@@ -333,10 +333,21 @@ impl Desktop {
     /// Whether the agent in `id` waits for an answer: what is pasted would
     /// go into its question.
     pub(super) fn asks(&self, id: PaneId) -> bool {
-        self.panes.get(&id).is_some_and(|p| match &p.kind {
-            PaneKind::Term { .. } => p.heard.asked.is_some(),
+        self.panes.get(&id).is_some_and(Self::awaits)
+    }
+
+    /// [`Desktop::asks`]: its hooks say so, its window, or a program itself.
+    pub(super) fn awaits(p: &Pane) -> bool {
+        match &p.kind {
+            PaneKind::Term { .. } => p.heard.is_open() || p.reported.is_blocked(),
             PaneKind::App(app) => matches!(app.attention(), Some(AppAttention::NeedsYou(_))),
-        })
+        }
+    }
+
+    /// What is typed there is the user's answer, or a part of it: not for
+    /// scripts, nor for what goes to several panes.
+    pub(super) fn is_the_users(p: &Pane) -> bool {
+        Self::awaits(p) || p.answering || p.heard.unanswered
     }
 
     /// `pane.ask-agent [CLI]`: the focused pane's last finished command to

@@ -33,6 +33,7 @@ on:
       - "crates/termos-devkit/src/cli_agents.rs"
       - "crates/termos-cli/src/coding_agents.rs"
       - "crates/termos-ai/src/mcp_server.rs"
+      - "crates/termos-ai/src/mcp_server/**"
       - "crates/termos-devkit/src/accounts.rs"
       - "crates/termos-devkit/src/conversations.rs"
       - "crates/termos-center/src/theirs.rs"

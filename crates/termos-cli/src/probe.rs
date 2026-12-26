@@ -29,12 +29,12 @@ pub(crate) fn enabled(get: impl Fn(&str) -> Option<String>) -> bool {
 pub(crate) fn run(out: &mut impl Write, timeout: Duration) -> io::Result<(Replies, Vec<u8>)> {
     use std::time::Instant;
 
-    use termos_render::probe::{QUERIES, parse_replies};
+    use termos_render::probe::{parse_replies, queries};
 
     use crate::term_input::{Piece, Source as _, Wait};
 
     let (mut source, _stop) = crate::term_input::open()?;
-    out.write_all(QUERIES.as_bytes())?;
+    out.write_all(queries(|k| std::env::var(k).ok()).as_bytes())?;
     out.flush()?;
     let deadline = Instant::now() + timeout;
     let mut raw = Vec::new();

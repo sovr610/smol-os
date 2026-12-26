@@ -21,6 +21,7 @@
 //!   looking at one that may not. [`project`]: whose settings count.
 //! - [`agents`]: every agent at work, in one list: who writes it, who shows
 //!   it, and how a person's answer finds its question.
+//! - [`status`]: the words in which a program says what it is doing.
 //! - [`app`]: the in-process [`app::App`] trait for windows drawn by Rust
 //!   code with ratatui widgets.
 //! - [`layouts`], [`snippets`], [`ssh_config`] and [`cast`]: layout files,
@@ -55,6 +56,7 @@ pub mod runs;
 pub mod secret_env;
 pub mod snippets;
 pub mod ssh_config;
+pub mod status;
 pub mod timezones;
 pub mod transport;
 pub mod trust;

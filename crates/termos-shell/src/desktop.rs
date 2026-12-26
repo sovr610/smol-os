@@ -10,7 +10,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use termos_core::agents::{Agents, Row, Seat};
+use termos_core::agents::{Act, Agents, Calm, Row, Seat};
 use termos_core::app::{App, AppEffect, AppWaker, render_app};
 use termos_core::clipboard::{ClipSource, SharedClipboard};
 use termos_core::config::{Config, StatusPosition, WindowSize};
@@ -27,8 +27,10 @@ use crate::anim::{self, Animations};
 use crate::images::{self, BlockCache, Candidate, Place, ShownImage};
 use termos_render::encode::CursorState;
 use termos_render::grid::{Grid, Rect};
+use termos_render::icons::Mark;
 use termos_render::theme::{Theme, ThemeBase, is_light};
 use termos_term::input::{encode_focus, encode_key, encode_key_event, encode_mouse, encode_paste};
+use termos_term::program_status;
 use termos_term::pty::{PtyEvent, PtyPane, SpawnSpec};
 use termos_term::vt::{AlacrittyVt, VtBackend, VtEvent};
 use termos_wm::compose::{ComposeOptions, compose};
@@ -55,13 +57,22 @@ use crate::whichkey;
 mod ask;
 mod attend;
 mod find;
+mod kept;
 mod listing;
 mod menus;
+mod permission;
 pub(crate) mod power;
+mod reported;
 mod review;
 mod sound;
 mod tools;
+mod waited;
 mod wall;
+
+pub(crate) use find::CONSOLE_TERM;
+pub use kept::{Ended, Opening};
+pub(crate) use listing::Urgent;
+pub(crate) use waited::Marks;
 
 /// What a pane shows.
 pub enum PaneKind {
@@ -120,6 +131,14 @@ pub struct Pane {
     agent_since: Option<(Option<u32>, i64)>,
     /// What its agent is doing, as its hooks say (D-139).
     heard: listing::Heard,
+    /// What its program says of itself (OSC 7501).
+    reported: reported::Reported,
+    /// It stays when its program has ended.
+    kept: Option<kept::Kept>,
+    /// TermOS made its shell mark its commands.
+    marks: bool,
+    /// Its program asks for a password, and who waits for the pane was told.
+    password_told: bool,
     /// What its app window last said it wants the user for (D-132).
     app_attention: Option<termos_core::app::AppAttention>,
     /// What its agent said when its last turn ended; gone when it works on
@@ -290,6 +309,32 @@ pub struct PaneInfo {
     /// `needs-you` or `done` when its agent wants the user (D-115).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting: Option<&'static str>,
+    /// What the agent there does, or a program that says so itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<PaneStatus>,
+    /// Its program has ended, and the pane stayed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
+    /// With which status, if the system said it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit: Option<u32>,
+}
+
+/// How an agent or a program in a pane stands (`pane.list`): never what it
+/// says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct PaneStatus {
+    /// `asking`, `failed`, `finished`, `working`, `idle` or `running`, as in
+    /// `agents.list`.
+    pub state: &'static str,
+    /// The kind of question.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asks: Option<&'static str>,
+    /// In percent, of one that works.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    /// Since when.
+    pub seconds: u64,
 }
 
 /// Startup settings for a desktop.
@@ -455,6 +500,9 @@ struct ClientUi {
     focused: bool,
     /// The pane its keys went to when last looked at.
     keys_to: Option<PaneId>,
+    /// They were brought there by something else than this client's own
+    /// input, and what is typed may still be meant for another pane.
+    moved: Option<Calm>,
 }
 
 impl Default for ClientUi {
@@ -490,6 +538,7 @@ impl Default for ClientUi {
             search: None,
             focused: true,
             keys_to: None,
+            moved: None,
         }
     }
 }
@@ -631,6 +680,10 @@ pub struct Desktop {
     /// last, each with the title it was made from.
     seat: Seat,
     listed: Vec<(String, Row)>,
+    /// The panes with somebody at work in them, for the tabs.
+    at_work: BTreeMap<PaneId, status::AtWork>,
+    /// What the user did to them from the list ([`Desktop::take_answers`]).
+    acts: std::sync::mpsc::Receiver<Act>,
     /// A control client's request is being carried out, and why a part of it
     /// was not ([`Desktop::for_control`]).
     by_control: bool,
@@ -741,9 +794,21 @@ impl Desktop {
             opts.session_name.clone(),
             Workspace::new("shell", PaneId(0)),
         );
+        // The list only passes it on, and wakes the server's loop (as no pane
+        // of anyone), which looks here after each turn. With a full queue it is
+        // awake already.
+        let (tell, acts) = std::sync::mpsc::channel();
+        let wake = pty_tx.clone();
+        let seat = opts.agents.seat_with(move |act| {
+            let told = tell.send(act).is_ok();
+            let _ = wake.try_send(PtyEvent::Wake(PaneId(u64::MAX)));
+            told
+        });
         let mut d = Self {
-            seat: opts.agents.seat(),
+            seat,
+            acts,
             listed: Vec::new(),
+            at_work: BTreeMap::new(),
             by_control: false,
             refused: None,
             opts,
@@ -978,6 +1043,8 @@ impl Desktop {
         let panes = self
             .panes
             .values()
+            // Nothing runs there that could come back.
+            .filter(|p| p.ended().is_none())
             .map(|p| match &p.kind {
                 PaneKind::Term { vt, pty } => {
                     let argv = pty.foreground_command();
@@ -1380,6 +1447,19 @@ impl Desktop {
         size: (u16, u16),
         program: Option<(String, Vec<String>)>,
     ) -> io::Result<PaneId> {
+        self.spawn_pane_with(cwd, size, program, Vec::new(), None)
+    }
+
+    /// The same with more environment variables, which replace none of
+    /// TermOS's own, and a log of what it prints.
+    fn spawn_pane_with(
+        &mut self,
+        cwd: Option<PathBuf>,
+        size: (u16, u16),
+        program: Option<(String, Vec<String>)>,
+        env: Vec<(String, String)>,
+        log: Option<termos_core::runs::RunLog>,
+    ) -> io::Result<PaneId> {
         let id = self.alloc_id();
         let (w, h) = (size.0.max(1), size.1.max(1));
         let mut spec =
@@ -1421,7 +1501,9 @@ impl Desktop {
             ("TERMOS".into(), std::process::id().to_string()),
             ("TERMOS_PANE".into(), id.to_string()),
         ];
+        spec.env.splice(0..0, env);
         spec.env.extend(self.opts.pane_env.iter().cloned());
+        let marks = injection.is_some();
         if let Some(inj) = injection {
             spec.args = inj.args;
             spec.env.extend(inj.env);
@@ -1437,7 +1519,7 @@ impl Desktop {
             };
             spec.env.extend(launcher.worktree_env(&dir, &ctx));
         }
-        let pty = PtyPane::spawn(id, &spec, self.pty_tx.clone())?;
+        let pty = PtyPane::spawn_logged(id, &spec, self.pty_tx.clone(), log)?;
         let mut vt: Box<dyn VtBackend> = Box::new(AlacrittyVt::new(w, h, self.config.scrollback));
         vt.set_default_colors(self.term_colors.0, self.term_colors.1);
         vt.set_cell_px(self.cell_px);
@@ -1461,9 +1543,13 @@ impl Desktop {
                 told: None,
                 said: None,
                 heard: listing::Heard::nothing(),
+                reported: reported::Reported::default(),
                 answering: false,
                 draft: false,
                 noticed: false,
+                kept: None,
+                marks,
+                password_told: false,
                 app_attention: None,
             },
         );
@@ -1629,9 +1715,13 @@ impl Desktop {
                 told: None,
                 said: None,
                 heard: listing::Heard::nothing(),
+                reported: reported::Reported::default(),
                 answering: false,
                 draft: false,
                 noticed: false,
+                kept: None,
+                marks: false,
+                password_told: false,
                 app_attention: None,
             },
         );
@@ -2163,7 +2253,10 @@ impl Desktop {
 
     /// The focused pane's working directory, for new panes.
     fn focused_cwd(&self) -> Option<PathBuf> {
-        let id = self.focused()?;
+        self.folder_of(self.focused()?)
+    }
+
+    fn folder_of(&self, id: PaneId) -> Option<PathBuf> {
         match &self.panes.get(&id)?.kind {
             PaneKind::Term { .. } => self.cwd_of(id),
             PaneKind::App(app) => app.folder(),
@@ -2315,8 +2408,12 @@ impl Desktop {
                 if !ask::only_reports(&bytes) {
                     p.draft = !ask::ends_line(&bytes);
                 }
-                if p.heard.asked.is_some() && !ask::only_moves(&bytes) {
-                    p.heard.asked = None;
+                if ask::ends_line(&bytes) {
+                    p.password_told = false;
+                    p.heard.sent |= self.by_control;
+                }
+                if (p.heard.is_open() || p.heard.unanswered) && !ask::only_moves(&bytes) {
+                    p.heard.answered();
                     p.answering = true;
                 }
                 p.attention.take().is_some()
@@ -2625,19 +2722,27 @@ impl Desktop {
             self.last_active = Some(client);
             self.recompute_size();
             self.dirty = true;
+            // Who attaches knows where the keys go.
+            if self.enter(client) {
+                self.tell_focus(true);
+                self.leave();
+            }
             return;
         }
         if !self.enter(client) {
             return;
         }
-        // Before the input: it may be the first since the focus moved.
-        self.tell_focus();
-        // Any input ends the splash at once; the input still counts.
         let input = match &msg {
             ClientMsg::Key(_) | ClientMsg::KeyDetail { .. } | ClientMsg::Paste(_) => true,
             ClientMsg::Mouse(m) => !matches!(m.kind, MouseKind::Moved),
             _ => false,
         };
+        if input {
+            self.saw_a_part();
+        }
+        // Before the input: it may be the first since the focus moved.
+        self.tell_focus(false);
+        // Any input ends the splash at once; the input still counts.
         if input && self.anim.stop(anim::Kind::Splash(client)) {
             self.dirty = true;
         }
@@ -2700,8 +2805,26 @@ impl Desktop {
             ClientMsg::Bye => {}
         }
         self.after_focus_change();
-        self.tell_focus();
+        self.tell_focus(true);
         self.leave();
+    }
+
+    /// With another terminal in use, a smaller one shows a part of the session.
+    /// What comes from there now answers nothing: nobody could read all of the
+    /// question. Mostly this input gives the session this terminal's size, and
+    /// the next one counts.
+    fn saw_a_part(&mut self) {
+        if self.ui.cols >= self.cols && self.ui.rows >= self.rows {
+            return;
+        }
+        for p in self.panes.values_mut() {
+            if let PaneKind::App(app) = &mut p.kind {
+                app.focused();
+            }
+        }
+        if self.config.session.window_size != WindowSize::Largest {
+            self.ui.keys_to = None;
+        }
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -2736,6 +2859,9 @@ impl Desktop {
                 _ => None,
             };
             if let Some(b) = bytes {
+                if self.is_too_soon(id) {
+                    return;
+                }
                 let others = self.sync_targets(id);
                 self.write_to_pane(id, b);
                 self.sync_paste(&others, text);
@@ -2850,6 +2976,9 @@ impl Desktop {
             return;
         }
         let Some(id) = self.focused() else { return };
+        if self.is_term(id) && self.is_too_soon(id) {
+            return;
+        }
         let effect = match self.panes.get_mut(&id) {
             Some(Pane {
                 kind: PaneKind::Term { vt, .. },
@@ -3044,7 +3173,7 @@ impl Desktop {
         match client {
             Some(c) if self.enter(c) => {
                 self.run(cmd);
-                self.tell_focus();
+                self.tell_focus(!self.by_control);
                 self.leave();
             }
             _ => {
@@ -3199,6 +3328,7 @@ impl Desktop {
     /// Facts about every pane, for `pane.list`.
     pub fn pane_infos(&self) -> Vec<PaneInfo> {
         let focus = self.focused();
+        let states = self.listed_states();
         let mut out = Vec::new();
         for (wi, ws) in self.session.workspaces.iter().enumerate() {
             for id in ws.panes() {
@@ -3227,6 +3357,9 @@ impl Desktop {
                         Need::Done => "done",
                         Need::Failed => "failed",
                     }),
+                    status: states.get(&id).copied(),
+                    ended: p.ended().is_some(),
+                    exit: p.ended().and_then(|e| e.exit),
                 });
             }
         }
@@ -3264,8 +3397,10 @@ impl Desktop {
             }
             Command::KillPane => {
                 if let Some(id) = self.focused() {
+                    let ended = self.panes.get(&id).is_some_and(|p| p.ended().is_some());
                     match self.panes.get(&id).map(|p| &p.kind) {
                         Some(PaneKind::App(_)) => self.close_pane(id),
+                        Some(PaneKind::Term { .. }) if ended => self.close_pane(id),
                         Some(PaneKind::Term { .. }) => {
                             self.ui.prompt = Some(Prompt::confirm(
                                 Confirmed::KillPane(id),
@@ -3917,6 +4052,12 @@ impl Desktop {
             y: m.y.saturating_sub(rect.y),
             ..m
         };
+        let presses = matches!(rel.kind, MouseKind::Down(_));
+        if presses && self.is_term(id) && self.is_too_soon(id) {
+            // Nor does it hear of the release: some act on that.
+            self.ui.mouse_owner = None;
+            return;
+        }
         match self.panes.get_mut(&id) {
             Some(Pane {
                 kind: PaneKind::Term { vt, pty },
@@ -3924,6 +4065,9 @@ impl Desktop {
             }) => {
                 if let Some(bytes) = encode_mouse(rel, &vt.modes()) {
                     pty.write(bytes);
+                }
+                if rel.kind == MouseKind::Down(MouseButton::Left) {
+                    self.clicked_in(id);
                 }
             }
             Some(Pane {
@@ -4356,19 +4500,29 @@ impl Desktop {
                 };
                 vt.advance(&bytes);
                 // Not every shell says that a command ended. With the shell
-                // in front again the agent is gone, killed perhaps.
+                // in front again the agent is gone, killed perhaps. One that
+                // was started with `exec` is in the shell's place.
+                let beside_it =
+                    |h: &Hooked| h.running && h.group.is_some_and(|g| pty.pid() != Some(g));
                 let left = !pane.own_program
-                    && pane
-                        .hooked
-                        .as_ref()
-                        .is_some_and(|h| h.running && h.group.is_some())
+                    && pane.hooked.as_ref().is_some_and(beside_it)
                     && pty.own_program_in_front();
+                let mut spoke = false;
                 let mut notices = Vec::new();
                 let mut finished = Vec::new();
                 for ev in vt.take_events() {
                     match ev {
                         VtEvent::Notify(n) => notices.push(n),
                         VtEvent::Finished(f) => finished.push(f),
+                        VtEvent::Status(m) => {
+                            pane.reported.takes(m);
+                            spoke = true;
+                        }
+                        VtEvent::AsksStatus { bel } => {
+                            pty.write(program_status::answer(bel).into_bytes());
+                        }
+                        VtEvent::Prompt => pane.reported.ended(),
+                        VtEvent::Reset => pane.reported.reset(),
                         VtEvent::Title(t) => pane.title = t,
                         VtEvent::ResetTitle => pane.title.clear(),
                         VtEvent::Bell => {
@@ -4399,6 +4553,19 @@ impl Desktop {
                         VtEvent::RemoteCwd(host, p) => pane.remote = Some((host, Some(p))),
                     }
                 }
+                // Nor that a program did: no more reports, and the shell has
+                // the terminal. (One that was started with `exec` is no shell,
+                // though in its place.)
+                let shell_is_back = || {
+                    pty.foreground_group().is_some()
+                        && pty.own_program_in_front()
+                        && pty.foreground_name().is_some_and(|n| ask::is_shell(&n))
+                };
+                if left
+                    || (!spoke && !pane.own_program && pane.reported.can_end() && shell_is_back())
+                {
+                    pane.reported.ended();
+                }
                 for n in notices {
                     self.program_notice(id, &n.title, &n.body);
                 }
@@ -4411,6 +4578,7 @@ impl Desktop {
                 if left {
                     self.agent_left(id);
                 }
+                self.program_said(id);
                 for f in finished {
                     self.command_finished(id, f);
                 }
@@ -4432,7 +4600,7 @@ impl Desktop {
                 }
             }
             PtyEvent::Exited(id, code) => {
-                if self.panes.contains_key(&id) {
+                if self.panes.contains_key(&id) && !self.stays(id, code) {
                     let task = self.task_panes.values().any(|p| *p == id)
                         || self.check_panes.values().any(|p| *p == id);
                     self.close_pane(id);
@@ -4469,6 +4637,7 @@ impl Desktop {
         if let Some(d) = self.armed_deadline() {
             t.push(d);
         }
+        t.extend(self.reports_deadline());
         if let Some(d) = self.anim.deadline() {
             t.push(d);
         }
@@ -4573,6 +4742,7 @@ impl Desktop {
             self.armed_timer(now);
             self.dirty = true;
         }
+        self.reports_timer(now);
         if self.anim.is_active() && !self.any_client_animates() {
             // The client that would have seen it left: no frames for
             // nobody.
@@ -4667,6 +4837,13 @@ impl Desktop {
             .iter()
             .enumerate()
             .map(|(i, ws)| TabInfo {
+                asking: ws
+                    .panes()
+                    .iter()
+                    .filter_map(|p| self.panes.get(p)?.attention.as_ref())
+                    .filter(|a| a.need == Need::You)
+                    .count(),
+                working: self.work_in(ws),
                 index: i,
                 name: ws.name.clone(),
                 active: i == active,
@@ -4771,7 +4948,7 @@ impl Desktop {
         }
         grid.clear(Style::new());
         self.output_since_render = 0;
-        self.tell_focus();
+        self.tell_focus(false);
         self.refresh_names();
         let area = self.layout_area();
         let placement = self.placement();
@@ -4787,6 +4964,8 @@ impl Desktop {
                 }
             }
         }
+        let splash = self.current.filter(|_| animates);
+        let splash = splash.and_then(|c| self.anim.linear(anim::Kind::Splash(c), now));
         let focus = self.focused();
         // The active workspace's panes have been seen, when this client's
         // terminal is in front: clear their bells and finished turns.
@@ -4883,6 +5062,16 @@ impl Desktop {
             let synced = self.sync.clone();
             let sync_style = Style::new().fg(theme.colors.accent);
             let recording: Vec<PaneId> = self.recordings.keys().copied().collect();
+            // What can lie over a window: the ones above it, and the boxes
+            // drawn at the end.
+            let floats: Vec<(PaneId, Rect)> =
+                placement.floats.iter().map(|f| (f.pane, f.outer)).collect();
+            let popup = splash.is_some()
+                || self.ui.palette.is_some()
+                || self.ui.search.is_some()
+                || self.ui.menu.is_some()
+                || self.ui.whichkey_visible
+                || self.ui.whichkey_full;
             compose(
                 grid,
                 &placement,
@@ -4901,6 +5090,7 @@ impl Desktop {
                         return;
                     };
                     let needs_you = waiting.contains(&id);
+                    let ended = pane.ended();
                     match &mut pane.kind {
                         PaneKind::Term { vt, .. } => {
                             vt.render_into(g, rect);
@@ -4950,6 +5140,10 @@ impl Desktop {
                             }
                         }
                         PaneKind::App(app) => {
+                            let above = floats.iter().position(|(p, _)| *p == id);
+                            let mut above = floats.iter().skip(above.map_or(0, |i| i + 1));
+                            let under = above.any(|(_, r)| !r.intersect(&rect).is_empty());
+                            app.covered(popup || under);
                             render_app(app.as_mut(), theme, g, rect);
                             for img in app.images() {
                                 // The box may start above the app (a
@@ -5003,15 +5197,31 @@ impl Desktop {
                             .attrs(termos_render::cell::Attrs::BOLD);
                         g.put_str(rect.x, rect.y, label, style, rect.right());
                     }
+                    if let Some(e) = ended {
+                        let color = if e.worked() {
+                            theme.colors.muted
+                        } else {
+                            theme.colors.error
+                        };
+                        let label = e.label();
+                        let w = u16::try_from(label.chars().count()).unwrap_or(u16::MAX);
+                        let style = Style::new()
+                            .fg(theme.colors.status_bg)
+                            .bg(color)
+                            .attrs(termos_render::cell::Attrs::BOLD);
+                        let x = rect.right().saturating_sub(w).max(rect.x);
+                        g.put_str(x, rect.y, &label, style, rect.right());
+                    }
                     if needs_you {
-                        let label = " \u{25cf} needs you ";
+                        let sign = Mark::NeedsYou.glyph(theme.icons);
+                        let label = format!(" {sign} needs you ");
                         let w = u16::try_from(label.chars().count()).unwrap_or(u16::MAX);
                         if rect.w >= w + 2 {
                             let style = Style::new()
                                 .fg(theme.colors.status_bg)
                                 .bg(theme.colors.warn)
                                 .attrs(termos_render::cell::Attrs::BOLD);
-                            g.put_str(rect.right() - w, rect.y, label, style, rect.right());
+                            g.put_str(rect.right() - w, rect.y, &label, style, rect.right());
                         }
                     }
                 },
@@ -5071,11 +5281,7 @@ impl Desktop {
             overlays.extend(m.rects());
             m.render(grid, &self.ui.theme, chrome);
         }
-        if animates
-            && let Some(p) = self
-                .current
-                .and_then(|c| self.anim.linear(anim::Kind::Splash(c), now))
-        {
+        if let Some(p) = splash {
             let screen = Rect::new(0, 0, grid.cols(), grid.rows());
             let border = self.config.floats.border.into();
             overlays.extend(crate::wallpaper::splash(

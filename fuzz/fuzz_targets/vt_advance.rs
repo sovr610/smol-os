@@ -24,6 +24,12 @@ fuzz_target!(|data: &[u8]| {
                         for b in vt.blocks() {
                             assert!(b.output_rows.is_none_or(|(a, z)| a <= z));
                         }
+                        // What a client that waits for the pane looks at.
+                        let _ = vt.command(Some(u64::from(arg)));
+                        let _ = vt.cursor_line();
+                        let lines = vt.printed_on_screen(Some(u64::from(arg)));
+                        assert!(lines.len() <= usize::from(vt.size().1));
+                        vt.collect(arg & 2 == 0, arg & 4 == 0);
                     }
                     _ => vt.scroll_to_bottom(),
                 }
@@ -39,6 +45,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = vt.cursor();
         let _ = vt.modes();
         let _ = vt.take_events();
+        let _ = vt.take_printed();
         let history = i32::try_from(vt.history_size()).unwrap_or(0);
         let _ = vt.line_text(-history);
     }

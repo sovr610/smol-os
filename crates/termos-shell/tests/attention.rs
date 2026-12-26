@@ -175,6 +175,9 @@ impl Harness {
                 account: Some("work".into()),
                 cwd: None,
                 said: None,
+                pid: None,
+                of_subagent: false,
+                reminder: false,
             })
             .expect("a pane");
     }
@@ -433,7 +436,8 @@ async fn needs_you_is_loud_and_done_is_quiet() {
             .any(|m| matches!(m, ServerMsg::Notify { .. }))
     );
     // One key goes there; the badge shows on the pane until it is answered.
-    h.desktop.run("agent.waiting".parse().expect("a command"));
+    h.desktop
+        .run_as(Some(C), "agent.waiting".parse().expect("a command"));
     assert_eq!(h.desktop.session().active_index(), 0);
     let screen = h.screen();
     assert!(
@@ -1187,6 +1191,9 @@ async fn a_reviews_comments_go_to_the_agent_that_did_the_work() {
                 account: None,
                 cwd: None,
                 said: Some(text.into()),
+                pid: None,
+                of_subagent: false,
+                reminder: false,
             })
             .expect("a pane");
     };
@@ -1268,6 +1275,9 @@ async fn it_is_known_which_agents_still_run() {
                 account: None,
                 cwd: None,
                 said: None,
+                pid: None,
+                of_subagent: false,
+                reminder: false,
             })
             .expect("a pane");
     };

@@ -55,6 +55,10 @@ window-size = "latest"   # the terminal used most recently (default)
 # window-size = "largest"   # smaller terminals see the top-left part
 ```
 
+A terminal that shows only a part answers no agent: with `latest`, its first
+key makes everything fit and the next one counts; with `largest`, answer in the
+[command center](center.md) on the larger one.
+
 ## Over SSH
 
 Run TermOS on the remote machine and attach to it there:
@@ -184,27 +188,21 @@ termos msg server.info
 | `session.restore` | `names?` | restored and failed names |
 | `client.list` | — | id, session, size |
 | `client.detach` | `session?` | how many were detached |
-| `pane.list` | `session?` | id, session, workspace, name, title, kind, cwd, size, floating, focused |
-| `pane.send-text` | `pane?`, `session?`, `text` | types text into a pane (default: the focused one); forbidden while its agent [waits for your answer](attention.md#an-agent-needs-you) |
+| `pane.list` | `session?` | id, session, workspace, name, title, kind, cwd, size, floating, focused; `waiting` when it is marked (`needs-you`, `done`, `failed`); `status` of an agent or a program that says how it stands: `state` as in `agents.list`, `seconds` in it, `asks`, and `progress` in percent; `ended` and `exit` for a pane that [stayed](#panes-that-stay) |
+| `pane.open` | `argv`, `where?` (`auto`, `right`, `down`, `float`), `pane?`, `cwd?`, `env?`, `keep?`, `focus?`, `log?`, `session?` | runs a program in a new pane beside `pane`, and gives the new one's id (below) |
+| `pane.read` | `pane`, `lines?`, `session?` | the last lines of a pane, and its shell's last command with its output and status |
+| `pane.send-text` | `pane?`, `session?`, `text` | types text into a pane (default: the focused one); forbidden while its agent [waits for your answer](attention.md#an-agent-needs-you). Where the shell marks its commands, `block` is the number of the command it was typed into |
 | `pane.send-keys` | `pane?`, `session?`, `keys` | sends keys in config notation (`C-c`, `Enter`, `M-x`); the same rule |
-| `pane.wait` | `pane`, `for: "exit"`, `timeout?` (seconds) | answers when the pane's program has ended (below) |
+| `pane.wait` | `pane`, `for` (`exit`, `command`, `text`, `agent`), `block?`, `pattern?`, `timeout?` (seconds) | answers when that has happened (below) |
 | `pane.focus` | `pane` | shows a pane in its session |
 | `pane.kill` | `pane` | closes a pane without asking |
-| `agents.list` | `session?` | every agent TermOS knows, those that need you first: `kind`, `cli`, `account`, `session`, `pane`, `folder`, `state` (`asking`, `failed`, `finished`, `working`, `idle`, or `running` where nothing tells), `seconds` in it, and in `asks` the kind of question. Not what it asks, and no method answers it |
+| `agents.list` | `session?` | every agent TermOS knows, those that need you first: `kind`, `cli`, `account`, `session`, `pane`, `folder`, `state` (`asking`, `failed`, `finished`, `working`, `idle`, or `running` where nothing tells), `seconds` in it, in `asks` the kind of question (`permission`, `question`, `plan`, `sign-in`, `other`), and `progress` in percent where it says so. Not what it asks, and no method answers it |
 | `notify.send` | `text`, `level?`, `session?` | shows a notification |
 | `command.run` | `command`, `session?` | runs a named command |
 | `plugin.list` | — | plugins, their windows, commands and widgets |
 
 `session` is a name or an id (`$1`). Without it, a method acts on the
 session used most recently.
-
-**`pane.wait`** keeps the connection open until there is an answer, without
-asking again and again: `{"state": "exited", "exit": 3, "pane": 7,
-"seconds": 12.5}`. `state` is `closed` when somebody closed the pane, and
-`timeout` when the time is up. If the server stops, you get an error. Other
-requests need a connection of their own meanwhile. Closing the connection, or
-only its sending side, ends the wait, and so do more than 16 requests behind it
-on the same connection. At most 64 can wait at once.
 
 **Errors** are printed to stderr with a non-zero exit status. They are
 JSON-RPC errors with these codes:
@@ -218,3 +216,79 @@ JSON-RPC errors with these codes:
 1. Connect.
 2. Send `{"jsonrpc":"2.0","id":0,"method":"hello","params":{"version":1,"kind":"control"}}`.
 3. Then send one request per line.
+
+### Waiting for a pane
+
+`pane.wait` keeps the connection open until there is an answer, without asking
+again and again. `tos wait` and `tos run --wait` use it ([tos.md](tos.md)).
+
+```bash
+termos msg pane.wait '{"pane": 7, "for": "exit", "timeout": 60}'
+```
+
+It prints `{"state": "exited", "exit": 3, "pane": 7, "seconds": 12.5}`;
+`seconds` is how long you waited.
+
+| `for` | Waits until | `state` in the answer |
+| --- | --- | --- |
+| `exit` | the pane's program has ended | `exited`, with its status in `exit` (128 and the signal's number when a signal ended it) |
+| `command` | a command in its shell has ended: the first from `block` on, else the one that runs or ran last | `finished`, with `exit`, `block` and `ran` (seconds). In a pane that was opened with a program, that is its command: `exited` |
+| `text` | it prints a line that matches `pattern`, a regular expression | `text`, with the `line` (keys masked) |
+| `agent` | its agent has ended its turn or needs you | `finished`, `failed`, `idle`, `asking`, or `ended` when the agent is gone |
+
+Whatever you wait for, the answer can also be:
+- `exited`: the pane's program ended first;
+- `closed`: somebody closed the pane;
+- `timeout`: the time is up. What runs there goes on;
+- `needs-input`, with `asks: "password"`: the program asks for a password.
+  TermOS also marks the pane as one that needs you. You hear of each question
+  once: wait again, and the next answer comes when something else happens. On
+  Windows only the text of the question tells it.
+
+More about them:
+- **Commands:** the shell has to [mark them](attention.md#command-blocks).
+  Where it does not (`sh`, cmd), `command` is refused at once. `exit` is `null`
+  when the shell does not say how a command ended (bash before 4.4, as macOS
+  has it). A shell takes each line you send as a command of its own, and
+  `block` is the first. In a pane that [stays](#panes-that-stay) only its
+  program's end counts, whatever marks that prints, unless you give a `block`.
+- **Text:** in a shell, what the command prints counts, from `block` or from
+  the one that runs or ran last, and not the line that was typed. When that
+  command ends without it you get `finished`. In a shell that marks nothing,
+  only what is printed from now on counts. A line is searched as you get it,
+  with keys masked. In a pattern, `\w`, `\d` and `(?i)` know ASCII letters
+  only, and very large patterns are refused.
+- **Agents:** one that has not told TermOS what it does is refused
+  ([attention.md](attention.md)). After a message sent with `pane.send-text`
+  the wait begins with the turn that this starts.
+- **How a program ended** is known for a while after its pane has closed, so
+  you can open a pane and then wait for it.
+- If the server stops, you get an error. Other requests need a connection of
+  their own meanwhile. Closing the connection, or only its sending side, ends
+  the wait, and so do more than 16 requests behind it on the same connection.
+  At most 64 can wait at once.
+
+### Panes that stay
+
+`pane.open` with `"keep": true` (`tos run --keep`) opens a pane that stays when
+its program has ended. It shows how it ended (`✓ ended`, `✗ ended (2)`), and
+you can read it, scroll it and close it like any other. With
+`"focus": false` you stay where you are: the focus, the workspace and a zoomed
+pane do not change, and the new pane floats when there is no room beside the
+other one.
+
+At most 8 of them stay for each pane they were opened from. A new one takes the
+place of one that has ended and was read (`pane.read`, `tos read`), or, when
+there are 8, of one that worked. One that failed and was not read stays until
+you close it, and so does one you are in, or left the focus in. When the pane
+they were opened from is closed, those that were read go one by one, each time
+another pane that stays is opened.
+
+With `log`, the command line as people know it, TermOS also keeps all that the
+program prints, with keys masked, as it keeps the output of its own runs: the
+last 50, for 7 days. The answer has the id in `run`, and so has
+`pane.wait` when a pane that stays has ended. Agents read it with
+`read_output`.
+
+Panes that stayed do not come back with a [restored](#after-a-crash-or-a-reboot)
+session.

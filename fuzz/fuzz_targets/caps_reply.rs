@@ -9,6 +9,9 @@ use termos_render::probe::parse_replies;
 fuzz_target!(|data: &[u8]| {
     let r = parse_replies(data);
     assert!(r.other.len() + r.partial.len() <= data.len());
+    // Only an answer turns on what is sent to the terminal then.
+    let answered = data.windows(8).any(|w| w == b"\x1b]7501;?");
+    assert!(!r.program_status || answered);
     if !data.contains(&0x1b) {
         assert_eq!(r.other, data, "plain bytes are input");
     }

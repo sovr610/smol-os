@@ -300,6 +300,13 @@ In a terminal TermOS does not lock: lock the computer as its system does.
   (5%) the machine suspends after 30 seconds unless it is plugged in.
 - **Idle:** on battery it suspends after `[power] suspend-after-minutes`
   (20) without input.
+- **Not while an agent works:** Claude Code, Codex or Gemini CLI in the
+  middle of a turn, TermOS's own agent and the harness hold that back, in any
+  session, for `[power] agent-hours` (2) without input at most. When they are
+  done, or wait for you, the usual time begins. The screen still locks, and
+  the lid, a low battery and Suspend work as always. Neither a command that an
+  agent left running counts, nor another program that says itself that it
+  works.
 - **Brightness:** the brightness keys, or `display.brightness +10` /
   `-10` in the palette; `[power] brightness = 70` sets it at start.
 
@@ -311,6 +318,7 @@ at-start = false
 [power]
 lid = "suspend"          # suspend | lock | nothing
 suspend-after-minutes = 20   # on battery; 0: never
+agent-hours = 2          # an agent at work holds that back; 0: it does not
 critical = 5             # percent; 0: never
 # brightness = 70        # percent, at start
 ```

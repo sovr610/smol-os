@@ -41,6 +41,7 @@ pub mod keys;
 pub mod menu;
 pub mod notify;
 pub mod palette;
+pub mod permission;
 pub mod plugins;
 pub mod prompt;
 pub mod search;

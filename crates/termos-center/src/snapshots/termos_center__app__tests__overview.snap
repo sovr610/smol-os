@@ -5,8 +5,8 @@ expression: render(&mut app)
   Overview   AI   System   History                                                       ↻ 12:00:00
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  AI                                                System
- Agents     2 running · 1 asking                   CPU      ████████████▋·····················  37%
-   ⚠ default: cargo test [Approve] [Deny]          Memory   ███████████▎·················· 6.0G/16G
+ Agents     1 asking · 1 working                   CPU      ████████████▋·····················  37%
+   ● default: cargo test [Allow] [Deny]            Memory   ███████████▎·················· 6.0G/16G
  24 h       12.8k tokens · $0.42                   Network ↓ 2.0K/s ↑ 512B/s
  Tool calls 3 (1 refused)                          Busiest runaway 97% · editor 3%
  Audit      3 logs, all verified                   Sessions 1 · panes 2 · terminals attached 1
@@ -31,4 +31,4 @@ expression: render(&mut app)
                                                                                                   █
                                                                                                   █
                                                                                                   █
- 1-4 tabs · a approve · d deny · s stop · r refresh · q close
+ 1-4 tabs · a allow · d deny · r refresh · q close

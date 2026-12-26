@@ -1,0 +1,17 @@
+---
+source: crates/termos-shell/src/status.rs
+expression: out
+---
+100 unicode ◆ Menu  [main]  0:work*⋯  1:work●  2:work✗  3:work✓  4:work⋯42%  5:work  +                   12:34 
+100 nerd  Menu  [main]  0:work*  1:work  2:work  3:work  4:work42%  5:work  +                   12:34 
+100 ascii * Menu  [main]  0:work*~  1:work?  2:workX  3:work+  4:work~42%  5:work  +                   12:34 
+100 none Menu  [main]  0:work*~  1:work?  2:workX  3:work+  4:work~42%  5:work  +                     12:34 
+106 unicode ◆ Menu  [main]  0:work*⋯  1:work●  2:work✗  3:work✓  4:work⋯42%  5:work  +                         12:34 
+77  unicode ◆  [main]  0:work*⋯  1:work●  2:work✗  3:work✓  4:work⋯  5:work  +    12:34 
+70  unicode ◆  [main]  0:work*⋯  1:work●  2:work✗  3:work✓  4:work⋯  5:wor 12:34 
+34  unicode ◆  [main]  0:work*⋯  1 ●1  12:34 
+60  unicode ◆  [main]  0:work*  1:work⋯  2:work●  3:work●  +     12:34 
+41  unicode ◆  [main]  0:work*  1:work⋯   ●2  12:34 
+40  unicode ◆  [main]  0:work*  1:work⋯  ●2  12:34 
+34  unicode ◆  [main]  0:work*  1: ●2  12:34 
+10  unicode ◆  12:34

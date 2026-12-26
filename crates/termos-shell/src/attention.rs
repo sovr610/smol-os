@@ -2,11 +2,11 @@
 //! Agents that wait for the user (D-115, D-116).
 //!
 //! A pane needs the user when its agent CLI's hooks say so (a permission
-//! prompt, a question) or its program sends a notification (OSC 9, 99,
-//! 777). That is loud: a ring on the pane, a badge on its tab, a toast,
-//! an entry in the notification center and, where the outer terminal
-//! shows them, a system notification. A finished turn is quiet: a badge on
-//! its tab and a center entry. Typing into the pane, or the agent moving
+//! prompt, a question), its program sends a notification (OSC 9, 99, 777)
+//! or says itself that it waits (OSC 7501). That is loud: a ring on the
+//! pane, a badge on its tab, a toast, an entry in the notification center
+//! and, where the outer terminal shows them, a system notification. A
+//! finished turn is quiet: a badge on its tab and a center entry. Typing into the pane, or the agent moving
 //! on, clears it; a finished turn also clears once its workspace is seen.
 
 use std::path::PathBuf;
@@ -86,6 +86,16 @@ pub struct AgentEvent {
     /// (D-139). Kept in memory while that is its last word, never shown.
     #[serde(default)]
     pub said: Option<String>,
+    /// The CLI's process, where the hook knows it.
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// It comes from an agent the CLI's own one has started: the conversation
+    /// itself goes on as before.
+    #[serde(default)]
+    pub of_subagent: bool,
+    /// It only reminds of a question that was told before.
+    #[serde(default)]
+    pub reminder: bool,
 }
 
 impl std::fmt::Debug for AgentEvent {
@@ -114,6 +124,8 @@ pub struct Hooked {
     pub running: bool,
     /// Its process group, when its last hook ran (Unix).
     pub group: Option<u32>,
+    /// Its process, where its hooks know it.
+    pub pid: Option<u32>,
 }
 
 /// A message cut to `max` characters on one line.

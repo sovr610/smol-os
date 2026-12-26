@@ -9,7 +9,7 @@
 //! cells that changed since its last frame, and only once its previous
 //! frame has been written (backpressure for slow links such as SSH).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use termos_core::agents::{Agents, Row};
+use termos_core::agents::{Act, Agents, Answer, Question, QuestionId, Row};
 use termos_core::config::{Config, RestorePolicy};
 use termos_core::ids::{ClientId, PaneId, PaneIds};
 use termos_core::input::KeyEvent;
@@ -39,16 +39,21 @@ use termos_term::pty::PtyEvent;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::attention::EventKind;
 use crate::commands::{Command, CommandError};
-use crate::desktop::{Desktop, DesktopOptions, PaneKind, SessionRequest};
+use crate::desktop::{Desktop, DesktopOptions, Opening, PaneKind, SessionRequest};
 use crate::held::{Caller, On, Reply, Waits};
 use crate::images::ShownImage;
 use crate::notify::Level;
+use crate::permission::{Ask as Permission, Background};
 use crate::plugins::{
     Cells, HostEvent, PluginHost, PluginView, PluginWindow, SharedView, to_cells, truncate_cells,
     valid_command,
 };
 use crate::snapshot::{self, SessionSnapshot};
+
+mod outside;
+mod waiting;
 
 /// Minimum time between frames during output floods (~120 fps cap).
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(8);
@@ -134,6 +139,8 @@ enum Event {
     /// The client that sent this request went away before its answer, or
     /// asked too much more to be noticed when it does.
     CallerLeft(Caller),
+    /// The list of agents changed, and somebody waits for one of them.
+    Agents,
     PluginHello {
         token: String,
         reply: oneshot::Sender<Result<PluginConn, RpcError>>,
@@ -152,6 +159,8 @@ enum Event {
     Widgets,
     /// udev: a block device came or went (USB drives, D-124).
     Drive(termos_hw::drives::Uevent),
+    /// The user answered an agent that is in no pane.
+    Act(Act),
 }
 
 /// An admitted plugin connection: its name, connection id, and the lines
@@ -188,6 +197,8 @@ struct Conn {
     images: ClientImages,
     /// The version of the link table the client last got (D-118).
     links_sent: Option<u64>,
+    /// What the terminal or the machine it runs on was told of the agents.
+    told: outside::Told,
 }
 
 /// The pixel images a client has and shows.
@@ -529,6 +540,9 @@ pub struct Server {
     variants: VariantCache,
     /// Control requests that are answered later.
     waits: Waits,
+    waiting: waiting::Waiting,
+    /// What agents without a pane ask.
+    background: Background,
 }
 
 impl std::fmt::Debug for Server {
@@ -590,6 +604,15 @@ struct TargetParams {
     session: Option<String>,
 }
 
+/// `agent.ask`.
+#[derive(Deserialize)]
+struct Asked {
+    #[serde(flatten)]
+    ask: Permission,
+    #[serde(default)]
+    session: Option<String>,
+}
+
 impl Server {
     pub fn new(opts: ServerOptions, config: Config) -> Self {
         let (pty_tx, pty_rx) = mpsc::channel(1024);
@@ -597,6 +620,9 @@ impl Server {
         let (host_tx, host_rx) = mpsc::unbounded_channel();
         let plugins = PluginHost::new(opts.paths.plugins_dir(), host_tx);
         let clipboard = termos_core::clipboard::ClipboardHistory::shared(config.clipboard.history);
+        let tell = events_tx.clone();
+        let background =
+            Background::new(&opts.agents, move |act| tell.send(Event::Act(act)).is_ok());
         Self {
             opts,
             config,
@@ -623,6 +649,8 @@ impl Server {
             known_names: Vec::new(),
             variants: VariantCache::default(),
             waits: Waits::default(),
+            waiting: waiting::Waiting::default(),
+            background,
         }
     }
 
@@ -957,6 +985,15 @@ impl Server {
         {
             tracing::warn!("cannot remove the old snapshot of {old}: {err}");
         }
+        // Only panes whose programs have ended: there is nothing to bring
+        // back.
+        if snap.panes.is_empty() {
+            if let Err(err) = snapshot::remove(&dir, &snap.name) {
+                tracing::warn!("cannot remove the snapshot of {}: {err}", snap.name);
+            }
+            e.saved_as = None;
+            return;
+        }
         match snapshot::save(&dir, &snap) {
             Ok(_) => e.saved_as = Some(snap.name),
             Err(err) => tracing::warn!("cannot save session {}: {err}", snap.name),
@@ -1025,6 +1062,7 @@ impl Server {
             e.last_used = Instant::now();
             if let Some(h) = hello {
                 e.desktop.handle_client(client, h);
+                e.desktop.was_moved_here(client);
             }
         }
     }
@@ -1126,8 +1164,17 @@ impl Server {
                     self.on_pty(ev);
                     // Drain what is already queued so a burst becomes one
                     // frame.
-                    while let Ok(ev) = self.pty_rx.try_recv() {
+                    let begun = Instant::now();
+                    while begun.elapsed() < FRAME_INTERVAL
+                        && let Ok(ev) = self.pty_rx.try_recv()
+                    {
                         self.on_pty(ev);
+                    }
+                    // A program can print faster than this is read. Then
+                    // everybody else has a turn too: the user's keys, and
+                    // the tasks that read them.
+                    if begun.elapsed() >= FRAME_INTERVAL {
+                        tokio::task::yield_now().await;
                     }
                 }
                 Some(ev) = self.host_rx.recv() => self.on_host(ev),
@@ -1143,8 +1190,18 @@ impl Server {
                     for e in self.sessions.values_mut() {
                         e.desktop.on_timer(now);
                     }
-                    self.waits
-                        .answer(|w| w.is_due(now).then(|| Ok(w.ended("timeout"))));
+                    self.look_at_waited(now);
+                    self.settle_waits();
+                    let mut late = Vec::new();
+                    self.waits.answer(|w| {
+                        w.is_due(now).then(|| {
+                            late.extend(w.on.question());
+                            Ok(w.ended("timeout"))
+                        })
+                    });
+                    for e in self.sessions.values_mut() {
+                        late.iter().for_each(|id| e.desktop.held_too_long(*id));
+                    }
                 }
             }
         };
@@ -1589,10 +1646,13 @@ impl Server {
             .iter()
             .filter(|(k, _)| self.ask != Ask::Asked(**k))
             .filter_map(|(_, e)| e.snapshot_due);
+        let outside = self.clients.values().filter_map(|c| c.told.due());
         desktops
+            .chain(outside)
             .chain(frames)
             .chain(snapshots)
             .chain(self.waits.deadline())
+            .chain(self.waiting.deadline())
             .min()
     }
 
@@ -1604,16 +1664,14 @@ impl Server {
             PtyEvent::Exited(_, status) => Some(*status),
             PtyEvent::Output(..) | PtyEvent::Wake(_) => None,
         };
+        if ended.is_some() {
+            self.look_for_text(id);
+        }
         if let Some(e) = self.sessions.values_mut().find(|e| e.desktop.has_pane(id)) {
             e.desktop.on_pty(ev);
-            if let Some(status) = ended {
-                self.waits.answer(|w| {
-                    (w.on == On::Exit(id)).then(|| {
-                        let mut said = w.ended("exited");
-                        said["exit"] = json!(status);
-                        Ok(said)
-                    })
-                });
+            match ended {
+                Some(status) => self.waiting.ended(id, status),
+                None => self.waited_output(id),
             }
         }
     }
@@ -1704,10 +1762,21 @@ impl Server {
                 self.close_windows(&closed);
                 self.push_plugin_ui();
             }
+            Event::Control { caller, req, reply } if req.method == "agent.ask" => {
+                self.agent_asks(&req, Reply::new(caller, &req, reply));
+            }
+            Event::Act(act) => {
+                if let Act::Answer(id, answer) = act {
+                    self.answer_in_background(id, answer);
+                }
+            }
             Event::Control { caller, req, reply } => {
                 let reply = Reply::new(caller, &req, reply);
                 match self.wait_for(&req) {
-                    Some(Ok((on, limit))) => self.waits.add(on, limit, reply),
+                    Some(Ok((on, limit))) => {
+                        self.watch(&on);
+                        self.waits.add(on, limit, reply);
+                    }
                     Some(Err(e)) => reply.send(Err(e)),
                     None => {
                         let result = self.control(&req);
@@ -1716,6 +1785,8 @@ impl Server {
                 }
             }
             Event::CallerLeft(caller) => self.waits.left(caller),
+            // The list has changed: who waits for an agent is seen to next.
+            Event::Agents => {}
         }
     }
 
@@ -1741,6 +1812,7 @@ impl Server {
                 sent_size: (0, 0),
                 last_cursor: None,
                 links_sent: None,
+                told: outside::Told::default(),
                 images: ClientImages::default(),
             },
         );
@@ -1780,16 +1852,12 @@ impl Server {
             }
             self.known_names = names;
         }
+        self.settle_asks();
         for e in self.sessions.values_mut() {
             e.desktop.list_agents();
         }
-        // Whatever closed a pane, nothing can come from it any more.
-        if !self.waits.is_empty() {
-            let sessions = &self.sessions;
-            let is_there = |pane| sessions.values().any(|e| e.desktop.has_pane(pane));
-            self.waits
-                .answer(|w| (!is_there(w.on.pane())).then(|| Ok(w.ended("closed"))));
-        }
+        self.settle_waits();
+        self.tell_outside();
         self.snapshots();
         self.schedule_frames();
         self.draw_due_frames();
@@ -2124,6 +2192,100 @@ impl Server {
         conn.last_frame = Some(Instant::now());
     }
 
+    // ----- questions of agents ------------------------------------------
+
+    /// `agent.ask`: a CLI's hook tells what the CLI asks. Where the user can
+    /// answer it from the list, the hook hears of it when they have; else at
+    /// once that nobody will.
+    fn agent_asks(&mut self, req: &Request, reply: Reply) {
+        let held = req.params_as::<Asked>().and_then(|p| {
+            let room = self.waits.has_room() && !reply.is_for_nobody();
+            let limit = p.ask.limit();
+            let id = match p.ask.pane {
+                Some(pane) => {
+                    let key = self.session_with(p.session.as_deref(), Some(pane))?;
+                    let e = self.sessions.get_mut(&key);
+                    let e = e.ok_or_else(|| RpcError::not_found("no such session"))?;
+                    let asked = e.desktop.agent_asks(&p.ask, room);
+                    asked.map_err(RpcError::not_found)?
+                }
+                None if room && self.config.agents.answer_from_center => {
+                    let id = self.background.asks(&p.ask);
+                    if id.is_some() {
+                        self.post_everywhere(Level::Warn, &p.ask.notice());
+                    }
+                    id
+                }
+                None => None,
+            };
+            Ok(id.map(|id| (On::Answer(id), limit)))
+        });
+        match held {
+            Ok(Some((on, limit))) => self.waits.add(on, Some(limit), reply),
+            Ok(None) => reply.send(Ok(json!({ "state": "not-held" }))),
+            Err(e) => reply.send(Err(e)),
+        }
+    }
+
+    /// The user's answer goes to the hook that asked for exactly this one.
+    fn give(&mut self, id: QuestionId, answer: Answer) {
+        let word = match answer {
+            Answer::Allow => "allow",
+            Answer::Deny => "deny",
+        };
+        self.waits.answer(|w| {
+            (w.on.question() == Some(id)).then(|| {
+                let mut said = w.ended("answered");
+                said["answer"] = Value::from(word);
+                Ok(said)
+            })
+        });
+    }
+
+    fn answer_in_background(&mut self, id: QuestionId, answer: Answer) {
+        let launcher = self.opts.launcher.as_deref();
+        match self.background.answered(id, answer, launcher) {
+            Ok(()) => self.give(id, answer),
+            Err(why) => self.post_everywhere(Level::Warn, &why),
+        }
+    }
+
+    /// Gives the user's answers, and keeps each hook waiting for exactly as
+    /// long as its question is open here.
+    fn settle_asks(&mut self) {
+        let desktops = self.sessions.values_mut();
+        let done: Vec<_> = desktops.flat_map(|e| e.desktop.take_answers()).collect();
+        for done in done {
+            match done {
+                Ok((id, answer)) => self.give(id, answer),
+                Err(why) => self.post_everywhere(Level::Warn, &why),
+            }
+        }
+        if !self.config.agents.answer_from_center {
+            self.background.over(|_| true);
+        }
+        for e in self.sessions.values_mut() {
+            e.desktop.settle_held();
+        }
+        let desktops = self.sessions.values().flat_map(|e| e.desktop.held());
+        let open: BTreeSet<QuestionId> = desktops.chain(self.background.held()).collect();
+        let waiting = self.waits.questions();
+        if open == waiting {
+            return;
+        }
+        self.waits.answer(|w| {
+            let over = w.on.question().is_some_and(|id| !open.contains(&id));
+            over.then(|| Ok(w.ended("let-go")))
+        });
+        for e in self.sessions.values_mut() {
+            e.desktop.held_no_more(|id| !waiting.contains(&id));
+        }
+        self.background.over(|r| {
+            let id = r.question.as_ref().map(Question::id);
+            id.is_none_or(|id| !waiting.contains(&id))
+        });
+    }
+
     // ----- control API --------------------------------------------------
 
     /// What an agent's hook has to know: when this server was started, and
@@ -2156,47 +2318,6 @@ impl Server {
         match req.method.as_str() {
             "pane.wait" => Some(self.pane_wait(req)),
             _ => None,
-        }
-    }
-
-    fn pane_wait(&self, req: &Request) -> Result<(On, Option<Duration>), RpcError> {
-        #[derive(Deserialize)]
-        struct P {
-            pane: u64,
-            #[serde(default)]
-            session: Option<String>,
-            /// Until its program ends: `exit`.
-            #[serde(rename = "for")]
-            what: String,
-            /// In seconds.
-            #[serde(default)]
-            timeout: Option<f64>,
-        }
-        let p: P = req.params_as()?;
-        let pane = PaneId(p.pane);
-        let key = self.session_with(p.session.as_deref(), Some(p.pane))?;
-        let desktop = self.sessions.get(&key).map(|e| &e.desktop);
-        match desktop.and_then(|d| d.pane(pane)).map(|p| &p.kind) {
-            None => return Err(RpcError::not_found(format!("no pane {pane}"))),
-            Some(PaneKind::App(_)) => {
-                return Err(RpcError::invalid_params(format!(
-                    "pane {pane} is a window of TermOS: no program ends there"
-                )));
-            }
-            Some(PaneKind::Term { .. }) => {}
-        }
-        let limit = p
-            .timeout
-            .map(|t| {
-                Duration::try_from_secs_f64(t)
-                    .map_err(|_| RpcError::invalid_params("`timeout` is a number of seconds"))
-            })
-            .transpose()?;
-        match p.what.as_str() {
-            "exit" => Ok((On::Exit(pane), limit)),
-            other => Err(RpcError::invalid_params(format!(
-                "cannot wait for `{other}`: `exit`"
-            ))),
         }
     }
 
@@ -2456,8 +2577,9 @@ impl Server {
                 let key = self.session_with(p.session.as_deref(), Some(p.pane))?;
                 let e = self
                     .sessions
-                    .get(&key)
+                    .get_mut(&key)
                     .ok_or_else(|| RpcError::not_found("no such session"))?;
+                e.desktop.was_read(PaneId(p.pane));
                 let lines = p.lines.unwrap_or(200).clamp(1, 10_000);
                 let last = e
                     .desktop
@@ -2494,6 +2616,24 @@ impl Server {
                     event: crate::attention::AgentEvent,
                     #[serde(default)]
                     session: Option<String>,
+                }
+                // A session in the background marks no pane; what it asked
+                // before is over.
+                #[derive(Deserialize)]
+                struct Nowhere {
+                    pane: Option<u64>,
+                    kind: EventKind,
+                    #[serde(default)]
+                    conversation: Option<String>,
+                    #[serde(default)]
+                    of_subagent: bool,
+                }
+                let n: Nowhere = req.params_as()?;
+                if n.pane.is_none() {
+                    if !n.of_subagent && n.kind != EventKind::NeedsYou {
+                        self.background.over(|r| r.conversation == n.conversation);
+                    }
+                    return Ok(self.agents_running());
                 }
                 let p: P = req.params_as()?;
                 let key = self.session_with(p.session.as_deref(), Some(p.event.pane))?;
@@ -2591,8 +2731,21 @@ impl Server {
                     cwd: Option<PathBuf>,
                     #[serde(default)]
                     session: Option<String>,
+                    /// The pane it is opened from, and beside.
                     #[serde(default)]
                     pane: Option<u64>,
+                    #[serde(default)]
+                    env: BTreeMap<String, String>,
+                    /// The pane stays when the program has ended.
+                    #[serde(default)]
+                    keep: bool,
+                    /// `false`: the user stays where they are.
+                    #[serde(default)]
+                    focus: Option<bool>,
+                    /// Keep all it prints as the output of a run, of this
+                    /// command line.
+                    #[serde(default)]
+                    log: Option<String>,
                 }
                 let p: P = req.params_as()?;
                 let key = self.session_with(p.session.as_deref(), p.pane)?;
@@ -2600,16 +2753,24 @@ impl Server {
                     .sessions
                     .get_mut(&key)
                     .ok_or_else(|| RpcError::not_found("no such session"))?;
-                let id = e
+                let opened = e
                     .desktop
-                    .open_program(
-                        p.pane.map(PaneId),
-                        p.place.as_deref().unwrap_or("auto"),
-                        p.argv,
-                        p.cwd,
-                    )
+                    .open_program(Opening {
+                        argv: p.argv,
+                        place: p.place.unwrap_or_else(|| "auto".into()),
+                        cwd: p.cwd,
+                        from: p.pane.map(PaneId),
+                        env: p.env.into_iter().collect(),
+                        keep: p.keep,
+                        quiet: p.focus == Some(false),
+                        log: p.log,
+                    })
                     .map_err(RpcError::invalid_params)?;
-                Ok(json!({ "pane": id.0 }))
+                let mut said = json!({ "pane": opened.pane.0 });
+                if let Some(run) = opened.run {
+                    said["run"] = Value::from(run);
+                }
+                Ok(said)
             }
             "pane.rename" => {
                 #[derive(Deserialize)]
@@ -2734,6 +2895,15 @@ impl Server {
             .get_mut(&key)
             .ok_or_else(|| RpcError::not_found("no such session"))?;
         let pane = p.pane.map(PaneId);
+        let to = pane.or_else(|| e.desktop.focused());
+        let ended = to.and_then(|id| e.desktop.pane(id)?.ended());
+        if ended.is_some() && req.method != "pane.kill" {
+            return Err(RpcError::invalid_params(
+                "the program in that pane has ended: nobody would read this",
+            ));
+        }
+        // For who waits for the command that this is, or goes to.
+        let block = e.desktop.typed_into(pane);
         match req.method.as_str() {
             "pane.kill" => {
                 let id = pane.ok_or_else(|| RpcError::invalid_params("`pane` is required"))?;
@@ -2769,7 +2939,11 @@ impl Server {
                     .map_err(RpcError::not_found)?;
             }
         }
-        Ok(json!({ "ok": true }))
+        let mut done = json!({ "ok": true });
+        if let Some(block) = block.filter(|_| req.method != "pane.kill") {
+            done["block"] = Value::from(block);
+        }
+        Ok(done)
     }
 
     /// The session named, else the one holding `pane`, else the default.

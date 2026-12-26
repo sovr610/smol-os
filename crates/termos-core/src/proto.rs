@@ -11,6 +11,7 @@ use termos_render::encode::CursorState;
 
 use crate::input::decode::{KeyAlternates, KeyKind};
 use crate::input::{KeyEvent, MouseEvent};
+use crate::status::Status;
 
 /// The frontend protocol: bumped on any incompatible change to these
 /// messages. (Control clients and plugins speak JSON-RPC, versioned
@@ -26,7 +27,8 @@ use crate::input::{KeyEvent, MouseEvent};
 ///   M13a, D-118), `ServerMsg::Lock` and `Suspend` (M13d, D-124).
 /// - 7: `ClientMsg::Command` and `Bye`, `ServerMsg::Reconfigure` (M13e,
 ///   D-128).
-pub const PROTOCOL_VERSION: u32 = 7;
+/// - 8: `Caps::program_status`, `ServerMsg::Status` and `KeepAwake`.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// A frame for one client: the cells that changed since the last frame this
 /// client received, plus where the cursor goes.
@@ -153,4 +155,12 @@ pub enum ServerMsg {
     /// program in this client's focused pane asked for. A client whose
     /// terminal speaks the protocol sets them there (D-103).
     KeyboardFlags(u8),
+    /// What TermOS says of itself to the terminal around it (OSC 7501);
+    /// `None`: nothing (any more). Only for a client whose terminal answered
+    /// that it reads this ([`Caps::program_status`]).
+    Status(Option<Status>),
+    /// An agent is at work somewhere in this server, or none any more. Only
+    /// for the image's console, which on battery does not suspend an idle
+    /// machine meanwhile (`[power] agent-hours`).
+    KeepAwake(bool),
 }

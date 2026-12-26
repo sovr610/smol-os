@@ -16,6 +16,7 @@ use super::listing::{Heard, Turn};
 use super::{Desktop, PaneKind};
 use crate::attention::{self, AgentEvent, Attention, EventKind, Hooked, Need};
 use crate::notify::Level;
+use crate::permission::Hold;
 
 /// The longest message shown.
 const MESSAGE_CHARS: usize = 120;
@@ -29,7 +30,7 @@ const COMMAND_CHARS: usize = 60;
 
 /// How long after an agent said how its turn ended the command it was run as
 /// is taken to have ended for that (`claude -p`).
-const JUST_NOW: Duration = Duration::from_secs(3);
+pub(super) const JUST_NOW: Duration = Duration::from_secs(3);
 
 /// What an agent or a program says, on one line. It can quote a command, and
 /// goes to the terminal's own notifications too: masked, before it is cut.
@@ -98,18 +99,42 @@ impl Desktop {
 
     /// What `termos agent event` reported from an agent CLI's hook.
     pub fn agent_event(&mut self, ev: AgentEvent) -> Result<(), String> {
+        let asks = ev.kind == EventKind::NeedsYou;
+        let question = asks.then(|| (Question::new(Asks::Other, &ev.message), None));
+        self.agent_says(ev, question)
+    }
+
+    /// The same; `question`: what it asks, when it does, and how its hook
+    /// waits for the answer.
+    pub(super) fn agent_says(
+        &mut self,
+        ev: AgentEvent,
+        question: Option<(Question, Option<Hold>)>,
+    ) -> Result<(), String> {
         let id = PaneId(ev.pane);
         let Some(pane) = self.panes.get_mut(&id) else {
             return Err(format!("no pane {id}"));
         };
+        if pane.ended().is_some() {
+            // A hook that was slower than its program: nobody would take
+            // back what it says.
+            return Err(format!("the program in pane {id} has ended"));
+        }
+        // A reminder says less than what is there already, and is about that.
+        // What a subagent does belongs to the turn it works for.
+        if (ev.reminder && pane.heard.is_open()) || (ev.of_subagent && question.is_none()) {
+            return Ok(());
+        }
         // `claude -p` in a command of the agent here has its environment, and
         // so its pane. The agent goes on, and what it says counts; but what
         // is asked in the pane is for the user, whoever asks.
         if Self::is_inside(pane, &ev) {
-            if ev.kind == EventKind::NeedsYou {
+            if let Some((question, hold)) = question {
                 pane.answering = false;
-                pane.heard.asks(Question::new(Asks::Other, &ev.message));
+                pane.heard.asks(question, &ev, hold);
                 self.needs_you(id, &ev.cli, &ev.message);
+            } else {
+                pane.heard.goes_on(&ev);
             }
             return Ok(());
         }
@@ -121,7 +146,9 @@ impl Desktop {
             cwd: None,
             running: true,
             group: None,
+            pid: None,
         });
+        let asked = pane.heard.is_open();
         // A conversation that was shortened starts again in the middle of a
         // turn, and is the same agent.
         let goes_on = ev.kind == EventKind::Started
@@ -138,6 +165,7 @@ impl Desktop {
                 cwd: None,
                 running: true,
                 group: None,
+                pid: None,
             };
         }
         if ev.conversation.is_some() {
@@ -148,6 +176,9 @@ impl Desktop {
         }
         if ev.cwd.is_some() {
             hooked.cwd.clone_from(&ev.cwd);
+        }
+        if ev.pid.is_some() {
+            hooked.pid = ev.pid;
         }
         hooked.running = ev.kind != EventKind::Ended;
         // To know it by. In the background it does not have the terminal.
@@ -166,15 +197,23 @@ impl Desktop {
                 pane.agent_since = Some((hooked.group, unix_millis()));
             }
         }
-        pane.noticed = false;
+        // `claude -p` says goodbye as soon as its turn is over: that stays
+        // marked until the user has seen it.
+        let was_over = !std::mem::take(&mut pane.noticed)
+            && matches!(pane.heard.turn, Turn::Finished | Turn::Failed);
         if ev.kind == EventKind::Started {
             pane.draft = false;
         }
         pane.answering = false;
+        pane.heard.sent = false;
         if matches!(ev.kind, EventKind::Failed | EventKind::Done) {
             pane.told = Some((Instant::now(), ev.kind == EventKind::Failed));
         }
         if !goes_on {
+            if ev.kind == EventKind::Working && Self::has_stopped(pane) {
+                // The turn before was stopped, though no hook said so.
+                pane.heard.since = Instant::now();
+            }
             pane.heard.turn_is(match ev.kind {
                 // A question comes in the middle of a turn.
                 EventKind::Working | EventKind::NeedsYou => Turn::Working,
@@ -183,10 +222,12 @@ impl Desktop {
                 EventKind::Idle | EventKind::Started | EventKind::Ended => Turn::Idle,
             });
         }
-        if ev.kind == EventKind::NeedsYou {
-            pane.heard.asks(Question::new(Asks::Other, &ev.message));
+        if let Some((question, hold)) = question {
+            pane.heard.asks(question, &ev, hold);
         } else {
             pane.heard.asked = None;
+            pane.heard.unanswered = false;
+            pane.heard.goes_on(&ev);
         }
         if ev.kind != EventKind::NeedsYou {
             pane.said = ev
@@ -195,16 +236,35 @@ impl Desktop {
                 .filter(|s| ev.kind == EventKind::Done && !s.trim().is_empty())
                 .map(std::sync::Arc::from);
         }
+        // A question that is still open, of another agent in this pane or of a
+        // part of its work, is more than what this one says.
+        let still_asks = ev.kind != EventKind::NeedsYou && Self::awaits(pane);
         let message = said(&ev.message);
         match ev.kind {
+            _ if still_asks => {}
+            // The program said so itself a moment ago: only as loud a mark.
+            EventKind::Failed if self.panes.get(&id).is_some_and(Self::has_told_failure) => {
+                if let Some(a) = self.panes.get_mut(&id).and_then(|p| p.attention.as_mut()) {
+                    a.need = Need::You;
+                    a.message = message;
+                }
+                self.dirty = true;
+            }
             EventKind::NeedsYou | EventKind::Failed => self.needs_you(id, &ev.cli, &message),
             EventKind::Done => self.turn_done(id, &ev.cli, &message),
+            EventKind::Ended if was_over => {}
             EventKind::Working | EventKind::Idle | EventKind::Ended => {
                 if let Some(p) = self.panes.get_mut(&id)
                     && p.attention.take().is_some()
                 {
                     self.dirty = true;
                 }
+            }
+            // What was asked before is over with it.
+            EventKind::Started if asked => {
+                let mark = self.panes.get_mut(&id).map(|p| &mut p.attention);
+                let mark = mark.and_then(|m| m.take_if(|a| a.need == Need::You));
+                self.dirty |= mark.is_some();
             }
             EventKind::Started => {}
         }
@@ -216,7 +276,7 @@ impl Desktop {
     /// the middle of a turn a conversation does not become another one, and
     /// one that ends says so. Of Codex the second is not known: there the
     /// newest counts.
-    fn is_inside(p: &super::Pane, ev: &AgentEvent) -> bool {
+    pub(super) fn is_inside(p: &super::Pane, ev: &AgentEvent) -> bool {
         p.heard.turn == Turn::Working
             && Self::has_terminal(p)
             && p.hooked.as_ref().is_some_and(|h| {
@@ -321,6 +381,11 @@ impl Desktop {
             message: message.clone(),
         });
         let place = self.place_of(id);
+        self.call_user(who, &place, &message);
+    }
+
+    /// Says loudly that `who` needs the user.
+    pub(super) fn call_user(&mut self, who: &str, place: &str, message: &str) {
         let text = if message.is_empty() {
             format!("{who} in {place} needs you")
         } else {
@@ -333,7 +398,7 @@ impl Desktop {
                 ServerMsg::Notify {
                     title: format!("{who} needs you"),
                     body: if message.is_empty() {
-                        place
+                        place.to_owned()
                     } else {
                         format!("{message} ({place})")
                     },
@@ -368,7 +433,7 @@ impl Desktop {
 
     /// Whether some client is looking at `id`: it is on the active
     /// workspace and a client's terminal has focus.
-    fn pane_seen(&self, id: PaneId) -> bool {
+    pub(super) fn pane_seen(&self, id: PaneId) -> bool {
         let focused = self
             .clients
             .values()
@@ -427,7 +492,7 @@ impl Desktop {
     /// Tells the user a command in `id` finished: a tick or a cross on its
     /// tab, a toast and a center entry; a failure also as a system
     /// notification where the terminal shows them.
-    fn announce_done(
+    pub(super) fn announce_done(
         &mut self,
         id: PaneId,
         command: Option<&str>,

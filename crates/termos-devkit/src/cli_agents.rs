@@ -822,38 +822,98 @@ pub const MCP_FORWARDED: &[&str] = &[
     "XDG_DATA_HOME",
 ];
 
+/// How long Codex waits for one call. TermOS's own tools say themselves when
+/// they have waited long enough, sooner than this; Codex's limit was once
+/// shorter.
+const CODEX_CALL_SECONDS: i64 = 600;
+
 /// Codex's `config.toml` with `[mcp_servers.termos]` running
-/// `termos mcp serve` (the rest of the file kept as it is).
+/// `termos mcp serve`. The rest of the file is kept as it is, and so is what
+/// the user has set in that table: their limits, and what may run unasked.
+/// What is right already is not written again: a note can stand beside it.
 pub fn codex_config(existing: &str, termos: &Path) -> Result<String, AgentError> {
+    use toml_edit::{Array, Item, Table, TableLike, Value, value};
+    fn set(table: &mut dyn TableLike, key: &str, mut new: Value) {
+        if let Some(old) = table.get(key).and_then(Item::as_value) {
+            *new.decor_mut() = old.decor().clone();
+        }
+        table.insert(key, Item::Value(new));
+    }
     let mut doc: toml_edit::DocumentMut = existing
         .parse()
         .map_err(|e| AgentError::Setup(format!("~/.codex/config.toml does not parse: {e}")))?;
+    let not_a_table =
+        |what: &str| AgentError::Setup(format!("`{what}` in ~/.codex/config.toml is not a table"));
     let servers = doc
         .entry("mcp_servers")
         .or_insert_with(|| {
-            let mut t = toml_edit::Table::new();
+            let mut t = Table::new();
             t.set_implicit(true);
-            toml_edit::Item::Table(t)
+            Item::Table(t)
         })
         .as_table_mut()
-        .ok_or_else(|| {
-            AgentError::Setup("`mcp_servers` in ~/.codex/config.toml is not a table".into())
-        })?;
-    let mut termos_table = toml_edit::Table::new();
-    termos_table["command"] = toml_edit::value(termos.display().to_string());
-    let mut args = toml_edit::Array::new();
-    args.push("mcp");
-    args.push("serve");
-    termos_table["args"] = toml_edit::value(args);
-    // Codex starts MCP servers with an emptied environment; these tell
-    // `termos mcp serve` which TermOS, session and pane it serves.
-    let mut vars = toml_edit::Array::new();
-    for v in MCP_FORWARDED {
-        vars.push(*v);
+        .ok_or_else(|| not_a_table("mcp_servers"))?;
+    let own = servers
+        .entry("termos")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| not_a_table("mcp_servers.termos"))?;
+    let program = termos.display().to_string();
+    if own.get("command").and_then(Item::as_str) != Some(&program) {
+        set(own, "command", program.into());
     }
-    termos_table["env_vars"] = toml_edit::value(vars);
-    servers.insert("termos", toml_edit::Item::Table(termos_table));
-    Ok(doc.to_string())
+    let args = own.get("args").and_then(Item::as_array);
+    let args = args.into_iter().flatten().map(Value::as_str);
+    if !args.eq([Some("mcp"), Some("serve")]) {
+        set(own, "args", Array::from_iter(["mcp", "serve"]).into());
+    }
+    // Codex starts MCP servers with an emptied environment; these tell
+    // `termos mcp serve` which TermOS, session and pane it serves. Two chats
+    // with other values here get a server each.
+    if !own.get("env_vars").is_some_and(Item::is_array) {
+        own.insert("env_vars", value(Array::new()));
+    }
+    if let Some(vars) = own.get_mut("env_vars").and_then(Item::as_array_mut) {
+        for v in MCP_FORWARDED {
+            if !vars.iter().any(|had| had.as_str() == Some(v)) {
+                vars.push(*v);
+            }
+        }
+    }
+    own.entry("tool_timeout_sec")
+        .or_insert_with(|| value(CODEX_CALL_SECONDS));
+    // Codex remembers the tool and not the command: "allow for this session"
+    // would cover any other. So it asks each time, unless the user has said
+    // how it asks for these tools.
+    if own.get("default_tools_approval_mode").is_none() {
+        let tools = own.entry("tools").or_insert_with(|| {
+            let mut t = Table::new();
+            t.set_implicit(true);
+            Item::Table(t)
+        });
+        let run = tools
+            .as_table_like_mut()
+            .ok_or_else(|| not_a_table("mcp_servers.termos.tools"))?
+            .entry("run_in_pane")
+            .or_insert_with(|| Item::Table(Table::new()));
+        run.as_table_like_mut()
+            .ok_or_else(|| not_a_table("mcp_servers.termos.tools.run_in_pane"))?
+            .entry("approval_mode")
+            .or_insert_with(|| value("prompt"));
+    }
+    Ok(with_its_line_ends(existing, &doc))
+}
+
+/// `doc` as text. The parser makes all line ends `\n`; a file that had
+/// Windows' keeps them.
+fn with_its_line_ends(before: &str, doc: &toml_edit::DocumentMut) -> String {
+    let text = doc.to_string();
+    let breaks = before.matches('\n').count();
+    if breaks > 0 && before.matches("\r\n").count() == breaks {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text
+    }
 }
 
 /// Codex's settings folder: `$CODEX_HOME`, else `~/.codex`.
@@ -977,7 +1037,7 @@ pub fn codex_config_without(existing: &str) -> Result<String, AgentError> {
     {
         servers.remove("termos");
     }
-    Ok(doc.to_string())
+    Ok(with_its_line_ends(existing, &doc))
 }
 
 /// What marks TermOS's hooks in a CLI's settings (D-116).
@@ -987,9 +1047,42 @@ const HOOK_MARK: &str = " agent event --cli ";
 /// warning at every start for a hook it does not know.
 const CLAUDE_INTERRUPT: (u32, u32, u32) = (2, 1, 335);
 
-/// Whether Claude Code `version` (`2.1.352`) has the `Interrupt` hook.
-pub fn has_interrupt_hook(version: &str) -> bool {
-    at_least(version, CLAUDE_INTERRUPT)
+/// The first Claude Code that runs a hook's program itself, with its
+/// arguments. An older one would run it without them.
+const CLAUDE_ARGS: (u32, u32, u32) = (2, 1, 139);
+
+/// How long a hook may take that hears of a request for a permission: the
+/// user can answer that from TermOS. In seconds; both CLIs' own limit.
+pub const ASKS_FOR: u64 = 600;
+
+/// Tells such a hook that it has that long, in place of the event's JSON. A
+/// CLI can still run the hook that an earlier TermOS registered, for a few
+/// seconds: that one must not begin to wait. And an earlier TermOS can come
+/// back (an update that is undone): it takes a word for JSON that is broken,
+/// and does nothing. An unknown option would end it with an error, which
+/// Codex takes for a no.
+pub const WAITS: &str = "waits";
+
+/// What everyone who reads a hooks file understands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HookForm {
+    /// The `Interrupt` event of Claude Code.
+    pub interrupt: bool,
+    /// A program and its arguments, run without a shell. Without Git Bash
+    /// PowerShell runs the hooks on Windows, and takes a path in quotes for a
+    /// text: a hook whose path has a space in it never ran, and a request for
+    /// a permission was denied for that.
+    pub args: bool,
+}
+
+impl HookForm {
+    /// For Claude Code `version` (`2.1.352`) and nobody else.
+    pub fn of_claude(version: &str) -> Self {
+        Self {
+            interrupt: at_least(version, CLAUDE_INTERRUPT),
+            args: cfg!(windows) && at_least(version, CLAUDE_ARGS),
+        }
+    }
 }
 
 /// The first Claude Code whose command sandbox TermOS counts on: it has the
@@ -1083,11 +1176,11 @@ pub fn at_least(version: &str, least: (u32, u32, u32)) -> bool {
 
 /// The events TermOS's hooks listen to: a prompt for permission or a
 /// question (needs you), the end of a turn (done), a prompt submitted
-/// (working again), a turn the user stopped (`interrupt`, where the CLI has
-/// it), and the start and end of a conversation (for restoring it).
-pub fn hook_events(tool: Tool, interrupt: bool) -> Vec<&'static str> {
+/// (working again), a turn the user stopped (where the CLI tells of it), and
+/// the start and end of a conversation (for restoring it).
+pub fn hook_events(tool: Tool, form: HookForm) -> Vec<&'static str> {
     let mut events = base_hook_events(tool).to_vec();
-    if interrupt && tool == Tool::Claude {
+    if form.interrupt && tool == Tool::Claude {
         events.push("Interrupt");
     }
     events
@@ -1104,12 +1197,14 @@ fn base_hook_events(tool: Tool) -> &'static [&'static str] {
             "Stop",
             "StopFailure",
         ],
+        // One that does not know `Interrupt` says nothing about it.
         Tool::Codex => &[
             "SessionStart",
             "SessionEnd",
             "UserPromptSubmit",
             "PermissionRequest",
             "Stop",
+            "Interrupt",
         ],
         Tool::Gemini => &[
             "SessionStart",
@@ -1128,6 +1223,21 @@ pub fn hooks_file(tool: Tool) -> &'static str {
         Tool::Codex => "hooks.json",
         Tool::Claude | Tool::Gemini => "settings.json",
     }
+}
+
+/// The programs that TermOS's hooks in a hooks file (its text) run, however old
+/// they are.
+pub fn hook_programs(existing: &str) -> Vec<PathBuf> {
+    let read = serde_json::from_str::<Value>(existing).ok();
+    let hooks = read.as_ref().and_then(|v| v.get("hooks")?.as_object());
+    let groups = hooks.into_iter().flat_map(|h| h.values());
+    let groups = groups.filter_map(Value::as_array).flatten();
+    let all = groups.filter_map(|g| g.get("hooks")?.as_array()).flatten();
+    all.filter(|h| is_ours(h))
+        .filter_map(|h| h.get("command")?.as_str())
+        .map(|c| c.split_once(HOOK_MARK).map_or(c, |(program, _)| program))
+        .map(|program| PathBuf::from(program.trim_matches('"')))
+        .collect()
 }
 
 /// The command a hook runs: `termos agent event --cli claude`.
@@ -1163,28 +1273,100 @@ fn json_object(existing: &str, what: &str) -> Result<serde_json::Map<String, Val
     }
 }
 
-/// Takes TermOS's hooks out of a `hooks` object, leaving others'.
-fn strip_hooks(hooks: &mut serde_json::Map<String, Value>) {
-    for groups in hooks.values_mut() {
-        let Value::Array(list) = groups else {
-            continue;
+/// Whether a hook in a CLI's settings is TermOS's, in either form.
+fn is_ours(hook: &Value) -> bool {
+    let command = hook.get("command").and_then(Value::as_str);
+    let args = hook.get("args").and_then(Value::as_array);
+    let args: Vec<&str> = args
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    command.is_some_and(|c| format!("{c} {} ", args.join(" ")).contains(HOOK_MARK))
+}
+
+/// Takes TermOS's hooks out of an event's list, leaving others'.
+fn strip_event(groups: &mut Value) {
+    let Value::Array(list) = groups else {
+        return;
+    };
+    // Codex knows the hooks that the user trusts by their places: only a group
+    // that was TermOS's goes.
+    list.retain_mut(|group| {
+        let Some(Value::Array(inner)) = group.get_mut("hooks") else {
+            return true;
         };
-        for group in list.iter_mut() {
-            if let Some(Value::Array(inner)) = group.get_mut("hooks") {
-                inner.retain(|h| {
-                    !h.get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(|c| c.contains(HOOK_MARK))
-                });
-            }
-        }
-        list.retain(|g| {
-            g.get("hooks")
-                .and_then(Value::as_array)
-                .is_none_or(|h| !h.is_empty())
-        });
-    }
+        let before = inner.len();
+        inner.retain(|h| !is_ours(h));
+        inner.len() == before || !inner.is_empty()
+    });
+}
+
+fn without_empty(hooks: &mut serde_json::Map<String, Value>) {
     hooks.retain(|_, v| v.as_array().is_none_or(|l| !l.is_empty()));
+}
+
+/// Puts TermOS's hook into an event's list: where the older one is, else at
+/// the end. Codex knows a hook that the user trusts by its place, so no other
+/// one may move.
+fn put_hook(list: &mut Vec<Value>, hook: Value) {
+    let mut hook = Some(hook);
+    for group in list.iter_mut() {
+        if let Some(Value::Array(inner)) = group.get_mut("hooks") {
+            inner.retain_mut(|h| {
+                if !is_ours(h) {
+                    return true;
+                }
+                hook.take().map(|new| *h = new).is_some()
+            });
+        }
+    }
+    if let Some(hook) = hook {
+        list.push(serde_json::json!({ "hooks": [hook] }));
+    }
+}
+
+/// TermOS's hook for `event`.
+fn hook_for(termos: &Path, tool: Tool, event: &str, form: HookForm) -> Value {
+    let asks = event == "PermissionRequest" && tool != Tool::Gemini;
+    let waits = asks.then_some(WAITS);
+    let mut hook = if form.args && tool == Tool::Claude {
+        let args: Vec<&str> = ["agent", "event", "--cli", tool.name()]
+            .into_iter()
+            .chain(waits)
+            .collect();
+        serde_json::json!({
+            "type": "command",
+            "command": termos.display().to_string(),
+            "args": args,
+        })
+    } else {
+        let mut command = hook_command(termos, tool);
+        if let Some(waits) = waits {
+            command = format!("{command} {waits}");
+        }
+        serde_json::json!({ "type": "command", "command": command })
+    };
+    // Claude Code and Codex count seconds; TermOS answers at once, but for
+    // what the user is asked. Codex allows its SessionEnd hooks 3 s, and warns
+    // about more.
+    match tool {
+        Tool::Claude if asks => {
+            hook["timeout"] = Value::from(ASKS_FOR);
+            // On Windows without Git Bash a hook that fails denies the
+            // request. An older Claude Code does not mind the word.
+            hook["onFailure"] = Value::from("continue");
+        }
+        Tool::Claude => hook["timeout"] = Value::from(10),
+        Tool::Codex if asks => {
+            hook["timeout"] = Value::from(ASKS_FOR);
+            // Its window says so while its own question waits.
+            hook["statusMessage"] = Value::from("asking you in TermOS");
+        }
+        Tool::Codex => hook["timeout"] = Value::from(3),
+        Tool::Gemini => {}
+    }
+    hook
 }
 
 fn pretty(m: serde_json::Map<String, Value>) -> Result<String, AgentError> {
@@ -1199,23 +1381,18 @@ pub fn with_hooks(
     tool: Tool,
     existing: &str,
     termos: &Path,
-    interrupt: bool,
+    form: HookForm,
 ) -> Result<String, AgentError> {
     let mut m = json_object(existing, hooks_file(tool))?;
     let hooks = object_at(&mut m, "hooks");
-    strip_hooks(hooks);
-    let mut hook = serde_json::json!({
-        "type": "command",
-        "command": hook_command(termos, tool),
-    });
-    // Claude Code and Codex count seconds; TermOS answers at once. Codex
-    // allows its SessionEnd hooks 3 s, and warns about more.
-    match tool {
-        Tool::Claude => hook["timeout"] = Value::from(10),
-        Tool::Codex => hook["timeout"] = Value::from(3),
-        Tool::Gemini => {}
+    let events = hook_events(tool, form);
+    for (event, groups) in hooks.iter_mut() {
+        if !events.contains(&event.as_str()) {
+            strip_event(groups);
+        }
     }
-    for event in hook_events(tool, interrupt) {
+    without_empty(hooks);
+    for event in events {
         let list = hooks
             .entry(event.to_owned())
             .or_insert_with(|| Value::Array(Vec::new()));
@@ -1223,7 +1400,7 @@ pub fn with_hooks(
             *list = Value::Array(Vec::new());
         }
         if let Value::Array(l) = list {
-            l.push(serde_json::json!({ "hooks": [hook.clone()] }));
+            put_hook(l, hook_for(termos, tool, event, form));
         }
     }
     pretty(m)
@@ -1233,7 +1410,8 @@ pub fn with_hooks(
 pub fn without_hooks(tool: Tool, existing: &str) -> Result<String, AgentError> {
     let mut m = json_object(existing, hooks_file(tool))?;
     if let Some(Value::Object(hooks)) = m.get_mut("hooks") {
-        strip_hooks(hooks);
+        hooks.values_mut().for_each(strip_event);
+        without_empty(hooks);
         if hooks.is_empty() {
             m.remove("hooks");
         }
@@ -1241,37 +1419,14 @@ pub fn without_hooks(tool: Tool, existing: &str) -> Result<String, AgentError> {
     pretty(m)
 }
 
-/// Whether TermOS's hooks are in a hooks file (its text), with `termos`
-/// as their program.
-pub fn hooks_registered(tool: Tool, existing: &str, termos: &Path, interrupt: bool) -> bool {
-    let want = hook_command(termos, tool);
-    serde_json::from_str::<Value>(existing)
-        .ok()
-        .and_then(|v| v.get("hooks").cloned())
-        .is_some_and(|hooks| {
-            // One left from when every Claude Code here knew it.
-            if !interrupt
-                && hooks
-                    .get("Interrupt")
-                    .is_some_and(|l| l.to_string().contains(HOOK_MARK))
-            {
-                return false;
-            }
-            hook_events(tool, interrupt).iter().all(|e| {
-                hooks
-                    .get(*e)
-                    .and_then(Value::as_array)
-                    .is_some_and(|groups| {
-                        groups.iter().any(|g| {
-                            g.get("hooks").and_then(Value::as_array).is_some_and(|l| {
-                                l.iter().any(|h| {
-                                    h.get("command").and_then(Value::as_str) == Some(&want)
-                                })
-                            })
-                        })
-                    })
-            })
-        })
+/// Whether TermOS's hooks are in a hooks file (its text) just as
+/// [`with_hooks`] writes them: another program, time limit or form is not the
+/// same.
+pub fn hooks_registered(tool: Tool, existing: &str, termos: &Path, form: HookForm) -> bool {
+    let read = |text: &str| serde_json::from_str::<Value>(text).ok();
+    let now = read(existing);
+    let wanted = with_hooks(tool, existing, termos, form);
+    now.is_some() && now == wanted.ok().as_deref().and_then(read)
 }
 
 #[cfg(test)]
@@ -1779,6 +1934,88 @@ mod tests {
         assert!(folder.join("bin/codex-code-mode-host").is_file());
     }
 
+    /// Codex gives chats with the same values of these one server between
+    /// them, and a server without them the environment of nobody. Without
+    /// the pane, one agent would act as another.
+    #[test]
+    fn codex_hands_on_whose_server_it_is() {
+        let after = codex_config("", Path::new("/t")).expect("made");
+        let doc: toml_edit::DocumentMut = after.parse().expect("parses");
+        let vars = doc["mcp_servers"]["termos"]["env_vars"].as_array();
+        let vars: Vec<&str> = vars
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for needed in ["TERMOS", "TERMOS_PANE"] {
+            assert!(vars.contains(&needed), "{after}");
+        }
+    }
+
+    /// What the user has set in TermOS's own table is theirs.
+    #[test]
+    fn codex_keeps_the_users_settings_for_termos() {
+        let before = "[mcp_servers.termos]\ncommand = \"/old/termos\"\nargs = [\"mcp\", \"serve\"]\n\
+            env_vars = [\"TERMOS\", \"MY_OWN\", { name = \"FAR\", source = \"remote\" }]\n\
+            # not longer than this\ntool_timeout_sec = 90\nenabled = false\n\n\
+            [mcp_servers.termos.tools.read_pane]\napproval_mode = \"approve\"\n\n\
+            [mcp_servers.termos.tools.run_in_pane]\noutput_token_limit = 900\n";
+        let after = codex_config(before, Path::new("/new/termos")).expect("edited");
+        for kept in [
+            "command = \"/new/termos\"",
+            "\"MY_OWN\"",
+            "{ name = \"FAR\", source = \"remote\" }",
+            "# not longer than this\ntool_timeout_sec = 90",
+            "enabled = false",
+            "[mcp_servers.termos.tools.read_pane]\napproval_mode = \"approve\"",
+            "output_token_limit = 900\napproval_mode = \"prompt\"",
+        ] {
+            assert!(after.contains(kept), "{kept}: {after}");
+        }
+        assert_eq!(after.matches("TERMOS_PANE").count(), 1, "{after}");
+        assert_eq!(after.matches("\"TERMOS\"").count(), 1, "{after}");
+        // What they said about this tool, or about all of them, stands.
+        for said in [
+            "[mcp_servers.termos.tools.run_in_pane]\napproval_mode = \"approve\"\n",
+            "[mcp_servers.termos]\ndefault_tools_approval_mode = \"approve\"\n",
+            "[mcp_servers]\ntermos = { tools = { run_in_pane = { approval_mode = \"auto\" } } }\n",
+        ] {
+            let after = codex_config(said, Path::new("/t")).expect("edited");
+            assert!(!after.contains("prompt"), "{after}");
+            assert!(after.contains("TERMOS_PANE"), "{after}");
+            after.parse::<toml_edit::DocumentMut>().expect("parses");
+        }
+        assert!(codex_config("[mcp_servers]\ntermos = 3\n", Path::new("/t")).is_err());
+    }
+
+    /// A Codex window brings the table up to date each time it opens: the
+    /// user's notes and line ends are there afterwards.
+    #[test]
+    fn codex_keeps_the_notes_in_its_settings() {
+        let before = "[mcp_servers.termos] # by TermOS\ncommand = '/t' # the program\n\
+            args = [\n  \"mcp\", # a\n  \"serve\",\n]\n\
+            env_vars = [\n  # mine\n  \"MY_OWN\",\n  \"TERMOS\", # its socket\n]\n";
+        let after = codex_config(before, Path::new("/t")).expect("edited");
+        let (own, vars) = before.split_once("env_vars").expect("both");
+        assert!(after.starts_with(own), "{after}");
+        for note in ["# mine\n  \"MY_OWN\"", "# its socket"] {
+            assert!(vars.contains(note) && after.contains(note), "{after}");
+        }
+        assert_eq!(after.matches("\"TERMOS\"").count(), 1, "{after}");
+        assert!(after.contains("\"TERMOS_PANE\""), "{after}");
+        assert_eq!(codex_config(&after, Path::new("/t")).expect("again"), after);
+        let moved = codex_config(&after, Path::new("/new")).expect("edited");
+        assert_eq!(moved, after.replace("'/t'", "\"/new\""));
+
+        let windows = after.replace('\n', "\r\n");
+        assert_eq!(
+            codex_config(&windows, Path::new("/new")).expect("edited"),
+            moved.replace('\n', "\r\n")
+        );
+        let left = codex_config_without("a = 1\r\n[mcp_servers.termos]\r\nb = 2\r\n");
+        assert_eq!(left.expect("removed"), "a = 1\r\n");
+    }
+
     #[test]
     fn mcp_registration() {
         let termos = Path::new("/opt/termos/termos");
@@ -1796,9 +2033,9 @@ mod tests {
         );
         assert!(after.contains("[mcp_servers.other]"));
         assert!(after.contains("[mcp_servers.termos]\ncommand = \"/opt/termos/termos\"\nargs = [\"mcp\", \"serve\"]\nenv_vars = [\"TERMOS\", \"TERMOS_PANE\""), "{after}");
+        assert!(after.contains("\ntool_timeout_sec = 600\n\n[mcp_servers.termos.tools.run_in_pane]\napproval_mode = \"prompt\"\n"), "{after}");
         // Again: the same, not twice.
-        let again = codex_config(&after, termos).expect("edited");
-        assert_eq!(again.matches("[mcp_servers.termos]").count(), 1);
+        assert_eq!(codex_config(&after, termos).expect("edited"), after);
         assert!(codex_config("not = [toml", termos).is_err());
         assert!(registered(Tool::Codex, &after));
         let removed = codex_config_without(&after).expect("removed");
@@ -1824,8 +2061,13 @@ mod tests {
     #[test]
     fn hooks_are_added_replaced_and_removed() {
         let termos = Path::new("/opt/termos/termos");
+        let none = HookForm::default();
+        let interrupt = HookForm {
+            interrupt: true,
+            args: false,
+        };
         let before = r#"{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}"#;
-        let after = with_hooks(Tool::Claude, before, termos, false).expect("adds");
+        let after = with_hooks(Tool::Claude, before, termos, none).expect("adds");
         let v: Value = serde_json::from_str(&after).expect("json");
         assert_eq!(v["theme"], "dark");
         // The user's own Stop hook stays, beside TermOS's.
@@ -1837,21 +2079,23 @@ mod tests {
             "/opt/termos/termos agent event --cli claude"
         );
         assert_eq!(stop[1]["hooks"][0]["timeout"], 10);
-        assert!(hooks_registered(Tool::Claude, &after, termos, false));
+        assert!(hooks_registered(Tool::Claude, &after, termos, none));
         assert!(!hooks_registered(
             Tool::Claude,
             &after,
             Path::new("/elsewhere/termos"),
-            false
+            none
         ));
         // A Claude Code that has `Interrupt` gets it; with one that does
         // not know it around, it goes again.
-        assert!(!hooks_registered(Tool::Claude, &after, termos, true));
-        let newer = with_hooks(Tool::Claude, &after, termos, true).expect("adds");
+        assert!(!hooks_registered(Tool::Claude, &after, termos, interrupt));
+        let newer = with_hooks(Tool::Claude, &after, termos, interrupt).expect("adds");
         assert!(newer.contains("Interrupt"));
-        assert!(hooks_registered(Tool::Claude, &newer, termos, true));
-        assert!(!hooks_registered(Tool::Claude, &newer, termos, false));
-        assert!(has_interrupt_hook("2.1.352") && !has_interrupt_hook("2.1.334"));
+        assert!(hooks_registered(Tool::Claude, &newer, termos, interrupt));
+        assert!(!hooks_registered(Tool::Claude, &newer, termos, none));
+        assert!(HookForm::of_claude("2.1.352").interrupt);
+        assert_eq!(HookForm::of_claude("2.1.138"), none);
+        assert_eq!(HookForm::of_claude("2.1.139").args, cfg!(windows));
         assert!(at_least("0.156.0-alpha.2", (0, 156, 0)) && !at_least("0.99", (0, 156, 0)));
         assert!(has_command_sandbox("2.1.325") && !has_command_sandbox("2.1.324"));
         assert_eq!(version_said("2.1.358 (Claude Code)\n"), Some("2.1.358"));
@@ -1859,12 +2103,12 @@ mod tests {
         assert_eq!(version_said("command not found"), None);
         // Again (TermOS moved): replaced, not doubled.
         let moved =
-            with_hooks(Tool::Claude, &after, Path::new("/new place/termos"), false).expect("adds");
+            with_hooks(Tool::Claude, &after, Path::new("/new place/termos"), none).expect("adds");
         let v: Value = serde_json::from_str(&moved).expect("json");
         assert_eq!(v["hooks"]["Stop"].as_array().map(Vec::len), Some(2));
         assert_eq!(
             v["hooks"]["PermissionRequest"][0]["hooks"][0]["command"],
-            "\"/new place/termos\" agent event --cli claude"
+            "\"/new place/termos\" agent event --cli claude waits"
         );
         // Removed: only the user's hook is left.
         let removed = without_hooks(Tool::Claude, &moved).expect("removes");
@@ -1874,7 +2118,8 @@ mod tests {
             serde_json::json!({"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]})
         );
         // From nothing, and back to nothing.
-        let fresh = with_hooks(Tool::Gemini, "", termos, true).expect("adds");
+        let fresh = with_hooks(Tool::Gemini, "", termos, interrupt).expect("adds");
+        assert!(!fresh.contains("Interrupt"));
         let v: Value = serde_json::from_str(&fresh).expect("json");
         assert!(
             v["hooks"]["AfterAgent"][0]["hooks"][0]
@@ -1885,7 +2130,149 @@ mod tests {
             without_hooks(Tool::Gemini, &fresh).expect("removes"),
             "{}\n"
         );
-        assert!(with_hooks(Tool::Codex, "// comment\n{}", termos, false).is_err());
+        assert!(with_hooks(Tool::Codex, "// comment\n{}", termos, none).is_err());
         assert_eq!(hooks_file(Tool::Codex), "hooks.json");
+    }
+
+    /// A request for a permission may wait for the user, everything else is
+    /// quick; and no failure of TermOS's is an answer.
+    #[test]
+    fn the_hook_that_asks_may_wait() {
+        let termos = Path::new("/opt/termos/termos");
+        for (tool, others) in [(Tool::Claude, 10), (Tool::Codex, 3)] {
+            let text = with_hooks(tool, "", termos, HookForm::default()).expect("adds");
+            let v: Value = serde_json::from_str(&text).expect("json");
+            for (event, groups) in v["hooks"].as_object().expect("events") {
+                let hook = &groups[0]["hooks"][0];
+                let asks = event == "PermissionRequest";
+                let limit = if asks { 600 } else { others };
+                assert_eq!(hook["timeout"], limit, "{event}");
+                let continues = hook["onFailure"] == "continue";
+                assert_eq!(continues, asks && tool == Tool::Claude, "{event}");
+                // Only a hook that has the time is told so.
+                let command = hook["command"].as_str().expect("a command");
+                assert_eq!(command.ends_with(" waits"), asks, "{event}");
+                let says = hook.get("statusMessage").is_some();
+                assert_eq!(says, asks && tool == Tool::Codex, "{event}");
+            }
+            // What an earlier TermOS wrote is not the same, and is changed.
+            let old = text
+                .replace(" waits", "")
+                .replace("\"timeout\": 600", &format!("\"timeout\": {others}"))
+                .replace("\"onFailure\": \"continue\",", "");
+            assert_ne!(old, text);
+            assert!(hook_programs(&old).iter().all(|p| p == termos));
+            assert!(!hooks_registered(tool, &old, termos, HookForm::default()));
+            let mended = with_hooks(tool, &old, termos, HookForm::default()).expect("adds");
+            assert_eq!(mended, text);
+        }
+        let codex = with_hooks(Tool::Codex, "", termos, HookForm::default()).expect("adds");
+        assert!(codex.contains("\"Interrupt\""), "a turn stopped with Esc");
+        let theirs = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}"#;
+        for none in [theirs, "", "// no JSON"] {
+            assert!(hook_programs(none).is_empty(), "{none}");
+        }
+    }
+
+    /// Codex keeps the user's trust by a hook's event and place: the user's
+    /// own hooks stay where they are when TermOS's changes.
+    #[test]
+    fn a_hook_is_replaced_in_its_place() {
+        let termos = Path::new("/opt/termos/termos");
+        let mark = "/old/termos agent event --cli codex";
+        let theirs = |name: &str| serde_json::json!({ "type": "command", "command": name });
+        let ours = serde_json::json!({ "type": "command", "command": mark, "timeout": 3 });
+        let before = serde_json::json!({ "hooks": {
+            "PermissionRequest": [
+                { "hooks": [theirs("first")] },
+                { "hooks": [theirs("second"), ours, theirs("third")] },
+                { "hooks": [ours] },
+                { "matcher": "Bash", "hooks": [theirs("last")] },
+            ],
+            "PreToolUse": [{ "hooks": [theirs("other")] }],
+        }});
+        let after = with_hooks(
+            Tool::Codex,
+            &before.to_string(),
+            termos,
+            HookForm::default(),
+        );
+        let after: Value = serde_json::from_str(&after.expect("adds")).expect("json");
+        let place = |v: &Value, name: &str| {
+            let groups = v["hooks"]["PermissionRequest"].as_array().expect("groups");
+            groups.iter().enumerate().find_map(|(g, group)| {
+                let hooks = group["hooks"].as_array()?;
+                let at = hooks.iter().position(|h| h["command"] == name)?;
+                Some((g, at))
+            })
+        };
+        for name in ["first", "second", "third", "last"] {
+            assert_eq!(place(&before, name), place(&after, name), "{name}");
+        }
+        let new = "/opt/termos/termos agent event --cli codex waits";
+        assert_eq!(place(&after, new), Some((1, 1)));
+        assert_eq!(place(&after, mark), None, "the second one of ours is gone");
+        assert_eq!(after["hooks"]["PreToolUse"], before["hooks"]["PreToolUse"]);
+        let text = after.to_string();
+        assert!(hooks_registered(
+            Tool::Codex,
+            &text,
+            termos,
+            HookForm::default()
+        ));
+        let gone = without_hooks(Tool::Codex, &text).expect("removes");
+        assert!(!gone.contains("agent event") && gone.contains("last"));
+        // An empty group of the user's holds a place as well.
+        let empty = serde_json::json!({ "hooks": {
+            "PreToolUse": [{ "hooks": [] }, { "hooks": [theirs("other")] }],
+        }});
+        let empty_too = with_hooks(Tool::Codex, &empty.to_string(), termos, HookForm::default());
+        let empty_too: Value = serde_json::from_str(&empty_too.expect("adds")).expect("json");
+        assert_eq!(
+            empty_too["hooks"]["PreToolUse"],
+            empty["hooks"]["PreToolUse"]
+        );
+    }
+
+    /// Without a shell nothing has to be quoted. TermOS knows its hook in
+    /// both forms.
+    #[test]
+    fn a_hook_can_name_its_program_and_arguments() {
+        let termos = Path::new("C:/Users/Jo Doe/termos.exe");
+        let args = HookForm {
+            interrupt: true,
+            args: true,
+        };
+        let shell = with_hooks(Tool::Claude, "", termos, HookForm::default()).expect("adds");
+        assert!(shell.contains("\\\"C:/Users/Jo Doe/termos.exe\\\" agent event"));
+        let text = with_hooks(Tool::Claude, &shell, termos, args).expect("adds");
+        let v: Value = serde_json::from_str(&text).expect("json");
+        let groups = v["hooks"]["PermissionRequest"].as_array().expect("groups");
+        assert_eq!(groups.len(), 1, "in the place of the other form");
+        let hook = &groups[0]["hooks"][0];
+        assert_eq!(hook["command"], "C:/Users/Jo Doe/termos.exe");
+        assert_eq!(
+            hook["args"],
+            serde_json::json!(["agent", "event", "--cli", "claude", "waits"])
+        );
+        let stop = &v["hooks"]["Stop"][0]["hooks"][0]["args"];
+        assert_eq!(
+            *stop,
+            serde_json::json!(["agent", "event", "--cli", "claude"])
+        );
+        assert!(hooks_registered(Tool::Claude, &text, termos, args));
+        for text in [&shell, &text] {
+            assert!(hook_programs(text).iter().all(|p| p == termos), "{text}");
+        }
+        assert!(!hooks_registered(
+            Tool::Claude,
+            &text,
+            termos,
+            HookForm::default()
+        ));
+        assert_eq!(without_hooks(Tool::Claude, &text).expect("removes"), "{}\n");
+        // Codex and Gemini CLI know no such form.
+        let codex = with_hooks(Tool::Codex, "", termos, args).expect("adds");
+        assert!(!codex.contains("\"args\""));
     }
 }

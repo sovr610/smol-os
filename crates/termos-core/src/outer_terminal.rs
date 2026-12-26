@@ -38,6 +38,9 @@ pub fn is_about_it(name: &str) -> bool {
         "CLAUDE_CODE_ENTRYPOINT",
         "CLAUDE_CODE_CHILD_SESSION",
         "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ATTENDED",
+        "CLAUDE_CODE_SESSION_KIND",
+        "CLAUDE_JOB_DIR",
         "CLAUDE_PID",
     ];
     const FAMILIES: &[&str] = &[
@@ -73,6 +76,7 @@ mod tests {
             "ZELLIJ_SESSION_NAME",
             "GHOSTTY_RESOURCES_DIR",
             "CLAUDECODE",
+            "CLAUDE_JOB_DIR",
             "CLAUDE_CODE_CHILD_SESSION",
             "CLAUDE_CODE_SESSION_ID",
         ] {
