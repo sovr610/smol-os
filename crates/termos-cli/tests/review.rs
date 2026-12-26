@@ -14,7 +14,11 @@ use std::time::Duration;
 const T: Duration = Duration::from_secs(30);
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output();
+    let mut git = Command::new("git");
+    // Asked while `termos commit` works, a `git status` must not have the
+    // index's lock when that needs it.
+    git.env("GIT_OPTIONAL_LOCKS", "0");
+    let out = git.arg("-C").arg(dir).args(args).output();
     let out = out.expect("git");
     assert!(
         out.status.success(),
