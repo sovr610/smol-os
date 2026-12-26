@@ -192,8 +192,6 @@ pub(crate) fn set_password(shadow: &Path) -> anyhow::Result<ExitCode> {
 #[cfg(unix)]
 fn read_hidden(prompt: &str) -> anyhow::Result<SecretString> {
     use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
-    print!("{prompt}");
-    std::io::stdout().flush()?;
     let stdin = std::io::stdin();
     let saved = tcgetattr(&stdin).ok();
     if let Some(t) = &saved {
@@ -201,7 +199,12 @@ fn read_hidden(prompt: &str) -> anyhow::Result<SecretString> {
         quiet.local_modes.remove(LocalModes::ECHO);
         let _ = tcsetattr(&stdin, OptionalActions::Now, &quiet);
     }
-    let result = read_secret_line();
+    // Only now, so that what is typed at once does not show either.
+    print!("{prompt}");
+    let shown = std::io::stdout().flush();
+    let result = shown
+        .map_err(anyhow::Error::from)
+        .and_then(|()| read_secret_line());
     if let Some(t) = &saved {
         let _ = tcsetattr(&stdin, OptionalActions::Now, t);
     }

@@ -45,8 +45,6 @@ pub mod cli_agents;
 pub mod conversations;
 pub mod devroot;
 pub mod editor;
-#[cfg(windows)]
-pub mod job;
 pub mod lang;
 pub mod langs;
 pub mod leaks;

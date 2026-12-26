@@ -642,9 +642,17 @@ impl Turns {
         let all = raw.len();
         if let Some((turn, until)) = of {
             let there = There::of(turn);
+            // Where `A` and `a` are one file, the old name of a renamed one
+            // still finds it: both names belong to the turn.
+            let mut names: HashMap<String, usize> = HashMap::new();
+            for r in &raw {
+                *names.entry(r.path.to_lowercase()).or_default() += 1;
+            }
             raw.retain(|r| {
                 let ids = r.ids.map(|id| (!no_file(id)).then_some(id));
-                is_up(until) || !self.is_as_it_was(turn, &there, r.path, ids)
+                is_up(until)
+                    || names[&r.path.to_lowercase()] > 1
+                    || !self.is_as_it_was(turn, &there, r.path, ids)
             });
         }
         // Lines are only counted of files that are shown, and not when git

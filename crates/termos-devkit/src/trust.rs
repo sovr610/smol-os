@@ -1666,6 +1666,8 @@ mod tests {
         write(&dir, "setup.sh", "make it\n");
         write(&dir, ".gitignore", ".venv/\n");
         repo(&dir);
+        // The files here are written with these line ends, not checked out.
+        worktrees::git(&dir, &["config", "core.autocrlf", "false"]).expect("config");
         worktrees::git(&dir, &["add", "-A"]).expect("add");
         worktrees::git(&dir, &["commit", "-q", "-m", "x"]).expect("commit");
         // The user has run it in their own checkout.

@@ -30,6 +30,44 @@ pub struct Said {
     pub status: ExitStatus,
 }
 
+/// A git that can be ended. On Windows the `git.exe` on the `PATH` only starts
+/// the real one, which would go on, and hold its lock on the index: there both
+/// are in a job.
+struct Child {
+    git: std::process::Child,
+    #[cfg(windows)]
+    job: Option<crate::job::Job>,
+}
+
+impl Child {
+    #[cfg(not(windows))]
+    fn start(c: &mut Command) -> Result<Self> {
+        Ok(Self { git: c.spawn()? })
+    }
+
+    #[cfg(windows)]
+    fn start(c: &mut Command) -> Result<Self> {
+        use std::os::windows::io::AsRawHandle as _;
+        use std::os::windows::process::CommandExt as _;
+        let mut git = c.creation_flags(crate::job::CREATE_SUSPENDED).spawn()?;
+        match crate::job::Job::start(git.as_raw_handle(), git.id()) {
+            Ok(job) => Ok(Self { git, job }),
+            Err(e) => {
+                let _ = git.kill();
+                Err(e)
+            }
+        }
+    }
+
+    fn end(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = self.git.kill();
+    }
+}
+
 /// Runs a git command that only looks, within [`LIMIT`]; at most `most`
 /// bytes of its output.
 pub fn run(c: Command, most: Option<u64>) -> Result<Said> {
@@ -42,8 +80,8 @@ pub fn run_until(mut c: Command, most: Option<u64>, until: Option<Instant>) -> R
     let limit = until.map_or(LIMIT, |u| {
         LIMIT.min(u.saturating_duration_since(Instant::now()))
     });
-    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let (out, err) = (child.stdout.take(), child.stderr.take());
+    let mut child = Child::start(c.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    let (out, err) = (child.git.stdout.take(), child.git.stderr.take());
     let complaint = std::thread::spawn(move || {
         let mut text = Vec::new();
         if let Some(mut e) = err {
@@ -63,8 +101,8 @@ pub fn run_until(mut c: Command, most: Option<u64>, until: Option<Instant>) -> R
         let _ = tx.send(bytes);
     });
     let Ok(mut out) = rx.recv_timeout(limit) else {
-        let _ = child.kill();
-        let _ = child.wait();
+        child.end();
+        let _ = child.git.wait();
         return Err(Error::new(
             ErrorKind::TimedOut,
             if limit < LIMIT {
@@ -77,13 +115,13 @@ pub fn run_until(mut c: Command, most: Option<u64>, until: Option<Instant>) -> R
     let cut = most.is_some_and(|m| out.len() as u64 > m);
     if cut {
         // It waits to print the rest.
-        let _ = child.kill();
+        child.end();
         out.truncate(usize::try_from(most.unwrap_or_default()).unwrap_or(usize::MAX));
     }
     Ok(Said {
         out,
         cut,
-        status: child.wait()?,
+        status: child.git.wait()?,
         err: complaint.join().unwrap_or_default(),
     })
 }

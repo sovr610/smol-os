@@ -533,9 +533,10 @@ pub(crate) fn read_hidden(prompt: &str) -> anyhow::Result<SecretString> {
     if !std::io::stdin().is_terminal() && !std::io::stderr().is_terminal() {
         bail!("{prompt}: run this in a terminal (the answer is not read from a pipe)");
     }
+    // First, so that what is typed at once does not show either.
+    enable_raw_mode().context("cannot read from the terminal")?;
     eprint!("{prompt}: ");
     let _ = std::io::stderr().flush();
-    enable_raw_mode().context("cannot read from the terminal")?;
     let mut text = String::new();
     let result = loop {
         match read() {

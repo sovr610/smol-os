@@ -525,7 +525,8 @@ fn where_its_turns_begin_and_end_is_told() {
         assert_eq!(first.len(), 1);
         let (turn, moment, was) = &first[0];
         assert_eq!((*moment, was.as_str()), (Moment::Begins, "a - b\n"));
-        assert_eq!((turn.who.as_str(), &turn.folder), ("termos", &ws));
+        let its = termos_ai::policy::canonical(&ws);
+        assert_eq!((turn.who.as_str(), &turn.folder), ("termos", &its));
         assert!(turn.conversation.is_some());
         if closed {
             handle.send(Input::Close);

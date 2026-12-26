@@ -866,33 +866,21 @@ mod tests {
         }
     }
 
-    /// Something writes into it faster than it is read here.
+    /// Something writes into it faster than it is read here: after the look
+    /// it is a terabyte longer (with nothing in it, so it takes no room).
+    #[cfg(unix)]
     #[test]
     fn a_file_that_grows_is_not_read_for_ever() {
-        use std::io::Write as _;
-        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut log = std::fs::File::create(dir.path().join("log")).expect("create");
-        let some = vec![b'x'; 1 << 20];
-        log.write_all(&some).expect("write");
+        let log = std::fs::File::create(dir.path().join("log")).expect("create");
+        log.set_len(1 << 20).expect("a megabyte");
         let p = place(dir.path(), "log");
         let was = p.find().expect("looked");
-        let read = AtomicBool::new(false);
-        std::thread::scope(|t| {
-            let writer = t.spawn(|| {
-                for _ in 0..300 {
-                    if read.load(Relaxed) {
-                        return true;
-                    }
-                    log.write_all(&some).expect("write");
-                }
-                false
-            });
-            std::thread::sleep(Duration::from_millis(5));
-            assert_eq!(p.holds(&was, &"0".repeat(40)).ok(), Some(false));
-            read.store(true, Relaxed);
-            assert!(writer.join().expect("joined"), "read as long as it grew");
-        });
+        log.set_len(1 << 40).expect("a terabyte");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(p.holds(&was, &"0".repeat(40)).ok()));
+        let held = rx.recv_timeout(Duration::from_secs(60));
+        assert_eq!(held, Ok(Some(false)), "read as long as it grew");
     }
 
     /// Nor when it comes between the last look and the rename.

@@ -35,6 +35,8 @@ pub mod config;
 pub mod git;
 pub mod ids;
 pub mod input;
+#[cfg(windows)]
+pub mod job;
 pub mod journal;
 pub mod layouts;
 pub mod local;

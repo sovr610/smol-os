@@ -240,7 +240,7 @@ type Pipe = Box<dyn std::io::Read + Send>;
 struct Group {
     child: std::process::Child,
     #[cfg(windows)]
-    job: std::sync::Arc<Option<crate::job::Job>>,
+    job: std::sync::Arc<Option<termos_core::job::Job>>,
 }
 
 /// Stops a [`Group`]: asks first, then insists.
@@ -248,7 +248,7 @@ struct Killer {
     #[cfg(unix)]
     session: Option<rustix::process::Pid>,
     #[cfg(windows)]
-    job: std::sync::Arc<Option<crate::job::Job>>,
+    job: std::sync::Arc<Option<termos_core::job::Job>>,
 }
 
 impl Group {
@@ -292,9 +292,9 @@ impl Group {
         {
             use std::os::windows::io::AsRawHandle as _;
             use std::os::windows::process::CommandExt as _;
-            cmd.creation_flags(crate::job::CREATE_SUSPENDED);
+            cmd.creation_flags(termos_core::job::CREATE_SUSPENDED);
             let mut child = cmd.spawn()?;
-            match crate::job::Job::start(child.as_raw_handle(), child.id()) {
+            match termos_core::job::Job::start(child.as_raw_handle(), child.id()) {
                 Ok(job) => Ok(Self {
                     child,
                     job: std::sync::Arc::new(job),
