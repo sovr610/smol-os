@@ -216,3 +216,43 @@ fn removing_and_collecting() {
     assert!(cache.remove("org/a").expect("rm") > 0);
     assert!(cache.repos().is_empty());
 }
+
+#[test]
+fn the_model_is_chosen_not_what_belongs_to_it() {
+    use termos_core::config::models::Context;
+    use termos_hw::accel::Accelerators;
+    use termos_models::catalog::{self, Kind, ModelRef};
+    use termos_models::gguf::{self, Value as G};
+
+    // A repository as they are today: what drafts answers is in a folder that
+    // comes first by name, and is quantized the same.
+    let hub_srv = MockHub::start();
+    let header = |layers| {
+        gguf::build(
+            &[
+                ("general.architecture", G::Str("llama".into())),
+                ("llama.block_count", G::U64(layers)),
+                ("llama.context_length", G::U64(65_536)),
+                ("llama.embedding_length", G::U64(64)),
+                ("llama.attention.head_count", G::U64(4)),
+            ],
+            0,
+        )
+    };
+    let mut model = header(2);
+    model.extend(std::iter::repeat_n(7u8, 200_000));
+    hub_srv.add("org/m-GGUF", "MTP/mtp-m-Q4_0.gguf", &header(1));
+    hub_srv.add("org/m-GGUF", "m-Q4_0.gguf", &model);
+    let hub = Hub::at(&hub_srv.base, None).expect("hub");
+    let hw = Accelerators {
+        memory_total: 8 << 30,
+        memory_available: 8 << 30,
+        ..Accelerators::default()
+    };
+    for name in ["org/m-GGUF:q4_0", "org/m-GGUF"] {
+        let r = ModelRef::parse(name, None).expect("reference");
+        let planned = rt().block_on(catalog::plan(&hub, &r, &hw, false, Context::Auto));
+        let file = "m-Q4_0.gguf".to_owned();
+        assert_eq!(planned.expect("a plan").kind, Kind::Gguf { file });
+    }
+}

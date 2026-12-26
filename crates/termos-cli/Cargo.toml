@@ -78,6 +78,8 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 portable-pty.workspace = true
 proptest.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 vt100.workspace = true
 rmcp.workspace = true

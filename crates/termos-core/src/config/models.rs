@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
+use serde::de::{Error, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use super::agents::SecretRef;
@@ -24,11 +25,11 @@ pub struct ModelsConfig {
     /// A Hugging Face token, as `keyring:<name>`, for gated and private
     /// models (`HF_TOKEN` is used too).
     pub token: Option<SecretRef>,
-    /// Context length llama.cpp gets (tokens).
-    pub context: u32,
+    /// The context llama.cpp gets, in tokens.
+    pub context: Context,
     /// Which llama.cpp build: chosen from the hardware, or forced.
     pub llama_cpp: LlamaBuild,
-    /// The llama.cpp build to install (a release tag such as `b11960`);
+    /// The llama.cpp build to install (a release tag such as `b13186`);
     /// `None`: the one this TermOS was tested with (D-071).
     pub llama_cpp_version: Option<String>,
     /// Your own `llama-server` (a CUDA or ROCm build, say); none: TermOS
@@ -49,7 +50,7 @@ impl Default for ModelsConfig {
             cache: None,
             cache_limit: None,
             token: None,
-            context: 4096,
+            context: Context::Auto,
             llama_cpp: LlamaBuild::Auto,
             llama_cpp_version: None,
             llama_server: None,
@@ -57,6 +58,78 @@ impl Default for ModelsConfig {
             port: 0,
             servers: BTreeMap::new(),
         }
+    }
+}
+
+/// `[models] context`: how many tokens a conversation can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Context {
+    /// The most that fits this machine, up to 64K and the model's own limit.
+    #[default]
+    Auto,
+    /// This many, whether they fit or not (the model's own limit holds).
+    Tokens(u32),
+}
+
+impl fmt::Display for Context {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Tokens(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Context {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl Visitor<'_> for Read {
+            type Value = Context;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("\"auto\" or a number of tokens, like 32768")
+            }
+
+            fn visit_i64<E: Error>(self, n: i64) -> Result<Context, E> {
+                match u32::try_from(n) {
+                    Ok(n @ 1..) => Ok(Context::Tokens(n)),
+                    _ => Err(E::invalid_value(Unexpected::Signed(n), &self)),
+                }
+            }
+
+            fn visit_u64<E: Error>(self, n: u64) -> Result<Context, E> {
+                match u32::try_from(n) {
+                    Ok(n @ 1..) => Ok(Context::Tokens(n)),
+                    _ => Err(E::invalid_value(Unexpected::Unsigned(n), &self)),
+                }
+            }
+
+            fn visit_str<E: Error>(self, s: &str) -> Result<Context, E> {
+                match s {
+                    "auto" => Ok(Context::Auto),
+                    _ => Err(E::invalid_value(Unexpected::Str(s), &self)),
+                }
+            }
+        }
+        d.deserialize_any(Read)
+    }
+}
+
+/// Tokens an agent needs: below this, its instructions, its tools and one
+/// file fill the context.
+pub const AGENT_CONTEXT: u64 = 16_384;
+
+/// Said where a context is shorter than [`AGENT_CONTEXT`].
+pub fn too_short(context: u64) -> Option<&'static str> {
+    (context < AGENT_CONTEXT).then_some("too short for agent work")
+}
+
+/// 65536 → "64K", 40000 → "40000".
+pub fn tokens(n: u64) -> String {
+    if n >= 1024 && n.is_multiple_of(1024) {
+        format!("{}K", n / 1024)
+    } else {
+        n.to_string()
     }
 }
 
@@ -174,7 +247,7 @@ impl<'de> Deserialize<'de> for ByteSize {
         }
         match Raw::deserialize(d)? {
             Raw::N(n) => Ok(Self(n)),
-            Raw::S(s) => Self::parse(&s).map_err(serde::de::Error::custom),
+            Raw::S(s) => Self::parse(&s).map_err(D::Error::custom),
         }
     }
 }
@@ -182,6 +255,21 @@ impl<'de> Deserialize<'de> for ByteSize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_context_is_auto_or_a_number() {
+        let read = |s: &str| toml::from_str::<ModelsConfig>(s).map(|c| c.context);
+        assert_eq!(read(""), Ok(Context::Auto));
+        assert_eq!(read("context = \"auto\""), Ok(Context::Auto));
+        // As settings of earlier versions have it.
+        assert_eq!(read("context = 4096"), Ok(Context::Tokens(4096)));
+        for bad in ["\"big\"", "0", "-1", "\"4096\"", "5000000000", "4.5"] {
+            let e = read(&format!("context = {bad}"))
+                .expect_err(bad)
+                .to_string();
+            assert!(e.contains("auto"), "{bad}: {e}");
+        }
+    }
 
     #[test]
     fn sizes() {

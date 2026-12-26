@@ -1341,10 +1341,10 @@ fn transcript(view: &View, theme: &Theme, width: u16) -> Vec<Line<'static>> {
                     }
                 }
             }
-            Item::Notice(t) => out.push(Line::from(Span::styled(
-                format!("  — {t}"),
-                style(theme, |t| t.overlay_muted),
-            ))),
+            Item::Notice(t) => {
+                let muted = style(theme, |t| t.overlay_muted);
+                out.extend(wrap(t, width, muted, Span::styled("  — ", muted), "    "));
+            }
             Item::Error(t) => out.extend(wrap(
                 t,
                 width,

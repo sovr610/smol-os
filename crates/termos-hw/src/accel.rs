@@ -186,12 +186,72 @@ pub fn detect() -> Accelerators {
         a.coral = coral(root);
         a.hailo = hailo(root);
         a.tpu_chips = tpu_chips(root);
+        if let Some((limit, free)) = group_memory(root) {
+            a.memory_total = a.memory_total.min(limit);
+            a.memory_available = a.memory_available.min(free);
+        }
         // A SoC GPU (a Pi's) shares system memory.
         if a.pi_model.is_some() {
             a.unified_memory = true;
         }
     }
     a
+}
+
+/// The memory this process may use, and what is free of it, where its control
+/// group has a limit (a container, systemd's `MemoryMax`): the tightest of
+/// its own and those above it. What is free on the machine does not help
+/// there: the system ends whoever goes over the limit.
+pub fn group_memory(root: &Path) -> Option<(u64, u64)> {
+    let groups = std::fs::read_to_string(root.join("proc/self/cgroup")).ok()?;
+    let mut tightest: Option<(u64, u64)> = None;
+    for line in groups.lines() {
+        let mut parts = line.splitn(3, ':').skip(1);
+        let (Some(kinds), Some(group)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (base, limits, used, files) = if kinds.is_empty() {
+            (
+                "sys/fs/cgroup",
+                ["memory.max", "memory.high"].as_slice(),
+                "memory.current",
+                ["active_file", "inactive_file"],
+            )
+        } else if kinds.split(',').any(|k| k == "memory") {
+            (
+                "sys/fs/cgroup/memory",
+                ["memory.limit_in_bytes"].as_slice(),
+                "memory.usage_in_bytes",
+                ["total_active_file", "total_inactive_file"],
+            )
+        } else {
+            continue;
+        };
+        // In a container the path can be the host's, which is not there: its
+        // own group is then the top.
+        for dir in Path::new(group.trim_start_matches('/')).ancestors() {
+            let dir = root.join(base).join(dir);
+            let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+            let number = |name: &str| text(name).trim().parse::<u64>().ok();
+            let Some(limit) = limits.iter().filter_map(|name| number(name)).min() else {
+                continue;
+            };
+            // Files it has read are kept only while nobody needs the memory.
+            let cached: u64 = text("memory.stat")
+                .lines()
+                .filter_map(|l| l.split_once(' '))
+                .filter(|(name, _)| files.contains(name))
+                .filter_map(|(_, n)| n.trim().parse::<u64>().ok())
+                .fold(0, u64::saturating_add);
+            let used = number(used).unwrap_or(0).saturating_sub(cached);
+            let free = limit.saturating_sub(used);
+            tightest = Some(match tightest {
+                Some((l, f)) => (l.min(limit), f.min(free)),
+                None => (limit, free),
+            });
+        }
+    }
+    tightest
 }
 
 /// The CPU's extensions that matter for inference.
@@ -398,6 +458,65 @@ mod tests {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().expect("dir")).expect("mkdir");
         std::fs::write(p, text).expect("write");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_limit_of_a_container_counts() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let r = dir.path();
+        assert_eq!(group_memory(r), None);
+        // systemd: nothing on the session, 8 GiB on the user's slice. Of the
+        // 6 GiB in use 5 are files that were read.
+        write(r, "proc/self/cgroup", "0::/user.slice/session-3.scope\n");
+        let slice = "sys/fs/cgroup/user.slice";
+        write(r, &format!("{slice}/session-3.scope/memory.max"), "max\n");
+        assert_eq!(group_memory(r), None);
+        write(r, &format!("{slice}/memory.max"), &format!("{}\n", 8 * GIB));
+        write(r, &format!("{slice}/memory.high"), "max\n");
+        write(
+            r,
+            &format!("{slice}/memory.current"),
+            &(6 * GIB).to_string(),
+        );
+        write(
+            r,
+            &format!("{slice}/memory.stat"),
+            &format!(
+                "anon {GIB}\nfile {}\ninactive_file {}\nactive_file {}\n",
+                5 * GIB,
+                3 * GIB,
+                2 * GIB
+            ),
+        );
+        assert_eq!(group_memory(r), Some((8 * GIB, 7 * GIB)));
+        // A container of the first version, with the host's path: its files
+        // are at the top.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let r = dir.path();
+        write(
+            r,
+            "proc/self/cgroup",
+            "5:cpu:/docker/ab\n4:memory:/docker/ab\n0::/\n",
+        );
+        let top = "sys/fs/cgroup/memory";
+        write(
+            r,
+            &format!("{top}/memory.limit_in_bytes"),
+            &(4 * GIB).to_string(),
+        );
+        write(
+            r,
+            &format!("{top}/memory.usage_in_bytes"),
+            &(3 * GIB).to_string(),
+        );
+        write(
+            r,
+            &format!("{top}/memory.stat"),
+            &format!("inactive_file 0\ntotal_inactive_file {}\n", 2 * GIB),
+        );
+        assert_eq!(group_memory(r), Some((4 * GIB, 3 * GIB)));
     }
 
     // The tree has Linux's names (`1-1:1.0`), which Windows does not allow;

@@ -223,6 +223,22 @@ impl Launcher for Windows {
                 let own = find_soon(dir)?;
                 Ok(Box::new(ReviewApp::open_own(own, since, state)))
             }
+            // A downloaded model needs no settings.
+            LaunchKind::Agent | LaunchKind::AgentResume => {
+                let Some(agents) = crate::local_provider::soon(ctx.config) else {
+                    return self.agents.open(kind, arg, ctx);
+                };
+                let mut config = ctx.config.clone();
+                config.agents = agents;
+                let ctx = LaunchContext {
+                    config: &config,
+                    paths: ctx.paths,
+                    cwd: ctx.cwd,
+                    socket: ctx.socket,
+                    session: ctx.session,
+                };
+                self.agents.open(kind, arg, &ctx)
+            }
             _ => self.agents.open(kind, arg, ctx),
         }
     }

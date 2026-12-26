@@ -120,11 +120,13 @@ base-url = "http://127.0.0.1:11434/v1"
 kind = "openai-compatible"
 base-url = "https://openrouter.ai/api/v1"
 key = "keyring:openrouter"
-
-# Models you downloaded with `termos model pull` (docs/models.md).
-[agents.providers.local]
-kind = "local"
 ```
+
+**Models you downloaded** with `termos model pull` need no entry: as soon as there
+is a chat model, agent windows and `termos agent ask` have the provider `local`.
+It is taken without a question when you configured no other. On this machine a
+model can be too short for agent work (less than 16K tokens of context), or not
+made to use tools; the window says so, and what to do ([how long a conversation can be](models.md#how-long-a-conversation-can-be)).
 
 Costs are shown only for models with known prices: from `prices` in the config,
 or from the provider's model list where it has them (OpenRouter's does). When a

@@ -401,10 +401,11 @@ jobs:
           export TERMOS_TEST_WIDGET="$PWD/examples/widgets/pomodoro/target/wasm32-wasip2/release/termos_widget_pomodoro.wasm"
           cargo test -p termos-shell --features wasm-widgets --locked --test widgets
 
-  # Local models end to end (M7): real downloads from the Hugging Face Hub,
-  # llama.cpp's official release installed through mise, chat and
-  # embeddings through the router, and agents' `local` provider finding
-  # it. Tiny public models keep it to a few MiB.
+  # Local models end to end (M7, M14f): real downloads from the Hugging Face
+  # Hub, llama.cpp's official release installed through mise, chat and
+  # embeddings through the router, agents' `local` provider finding it, and
+  # the memory estimate against llama.cpp's own log with two small real
+  # models (about 1 GB).
   models:
     name: Local models (Hugging Face, llama.cpp, candle)
     runs-on: ubuntu-24.04
@@ -416,13 +417,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions-rust-lang/setup-rust-toolchain@v1
-      # What the asset patterns in termos-models/src/llama.rs must match:
-      # the assets of the build TermOS pins (llama::VERSION).
+      # What the names in termos-models/src/llama.rs must match: one file
+      # each in the release TermOS pins (llama::VERSION), with the SHA-256
+      # sum mise checks a download against.
       - name: The pinned llama.cpp build's assets
         run: |
           tag="$(sed -n 's/^pub const VERSION: &str = "\(.*\)";$/\1/p' crates/termos-models/src/llama.rs)"
           test -n "$tag"
-          gh release view "$tag" --repo ggml-org/llama.cpp --json tagName,assets --jq '.tagName, .assets[].name'
+          gh api "repos/ggml-org/llama.cpp/releases/tags/$tag" > "$RUNNER_TEMP/release.json"
+          TERMOS_LLAMA_RELEASE="$RUNNER_TEMP/release.json" cargo test --locked -p termos-models --lib \
+            -- --ignored --exact --nocapture llama::tests::the_release_itself_has_them_with_sums
       - name: Build
         run: cargo build --locked -p termos-cli
       - name: Models end to end

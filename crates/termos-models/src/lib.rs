@@ -6,7 +6,8 @@
 //! - [`hub`]: the Hugging Face Hub's API; [`cache`]: the
 //!   `huggingface_hub`-compatible cache with resumable, verified
 //!   downloads.
-//! - [`gguf`]: GGUF headers; [`fit`]: memory estimates and placement.
+//! - [`gguf`]: GGUF headers; [`shape`]: what a conversation keeps in memory;
+//!   [`fit`]: memory estimates, the context that fits, and placement.
 //! - [`catalog`]: models by name: pull plans, cached models, their ids.
 //! - [`llama`]: llama.cpp's `llama-server`, installed by mise for this
 //!   machine's accelerator; `embed` (feature `candle`): embedding models
@@ -26,3 +27,4 @@ pub mod gguf;
 pub mod hub;
 pub mod llama;
 pub mod router;
+pub mod shape;

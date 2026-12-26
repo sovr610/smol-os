@@ -12,7 +12,7 @@ use anyhow::{Context as _, bail};
 use clap::Subcommand;
 use secrecy::{ExposeSecret as _, SecretString};
 use termos_core::config::Config;
-use termos_core::config::models::human_bytes;
+use termos_core::config::models::{Context, LlamaBuild, human_bytes};
 use termos_core::models_endpoint::{self, ModelsEndpoint};
 use termos_core::paths::Paths;
 use termos_hw::accel::{self, Accelerators};
@@ -121,7 +121,7 @@ fn rt() -> anyhow::Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-fn cache_of(config: &Config) -> Cache {
+pub(crate) fn cache_of(config: &Config) -> Cache {
     let get = |k: &str| std::env::var(k).ok();
     let configured = config
         .models
@@ -161,7 +161,7 @@ fn hf_token(config: &Config, paths: &Paths) -> anyhow::Result<Option<SecretStrin
         .map(SecretString::from))
 }
 
-fn hardware() -> Accelerators {
+pub(crate) fn hardware() -> Accelerators {
     accel::detect()
 }
 
@@ -170,16 +170,100 @@ fn gib(b: u64) -> String {
 }
 
 fn print_estimate(e: &fit::Estimate, p: fit::Placement) -> std::io::Result<()> {
+    if e.context == 0 {
+        out!(
+            "  needs about {} ({} weights + {} overhead): {}",
+            gib(e.total()),
+            gib(e.weights),
+            gib(e.overhead),
+            p.describe()
+        );
+        return Ok(());
+    }
     out!(
-        "  needs about {} ({} weights + {} KV cache at {} tokens + {} overhead): {}",
+        "  needs about {} ({} weights + {} for {} tokens of context + {} for earlier conversations + {} overhead): {}",
         gib(e.total()),
         gib(e.weights),
         gib(e.kv_cache),
         e.context,
+        gib(e.host_cache),
         gib(e.overhead),
         p.describe()
     );
+    if e.on_disk > 0 {
+        out!(
+            "  {} more stay on the disk, and are read as needed",
+            gib(e.on_disk)
+        );
+    }
+    if !e.known {
+        out!(
+            "  a cautious count: TermOS does not know this architecture's layers, it may need less"
+        );
+    }
     Ok(())
+}
+
+/// Where a file runs, with how much context, and what that is too little for.
+fn how(e: &fit::Estimate, p: fit::Placement) -> String {
+    let mut s = p.describe();
+    if p != fit::Placement::TooBig {
+        s.push_str(&format!(", {} of context", fit::tokens(e.context)));
+        if let Some(short) = fit::too_short(e.context) {
+            s.push_str(&format!(": {short}"));
+        }
+    }
+    s
+}
+
+/// What the user's own number of `[models] context` leads to, when it is not
+/// what fits.
+fn kept_number(
+    context: Context,
+    e: &fit::Estimate,
+    p: fit::Placement,
+    shape: Option<&fit::Shape>,
+    hw: &Accelerators,
+    gpu: bool,
+) -> Option<String> {
+    let Context::Tokens(_) = context else {
+        return None;
+    };
+    let (auto, place) = fit::choose(e.files(), shape, Context::Auto, hw, gpu);
+    if p == fit::Placement::TooBig && place != fit::Placement::TooBig {
+        Some(format!(
+            "  [models] context = {context} does not fit; \"auto\" would take {}",
+            auto.context
+        ))
+    } else if fit::too_short(e.context).is_some() && auto.context > e.context {
+        Some(format!(
+            "  [models] context = {context} is {}; \"auto\" would take {}",
+            fit::too_short(e.context).unwrap_or_default(),
+            auto.context
+        ))
+    } else {
+        None
+    }
+}
+
+/// The llama.cpp build the router uses, and `model info` counts with.
+fn build_of(config: &Config, hw: &Accelerators) -> LlamaBuild {
+    if own_server(config).is_some() {
+        llama::choose_own(config.models.llama_cpp, hw)
+    } else {
+        llama::choose(config.models.llama_cpp, hw)
+    }
+}
+
+/// A `llama-server` of the user's own: `[models] llama-server`, or
+/// `TERMOS_LLAMA_SERVER` for one run.
+fn own_server(config: &Config) -> Option<PathBuf> {
+    match &config.models.llama_server {
+        Some(p) => Some(termos_ai::policy::expand_home(p, home().as_deref())),
+        None => std::env::var_os("TERMOS_LLAMA_SERVER")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    }
 }
 
 pub(crate) fn model_command(
@@ -189,7 +273,7 @@ pub(crate) fn model_command(
 ) -> anyhow::Result<ExitCode> {
     let config = load_config(config_path)?;
     let cache = cache_of(&config);
-    let context = u64::from(config.models.context);
+    let context = config.models.context;
     match action {
         ModelCmd::Search { query, all, limit } => {
             let hub = Hub::new(hf_token(&config, paths)?)?;
@@ -214,7 +298,7 @@ pub(crate) fn model_command(
             let r = ModelRef::parse(model, revision.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
             let hub = Hub::new(hf_token(&config, paths)?)?;
             let hw = hardware();
-            let build = llama::choose(config.models.llama_cpp, &hw);
+            let build = build_of(&config, &hw);
             let rt = rt()?;
             let plan = rt.block_on(catalog::plan(
                 &hub,
@@ -228,11 +312,13 @@ pub(crate) fn model_command(
                 plan.repo,
                 &plan.commit[..12.min(plan.commit.len())]
             );
+            let mut shape = None;
             if let Kind::Gguf { file } = &plan.kind
                 && let Some(h) =
                     rt.block_on(catalog::remote_header(&hub, &plan.repo, &plan.commit, file))
             {
                 let s = h.shape();
+                shape = s;
                 out!(
                     "  {} ({}): {} layers, trained context {}",
                     h.name().unwrap_or("?"),
@@ -252,9 +338,21 @@ pub(crate) fn model_command(
                 out!(
                     " {mark} {:<55} {:>10}  {}",
                     c.file,
-                    gib(c.estimate.weights),
-                    c.placement.describe()
+                    gib(c.estimate.files()),
+                    how(&c.estimate, c.placement)
                 );
+            }
+            if let (Kind::Gguf { .. }, Some(e), Some(p)) =
+                (&plan.kind, plan.estimate, plan.placement)
+            {
+                print_estimate(&e, p)?;
+                let gpu = llama::uses_gpu(build);
+                if let Some(line) = kept_number(context, &e, p, shape.as_ref(), &hw, gpu) {
+                    out!("{line}");
+                }
+                if !plan.tools {
+                    out!("  {}", catalog::NO_TOOLS);
+                }
             }
             if plan.choices.is_empty()
                 && let (Some(e), Some(p)) = (plan.estimate, plan.placement)
@@ -274,7 +372,7 @@ pub(crate) fn model_command(
             let r = ModelRef::parse(model, revision.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
             let hub = Hub::new(hf_token(&config, paths)?)?;
             let hw = hardware();
-            let build = llama::choose(config.models.llama_cpp, &hw);
+            let build = build_of(&config, &hw);
             let rt = rt()?;
             let plan = rt.block_on(catalog::plan(
                 &hub,
@@ -291,6 +389,15 @@ pub(crate) fn model_command(
             out!("{} ({what}): {} to download", plan.repo, gib(plan.bytes()));
             if let (Some(e), Some(p)) = (plan.estimate, plan.placement) {
                 print_estimate(&e, p)?;
+                if let Kind::Gguf { .. } = &plan.kind
+                    && p != fit::Placement::TooBig
+                    && let Some(short) = fit::too_short(e.context)
+                {
+                    out!("  {} of context: {short}", fit::tokens(e.context));
+                }
+                if !plan.tools {
+                    out!("  {}", catalog::NO_TOOLS);
+                }
             }
             if !yes && std::io::stdin().is_terminal() {
                 eprint!("Download? [Y/n] ");
@@ -342,6 +449,15 @@ pub(crate) fn model_command(
                 cache.snapshot_dir(&plan.repo, &plan.commit).display()
             );
             out!("serve it as: {}", ids.join(", "));
+            if matches!(plan.kind, Kind::Gguf { .. })
+                && let Ok(llama::Source::Release { dir, .. }) =
+                    llama_source(&config, paths, &hw, build)
+                && llama::find_server(&dir).is_none()
+            {
+                out!(
+                    "its first question installs llama.cpp, which runs it (`termos models setup` does it now)"
+                );
+            }
         }
         ModelCmd::List => {
             let models = catalog::scan(&cache, &config.models.servers);
@@ -353,7 +469,9 @@ pub(crate) fn model_command(
             }
             for m in &models {
                 let kind = match &m.kind {
-                    Kind::Gguf { file } => format!("llama.cpp, {file}"),
+                    Kind::Gguf { file } => m
+                        .incomplete()
+                        .unwrap_or_else(|| format!("llama.cpp, {file}")),
                     Kind::Embedding => "candle, embeddings".into(),
                     Kind::Server { name } => format!("server {name}"),
                 };
@@ -408,7 +526,7 @@ pub(crate) fn model_command(
         }
         ModelCmd::Recommend { query } => {
             let hw = hardware();
-            let build = llama::choose(config.models.llama_cpp, &hw);
+            let build = build_of(&config, &hw);
             out!("This machine:");
             for l in hw.describe() {
                 out!("  {l}");
@@ -417,40 +535,30 @@ pub(crate) fn model_command(
             for l in accelerator_notes(&hw) {
                 out!("  {l}");
             }
-            // The largest weights that fit, for a typical model shape at the
-            // configured context (8 KV heads of 128, 32 layers).
-            let typical = fit::Shape {
-                layers: 32,
-                kv_heads: 8,
-                key_dim: 128,
-                value_dim: 128,
-                context: None,
+            // The largest weights that fit, for a typical model whose layers
+            // all see the whole context (8 KV heads of 128, 32 layers): the
+            // hybrid ones need less.
+            let typical = fit::Shape::plain(32, 8, 128, 128, None);
+            let gpu = llama::uses_gpu(build);
+            let most = |context, gpu, ok: &dyn Fn(fit::Placement) -> bool| {
+                fit::largest(&typical, Context::Tokens(context), &hw, gpu, |_, p| ok(p))
             };
-            let largest = |gpu: bool| {
-                let (mut lo, mut hi) = (0u64, 1u64 << 42);
-                while hi - lo > (64 << 20) {
-                    let mid = lo + (hi - lo) / 2;
-                    let e = fit::Estimate::new(mid, Some(&typical), context);
-                    let p = fit::place(&e, &hw, gpu);
-                    let ok = if gpu {
-                        p == fit::Placement::Gpu
-                    } else {
-                        p != fit::Placement::TooBig
-                    };
-                    if ok { lo = mid } else { hi = mid }
+            for (context, what) in [
+                (32_768, "32K, good for agents"),
+                (8_192, "8K, for chat only"),
+            ] {
+                out!("With {what}:");
+                if gpu && (hw.best_gpu_free().is_some() || hw.metal) {
+                    out!(
+                        "  fully on the GPU: up to about {} of weights",
+                        gib(most(context, true, &|p| p == fit::Placement::Gpu))
+                    );
                 }
-                lo
-            };
-            if llama::uses_gpu(build) && (hw.best_gpu_free().is_some() || hw.metal) {
                 out!(
-                    "Fully on the GPU: models with up to about {} of weights (at {context} tokens of context).",
-                    gib(largest(true))
+                    "  at all: up to about {} of weights",
+                    gib(most(context, gpu, &|p| p != fit::Placement::TooBig))
                 );
             }
-            out!(
-                "At all (CPU, or split with the GPU): up to about {} of weights.",
-                gib(largest(false))
-            );
             out!(
                 "As a guide, Q4_K_M files take about 0.6 GB per billion parameters, Q8_0 about 1.1 GB."
             );
@@ -480,8 +588,8 @@ pub(crate) fn model_command(
                                     .clone()
                                     .unwrap_or_else(|| c.file.clone())
                                     .to_ascii_lowercase(),
-                                gib(c.estimate.weights),
-                                c.placement.describe()
+                                gib(c.estimate.files()),
+                                how(&c.estimate, c.placement)
                             ),
                             None => out!("  {}  (no GGUF files)", f.id),
                         },
@@ -510,29 +618,24 @@ fn accelerator_notes(hw: &Accelerators) -> Vec<String> {
         out.push("Raspberry Pi: llama.cpp on the CPU; small models (up to ~3B parameters at Q4) are practical.".into());
     }
     if hw.rocm && hw.os == "linux" {
-        out.push("ROCm: llama.cpp's official Linux builds have no ROCm (HIP) build; Vulkan is used, or set [models] llama-server to a HIP build of your own.".into());
+        out.push("ROCm: Vulkan is used, which needs only the driver. With ROCm 10 installed, [models] llama-cpp = \"rocm\" takes llama.cpp's ROCm build (x86_64).".into());
     }
     if hw.cuda && hw.os == "linux" {
-        out.push("CUDA: llama.cpp's official Linux builds have no CUDA build; Vulkan is used, or set [models] llama-server to a CUDA build of your own.".into());
+        out.push("CUDA: Vulkan is used, which needs only the driver. [models] llama-cpp = \"cuda\" takes llama.cpp's CUDA build, with CUDA's libraries (some 100 MB; Ubuntu 24.04 or as new).".into());
     }
     out
 }
 
-/// Where `llama-server` will come from.
+/// Where `llama-server` will come from. Nothing is fetched yet: mise neither,
+/// which the first start of a GGUF model needs.
 fn llama_source(
     config: &Config,
     paths: &Paths,
     hw: &Accelerators,
-    build: termos_core::config::models::LlamaBuild,
+    build: LlamaBuild,
 ) -> Result<llama::Source, String> {
-    if let Some(p) = &config.models.llama_server {
-        return Ok(llama::Source::Path(termos_ai::policy::expand_home(
-            p,
-            home().as_deref(),
-        )));
-    }
-    if let Some(p) = std::env::var_os("TERMOS_LLAMA_SERVER").filter(|v| !v.is_empty()) {
-        return Ok(llama::Source::Path(PathBuf::from(p)));
+    if let Some(p) = own_server(config) {
+        return Ok(llama::Source::Path(p));
     }
     let version = config
         .models
@@ -540,11 +643,26 @@ fn llama_source(
         .as_deref()
         .unwrap_or(llama::VERSION);
     let tool = llama::mise_tool(build, &hw.os, &hw.arch, version)?;
-    let mise = termos_devkit::mise::ensure(&paths.data_dir, &mut |m| tracing::info!("{m}"))
-        .map_err(|e| format!("cannot get mise to install llama.cpp: {e}"))?;
-    Ok(llama::Source::Mise {
-        mise: mise.path,
+    // It is a folder's name.
+    if version.is_empty() || version.contains(['/', '\\', ':']) || version.starts_with('.') {
+        return Err(format!(
+            "[models] llama-cpp-version = \"{version}\" is no llama.cpp release (like {})",
+            llama::VERSION
+        ));
+    }
+    let data = paths.data_dir.clone();
+    Ok(llama::Source::Release {
         tool,
+        dir: paths
+            .data_dir
+            .join("models")
+            .join("llama.cpp")
+            .join(format!("{version}-{build}")),
+        mise: Arc::new(move || {
+            termos_devkit::mise::ensure(&data, &mut |m| tracing::info!("{m}"))
+                .map(|m| m.path)
+                .map_err(|e| format!("cannot get mise to install llama.cpp: {e}"))
+        }),
     })
 }
 
@@ -568,7 +686,7 @@ pub(crate) fn models_command(
             let rt = rt()?;
             let v: serde_json::Value = rt.block_on(async {
                 termos_models::hub::client()?
-                    .get(format!("{}/models", e.url))
+                    .get(format!("{}/models?all=true", e.url))
                     .bearer_auth(e.token.expose_secret())
                     .send()
                     .await
@@ -579,16 +697,26 @@ pub(crate) fn models_command(
             })?;
             out!("the model router runs at {} (pid {})", e.url, e.pid);
             for m in v["data"].as_array().into_iter().flatten() {
-                let loaded = if m["termos"]["loaded"] == true {
+                let t = &m["termos"];
+                let state = if t["loaded"] == true {
                     "loaded"
+                } else if t["loading"] == true {
+                    "loading"
                 } else {
                     ""
                 };
+                let context = m["context_length"]
+                    .as_u64()
+                    .map(|c| format!("{} of context", fit::tokens(c)))
+                    .unwrap_or_default();
                 out!(
-                    "  {:<60} {:<10} {loaded}",
+                    "  {:<60} {:<10} {state:<8} {context}",
                     m["id"].as_str().unwrap_or("?"),
-                    m["termos"]["kind"].as_str().unwrap_or("")
+                    t["kind"].as_str().unwrap_or("")
                 );
+                if let Some(note) = t["note"].as_str() {
+                    out!("      {note}");
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -614,7 +742,7 @@ pub(crate) fn models_command(
         }
         ModelsCmd::Setup => {
             let hw = hardware();
-            let build = llama::choose(config.models.llama_cpp, &hw);
+            let build = build_of(&config, &hw);
             out!("llama.cpp build for this machine: {build}");
             let source =
                 llama_source(&config, paths, &hw, build).map_err(|e| anyhow::anyhow!(e))?;
@@ -663,26 +791,24 @@ fn serve(
         eprintln!("termos: logging disabled: {e}");
     }
     let hw = hardware();
-    let build = llama::choose(config.models.llama_cpp, &hw);
-    let llama_src = match llama_source(config, paths, &hw, build) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            tracing::warn!("GGUF models cannot run: {e}");
-            if !daemon {
-                eprintln!("termos: GGUF models cannot run: {e}");
-            }
-            None
+    let build = build_of(config, &hw);
+    let llama_src = llama_source(config, paths, &hw, build);
+    if let Err(e) = &llama_src {
+        tracing::warn!("GGUF models cannot run: {e}");
+        if !daemon {
+            eprintln!("termos: GGUF models cannot run: {e}");
         }
-    };
+    }
     let token = termos_models::router::token().map_err(|e| anyhow::anyhow!(e))?;
     let router = Arc::new(termos_models::router::Router::new(
         termos_models::router::Options {
             cache: cache_of(config),
             config: config.models.clone(),
-            hw,
+            detect: Arc::new(hardware),
             llama: llama_src,
             build,
             token: token.clone(),
+            patience: termos_models::router::Patience::default(),
         },
     ));
     let rt = tokio::runtime::Builder::new_current_thread()

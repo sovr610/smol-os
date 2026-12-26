@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Local models end to end (M7): pull a tiny GGUF chat model and a small
+# Local models end to end (M7, M14f): pull a tiny GGUF chat model and a small
 # embedding model from the Hugging Face Hub, install llama.cpp for this
 # machine, serve both through the router, let agents' `local` provider
-# find (and start) it, then stop everything. Runs in an isolated home.
+# find (and start) it, then stop everything. Then two small real models, a
+# plain and a hybrid one, with the context TermOS chooses: its estimate of
+# their memory against what llama.cpp says it took. Runs in an isolated home.
 set -euo pipefail
+cd "$(dirname "$0")/../.."
 T="$(realpath "${1:?usage: models-e2e.sh <termos binary>}")"
 
 base="$(mktemp -d)"
@@ -66,8 +69,13 @@ termos models setup
 step "agents' local provider starts the router and lists the models"
 termos agent models local | tee "$base/listed"
 grep -qF "$chat_id" "$base/listed"
-grep -qF "$EMBED" "$base/listed"
-termos models status
+# One for embeddings answers no chat: agents are not offered it.
+if grep -qF "$EMBED" "$base/listed"; then
+  echo "an embedding model is listed for agents" >&2
+  exit 1
+fi
+termos models status | tee "$base/status"
+grep -qF "$EMBED" "$base/status"
 
 endpoint="$XDG_RUNTIME_DIR/termos/models.json"
 [ -f "$endpoint" ] || endpoint="$(find "$XDG_RUNTIME_DIR" -name models.json | head -n 1)"
@@ -123,6 +131,47 @@ if pgrep -f llama-server > /dev/null; then
   exit 1
 fi
 test ! -e "$endpoint"
+
+# No provider and no context are configured from here on.
+cfg="$base/auto.toml"
+: > "$cfg"
+# llama.cpp says what it allocates one level above its usual one, and the
+# router keeps that in its log.
+export LLAMA_ARG_LOG_VERBOSITY=4 TERMOS_LOG=debug
+
+PLAIN=Qwen/Qwen2.5-0.5B-Instruct-GGUF:q4_0
+HYBRID=ggml-org/Qwen3.5-0.8B-GGUF:q4_0
+for model in "$PLAIN" "$HYBRID"; do
+  repo="${model%%:*}"
+  step "$repo: info, pull"
+  termos model info "$model"
+  termos model pull "$model" --yes
+done
+
+step "a downloaded model is a provider without settings"
+termos agent ask --model "${PLAIN%%:*}" "Say hello in one word." | tee "$base/hello"
+test -s "$base/hello"
+endpoint="$(find "$XDG_RUNTIME_DIR" -name models.json | head -n 1)"
+url="$(json "d['url']" < "$endpoint")"
+token="$(json "d['token']" < "$endpoint")"
+
+for model in "$PLAIN" "$HYBRID"; do
+  repo="${model%%:*}"
+  step "$repo: chat, and the estimate against llama.cpp's log"
+  marker="$(cat "$XDG_STATE_HOME"/termos/log/models.log* | wc -l)"
+  if [ "$model" = "$PLAIN" ]; then marker=0; fi
+  post chat/completions "{\"model\": \"$repo\", \"max_tokens\": 16,
+    \"messages\": [{\"role\": \"user\", \"content\": \"What is the capital of France?\"}]}" > "$base/chat.json"
+  test "$(json "d['usage']['completion_tokens']" < "$base/chat.json")" -gt 0
+  post chat/completions/input_tokens "{\"model\": \"$repo\",
+    \"messages\": [{\"role\": \"user\", \"content\": \"Hello\"}]}" | tee "$base/count.json"
+  test "$(json "d['input_tokens']" < "$base/count.json")" -gt 0
+  curl -sS --fail-with-body "$url/models" -H "authorization: Bearer $token" > "$base/models.json"
+  cat "$XDG_STATE_HOME"/termos/log/models.log* | tail -n +"$((marker + 1))" > "$base/loaded.log"
+  python3 .github/scripts/models-memory.py "$repo" "$base/models.json" "$base/loaded.log"
+done
+termos models status
+termos models stop
 
 step "remove, gc"
 termos model rm "$EMBED"

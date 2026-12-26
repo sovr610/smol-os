@@ -289,7 +289,8 @@ fn ask_command(
         .with_context(|| format!("cannot open {}", workspace.display()))?;
     // The provider's key: unlock the secrets file here when someone is at
     // the terminal to type its passphrase.
-    let agents = &config.agents;
+    // A downloaded model needs no settings.
+    let agents = &crate::local_provider::with(config);
     let profile = agents
         .profiles
         .get(&ask.profile)
@@ -707,7 +708,7 @@ pub(crate) fn agent_command(
             return ask_command(&ask, prompt, &config, paths, config_path);
         }
         AgentCmd::Profiles => {
-            let agents = &config.agents;
+            let agents = &crate::local_provider::with(&config);
             let only = (agents.providers.len() == 1)
                 .then(|| agents.providers.keys().next().cloned())
                 .flatten();
@@ -731,7 +732,8 @@ pub(crate) fn agent_command(
             }
         }
         AgentCmd::Models { provider } => {
-            let Some(pcfg) = config.agents.providers.get(provider) else {
+            let agents = crate::local_provider::with(&config);
+            let Some(pcfg) = agents.providers.get(provider) else {
                 bail!("no provider named {provider} under [agents.providers]");
             };
             let key = match &pcfg.key {
@@ -777,6 +779,8 @@ pub(crate) fn agent_command(
                 }
                 if let Some(c) = m.context {
                     extra.push(format!("{c} tokens of context"));
+                    let short = termos_core::config::models::too_short(c);
+                    extra.extend(short.map(str::to_owned));
                 }
                 if let Some(pr) = m.price {
                     extra.push(format!("${} in / ${} out per million", pr.input, pr.output));

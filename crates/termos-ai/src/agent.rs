@@ -930,6 +930,7 @@ impl Session {
         // A `local` provider without an address uses the model router.
         let mut pcfg = pcfg;
         let mut key = key;
+        let mut routed = None;
         if provider::uses_router(&pcfg) {
             shared.update(|v| v.status = "finding the local model router…".into());
             let (url, token) = provider::local::router(
@@ -940,6 +941,7 @@ impl Session {
             .await
             .map_err(|e| Some(e.message))?;
             redactor.add(&token);
+            routed = Some((url.clone(), token.clone()));
             pcfg.base_url = Some(url);
             key = Some(token);
         }
@@ -1000,6 +1002,11 @@ impl Session {
             }
         };
         let price = provider::price_for(&pcfg, &model, listed.as_ref());
+        // A model of this machine may not be up to the work.
+        let note = match &routed {
+            Some((url, token)) => provider::local::note(url, token, &model).await,
+            None => None,
+        };
         // Sandbox, policy, tools.
         let caps = sandbox::probe(launch.helper.as_deref()).clone();
         let confinement = caps.confinement(profile.sandbox);
@@ -1126,6 +1133,7 @@ impl Session {
             if !messages.is_empty() {
                 v.items.push(Item::Notice("resumed".into()));
             }
+            v.items.extend(note.map(Item::Notice));
         });
         Ok(Self {
             shared: shared.clone(),

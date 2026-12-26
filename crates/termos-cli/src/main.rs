@@ -26,6 +26,7 @@ mod install;
 mod kms;
 mod launcher;
 mod layout_cmd;
+mod local_provider;
 mod machine;
 mod models;
 mod opener;

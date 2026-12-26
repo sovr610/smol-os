@@ -21,21 +21,24 @@ termos model recommend                  # what this machine can run
 termos model search qwen                # GGUF models on the Hub
 termos model info Qwen/Qwen3-4B-GGUF    # each file, and how it would fit
 termos model pull Qwen/Qwen3-4B-GGUF    # the best file that fits
+termos agent ask "What does this folder hold?"
 ```
 
-Then, in `~/.config/termos/config.toml`:
+That is all: a downloaded chat model is there as the provider `local`, for
+agent windows (`C-b a`) and `termos agent ask`, without any setting. A provider
+you configured is still the one that is used without a question; choose the
+other with `--provider local` or in a profile. `termos agent models local`
+lists what it offers.
+
+Configure the provider yourself to give it another name, prices or a server of
+its own ([agents.md](agents.md)); then nothing is added:
 
 ```toml
 [agents.providers.local]
 kind = "local"
 ```
 
-Open an agent window (`C-b a`) with a profile that uses `provider = "local"`,
-or check from the shell:
-
-```sh
-termos agent models local
-```
+The [harness](harness.md) uses only providers you configured.
 
 The first request starts the model router in the background, and the first
 chat with a GGUF model installs llama.cpp for this machine (through
@@ -55,9 +58,9 @@ chat with a GGUF model installs llama.cpp for this machine (through
 
 `REPO` is `org/name`. To choose a file, add it after a colon: a quantization
 (`Qwen/Qwen3-4B-GGUF:q8_0`) or a path (`ggml-org/models:tinyllamas/stories260K.gguf`).
-Without one, `pull` takes the file with the best placement (all on the GPU,
-then split, then CPU) and, among those, the largest: more bits keep more
-quality. Models split into parts (`-00001-of-00003.gguf`) are downloaded
+Without one, `pull` takes a file that leaves room for agent work, with the best
+placement (all on the GPU, then split, then CPU) and, among those, the largest:
+more bits keep more quality. Models split into parts (`-00001-of-00003.gguf`) are downloaded
 whole.
 
 Downloads **resume**: run the same command again after an interruption and it
@@ -89,23 +92,73 @@ downloads: `[models] cache`, else `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
 `[models] cache-limit = "100G"` is the size `termos model gc` keeps the cache
 under. TermOS never deletes models on its own.
 
+## How long a conversation can be
+
+The context is what a model can have in mind at once: the instructions, the
+files it read, the output of commands and its answers, counted in tokens (a
+page of code is about 1,000). It costs memory, so TermOS chooses it:
+
+- **`[models] context = "auto"`** (the default) takes 64K, 32K, 16K, 8K or 4K
+  tokens: the most that fits, and never more than the model can. If at least
+  32K fit wholly on the GPU, those are taken; else what fits with system
+  memory. On the CPU alone it takes 32K at most: a CPU needs minutes to read
+  more.
+- **A number** is kept, whether it fits or not (up to the model's own limit).
+  `termos model info` says when it does not fit. A router that runs already
+  takes a new number after `termos models stop`.
+
+**Below 16K a model is too short for agent work:** the instructions, the tools
+and one file fill it. `termos model info`, `termos models status` and the agent
+window say so, and why: the model can do no more, your number says so, or the
+free memory does not allow it. Then a smaller quantization or a smaller model
+gives more. So does closing something: the model starts again with more at its
+next question.
+
+The agent window also says when a model **was not made to use tools** (its chat
+template has none): it can talk, but hardly read or change files.
+
+The memory that is free is read before each start. If a model does not get its
+memory all the same, TermOS tries the next smaller context, down to 8K, and says
+so in the log and in `termos models status`. A number of your own is not
+changed; the error says what would fit. With `"auto"`, a model that is larger
+than all the memory of the machine is not started: it would read itself from
+the disk for every word.
+
 ## How the estimate works
 
-Before any download, TermOS adds up:
+Before any download, and before each start, TermOS adds up:
 
-- **the weights:** the file sizes;
-- **the KV cache:** layers × context × KV heads × (key + value size) × 2
-  bytes, from the GGUF header (or `config.json`), for `[models] context`
-  tokens (4096 by default, or the model's own limit if smaller);
-- **overhead:** 256 MiB plus 5% of the weights;
+- **the weights:** the file sizes. Some models have a table of embeddings of
+  more than 4 GiB, which llama.cpp leaves on the disk and reads as needed: it
+  is not counted;
+- **the conversation:** for each token and each layer that sees the whole
+  context, KV heads × (key + value size) × 2 bytes, from the GGUF header.
+  Many models need much less: layers with a sliding window keep only the
+  window, recurrent layers (hybrid models) a state of a fixed size, and some
+  layers share another's;
+- **earlier conversations:** what llama-server keeps in system memory to go
+  back to, 512 MiB (a conversation that takes more is read again), and up to
+  about as much again for hybrid and windowed models. TermOS sets both limits;
+  llama-server's own are several GiB;
+- **overhead:** 256 MiB plus 5% of the weights, and 64 MiB for 32K of context.
 
-and compares the total, plus 10% headroom, with free GPU memory and free
-RAM. A model then runs **on the GPU**, **split** (as many layers on the GPU
-as fit, the rest on the CPU), **on the CPU**, or **does not fit**. On Apple
-Silicon and other unified-memory machines, the GPU uses system memory.
+It compares the total with what is free: plus 10% for RAM, and with at least
+1 GiB left on a GPU, as llama.cpp leaves it. A model then runs **on the GPU**,
+**split** (llama.cpp places the layers), **on the CPU**, or **does not fit**.
 
-A rule of thumb the estimate agrees with: Q4_K_M files take about 0.6 GB per
-billion parameters, Q8_0 about 1.1 GB.
+- **Several GPUs** count together when they are NVIDIA's or the same model.
+- **On Apple Silicon** and other unified-memory machines the GPU uses system
+  memory, up to two thirds of it.
+- **In a container,** or under a systemd limit, its limit counts, not the
+  machine's memory.
+
+Which layers a model has is in its file only in part; the rest are rules in
+llama.cpp, which TermOS follows for the common families. For one it does not
+know, it counts every layer in full and says "a cautious count": such a model
+may get a shorter context than it could have. Set a number then.
+
+A rule of thumb: Q4_K_M files take about 0.6 GB per billion parameters, Q8_0
+about 1.1 GB.
 
 ## The model router
 
@@ -122,8 +175,9 @@ speaks the OpenAI API:
 
 | Endpoint | |
 | --- | --- |
-| `GET /v1/models` | every downloaded model (with `termos.loaded`, `termos.kind`, `termos.size`) |
+| `GET /v1/models` | the downloaded chat models, each with `context_length` (what it has, or would get now) and `termos` (`loaded`, `loading`, `kind`, `size`, `tools`, `estimate`, `note`); `?all=true` adds embedding models and downloads that are not complete |
 | `POST /v1/chat/completions` | streamed (`"stream": true`) or not |
+| `POST /v1/chat/completions/input_tokens` | how many tokens a chat is, without an answer |
 | `POST /v1/completions` | |
 | `POST /v1/embeddings` | embedding models |
 | `GET /health` | no token needed |
@@ -146,40 +200,58 @@ curl "$url/chat/completions" -H "authorization: Bearer $token" \
 `repository:quantization` (lowercase) or `repository:path` when it holds
 several. `termos model list` shows them.
 
-**Models start on their first request** and stay loaded. When loading one
-would pass the memory budget (`[models] memory-budget`, by default 90% of RAM
-plus GPU memory), the least recently used ones are stopped first. Each GGUF
-model gets its own `llama-server` on a local port, with its own key passed in
-its environment (not on its command line, where other users could read it);
-the router refuses to use a llama-server that does not check it.
+**Models start on their first request** and stay loaded until they are removed
+or make room. One whose server ended by itself is started again. Loading goes on when
+the request that began it is gone. While a model loads or reads a long prompt, a
+streamed request gets comment lines (`: waiting for the model`), so that clients
+do not give up; what fails after that comes as an `error` event in the stream.
+A start that would fail again answers 422, which clients do not repeat.
+
+When loading a model would pass the memory budget (`[models] memory-budget`, by
+default 90% of RAM plus GPU memory), the least recently used ones are stopped
+first. One that is answering is waited for, so two windows with two models that
+do not fit together take turns. An idle one that keeps the new one below 16K of
+context is stopped, too.
+
+Each model has one conversation at a time with all of its context; a second
+window waits its turn. Each GGUF model gets its own `llama-server` on a local
+port, with its own key passed in its environment (not on its command line,
+where other users could read it); the router refuses to use a llama-server that
+does not check it.
 
 ## llama.cpp
 
 TermOS uses llama.cpp's official binaries for your machine, installed by
-mise on first use. It installs the build it was tested with (`b11960`, the
-binaries of llama.cpp v0.8.0); `[models] llama-cpp-version = "b…"` picks
-another of llama.cpp's [nightly builds](https://github.com/ggml-org/llama.cpp/releases)
-(its `v0.x` releases carry no binaries of their own).
+mise on first use, which checks them against the SHA-256 sums GitHub has for
+them. It installs `b13186`, the newest build with a file for every system in the
+table (later ones have none for Macs with an Intel processor);
+`[models] llama-cpp-version = "b…"` picks another of llama.cpp's
+[nightly builds](https://github.com/ggml-org/llama.cpp/releases) (its `v1.x`
+releases carry no binaries of their own). They go to
+`~/.local/share/termos/models/llama.cpp/`, a folder for each build.
 
 | `[models] llama-cpp` | Used when (`auto`) | Release builds exist for |
 | --- | --- | --- |
 | `metal` | Apple Silicon | macOS arm64 |
-| `vulkan` | a GPU and the Vulkan loader are present (not a Raspberry Pi) | Linux x86_64/arm64, Windows x86_64 |
+| `vulkan` | a GPU and the Vulkan loader are present (not a Raspberry Pi) | Linux and Windows, x86_64/arm64 |
 | `cpu` | otherwise | every platform |
-| `cuda` | never automatically | Windows x86_64 |
-| `rocm` | never automatically | Windows x86_64 (HIP) |
+| `cuda` | never automatically | Linux x86_64 (CUDA 12) and arm64 (CUDA 13), Windows x86_64 (CUDA 12) |
+| `rocm` | never automatically | Linux and Windows x86_64 (ROCm 10) |
 
 Vulkan runs on the NVIDIA and AMD drivers alone, so it is what `auto` picks
-for a GPU. llama.cpp publishes **no CUDA or ROCm builds for Linux**, and its
-Windows CUDA build also needs CUDA's runtime libraries (`cudart` and cuBLAS:
-llama.cpp's separate `cudart-…` download, or the CUDA Toolkit, on `PATH`)
-before you set `llama-cpp = "cuda"`. On Linux, NVIDIA and AMD cards can also
-use a llama-server you build yourself:
+for a GPU. The CUDA build comes with CUDA's own libraries (a large download);
+it needs a driver for that version, and on Linux Ubuntu 24.04 or a system as
+new. The ROCm build needs ROCm installed. A llama-server you built yourself is
+used with:
 
 ```toml
 [models]
 llama-server = "/opt/llama.cpp/build/bin/llama-server"   # e.g. built with -DGGML_CUDA=ON
 ```
+
+It is taken to use the GPU that is there; `llama-cpp = "cpu"` says that it does
+not. It must be recent enough to know `--cache-ram`, `--ctx-checkpoints` and,
+for models with a table that stays on the disk, `--lazy-mode`.
 
 `TERMOS_LLAMA_SERVER` does the same for one run.
 
@@ -228,8 +300,8 @@ and `HF_HUB_OFFLINE=1`, so the server uses what TermOS downloaded.
 
 | Hardware | What runs | Limits |
 | --- | --- | --- |
-| NVIDIA GPU | llama.cpp (Vulkan; CUDA on Windows or your own CUDA build); the vLLM sidecar | Free VRAM is read through NVML, else `nvidia-smi`. |
-| AMD GPU | llama.cpp (Vulkan; HIP on Windows or your own ROCm build); vLLM's ROCm build as a configured server | Free VRAM is read from sysfs. The sidecar command installs vLLM's CUDA build. |
+| NVIDIA GPU | llama.cpp (Vulkan, or CUDA by hand); the vLLM sidecar | Free VRAM is read through NVML, else `nvidia-smi`. |
+| AMD GPU | llama.cpp (Vulkan, or ROCm by hand); vLLM's ROCm build as a configured server | Free VRAM is read from sysfs. The sidecar command installs vLLM's CUDA build. |
 | Intel / other GPUs | llama.cpp's Vulkan build | Free memory is often unknown: TermOS then plans for the CPU. |
 | Apple Silicon | llama.cpp with Metal | Unified memory: the GPU shares RAM. |
 | Raspberry Pi 5 / 4 | llama.cpp on the CPU | Small models only: up to ~3B parameters at Q4 on 8 GB. The Pi's GPU is not used. |
@@ -245,7 +317,7 @@ and `HF_HUB_OFFLINE=1`, so the server uses what TermOS downloaded.
 
 ```toml
 [models]
-context = 4096           # tokens of context llama.cpp gets
+context = "auto"         # tokens a conversation can have: what fits, or a number
 llama-cpp = "auto"       # auto | cpu | vulkan | cuda | rocm | metal
 port = 0                 # the router's port; 0 picks a free one
 # cache = "~/.cache/huggingface/hub"
@@ -261,7 +333,12 @@ Sizes take `K`, `M`, `G` and `T` (powers of 1024) or a number of bytes.
 
 - **The router's log** is `models.log.<date>` in TermOS's log folder
   (`~/.local/state/termos/log/` on Linux). A backend that fails to start has
-  its last lines in the error the request gets.
+  its last lines in the error the request gets. With `TERMOS_LOG=debug` the log
+  has all that llama-server says.
+- **"too short for agent work", or "not enough memory":** see
+  [how long a conversation can be](#how-long-a-conversation-can-be).
+- **"… is not complete"**: a part of a split model is missing. The message has
+  the command that fetches the rest.
 - **"llama.cpp publishes no … build"**: pick another `llama-cpp` build, or set
   `llama-server`.
 - **A gated model** answers 401/403: accept its license on the Hub, then set

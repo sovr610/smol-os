@@ -9,15 +9,20 @@
 //! - Other repositories with `config.json` and safetensors weights: the
 //!   files a BERT-family embedding model needs; candle runs it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::SystemTime;
 
 use serde_json::Value;
+use termos_core::config::models::{Context, ServerConfig};
 use termos_hw::accel::Accelerators;
 
 use crate::cache::{Cache, CachedRepo};
 use crate::fit::{self, Choice, Estimate, Shape};
 use crate::gguf;
 use crate::hub::{Hub, HubError, RepoFile, valid_repo};
+use crate::shape;
 
 /// `REPO[:SELECTOR]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +75,9 @@ pub struct LocalModel {
     pub kind: Kind,
     /// Bytes of weights.
     pub size: u64,
+    /// Parts of a split file that are not there (a download that was broken
+    /// off): it cannot run.
+    pub missing: u32,
 }
 
 impl LocalModel {
@@ -80,13 +88,106 @@ impl LocalModel {
             _ => None,
         }
     }
+
+    /// The GGUF file's header (remembered, see [`header`]).
+    pub fn header(&self) -> Option<Arc<gguf::Header>> {
+        self.gguf_path().and_then(|p| header(&p))
+    }
+
+    /// What its memory depends on, when a file says so.
+    pub fn shape(&self) -> Option<Shape> {
+        match &self.kind {
+            Kind::Gguf { .. } => self.header()?.shape(),
+            Kind::Embedding => None,
+            Kind::Server { .. } => read_config(&self.dir).as_ref().and_then(shape::of_config),
+        }
+    }
+
+    /// What is missing of it, and how to get it: by its file, as the
+    /// repository alone could name another one.
+    pub fn incomplete(&self) -> Option<String> {
+        let Kind::Gguf { file } = &self.kind else {
+            return None;
+        };
+        let what = match self.missing {
+            0 => return None,
+            1 => "a part is missing".to_owned(),
+            n => format!("{n} parts are missing"),
+        };
+        Some(format!(
+            "not complete, {what}: `termos model pull {}:{file}` fetches the rest",
+            self.repo
+        ))
+    }
+
+    /// Whether it answers a chat: not a model for embeddings, not a file
+    /// that belongs to another model, not one with parts missing. What a
+    /// configured server runs is for its owner to know.
+    pub fn is_chat(&self) -> bool {
+        match &self.kind {
+            Kind::Gguf { .. } => self.missing == 0 && self.header().is_some_and(|h| h.is_chat()),
+            Kind::Embedding => false,
+            Kind::Server { .. } => true,
+        }
+    }
+}
+
+/// A snapshot's `config.json`.
+fn read_config(dir: &Path) -> Option<Value> {
+    use std::io::Read as _;
+    let mut text = Vec::new();
+    // It comes from the network: a few KiB, not whatever is there.
+    let file = std::fs::File::open(dir.join("config.json")).ok()?;
+    file.take(4 << 20).read_to_end(&mut text).ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
+type Headers = BTreeMap<PathBuf, (u64, SystemTime, Option<Arc<gguf::Header>>)>;
+
+/// The headers read so far. A header is several MiB of vocabulary, and the
+/// list of models is asked for often.
+static HEADERS: LazyLock<Mutex<Headers>> = LazyLock::new(Mutex::default);
+
+/// A local GGUF file's header, read once until the file changes.
+pub fn header(path: &Path) -> Option<Arc<gguf::Header>> {
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp = (
+        meta.len(),
+        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+    );
+    if let Ok(known) = HEADERS.lock()
+        && let Some((len, time, h)) = known.get(path)
+        && (*len, *time) == stamp
+    {
+        return h.clone();
+    }
+    let h = local_header(path).map(Arc::new);
+    if let Ok(mut known) = HEADERS.lock() {
+        // Nobody has this many models; a list that only grows would be a leak.
+        if known.len() >= 256 {
+            known.clear();
+        }
+        known.insert(path.to_owned(), (stamp.0, stamp.1, h.clone()));
+    }
+    h
 }
 
 /// A GGUF file that is not a model on its own: a later part of a split
-/// file, or a vision projector.
+/// file, or one that belongs to a model, by the names llama.cpp gives them.
+/// Those are small, so each would fit where its model does not.
 fn secondary_gguf(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    if name.contains("mmproj") {
+    // How often each weight was used, for who quantizes the model.
+    let stem = name.strip_suffix(".gguf").unwrap_or(&name);
+    if stem.starts_with("imatrix") || stem.ends_with("imatrix") {
+        return true;
+    }
+    // What sees or hears for it, and what drafts its answers.
+    if name.contains("mmproj")
+        || ["mtp-", "dflash-", "eagle3-", "dspark-"]
+            .iter()
+            .any(|kind| name.starts_with(kind))
+    {
         return true;
     }
     split_part(&name).is_some_and(|(n, _)| n != 1)
@@ -145,7 +246,13 @@ pub struct Plan {
     /// The estimate for what will be fetched.
     pub estimate: Option<Estimate>,
     pub placement: Option<fit::Placement>,
+    /// False: its chat template has no tools ([`NO_TOOLS`]).
+    pub tools: bool,
 }
+
+/// Said of a model whose chat template has no tools: llama.cpp cannot tell it
+/// which there are.
+pub const NO_TOOLS: &str = "it was not made to use tools: it can talk, but hardly work with files";
 
 impl Plan {
     pub fn bytes(&self) -> u64 {
@@ -211,22 +318,6 @@ pub fn local_header(path: &Path) -> Option<gguf::Header> {
     }
 }
 
-/// The shape in a `config.json`.
-pub fn config_shape(v: &Value) -> Option<Shape> {
-    let get = |k: &str| v.get(k).and_then(Value::as_u64);
-    let layers = get("num_hidden_layers")?;
-    let heads = get("num_attention_heads")?;
-    let hidden = get("hidden_size")?;
-    let head_dim = get("head_dim").unwrap_or_else(|| hidden.checked_div(heads).unwrap_or(0));
-    Some(Shape {
-        layers,
-        kv_heads: get("num_key_value_heads").unwrap_or(heads),
-        key_dim: head_dim,
-        value_dim: head_dim,
-        context: get("max_position_embeddings"),
-    })
-}
-
 /// Whether a `config.json` is a BERT-family model candle can embed with.
 pub fn is_bert(v: &Value) -> bool {
     let arch_ok = v
@@ -246,7 +337,7 @@ pub async fn plan(
     r: &ModelRef,
     hw: &Accelerators,
     gpu: bool,
-    context: u64,
+    context: Context,
 ) -> Result<Plan, PlanError> {
     let commit = hub.commit(&r.repo, &r.revision).await?;
     let all = hub.files(&r.repo, &commit).await?;
@@ -291,9 +382,8 @@ pub async fn plan(
         };
         // The shape, from one file's header (the files share it).
         let probe = chosen.clone().unwrap_or_else(|| sized[0].0.clone());
-        let shape = remote_header(hub, &r.repo, &commit, &probe)
-            .await
-            .and_then(|h| h.shape());
+        let header = remote_header(hub, &r.repo, &commit, &probe).await;
+        let shape = header.as_ref().and_then(gguf::Header::shape);
         let choices = fit::rank(&sized, shape.as_ref(), context, hw, gpu);
         let pick = match chosen {
             Some(p) => p,
@@ -318,6 +408,7 @@ pub async fn plan(
             files,
             kind: Kind::Gguf { file: pick },
             choices,
+            tools: header.is_none_or(|h| h.has_tools()),
         });
     }
     // Safetensors: an embedding model.
@@ -338,7 +429,7 @@ pub async fn plan(
             .filter(|f| f.path.ends_with(".safetensors"))
             .map(|f| f.size)
             .sum();
-        let estimate = Estimate::new(weights, None, context);
+        let estimate = Estimate::weights_only(weights);
         return Ok(Plan {
             repo: r.repo.clone(),
             revision: r.revision.clone(),
@@ -348,6 +439,7 @@ pub async fn plan(
             files,
             kind: Kind::Embedding,
             choices: Vec::new(),
+            tools: false,
         });
     }
     Err(PlanError::Choice(format!(
@@ -357,10 +449,7 @@ pub async fn plan(
 }
 
 /// Every runnable model in the cache, with its id.
-pub fn scan(
-    cache: &Cache,
-    servers: &std::collections::BTreeMap<String, termos_core::config::models::ServerConfig>,
-) -> Vec<LocalModel> {
+pub fn scan(cache: &Cache, servers: &BTreeMap<String, ServerConfig>) -> Vec<LocalModel> {
     let mut out = Vec::new();
     for CachedRepo {
         repo, snapshots, ..
@@ -380,6 +469,7 @@ pub fn scan(
                 dir: s.dir.clone(),
                 kind: Kind::Server { name },
                 size: s.size(),
+                missing: 0,
             });
             continue;
         }
@@ -400,19 +490,22 @@ pub fn scan(
                 } else {
                     repo.clone()
                 };
-                let total: u64 = match split_part(&path.to_ascii_lowercase()) {
-                    Some(_) => {
+                let (total, missing) = match split_part(&path.to_ascii_lowercase()) {
+                    Some((_, of)) => {
                         let prefix = &path[..path.len() - "-00001-of-00000.gguf".len()];
-                        s.files
+                        let parts: BTreeMap<u32, u64> = s
+                            .files
                             .iter()
-                            .filter(|(_, p)| {
-                                p.starts_with(prefix)
-                                    && split_part(&p.to_ascii_lowercase()).is_some()
+                            .filter(|(_, p)| p.starts_with(prefix))
+                            .filter_map(|(size, p)| {
+                                let (n, all) = split_part(&p.to_ascii_lowercase())?;
+                                (all == of && (1..=of).contains(&n)).then_some((n, *size))
                             })
-                            .map(|(sz, _)| *sz)
-                            .sum()
+                            .collect();
+                        let there = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+                        (parts.values().sum(), of.saturating_sub(there))
                     }
-                    None => *size,
+                    None => (*size, 0),
                 };
                 out.push(LocalModel {
                     id,
@@ -421,13 +514,12 @@ pub fn scan(
                     dir: s.dir.clone(),
                     kind: Kind::Gguf { file: path.clone() },
                     size: total,
+                    missing,
                 });
             }
             continue;
         }
-        let config = std::fs::read(s.dir.join("config.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let config = read_config(&s.dir);
         if config.as_ref().is_some_and(is_bert) && s.dir.join("tokenizer.json").exists() {
             out.push(LocalModel {
                 id: repo.clone(),
@@ -436,10 +528,20 @@ pub fn scan(
                 dir: s.dir.clone(),
                 kind: Kind::Embedding,
                 size: s.size(),
+                missing: 0,
             });
         }
     }
     out
+}
+
+/// The ids of the downloaded models that answer a chat.
+pub fn chats(cache: &Cache, servers: &BTreeMap<String, ServerConfig>) -> Vec<String> {
+    scan(cache, servers)
+        .into_iter()
+        .filter(LocalModel::is_chat)
+        .map(|m| m.id)
+        .collect()
 }
 
 /// Finds a model by id, or by repository when it has one model.
@@ -469,7 +571,22 @@ mod tests {
         assert_eq!(split_part("m-q8_0-00002-of-00003.gguf"), Some((2, 3)));
         assert!(secondary_gguf("m-Q8_0-00002-of-00003.gguf"));
         assert!(!secondary_gguf("m-Q8_0-00001-of-00003.gguf"));
-        assert!(secondary_gguf("mmproj-model-f16.gguf"));
+        for part in [
+            "mmproj-model-f16.gguf",
+            "MTP/mtp-Model-27B-Q4_0.gguf",
+            "dflash-Model-30B-Q8_0.gguf",
+            "Model-35B-imatrix.gguf",
+            "imatrix_unsloth.gguf",
+        ] {
+            assert!(secondary_gguf(part), "{part}");
+        }
+        // These are the models themselves.
+        for model in [
+            "Model-9B-NEO-IMATRIX-MAX-MTP-Q4_K_M.gguf",
+            "Model-27B-iMatrix-MTP.gguf",
+        ] {
+            assert!(!secondary_gguf(model), "{model}");
+        }
         let f = |p: &str| RepoFile {
             path: p.into(),
             size: 1,
@@ -486,20 +603,92 @@ mod tests {
     }
 
     #[test]
-    fn config_shapes() {
-        let qwen: Value = serde_json::json!({
-            "architectures": ["Qwen2ForCausalLM"], "num_hidden_layers": 24, "num_attention_heads": 14,
-            "num_key_value_heads": 2, "hidden_size": 896, "max_position_embeddings": 32768
-        });
-        let s = config_shape(&qwen).expect("shape");
-        assert_eq!(
-            (s.layers, s.kv_heads, s.key_dim, s.context),
-            (24, 2, 64, Some(32768))
-        );
+    fn embedding_models() {
+        let qwen = serde_json::json!({"architectures": ["Qwen2ForCausalLM"]});
         assert!(!is_bert(&qwen));
         assert!(is_bert(
             &serde_json::json!({"architectures": ["BertModel"]})
         ));
         assert!(is_bert(&serde_json::json!({"model_type": "bert"})));
+    }
+
+    /// Puts a file into a cache as a pull would.
+    fn put(cache: &Cache, repo: &str, path: &str, content: &[u8]) {
+        let file = cache.snapshot_dir(repo, &"a".repeat(40)).join(path);
+        std::fs::create_dir_all(file.parent().expect("dir")).expect("mkdir");
+        std::fs::write(file, content).expect("write");
+    }
+
+    #[test]
+    fn chat_models_and_what_is_none() {
+        use crate::gguf::{Value as G, build};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::new(dir.path().to_owned());
+        let file = |arch: &str, more: &[(&str, G)]| {
+            let mut keys = vec![("general.architecture", G::Str(arch.into()))];
+            keys.extend(more.iter().cloned());
+            build(&keys, 0)
+        };
+        let chat = file("llama", &[]);
+        put(&cache, "org/chat", "chat-Q4_0.gguf", &chat);
+        put(&cache, "org/seeing", "seeing-Q4_0.gguf", &chat);
+        put(
+            &cache,
+            "org/seeing",
+            "mmproj-seeing-f16.gguf",
+            &file("clip", &[]),
+        );
+        // Two of three parts are there; all of the next.
+        put(&cache, "org/cut", "cut-00001-of-00003.gguf", &chat);
+        put(&cache, "org/cut", "cut-00003-of-00003.gguf", b"xx");
+        put(&cache, "org/split", "split-00001-of-00002.gguf", &chat);
+        put(&cache, "org/split", "split-00002-of-00002.gguf", b"xx");
+        for (repo, bytes) in [
+            ("org/bert", file("nomic-bert", &[])),
+            (
+                "org/embed",
+                file("qwen3", &[("qwen3.pooling_type", G::U64(3))]),
+            ),
+            ("org/projector", file("clip", &[])),
+            (
+                "org/adapter",
+                file("llama", &[("general.type", G::Str("adapter".into()))]),
+            ),
+            (
+                "org/reads-both-ways",
+                file("lfm2", &[("lfm2.attention.causal", G::Bool(false))]),
+            ),
+            ("org/damaged", b"GGUF".to_vec()),
+        ] {
+            put(&cache, repo, "model.gguf", &bytes);
+        }
+        let models = scan(&cache, &BTreeMap::new());
+        assert_eq!(models.len(), 10);
+        let chats: Vec<&str> = models
+            .iter()
+            .filter(|m| m.is_chat())
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(chats, ["org/chat", "org/seeing", "org/split"]);
+        let missing: Vec<(&str, u32)> = models
+            .iter()
+            .filter(|m| m.missing > 0)
+            .map(|m| (m.id.as_str(), m.missing))
+            .collect();
+        assert_eq!(missing, [("org/cut", 1)]);
+    }
+
+    #[test]
+    fn a_header_is_read_again_when_its_file_changed() {
+        use crate::gguf::{Value as G, build};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.gguf");
+        let name = || header(&path).and_then(|h| h.name().map(str::to_owned));
+        assert_eq!(name(), None);
+        std::fs::write(&path, build(&[("general.name", G::Str("one".into()))], 0)).expect("write");
+        assert_eq!(name().as_deref(), Some("one"));
+        std::fs::write(&path, build(&[("general.name", G::Str("three".into()))], 0))
+            .expect("write");
+        assert_eq!(name().as_deref(), Some("three"));
     }
 }

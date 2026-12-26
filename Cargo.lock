@@ -5712,6 +5712,8 @@ dependencies = [
  "secrecy",
  "serde_json",
  "sha-crypt",
+ "sha1",
+ "sha2 0.10.9",
  "signal-hook 0.4.6",
  "tempfile",
  "termos-ai",

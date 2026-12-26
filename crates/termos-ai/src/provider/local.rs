@@ -11,7 +11,8 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret as _, SecretString};
+use serde_json::Value;
 use termos_core::models_endpoint::{self, ModelsEndpoint};
 use termos_core::paths::Paths;
 
@@ -100,6 +101,27 @@ pub async fn router(
     outcome
 }
 
+/// What the router says a user should know of a model before the work rather
+/// than after it: a context too short for it, no tools. `None` also when it
+/// does not answer; the first question will tell why.
+pub async fn note(url: &str, token: &SecretString, model: &str) -> Option<String> {
+    let models: Value = super::http::client()
+        .ok()?
+        .get(format!("{url}/models"))
+        .bearer_auth(token.expose_secret())
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let mut models = models.get("data")?.as_array()?.iter();
+    let of_it = models.find(|m| m.get("id").and_then(Value::as_str) == Some(model))?;
+    let note = of_it.pointer("/termos/note")?.as_str()?;
+    Some(format!("{model}: {note}."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,8 +192,6 @@ mod tests {
         )
         .expect("write");
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        use secrecy::ExposeSecret as _;
-
         // A script just written can be briefly "busy" to run while another
         // test thread forks; only that is retried.
         let mut tries = 0;
