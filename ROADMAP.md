@@ -51,7 +51,7 @@ questions (DECISIONS.md, "Open questions").
 | M14c | Review where you work: the review window on any git folder, commits in your own checkout, what the agents did each day (D-129, D-139) | ✅ |
 | M14d | Checks and undo: agents' work checked before it is merged, and taken back (D-129, D-140, D-141) | ✅ |
 | M14e | Status and waiting: programs' own status on tabs, waiting for a command, one list of all agents, Allow and Deny in it (D-129, D-142) | ✅ |
-| M14f | First use and local models: a start page, a fitting context size, conversations that survive a full context, `AGENTS.md` (D-129, D-148–D-154) | 🔍 |
+| M14f | First use and local models: a start page, a fitting context size, conversations that survive a full context, `AGENTS.md` (D-129, D-148–D-154) | ✅ |
 | M14g | Longer unattended work: a pull request's checks and comments followed, summaries, the harness's Claude Code in the sandbox (D-129) | 🚧 |
 | M9b | Platform gaps: the Windows agent sandbox and input, snapshots and sensors on macOS and Windows, Kitty keyboard flags, app windows in sessions, the KMS console's clipboard, bell and images (D-077, D-101–D-108) | 🔍 |
 
@@ -1342,7 +1342,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14f — First use and local models
-**Status:** 🔍 done, awaiting review (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14f--first-use-and-local-models)) · Owner answers (D-143): after M14e; old results of tools may be shortened, the full text stays on disk. Design: D-148 to D-154. User guides: [docs/ai-start.md](docs/ai-start.md), [docs/models.md](docs/models.md), [docs/agents.md](docs/agents.md), [docs/trust.md](docs/trust.md#rules-and-skills-for-agents).
+**Status:** ✅ done, accepted by the owner (2026-12-26) (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14f--first-use-and-local-models)) · Owner answers (D-143): after M14e; old results of tools may be shortened, the full text stays on disk. Design: D-148 to D-154. User guides: [docs/ai-start.md](docs/ai-start.md), [docs/models.md](docs/models.md), [docs/agents.md](docs/agents.md), [docs/trust.md](docs/trust.md#rules-and-skills-for-agents).
 
 **Deliverables**
 - [x] A start page instead of an error: a CLI, an API key or a local model (D-153).
