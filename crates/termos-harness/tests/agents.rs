@@ -213,6 +213,7 @@ fn attempt(name: &str, config: &Config, project: &Path) -> Attempt {
         unsandboxed_commands: false,
         claude_sandbox: Wanted::of(&config.harness),
         trusted: false,
+        rules: None,
         resume: None,
         timeout: Duration::from_secs(30),
     }
@@ -1453,6 +1454,84 @@ fn an_api_task_goes_on_in_its_conversation() {
     for api in ["chat", "responses"] {
         goes_on_with(api);
     }
+}
+
+/// TermOS's own agent gets them where the user said yes, and says why not
+/// elsewhere. Claude Code gets them as text where it may not read them itself,
+/// but for a no: also those behind a line that only names a file.
+#[test]
+fn a_projects_rules_reach_the_agents_that_do_not_read_them() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = provider("cargo test");
+    let config = config(&format!(
+        "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"{base}\"\n"
+    ));
+    let api = api(dir.path(), &config);
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join(".git")).expect("mkdir");
+    std::fs::write(project.join("CLAUDE.md"), "@docs/agents.md\n").expect("write");
+    std::fs::create_dir(project.join("docs")).expect("mkdir");
+    let text = "Use tabs. LAB_API_KEY=q8w7e6r5t4y3u2";
+    std::fs::write(project.join("docs/agents.md"), text).expect("write");
+    let skill = dir.path().join("home/.agents/skills/ship");
+    std::fs::create_dir_all(&skill).expect("mkdir");
+    let text = "---\nname: ship\ndescription: Ships it.\n---\n";
+    std::fs::write(skill.join("SKILL.md"), text).expect("write");
+    let bin = Bin::new(dir.path());
+    const NOT: &str =
+        "without the project's rules for agents: CLAUDE.md (36 B, with docs/agents.md): ";
+    for (rules, note) in [
+        (Some(true), None),
+        (Some(false), Some("you said no")),
+        (None, Some("you have not been asked")),
+    ] {
+        let mut a = attempt("lab", &config, &project);
+        a.rules = rules;
+        let (out, notes) = run(&a, &bin, Some(&api));
+        let saved = termos_ai::history::Saved::load(
+            &termos_ai::history::dir(&api.paths.state_dir),
+            &out.session.expect("a session"),
+        )
+        .expect("saved");
+        let sent = format!("{:?}", saved.messages[0]);
+        assert_eq!(sent.contains("Use tabs."), rules == Some(true), "{sent}");
+        assert!(!sent.contains("q8w7e6"), "{sent}");
+        assert_eq!(notes.contains(NOT), note.is_some(), "{notes}");
+        assert!(note.is_none_or(|n| notes.contains(n)), "{notes}");
+    }
+    for (n, (trusted, rules, told)) in [
+        (false, None, true),
+        (false, Some(true), true),
+        (false, Some(false), false),
+        (true, Some(false), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        bin.write(&format!("answer-{}", n + 1), &done("ok", 0.1));
+        let mut a = claude(&project);
+        (a.writes, a.trusted, a.rules) = (false, trusted, rules);
+        let (_, notes) = run(&a, &bin, None);
+        let prompt = bin.read(&format!("prompt-{}", n + 1));
+        assert_eq!(
+            prompt.contains("Use tabs."),
+            told,
+            "{trusted} {rules:?}: {prompt}"
+        );
+        assert!(!prompt.contains("q8w7e6"), "{prompt}");
+        assert_eq!(notes.contains(NOT), !trusted && !told, "{notes}");
+    }
+    // It is never told of skills, so nothing is left out.
+    std::fs::remove_file(project.join("CLAUDE.md")).expect("remove");
+    let skill = project.join(".agents/skills/own");
+    std::fs::create_dir_all(&skill).expect("mkdir");
+    let text = "---\nname: own\ndescription: Of the project.\n---\n";
+    std::fs::write(skill.join("SKILL.md"), text).expect("write");
+    bin.write("answer-5", &done("ok", 0.1));
+    let mut a = claude(&project);
+    (a.writes, a.trusted, a.rules) = (false, false, Some(false));
+    let (_, notes) = run(&a, &bin, None);
+    assert!(!notes.contains("without the project's"), "{notes}");
 }
 
 fn goes_on_with(which: &str) {

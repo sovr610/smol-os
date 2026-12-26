@@ -1394,6 +1394,7 @@ fn attempt(
         unsandboxed_commands: false,
         claude_sandbox: Default::default(),
         trusted: false,
+        rules: None,
         resume: None,
         timeout,
     };
@@ -1477,6 +1478,7 @@ fn rules_are_not_read_through_a_link_out_of_the_repository() {
     let dir = tempfile::tempdir().expect("tempdir");
     let project = dir.path().join("proj");
     std::fs::create_dir_all(project.join(".claude")).expect("mkdir");
+    std::fs::create_dir(project.join(".git")).expect("mkdir");
     std::fs::write(dir.path().join("secret"), "KEY=q8w7e6").expect("w");
     std::os::unix::fs::symlink("../secret", project.join("CLAUDE.md")).expect("link");
     std::fs::write(project.join(".claude/CLAUDE.md"), "Use tabs.").expect("w");

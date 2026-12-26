@@ -34,6 +34,10 @@ through the `tos` command otherwise ([tos.md](tos.md)).
   Skills format, which Codex CLI, Gemini CLI and opencode read. opencode also
   reads `~/.claude/skills`, so it may list a TermOS skill twice; the two
   copies are the same.
+- **TermOS's own agent** loads skills from `~/.agents/skills` too, and a project's
+  from `.agents/skills` ([agents.md](agents.md#the-projects-rules-and-skills)). Of
+  TermOS's three it uses `termos-dev` only: the others are about asking that agent,
+  and about panes, which its commands do not reach.
 
 TermOS installs them when you install Claude Code or Codex with `termos agent
 install`, when you add an account, and when TermOS starts, as long as a CLI
@@ -84,10 +88,14 @@ termos agent ask --model MODEL_ID --json "…"   # with tokens, cost and the ses
 ```
 
 It is read-only. The agent may read, list and search the files in the
-current folder (`--workspace DIR` for another), and read the
+current folder (`--workspace DIR` for another), load
+[skills](agents.md#the-projects-rules-and-skills), and read the
 [outputs TermOS keeps](agents.md#whole-outputs), and nothing else: it cannot
 change files, run commands, use the network or start MCP servers. A call
 that would need your approval is refused, since no one is there to give it.
+
+It works by the project's rules (`AGENTS.md`, `CLAUDE.md`) once you have said yes
+to them (`termos trust`). Until then it leaves them out and says so on standard error.
 
 Like any agent session, the run is audited, its tokens and cost go into the
 command center's history, and the conversation is saved (`termos agent

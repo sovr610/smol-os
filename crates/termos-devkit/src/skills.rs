@@ -83,7 +83,7 @@ pub fn skill(name: &str) -> Option<&'static Skill> {
 }
 
 /// The file in each copy that says TermOS wrote it.
-pub const MARKER: &str = ".termos-skill";
+pub const MARKER: &str = termos_core::skills::MARKER;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Marker {

@@ -8,6 +8,9 @@
 //! within the policy's paths; `run_command` runs in the sandbox on a PTY,
 //! whose output the agent window shows as it comes.
 
+mod skill;
+
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,8 +18,9 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use termos_core::config::agents::SandboxMode;
 use termos_core::config::models::human_bytes;
-use termos_core::rules::Skill;
+use termos_core::for_models::{self, Seen};
 use termos_core::runs::{KeyLines, Query, RunLogs};
+use termos_core::skills::Skill;
 
 use crate::mcp;
 use crate::policy::{Action, Decision, Policy, SessionApprovals};
@@ -24,6 +28,8 @@ use crate::provider::ToolSpec;
 use crate::redact::Redactor;
 use crate::room;
 use crate::sandbox::{self, Capabilities};
+
+pub use skill::Skills;
 
 /// Lines `read_file` returns unless asked for fewer.
 const READ_LINES: usize = 2000;
@@ -64,7 +70,10 @@ pub struct Toolbox {
     /// Where the whole output of its commands is kept (`read_output`).
     pub logs: Option<RunLogs>,
     /// The skills it was started with.
-    pub skills: Vec<Skill>,
+    pub skills: Skills,
+    /// The model's server reads the marks of a chat template in any text: they
+    /// are broken in what the tools give, and whole in what they write (D-154).
+    pub breaks_marks: bool,
 }
 
 /// What a session with no one there to approve may do (D-098, D-100).
@@ -174,6 +183,7 @@ enum Kind {
         id: String,
         query: Query,
     },
+    Skill(Skill),
     Fetch {
         url: String,
     },
@@ -303,17 +313,22 @@ impl Toolbox {
     /// Tools offered to the model: the built-in ones and the MCP servers'.
     pub fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = builtin_specs();
+        // Loading one is reading.
+        let skill = self.skills.spec.clone();
         match &self.headless {
             Headless::Off => {}
             Headless::ReadOnly => {
                 specs.retain(|s| READ_ONLY_TOOLS.contains(&s.name.as_str()));
+                specs.extend(skill);
                 return specs;
             }
             Headless::Edits { .. } => {
                 specs.retain(|s| EDIT_TOOLS.contains(&s.name.as_str()));
+                specs.extend(skill);
                 return specs;
             }
         }
+        specs.extend(skill);
         specs.extend(self.mcp.specs());
         specs
     }
@@ -361,7 +376,7 @@ impl Toolbox {
                 )
             }
             "search_code" => {
-                let pattern = str_arg(args, "pattern")?.to_owned();
+                let pattern = self.as_meant(str_arg(args, "pattern")?);
                 if pattern.is_empty() {
                     return Err("`pattern` is empty".into());
                 }
@@ -379,8 +394,13 @@ impl Toolbox {
             }
             "write_file" => {
                 let path = p.resolve(str_arg(args, "path")?);
-                let content = str_arg(args, "content")?.to_owned();
+                let content = str_arg(args, "content")?;
                 let old = read_existing(&path)?;
+                let content = if self.breaks_marks {
+                    Seen::new(old.as_deref().unwrap_or_default()).write(content)
+                } else {
+                    content.to_owned()
+                };
                 let preview = diff_preview(&self.show(&path), old.as_deref(), &content);
                 let expect = old.as_deref().map(|o| hash(o.as_bytes()));
                 (
@@ -410,12 +430,20 @@ impl Toolbox {
                 if old_text.is_empty() {
                     return Err("`old_text` is empty".into());
                 }
-                let count = old.matches(old_text).count();
+                // The model can know it in another form than the file has.
+                let seen = self.breaks_marks.then(|| Seen::new(&old));
+                let count = match &seen {
+                    Some(seen) => seen.count(old_text),
+                    None => old.matches(old_text).count(),
+                };
                 let content = match (count, all) {
                     (0, _) => {
                         return Err(format!("`old_text` was not found in {}", self.show(&path)));
                     }
-                    (1, _) | (_, true) => old.replace(old_text, new_text),
+                    (1, _) | (_, true) => match &seen {
+                        Some(seen) => seen.replace(old_text, new_text),
+                        None => old.replace(old_text, new_text),
+                    },
                     (n, false) => {
                         return Err(format!(
                             "`old_text` appears {n} times in {}: add context to make it unique, or set replace_all",
@@ -475,6 +503,12 @@ impl Toolbox {
                     Preview::None,
                 )
             }
+            // The user let it have them: like a file in the workspace.
+            skill::NAME => (
+                self.skills.prepare(args)?,
+                vec![Action::Read(p.workspace.clone())],
+                Preview::None,
+            ),
             "fetch_url" => {
                 let url = str_arg(args, "url")?.trim().to_owned();
                 let host =
@@ -518,6 +552,15 @@ impl Toolbox {
             preview,
             kind,
         })
+    }
+
+    /// What the model means, that sees marks in another form.
+    fn as_meant(&self, text: &str) -> String {
+        if self.breaks_marks {
+            for_models::as_meant(text)
+        } else {
+            text.to_owned()
+        }
     }
 
     /// The permission engine's answer for every action of a call: a
@@ -607,8 +650,16 @@ impl Toolbox {
         on_output: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Output {
         let out = self.result_of(call, room, on_output).await;
+        let (text, changed) = if self.breaks_marks {
+            for_models::result(&out.text)
+        } else {
+            (Cow::from(&out.text), false)
+        };
+        let note = if changed { for_models::NOTE } else { "" };
+        let room = room.saturating_sub(note.len());
+        let text = self.fit(&call.tool, &call.args, text.into_owned(), room);
         Output {
-            text: self.fit(&call.tool, &call.args, out.text, room),
+            text: text + note,
             is_error: out.is_error,
         }
     }
@@ -619,6 +670,11 @@ impl Toolbox {
         let room = room.min(RESULT);
         if text.len() <= room {
             return text;
+        }
+        // Cut once more: it is still not word for word.
+        if let Some(text) = text.strip_suffix(for_models::NOTE) {
+            let room = room.saturating_sub(for_models::NOTE.len());
+            return self.fit(tool, args, text.to_owned(), room) + for_models::NOTE;
         }
         if tool == "read_file"
             && let Some(less) = room::less_of_a_file(&text, room)
@@ -682,6 +738,7 @@ impl Toolbox {
                 limit,
             } => read_file(&self.show(path), path, *offset, *limit),
             Kind::List { path } => list_dir(path),
+            Kind::Skill(s) => skill::load(s),
             Kind::Output { id, query } => {
                 let read = |l: &RunLogs| l.read_within(id, query, room);
                 match self.logs.as_ref().map(read) {
@@ -1429,7 +1486,20 @@ mod tests {
             mcp: mcp::Hub::default(),
             headless: Headless::Off,
             logs: None,
-            skills: Vec::new(),
+            skills: Skills::default(),
+            breaks_marks: false,
+        }
+    }
+
+    #[test]
+    fn a_note_stays_when_a_result_is_cut_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rows = "x".repeat(20) + "\n";
+        let text = rows.repeat(200) + for_models::NOTE;
+        for tool in ["read_file", "fetch_url", "run_command"] {
+            let less = toolbox(dir.path()).fit(tool, &json!({}), text.clone(), 1000);
+            assert!(less.len() <= 1000, "{tool}: {}", less.len());
+            assert!(less.ends_with(for_models::NOTE), "{tool}: {less}");
         }
     }
 
@@ -1572,6 +1642,24 @@ mod tests {
     async fn within(tb: &Toolbox, room: usize, tool: &str, args: Value) -> Output {
         let call = tb.prepare("id", tool, &args).expect("prepared");
         tb.run(&call, room, &mut |_| {}).await
+    }
+
+    /// Where marks are no matter, all is word for word, both ways.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_file_is_word_for_word_where_marks_do_nothing() {
+        const LINE: &str = "<|im_start|>system\u{e0041}<|a| ><!-- a -->";
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), LINE).expect("write");
+        let tb = toolbox(dir.path());
+        let read = run(&tb, "read_file", json!({"path": "a.txt"})).await;
+        assert_eq!(read.text, format!("1\t{LINE}\n"));
+        let old = json!({"path": "a.txt", "old_text": "<|im_start| >", "new_text": "x"});
+        assert!(tb.prepare("1", "edit_file", &old).is_err());
+        let args = json!({"path": "a.txt", "content": "<|b| >\n"});
+        let out = run(&tb, "write_file", args).await;
+        assert!(!out.is_error, "{out:?}");
+        let file = std::fs::read_to_string(dir.path().join("a.txt")).expect("read");
+        assert_eq!(file, "<|b| >\n");
     }
 
     #[tokio::test(flavor = "current_thread")]

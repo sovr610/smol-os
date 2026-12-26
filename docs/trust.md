@@ -37,10 +37,36 @@ whole list when it is long.
 
 - **Yes:** agents work there as they do when you start them yourself.
 - **No:** they work without the repository's own commands. Claude Code runs
-  with your settings only, and gets the project's `CLAUDE.md` as text (not
-  when it is a link out of the repository). A
+  with your settings only. A
   worktree's setup and servers are not run, and `termos task` commands from
   `termos.toml` are not allowed for agents.
+
+## Rules and skills for agents
+
+An `AGENTS.md` or `CLAUDE.md` and the skills in `.agents/skills` run nothing: they are
+text that tells agents how to work here
+([agents.md](agents.md#the-projects-rules-and-skills)). They can still give bad
+advice, so TermOS asks about them, too, by themselves and once:
+
+```
+This project has rules for agents: AGENTS.md (3.1 KiB).
+They tell agents how to work here. What an agent may do stays the same. TermOS does not ask again when they change.
+Use them? [y/N]
+```
+
+- **When:** when you open an agent window there, before the first plan of the
+  harness, and with `termos trust`. Not where you trust the repository's commands: then
+  its rules count.
+- **Who gets them from TermOS:** its own agent, in windows, with `termos agent ask` and
+  in the harness; and Claude Code in the harness where the repository is not
+  trusted, as it does not read them there itself.
+- **Not asked yet**, as in a script: TermOS's agent works without them and says so.
+  Claude Code gets the rules as text; only a no keeps them from it.
+- **Who reads them without TermOS:** Codex CLI its `AGENTS.md`, and Claude Code its
+  files where the repository is trusted or runs nothing. A no here does not
+  change that.
+- **An edited file** is no new question, unlike a changed command: rules change
+  often, and what an agent does because of them is still asked about.
 
 ## When TermOS asks again
 
@@ -92,6 +118,11 @@ of their own, since they run a project's build scripts even where a repository
 brings nothing else. Once you have given it, `termos trust` shows it, and
 `--yes`, `--no` and `--forget` change it with the rest.
 
+**Rules and skills for agents** ([above](#rules-and-skills-for-agents)) have one
+as well. `termos trust` shows it, or asks; `--yes`, `--no` and `--forget` change it
+with the rest. To trust the rules and not the commands, or the other way round,
+answer the two questions of `termos trust` (after `--forget`).
+
 **Checks without a sandbox** ([checks.md](checks.md#without-a-sandbox)) have one
 too, on a system where TermOS has no sandbox for them. It is about running the
 project's code as you, not about its commands: trusting those, also with
@@ -100,7 +131,8 @@ TermOS passes it over. `--no` and `--forget` take a yes back; after
 `--forget`, `termos check` and the harness ask again.
 
 In scripts there is nobody to ask, so `termos harness` and `termos worktree
-new` go on without the repository's commands. `--trust` says yes.
+new` go on without the repository's commands. `--trust` says yes, for the harness
+also to its rules for agents, unless you have said no to those.
 
 The answers are in `~/.local/share/termos/trust.json`.
 
@@ -111,8 +143,9 @@ The answers are in `~/.local/share/termos/trust.json`.
 - **The project's code itself.** An agent that runs a project's tests runs
   its code, trusted or not. The [sandbox](agents.md#the-sandbox) is for that.
 - **Claude Code, Codex and Gemini CLI in windows of their own.** They ask
-  their own questions. Gemini CLI does only when its Trusted Folders
-  feature is on, which it is not by default. TermOS never answers for you
+  their own questions. Gemini CLI's come from its Trusted Folders feature, which
+  is on by default: in a folder you do not trust it leaves out the project's
+  settings, rules and skills. TermOS never answers for you
   there, nor writes to their list of trusted folders.
 - **An agent outside the sandbox with your permissions** can change
   anything you can, this file included.

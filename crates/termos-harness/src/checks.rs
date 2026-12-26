@@ -607,7 +607,7 @@ impl One {
             .take_while(|d| d.starts_with(self.top.as_path()));
         let manifests: Vec<&Path> = within.filter(|d| d.join("Cargo.toml").is_file()).collect();
         let is_workspace = |d: &Path| {
-            let text = trust::read_inside(&self.top, &d.join("Cargo.toml"), 1 << 20);
+            let text = termos_core::project::read_inside(&self.top, &d.join("Cargo.toml"), 1 << 20);
             text.is_some_and(|t| t.lines().any(|l| l.trim_start().starts_with("[workspace")))
         };
         let root = manifests

@@ -282,6 +282,11 @@ Before the first plan in a repository that brings hooks, MCP servers or
 tasks of its own, TermOS asks whether they may run
 ([trust.md](trust.md)).
 
+Then it asks about the project's rules for agents (`AGENTS.md`, `CLAUDE.md`) and
+its skills, when a backend would get them from TermOS: an API backend, or Claude Code
+where you do not trust the repository
+([trust.md](trust.md#rules-and-skills-for-agents)). Both questions come once.
+
 No one is there to approve anything while a plan runs, so the harness gives
 each backend a fixed set of permissions:
 

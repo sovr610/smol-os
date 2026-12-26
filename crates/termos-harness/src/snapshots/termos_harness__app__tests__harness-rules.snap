@@ -1,0 +1,28 @@
+---
+source: crates/termos-harness/src/app.rs
+expression: render(&mut a)
+---
+ Goal › add retries                                                                        [Plan ⏎]
+ This project has something to tell agents. Use it?
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ • rules for agents: AGENTS.md (9 B)
+
+ It is text that tells agents how to work here. What they may do stays the same.
+ Yes: TermOS gives it to the agents that do not read it by themselves.
+ No: those work without it. Your answer counts also when the text changes; `termos trust --forget`
+ makes TermOS ask again.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ [Yes, use it y] [No, without n] [Cancel Esc]

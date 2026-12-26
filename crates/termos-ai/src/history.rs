@@ -75,6 +75,9 @@ pub struct Saved {
     /// Without it, it is estimated from the text alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<Length>,
+    /// Which of the project's rules the model was told last: a hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
 }
 
 fn is_zero(n: &usize) -> bool {

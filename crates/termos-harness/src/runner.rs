@@ -386,7 +386,7 @@ impl RunView {
     pub fn attention(&self) -> Option<AppAttention> {
         let you = |m: String| Some(AppAttention::NeedsYou(m));
         if self.asks_trust {
-            return you("asks whether the project's own commands may run".into());
+            return you("asks about what this project brings".into());
         }
         let n = self.tasks.len();
         match &self.phase {
@@ -619,7 +619,18 @@ impl Harness {
         termos_devkit::trust::check(self.ctx.data_dir.as_deref(), &self.ctx.project)
     }
 
-    /// Keeps the user's answer to [`Harness::trust`].
+    /// What the project has for agents, when some backend here would be told of
+    /// it, and the user's answer: the question after [`Harness::trust`].
+    pub fn rules(&self) -> Option<termos_devkit::trust::Check> {
+        let found = termos_core::rules::ForAgents::find(&self.ctx.project);
+        let trusted = found.is_empty() || self.trust().allowed();
+        crate::backends::passes(&self.ctx.config, trusted, &found).then(|| {
+            let data = self.ctx.data_dir.as_deref();
+            termos_devkit::trust::for_agents(data, &self.ctx.project, &found.what())
+        })
+    }
+
+    /// Keeps the user's answer to [`Harness::trust`] or [`Harness::rules`].
     pub fn set_trust(
         &self,
         check: &termos_devkit::trust::Check,
@@ -1081,6 +1092,12 @@ struct Go<'a> {
     stop: watch::Receiver<bool>,
 }
 
+/// What the user said about the project's rules for agents.
+fn rules_answer(ctx: &Context) -> Option<bool> {
+    let c = termos_devkit::trust::for_agents(ctx.data_dir.as_deref(), &ctx.project, "");
+    c.items[0].answer
+}
+
 /// An attempt at a task of this kind in `project`, without its prompt.
 fn attempt_for(
     ctx: &Context,
@@ -1107,6 +1124,7 @@ fn attempt_for(
         .allowed(),
         claude_sandbox: claude_sandbox::Wanted::of(h),
         trusted,
+        rules: rules_answer(ctx),
         resume: None,
         timeout: Duration::from_secs(h.task_minutes.max(1) * 60),
     }

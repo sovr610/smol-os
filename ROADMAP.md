@@ -51,7 +51,7 @@ questions (DECISIONS.md, "Open questions").
 | M14c | Review where you work: the review window on any git folder, commits in your own checkout, what the agents did each day (D-129, D-139) | ✅ |
 | M14d | Checks and undo: agents' work checked before it is merged, and taken back (D-129, D-140, D-141) | 🔍 |
 | M14e | Status and waiting: programs' own status on tabs, waiting for a command, one list of all agents, Allow and Deny in it (D-129, D-142) | 🔍 |
-| M14f | First use and local models: a start page, a fitting context size, conversations that survive a full context, `AGENTS.md` (D-129, D-148–D-153) | 🚧 |
+| M14f | First use and local models: a start page, a fitting context size, conversations that survive a full context, `AGENTS.md` (D-129, D-148–D-154) | 🔍 |
 | M14g | Longer unattended work: a pull request's checks and comments followed, summaries, the harness's Claude Code in the sandbox (D-129) | ⏳ |
 | M9b | Platform gaps: the Windows agent sandbox and input, snapshots and sensors on macOS and Windows, Kitty keyboard flags, app windows in sessions, the KMS console's clipboard, bell and images (D-077, D-101–D-108) | 🔍 |
 
@@ -1342,14 +1342,14 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14f — First use and local models
-**Status:** 🚧 in progress (D-129, D-148–D-153; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14f--first-use-and-local-models)) · Owner answers (D-143): after M14e; old results of tools may be shortened, the full text stays on disk.
+**Status:** 🔍 ready for review (D-129, D-148–D-154; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14f--first-use-and-local-models)) · Owner answers (D-143): after M14e; old results of tools may be shortened, the full text stays on disk.
 
 **Deliverables**
 - [x] A start page instead of an error: a CLI, an API key or a local model (D-153).
 - [x] A context size that fits agent work instead of 4,096 tokens, and a correct memory estimate. A downloaded chat model is there without settings (D-148, D-150).
 - [x] What the rest stands on: errors of providers that say what they are and what to do, how full the model's window is, and keys that every window sees at once (D-149).
 - [x] Conversations that survive a full context: old results of tools make room, the user's and the agent's words stay (D-152).
-- [ ] `AGENTS.md`, `CLAUDE.md` and skills in TermOS's own agent, in trusted repositories.
+- [x] `AGENTS.md`, `CLAUDE.md` and skills in TermOS's own agent, after a yes for the repository (D-154).
 - [x] OpenAI's Responses API, at OpenAI's own address or where the config says so (D-151).
 
 ---

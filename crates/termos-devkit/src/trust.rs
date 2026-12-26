@@ -15,7 +15,8 @@
 //!
 //! Two answers are about what no file says by itself: language servers
 //! ([`language_servers`]) and the project's checks where there is no
-//! sandbox ([`unsandboxed_checks`]).
+//! sandbox ([`unsandboxed_checks`]). One is about text: what the project
+//! tells TermOS's own agent ([`for_agents`], D-154).
 //!
 //! [`check`] says what there is and what the user answered
 //! ([`termos_core::trust`]). The answer is for each thing by itself, with
@@ -38,7 +39,8 @@ use regex::Regex;
 use serde_json::Value;
 use sha2::Digest as _;
 use termos_core::layouts::resolve_dir;
-use termos_core::project;
+use termos_core::project::{self, read_start};
+use termos_core::rules::{ForAgents, Source};
 use termos_core::trust::{Opens, TrustStore, visible};
 
 use crate::worktrees;
@@ -187,6 +189,11 @@ fn checks_hash() -> String {
     hex(&sha2::Sha256::digest("checks without a sandbox"))
 }
 
+/// What the answer about a project's rules and skills is kept under.
+fn agents_hash() -> String {
+    hex(&sha2::Sha256::digest("rules and skills for agents"))
+}
+
 /// The answers in one repository.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tally {
@@ -197,16 +204,20 @@ pub struct Tally {
     pub servers: Option<bool>,
     /// About [`unsandboxed_checks`].
     pub checks: Option<bool>,
+    /// About [`for_agents`].
+    pub agents: Option<bool>,
 }
 
 pub fn tally(e: &termos_core::trust::Entry) -> Tally {
-    let (servers, checks) = (servers_hash(), checks_hash());
+    let (servers, checks, agents) = (servers_hash(), checks_hash(), agents_hash());
     let mut t = Tally::default();
     for a in &e.answers {
         if a.hash == servers {
             t.servers = Some(a.trusted);
         } else if a.hash == checks {
             t.checks = Some(a.trusted);
+        } else if a.hash == agents {
+            t.agents = Some(a.trusted);
         } else if a.trusted {
             t.yes += 1;
         } else {
@@ -241,6 +252,51 @@ pub fn unsandboxed_checks(data_dir: Option<&Path>, dir: &Path) -> Check {
     )
 }
 
+/// Whether agents may be told what the project around `dir` has for them,
+/// `what` in words: its rules and skills. One answer, also when they change:
+/// they are text, and what an agent does is still asked about. A repository
+/// that may run its own commands may say something, too.
+pub fn for_agents(data_dir: Option<&Path>, dir: &Path, what: &str) -> Check {
+    let mut c = one_answer(data_dir, dir, what, agents_hash());
+    if c.unanswered() {
+        let whole = check(data_dir, dir);
+        // Without items nobody was asked.
+        if !whole.items.is_empty() && whole.allowed() {
+            c.items[0].answer = Some(true);
+        }
+    }
+    c
+}
+
+/// What projects have for agents, with the user's answers in `data_dir`.
+#[derive(Debug, Clone)]
+pub struct Projects {
+    pub data_dir: PathBuf,
+}
+
+impl Source for Projects {
+    fn look(&self, dir: &Path) -> (ForAgents, Option<bool>) {
+        let found = ForAgents::find(dir);
+        if found.is_empty() {
+            return (found, None);
+        }
+        let c = for_agents(Some(&self.data_dir), dir, &found.what());
+        (found, c.items[0].answer)
+    }
+
+    fn keep(&self, dir: &Path, yes: bool) -> std::io::Result<()> {
+        for_agents(Some(&self.data_dir), dir, "").save(&self.data_dir, yes)
+    }
+}
+
+/// Why what a project has for agents is not used, by the user's answer.
+pub fn why_not(answer: Option<bool>) -> &'static str {
+    match answer {
+        None => "you have not been asked (`termos trust` asks)",
+        Some(_) => "you said no (`termos trust --forget` makes TermOS ask again)",
+    }
+}
+
 /// The user's answer in the repository around `dir` about something that is
 /// always asked in the same words.
 fn one_answer(data_dir: Option<&Path>, dir: &Path, what: &str, hash: String) -> Check {
@@ -265,35 +321,6 @@ fn one_answer(data_dir: Option<&Path>, dir: &Path, what: &str, hash: String) -> 
             without: None,
         }],
     }
-}
-
-/// `file`'s text when it is an ordinary file inside `top` of at most
-/// `limit` bytes. A link that leads out of the repository is not followed:
-/// it could name anything the user can read, and what is read here can end
-/// up in a prompt.
-pub fn read_inside(top: &Path, file: &Path, limit: u64) -> Option<String> {
-    let (text, whole) = read_start(top, file, limit)?;
-    whole.then_some(text)
-}
-
-/// The start of a file inside `top`, and whether that is all of it.
-fn read_start(top: &Path, file: &Path, limit: u64) -> Option<(String, bool)> {
-    let real = std::fs::canonicalize(file).ok()?;
-    let top = std::fs::canonicalize(top).ok()?;
-    if !real.starts_with(&top) || !std::fs::metadata(&real).ok()?.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(&real)
-        .ok()?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let whole = bytes.len() as u64 <= limit;
-    bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-    // The same on a checkout with Windows' line ends.
-    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-    Some((text, whole))
 }
 
 fn is_tracked(dir: &Path, file: &Path) -> bool {
@@ -1247,6 +1274,39 @@ mod tests {
         g(&["commit", "-q", "--allow-empty", "-m", "first"]);
     }
 
+    /// Its rules and skills are asked about once, not where the repository is
+    /// trusted, and an answer is for them alone.
+    #[test]
+    fn what_a_project_tells_agents_has_an_answer_of_its_own() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        let top = dir.path().join("proj");
+        std::fs::create_dir(&top).expect("mkdir");
+        repo(&top);
+        write(&top, "AGENTS.md", "Use tabs.");
+        let ask = || for_agents(Some(&data), &top, "rules for agents: AGENTS.md");
+        // It runs nothing, which is no yes.
+        assert!(check(Some(&data), &top).allowed() && ask().unanswered());
+        ask().save(&data, false).expect("save");
+        assert_eq!(ask().items[0].answer, Some(false));
+        write(&top, "AGENTS.md", "Use spaces.");
+        assert_eq!(ask().items[0].answer, Some(false), "not asked again");
+        let all = TrustStore::new(&data).list();
+        assert_eq!((tally(&all[0]).agents, tally(&all[0]).no), (Some(false), 0));
+        ask().save(&data, true).expect("save");
+        assert!(ask().allowed());
+
+        write(&top, "termos.toml", "[tasks]\ntest = \"make test\"\n");
+        assert!(check(Some(&data), &top).unanswered(), "no yes to commands");
+        let whole = check(Some(&data), &top);
+        assert!(TrustStore::new(&data).forget(&whole.repo).expect("forget"));
+        assert!(ask().unanswered());
+        whole.save(&data, true).expect("save");
+        assert!(ask().allowed(), "a trusted repository");
+        whole.save(&data, false).expect("save");
+        assert!(ask().unanswered(), "a no to commands is none to its rules");
+    }
+
     /// What the user opens is no question for the harness, and the other way
     /// round (D-135).
     #[test]
@@ -1843,20 +1903,11 @@ mod tests {
         symlink("dot", dir.join(".claude")).expect("link");
         worktrees::git(&dir, &["add", "-A"]).expect("add");
         assert_eq!(check(None, &dir).items.len(), 3);
-        // Something without an end, and something secret.
+        // Something without an end.
         symlink("/dev/zero", dir.join(".mcp.json")).expect("link");
-        write(tmp.path(), "secret", "KEY=1");
-        symlink("../secret", dir.join("CLAUDE.md")).expect("link");
         let c = check(None, &dir);
         assert_eq!(c.items.len(), 4, "{:?}", c.items);
         assert!(c.items[3].what.contains("cannot be read"));
-        assert_eq!(read_inside(&dir, &dir.join("CLAUDE.md"), 100), None);
-        write(&dir, "AGENTS.md", "rules");
-        assert_eq!(
-            read_inside(&dir, &dir.join("AGENTS.md"), 100).as_deref(),
-            Some("rules")
-        );
-        assert_eq!(read_inside(&dir, &dir.join("AGENTS.md"), 3), None);
     }
 
     #[test]

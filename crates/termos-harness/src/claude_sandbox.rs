@@ -30,7 +30,7 @@ use termos_core::secret_env::is_secret_env;
 use termos_core::{programs, project};
 use termos_devkit::accounts::{self, Accounts};
 use termos_devkit::cli_agents::{self, Tool};
-use termos_devkit::{trust, worktrees};
+use termos_devkit::worktrees;
 
 use crate::backends::{Attempt, Program};
 use crate::events::one_line;
@@ -285,7 +285,7 @@ impl Own {
             .map(|(top, f)| Self {
                 excluded: Vec::new(),
                 project: true,
-                ..trust::read_inside(top, &f, MAX_SETTINGS)
+                ..termos_core::project::read_inside(top, &f, MAX_SETTINGS)
                     .map_or_else(Self::unread, |t| Self::parse(&t))
             })
             .collect()

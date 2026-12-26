@@ -159,9 +159,9 @@ as untrusted and the plan goes on.
   termos.toml or, from M14b, in mise.toml.
 
 **What this does not cover,** said in the docs:
-- **Gemini CLI's own window.** Its Trusted Folders feature is off by
-  default, so a repository's settings apply there without a question. The
-  harness does not run Gemini CLI.
+- **Gemini CLI's own window.** Its Trusted Folders feature decides there,
+  which is on by default (corrected in M14f). The harness does not run
+  Gemini CLI.
 - **The project's code itself.** An agent that runs a project's tests
   runs its code, trusted or not. That is what the sandbox is for.
 

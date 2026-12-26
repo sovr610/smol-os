@@ -122,7 +122,15 @@ enum Button {
     Task(usize),
 }
 
-/// What waits for the answer about the project's own commands.
+/// A question before the first agent starts.
+struct Ask {
+    check: termos_devkit::trust::Check,
+    /// It is about what the project has for agents, not about its commands.
+    rules: bool,
+    then: Then,
+}
+
+/// What waits for the answers about what the project brings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Then {
     Plan(String),
@@ -141,8 +149,7 @@ pub struct HarnessApp {
     scroll: u16,
     buttons: Vec<(TuiRect, Button)>,
     message: Option<(String, bool)>,
-    /// The question before the first agent starts, and what follows it.
-    ask: Option<(termos_devkit::trust::Check, Then)>,
+    ask: Option<Ask>,
     /// Since a question came up, or the keys to this window.
     calm: Calm,
     /// Something lies over a part of the window, of a question perhaps.
@@ -286,19 +293,31 @@ impl HarnessApp {
         app
     }
 
-    /// Starts `then`, after asking about the project's own commands when
-    /// that has not been answered yet.
+    /// Starts `then`, after asking about what the project brings where that has
+    /// not been answered yet.
     fn begin(&mut self, then: Then) {
         self.focus = Focus::Tasks;
         let check = self.h.trust();
         if check.unanswered() {
-            self.scroll = 0;
-            self.calm = Calm::starts(Instant::now());
-            self.ask = Some((check, then));
-            self.h.asks_trust(true);
+            self.put(check, false, then);
         } else {
-            self.start(then);
+            self.after_trust(then);
         }
+    }
+
+    /// Its rules are the second question.
+    fn after_trust(&mut self, then: Then) {
+        match self.h.rules().filter(|c| c.unanswered()) {
+            Some(check) => self.put(check, true, then),
+            None => self.start(then),
+        }
+    }
+
+    fn put(&mut self, check: termos_devkit::trust::Check, rules: bool, then: Then) {
+        self.scroll = 0;
+        self.calm = Calm::starts(Instant::now());
+        self.ask = Some(Ask { check, rules, then });
+        self.h.asks_trust(true);
     }
 
     fn start(&mut self, then: Then) {
@@ -309,7 +328,7 @@ impl HarnessApp {
     }
 
     fn answer(&mut self, trusted: bool) {
-        let Some((check, then)) = self.ask.take() else {
+        let Some(Ask { check, rules, then }) = self.ask.take() else {
             return;
         };
         self.h.asks_trust(false);
@@ -317,7 +336,11 @@ impl HarnessApp {
         if let Err(e) = self.h.set_trust(&check, trusted) {
             self.say(format!("The answer could not be kept: {e}"), true);
         }
-        self.start(then);
+        if rules {
+            self.start(then);
+        } else {
+            self.after_trust(then);
+        }
     }
 
     /// A question is open: only its keys do anything.
@@ -575,6 +598,10 @@ impl HarnessApp {
         let spin =
             SPINNER[(now.saturating_duration_since(self.started).as_millis() / 250 % 4) as usize];
         let (status, colour) = match &self.view.phase {
+            _ if self.ask.as_ref().is_some_and(|a| a.rules) => (
+                "This project has something to tell agents. Use it?".to_owned(),
+                c.warn,
+            ),
             _ if self.ask.is_some() => (
                 "This project brings commands of its own. May they run?".to_owned(),
                 c.warn,
@@ -801,7 +828,20 @@ impl HarnessApp {
         let (text, muted) = (Style::new().fg(c.fg), Style::new().fg(c.muted));
         let w = r.width.saturating_sub(2);
         let shown = termos_devkit::trust::shown;
-        let (what, means) = if let Some((check, _)) = &self.ask {
+        let (what, means) = if let Some(Ask {
+            check, rules: true, ..
+        }) = &self.ask
+        {
+            (
+                check.items.iter().map(|i| format!("• {}", i.what)).collect(),
+                [
+                    "It is text that tells agents how to work here. What they may do stays the same.",
+                    "Yes: TermOS gives it to the agents that do not read it by themselves.",
+                    "No: those work without it. Your answer counts also when the text changes; `termos trust --forget` makes TermOS ask again.",
+                ]
+                .map(str::to_owned),
+            )
+        } else if let Some(Ask { check, .. }) = &self.ask {
             (
                 check
                     .open()
@@ -810,7 +850,7 @@ impl HarnessApp {
                     .collect::<Vec<_>>(),
                 [
                     "Yes: agents work here as they do when you start them, with all of this.",
-                    "No: they work without it. A CLAUDE.md is still passed on, as text.",
+                    "No: they work without it. An AGENTS.md or CLAUDE.md is no part of this.",
                     "Programs these start in turn are not listed. TermOS asks again when any of it changes.",
                 ]
                 .map(str::to_owned),
@@ -1177,6 +1217,11 @@ impl HarnessApp {
             return;
         }
         let buttons: &[(&str, Button)] = match (&self.view.phase, self.focus) {
+            _ if self.ask.as_ref().is_some_and(|a| a.rules) => &[
+                ("Yes, use it y", Button::Trust),
+                ("No, without n", Button::Without),
+                ("Cancel Esc", Button::Cancel),
+            ],
             _ if self.ask.is_some() => &[
                 ("Yes, trust it y", Button::Trust),
                 ("No, without n", Button::Without),
@@ -1639,6 +1684,71 @@ mod tests {
         assert!(a.h.trust().allowed());
         // Not asked again.
         assert!(open().ask.is_none());
+    }
+
+    /// After the question about its commands, and only where TermOS tells some
+    /// agent of them.
+    #[test]
+    fn the_projects_rules_are_a_second_question() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        let mut git = std::process::Command::new("git");
+        let made = git.args(["init", "-q"]).current_dir(&project).status();
+        assert!(made.is_ok_and(|s| s.success()));
+        std::fs::write(project.join("AGENTS.md"), "Use tabs.").expect("write");
+        let open = |config: &str| {
+            let config = Config::parse(config, std::path::Path::new("config.toml"));
+            let h = Harness::start(Context {
+                config: config.expect("config"),
+                programs: Arc::new(OnlyClaude),
+                api: None,
+                state_dir: dir.path().join("state"),
+                data_dir: Some(dir.path().join("data")),
+                sandbox: None,
+                list: None,
+                journal: None,
+                project: project.clone(),
+            })
+            .expect("start");
+            HarnessApp::open(h, "add retries")
+        };
+        const API: &str = "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"http://127.0.0.1:9/v1\"\n[harness.backends.lab]\nprovider = \"lab\"\nmodels = { fast = \"fixture\" }\n";
+        // Nothing to run, and Claude Code reads its rules by itself.
+        assert!(open("").ask.is_none());
+        let mut a = open(API);
+        insta::assert_snapshot!("harness-rules", render(&mut a));
+        assert_eq!(a.view.phase, Phase::Idle, "nothing starts before it");
+        assert!(a.h.view.lock().expect("view").attention().is_some());
+        rest(&mut a);
+        a.handle_key(KeyEvent::ch('n'));
+        assert!(a.ask.is_none());
+        assert_eq!(a.h.rules().map(|c| c.items[0].answer), Some(Some(false)));
+        assert!(open(API).ask.is_none(), "once");
+        // Now with a command: a no to that leads to the other question.
+        std::fs::remove_dir_all(dir.path().join("data")).expect("remove");
+        std::fs::write(project.join("termos.toml"), "[tasks]\ntest = \"make\"\n").expect("write");
+        for (key, rules) in [('n', true), ('y', false)] {
+            let mut a = open("");
+            assert!(a.ask.as_ref().is_some_and(|q| !q.rules));
+            rest(&mut a);
+            a.handle_key(KeyEvent::ch(key));
+            assert_eq!(a.ask.as_ref().is_some_and(|q| q.rules), rules);
+            std::fs::remove_dir_all(dir.path().join("data")).expect("remove");
+        }
+        // Skills are for TermOS's own agent only.
+        std::fs::remove_file(project.join("AGENTS.md")).expect("remove");
+        let skill = project.join(".agents/skills/ship");
+        std::fs::create_dir_all(&skill).expect("mkdir");
+        let text = "---\nname: ship\ndescription: Ships it.\n---\n";
+        std::fs::write(skill.join("SKILL.md"), text).expect("write");
+        for (config, asks) in [("", false), (API, true)] {
+            let mut a = open(config);
+            rest(&mut a);
+            a.handle_key(KeyEvent::ch('n'));
+            assert_eq!(a.ask.is_some_and(|q| q.rules), asks, "{config}");
+            std::fs::remove_dir_all(dir.path().join("data")).expect("remove");
+        }
     }
 
     /// As if no key had come for a while.

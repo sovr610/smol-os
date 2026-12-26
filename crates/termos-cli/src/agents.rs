@@ -278,6 +278,24 @@ fn ask_text(args: &[String], stdin: &mut dyn std::io::Read) -> anyhow::Result<St
     Ok(text)
 }
 
+/// What the project tells the agent, as far as the user said yes to it:
+/// nobody is there to ask, so it says what is left out.
+fn rules_for_ask(paths: &Paths, workspace: &Path) -> termos_core::rules::ForAgents {
+    use termos_core::rules::{ForAgents, Source as _};
+    use termos_devkit::trust::{Projects, why_not};
+    let data_dir = paths.data_dir.clone();
+    let (found, answer) = Projects { data_dir }.look(workspace);
+    if found.is_empty() || answer == Some(true) {
+        return found;
+    }
+    eprintln!(
+        "termos: without the project's {}: {}",
+        found.what(),
+        why_not(answer)
+    );
+    ForAgents::default()
+}
+
 /// `termos agent ask` (D-098): TermOS's agent, once, read-only.
 fn ask_command(
     ask: &Ask,
@@ -327,6 +345,7 @@ fn ask_command(
             store.file().display()
         ))?)?;
     }
+    let rules = rules_for_ask(paths, &workspace);
     let launch = termos_ai::agent::Launch {
         agents: agents.clone(),
         secrets: std::sync::Arc::new(termos_ai::agent::SecretSlot::with(store)),
@@ -347,8 +366,8 @@ fn ask_command(
         model: ask.model.clone(),
         headless: termos_ai::tools::Headless::ReadOnly,
         turns: None,
-        rules: None,
-        skills: Vec::new(),
+        rules: Some(std::sync::Arc::new(rules)),
+        skills: termos_ai::agent::own_skills(home().as_deref()),
     };
     let shown = std::sync::Mutex::new(std::collections::HashSet::<String>::new());
     let verbose = ask.verbose;

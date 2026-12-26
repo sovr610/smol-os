@@ -245,6 +245,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "skill_file"
+path = "fuzz_targets/skill_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "check_failures"
 path = "fuzz_targets/check_failures.rs"
 test = false

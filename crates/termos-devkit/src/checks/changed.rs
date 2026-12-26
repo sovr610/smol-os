@@ -29,7 +29,7 @@ pub fn changed_since<C: Checkout + ?Sized>(at: &C, commit: &str, steps: &[Step])
     };
     let now = |s: &Step| {
         let file = at.path().join(&s.dir).join(&s.from);
-        crate::trust::read_inside(at.path(), &file, MAX_FILE)
+        termos_core::project::read_inside(at.path(), &file, MAX_FILE)
     };
     let says = |s: &Step, text: Option<String>| text.map(|t| definition(&s.from, &s.name, &t));
     steps

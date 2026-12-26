@@ -25,7 +25,7 @@ use crate::provider::{Block, Message, Reply, Role, sent_back};
 /// How a text is counted without the model's own tokenizer. Code has about
 /// four bytes a token, a lock file two and a half: rather too much than too
 /// little.
-const BYTES_PER_TOKEN: usize = 3;
+pub(crate) const BYTES_PER_TOKEN: usize = 3;
 /// The same the other way round, until the provider has counted.
 const RATE: f64 = 1.0 / BYTES_PER_TOKEN as f64;
 /// The most tokens a byte has: the text of some languages, with an old model.
@@ -157,6 +157,11 @@ impl Talk {
             takes_back,
             fixed,
         }
+    }
+
+    /// The tools were made to fit after it began.
+    pub(crate) fn set_fixed(&mut self, bytes: usize) {
+        self.fixed = bytes;
     }
 
     pub(crate) fn kept(&self) -> Kept {
@@ -608,6 +613,7 @@ pub(crate) fn about(tool: &str, input: &Value) -> String {
         "run_command" => arg("command").to_owned(),
         "fetch_url" => arg("url").to_owned(),
         "read_output" => format!("run {:?}", arg("run")),
+        "skill" => arg("name").to_owned(),
         _ => String::new(),
     };
     let mut line = what.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -687,6 +693,9 @@ impl FilePart {
     /// Of a result as `read_file` writes it: each line with its number, and
     /// the note.
     fn of(text: &str) -> Option<Self> {
+        let text = text
+            .strip_suffix(termos_core::for_models::NOTE)
+            .unwrap_or(text);
         let number = |l: &str| l.split_once('\t')?.0.parse::<usize>().ok();
         let mut lines = text.lines();
         let first = number(lines.next()?)?;
@@ -1397,5 +1406,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A result with TermOS's note at its end is still a part of a file.
+    #[test]
+    fn a_part_of_a_file_is_known_with_a_note_after_it() {
+        let rows = (3..=5).map(|n| (n, "x"));
+        let text = file_rows(rows, 9, usize::MAX) + termos_core::for_models::NOTE;
+        let part = FilePart::of(&text).expect("a part");
+        assert_eq!((part.first, part.last, part.total), (3, 5, 9));
     }
 }

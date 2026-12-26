@@ -979,3 +979,175 @@ fn plugins_run_in_the_sandbox() {
     }
     assert!(env.run(&["kill-server"]).status.success());
 }
+
+/// `termos agent ask` cannot ask: it says what it leaves out, until the user
+/// has answered `termos trust`.
+#[test]
+fn a_projects_rules_are_used_after_a_yes() {
+    let (base, bodies) = mock_provider(|_| {
+        vec![
+            chunk(serde_json::json!({"content": "Done."}), Some("stop")),
+            "data: [DONE]\n\n".into(),
+        ]
+    });
+    let env = Env::new(&format!(
+        "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"{base}/v1\"\n\
+         [agents.profiles.default]\nmodel = \"fixture-model\"\n"
+    ));
+    let project = env.path().join("project");
+    std::fs::create_dir_all(project.join("web")).expect("project");
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&project)
+        .status();
+    assert!(git.is_ok_and(|s| s.success()));
+    let write = |name: &str, text: &str| {
+        let file = env.path().join(name);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(file, text).expect("write");
+    };
+    write("project/AGENTS.md", "Use tabs.");
+    write(
+        ".agents/skills/ship/SKILL.md",
+        "---\nname: ship\ndescription: Ships it.\n---\n",
+    );
+    // From a folder in it. What it said on stderr, and what it sent.
+    let ask = || {
+        let out = env.run_in(&project.join("web"), &["agent", "ask", "Why?"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Done.");
+        let sent = bodies.lock().expect("lock").pop().expect("a request");
+        // The user's own skills need no answer.
+        assert!(sent.contains("- ship: Ships it."), "{sent}");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (said, sent.contains("Use tabs."))
+    };
+    const NOT: &str = "termos: without the project's rules for agents: AGENTS.md (9 B): you ";
+    let not = |why: &str| (format!("{NOT}{why}\n"), false);
+    assert_eq!(ask(), not("have not been asked (`termos trust` asks)"));
+
+    let p = project.display().to_string();
+    let answer = |key: &str| {
+        let mut t = Termos::spawn(Arc::clone(&env), &["trust", &p]);
+        let shown = t.wait_output(T, "Use them? [y/N]");
+        assert!(shown.contains("brings no commands of its own"), "{shown}");
+        assert!(
+            shown.contains("rules for agents: AGENTS.md (9 B)."),
+            "{shown}"
+        );
+        t.send(key.as_bytes());
+        assert!(t.wait_exit(T).success());
+    };
+    answer("y\r");
+    assert_eq!(ask(), (String::new(), true));
+    let run = |args: &[&str]| {
+        let out = env.run(args);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(run(&["trust", &p]).contains("TermOS's agent works by them"));
+    assert!(run(&["trust", "--list"]).contains("(rules for agents: yes)"));
+    run(&["trust", "--no", &p]);
+    let said_no = not("said no (`termos trust --forget` makes TermOS ask again)");
+    assert_eq!(ask(), said_no);
+    run(&["trust", "--forget", &p]);
+    answer("n\r");
+    assert_eq!(ask(), said_no);
+    run(&["trust", "--yes", &p]);
+    assert_eq!(ask(), (String::new(), true));
+}
+
+/// The harness asks after its first question, when some agent there is told of
+/// them.
+#[test]
+fn the_harness_settles_a_projects_rules() {
+    let env = Env::new("[harness]\ntask-minutes = 1\n");
+    let project = env.path().join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&project)
+        .status();
+    assert!(git.is_ok_and(|s| s.success()));
+    std::fs::write(project.join("AGENTS.md"), "Use tabs.").expect("write");
+    let plan = env.path().join("plan.json");
+    std::fs::write(&plan, "{").expect("write");
+    let (p, plan) = (project.display().to_string(), plan.display().to_string());
+    let run = |more: &[&str]| {
+        let args = ["harness", "run", "--project", &p, "--plan", &plan];
+        let out = env.run(&[&args, more].concat());
+        assert!(!out.status.success(), "no plan");
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+    let config = env.paths().config_file();
+    let before = std::fs::read_to_string(&config).expect("config");
+    let said = run(&[]);
+    assert!(!said.contains("rules for agents"), "nobody is told: {said}");
+    let api = "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"http://127.0.0.1:9/v1\"\n\
+               [harness.backends.lab]\nmodels = { fast = \"fixture\" }\n";
+    std::fs::write(&config, format!("{before}{api}")).expect("config");
+    let said = run(&[]);
+    assert!(
+        said.contains("rules for agents: AGENTS.md (9 B)."),
+        "{said}"
+    );
+    assert!(said.contains("not answered yet"), "{said}");
+    let said = run(&["--trust"]);
+    assert!(
+        said.contains("agents work by the project's rules for agents"),
+        "{said}"
+    );
+    assert!(!run(&[]).contains("rules for agents"), "once");
+    // It is in place of an answer, and does not take one back.
+    assert!(env.run(&["trust", "--no", &p]).status.success());
+    run(&["--trust"]);
+    let list = env.run(&["trust", "--list"]);
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    assert!(list.contains("(rules for agents: no)"), "{list}");
+}
+
+/// In a window the question comes before the first message, and the answer is
+/// there the next time.
+#[test]
+fn an_agent_window_asks_about_a_projects_rules() {
+    let (base, bodies) = mock_provider(|_| {
+        vec![
+            chunk(
+                serde_json::json!({"content": "All done here."}),
+                Some("stop"),
+            ),
+            "data: [DONE]\n\n".into(),
+        ]
+    });
+    let env = Env::new(&format!(
+        "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"{base}/v1\"\n\
+         [agents.profiles.default]\nmodel = \"fixture-model\"\n"
+    ));
+    let project = env.path().join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&project)
+        .status();
+    assert!(git.is_ok_and(|s| s.success()));
+    std::fs::write(project.join("AGENTS.md"), "Use tabs.").expect("write");
+    let t = Termos::start_in(Arc::clone(&env));
+    t.wait_ready();
+    t.send(format!("cd {}\r", project.display()).as_bytes());
+    std::thread::sleep(Duration::from_millis(500));
+    t.send(b"\x02a");
+    t.wait_for("the question", T, |s| {
+        s.contains("rules for agents: AGENTS.md (9 B)") && s.contains("Use them?")
+    });
+    std::thread::sleep(termos_core::agents::Calm::TIME);
+    t.send(b"y");
+    t.wait_for("the agent", T, |s| s.contains("Enter sends"));
+    t.send(b"go on\r");
+    let screen = t.wait_for("the answer", T, |s| s.contains("All done here."));
+    assert!(screen.contains("Rules: AGENTS.md ("), "{screen}");
+    let sent = bodies.lock().expect("lock").clone();
+    assert!(sent[0].contains("Use tabs."), "{}", sent[0]);
+    let list = env.run(&["trust", "--list"]);
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    assert!(list.contains("(rules for agents: yes)"), "{list}");
+}

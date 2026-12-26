@@ -11,6 +11,8 @@
 //! Esc cancels whatever is running. The window and the loop share a
 //! [`View`]; the loop changes it and wakes the window.
 
+mod project;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -28,7 +30,7 @@ use termos_core::config::agents::{
 use termos_core::config::models::human_bytes;
 use termos_core::journal::{self, Journal};
 use termos_core::paths::Paths;
-use termos_core::rules::{Rules, Skill};
+use termos_core::rules::Source;
 use termos_core::runs::RunLogs;
 use termos_core::turns::{Moment, Turn, TurnHook};
 use termos_term::{AlacrittyVt, VtBackend};
@@ -47,7 +49,7 @@ use crate::redact::Redactor;
 use crate::room::{self, Kept, Talk};
 use crate::sandbox;
 use crate::secrets::{SecretError, SecretStore};
-use crate::tools::{Call, Headless, Output, Preview, SandboxSetup, Toolbox};
+use crate::tools::{Call, Headless, Output, Preview, SandboxSetup, Skills, Toolbox};
 
 /// Rounds of tool calls one message may lead to before the loop stops
 /// and asks the user to continue.
@@ -131,6 +133,7 @@ impl View {
             Phase::NeedPassphrase { .. } => you("needs the secrets file's passphrase"),
             Phase::PickProvider { .. } => you("asks which provider to use"),
             Phase::PickModel { .. } => you("asks which model to use"),
+            Phase::UseRules { .. } => you("asks whether to use the project's rules for agents"),
             Phase::Failed(why) => you(why.lines().next().unwrap_or_default()),
             Phase::Ready => match &self.failed {
                 Some(why) => Some(AppAttention::Failed(why.clone())),
@@ -146,7 +149,8 @@ impl View {
             Phase::Confirm(_)
             | Phase::NeedPassphrase { .. }
             | Phase::PickProvider { .. }
-            | Phase::PickModel { .. } => State::Asks,
+            | Phase::PickModel { .. }
+            | Phase::UseRules { .. } => State::Asks,
             Phase::Failed(_) if !self.seen => State::Failed,
             Phase::Ready if self.failed.is_some() && !self.seen => State::Failed,
             Phase::Ready if self.finished.is_some() => State::Finished { seen: self.seen },
@@ -241,6 +245,12 @@ pub enum Phase {
         models: Vec<ModelInfo>,
         error: Option<String>,
     },
+    /// Whether the agent may have what the project has for agents.
+    UseRules {
+        /// In words, with the files.
+        what: String,
+        question: QuestionId,
+    },
     /// Waiting for a message.
     Ready,
     /// A turn is running.
@@ -317,6 +327,11 @@ pub enum Input {
     Passphrase(SecretString),
     Provider(String),
     Model(String),
+    /// The answer to [`Phase::UseRules`].
+    UseRules {
+        question: QuestionId,
+        yes: bool,
+    },
     Close,
 }
 
@@ -354,11 +369,17 @@ pub struct Launch {
     /// Told where each turn begins and ends (the undo, D-141). Not for a
     /// headless session: its project is a worktree, or it changes nothing.
     pub turns: Option<TurnHook>,
-    /// The project's rules, to go with the first message. Whether they may be
-    /// used is settled by whoever gives them.
-    pub rules: Option<Rules>,
-    /// The skills it may load.
-    pub skills: Vec<Skill>,
+    /// Where the project's rules and skills come from. A window asks the user
+    /// when nobody has yet; a headless session goes without them then.
+    pub rules: Option<Arc<dyn Source>>,
+    /// Folders with skills of the user's own.
+    pub skills: Vec<PathBuf>,
+}
+
+/// The folder of skills that the user's agents share, for [`Launch::skills`].
+pub fn own_skills(home: Option<&std::path::Path>) -> Vec<PathBuf> {
+    let folder = home.map(|h| h.join(termos_core::skills::FOLDER));
+    folder.into_iter().collect()
 }
 
 impl std::fmt::Debug for Launch {
@@ -845,8 +866,10 @@ struct Session {
     new_system: Option<String>,
     tools: Toolbox,
     tools_hash: String,
-    /// Not sent yet.
-    rules: Option<Rules>,
+    /// Until the next message.
+    project: Option<project::FromProject>,
+    /// Which rules the model knows (`Saved::rules`).
+    rules_told: Option<String>,
     approvals: SessionApprovals,
     talk: Talk,
     /// The server counts the room for the reply as if it were used.
@@ -1118,7 +1141,7 @@ impl Session {
         let caps = sandbox::probe(launch.helper.as_deref()).clone();
         let confinement = caps.confinement(profile.sandbox);
         let secrets_file = crate::secrets::file_path(&launch.paths.data_dir);
-        let policy = Policy::new(
+        let mut policy = Policy::new(
             &launch.profile,
             &profile,
             &launch.workspace,
@@ -1174,14 +1197,20 @@ impl Session {
                 }
             }
         }
-        let tools = Toolbox {
+        let mut from_project = project::FromProject::settle(launch, shared, rx).await?;
+        policy.read_paths.extend(from_project.files());
+        let known = provider.window(&model);
+        let known = known.or(resumed.as_ref().and_then(|s| s.window));
+        let skills = Skills::new(std::mem::take(&mut from_project.skills), known);
+        let mut tools = Toolbox {
             policy,
             sandbox: setup,
             redactor,
             mcp: hub,
             headless: launch.headless.clone(),
             logs: Some(RunLogs::new(&launch.paths.state_dir)),
-            skills: launch.skills.clone(),
+            skills,
+            breaks_marks: provider::reads_marks(&provider_cfg),
         };
         let specs = tools.specs();
         let tools_hash = provider::tools_hash(&specs);
@@ -1198,6 +1227,7 @@ impl Session {
             system: began_with,
             tools_hash: had_tools,
             length,
+            rules: rules_told,
             ..
         } = resumed.unwrap_or_else(|| {
             let now = jiff::Timestamp::now().to_string();
@@ -1208,6 +1238,7 @@ impl Session {
                 ..Saved::default()
             }
         });
+        tools.skills_loaded_in(&messages);
         let mut new_system = None;
         match (began_with, had_tools) {
             // What the model has thought and what the provider has cached hold
@@ -1270,7 +1301,6 @@ impl Session {
             v.items.extend(note.map(Item::Notice));
         });
         let ask_for_list = !listed_before && provider.window(&model).is_none();
-        let tools_size = serde_json::to_string(&specs).map_or(0, |s| s.len());
         let kept = Kept {
             shortened,
             thinking_from,
@@ -1279,7 +1309,7 @@ impl Session {
         let talk = Talk::new(
             provider.kind(),
             provider.takes_back(),
-            system.len() + tools_size,
+            fixed_size(&system, &specs),
             messages,
             kept,
         );
@@ -1301,7 +1331,8 @@ impl Session {
             new_system,
             tools,
             tools_hash,
-            rules: launch.rules.clone(),
+            project: Some(from_project),
+            rules_told,
             approvals: SessionApprovals::default(),
             talk,
             tight: false,
@@ -1559,6 +1590,7 @@ impl Session {
             thinking_from: kept.thinking_from,
             window: self.window(),
             length: kept.length,
+            rules: self.rules_told.clone(),
         };
         if let Err(e) = saved.save(dir) {
             tracing::warn!("cannot save the conversation: {e}");
@@ -1613,12 +1645,9 @@ impl Session {
         if self.talk.messages.is_empty() {
             // Not when the window was opened, which can be days before.
             self.created = jiff::Timestamp::now().to_string();
-            if let Some(rules) = self.rules.take() {
-                let (name, text) = (rules.name(), self.tools.redactor.text_known(&rules.text()));
-                self.shared.notice(context_line(&name, &text));
-                said.push(Block::Context { name, text });
-            }
+            self.fit_to_window().await;
         }
+        said.extend(self.rules_to_tell());
         said.extend(self.changed_instructions());
         self.shared
             .update(|v| v.items.push(Item::User(text.clone())));
@@ -2112,6 +2141,10 @@ impl Session {
             is_error: out.is_error,
         };
         self.finish_call(&call, decision, &reason, Some(&out));
+        if name == "skill" && !out.is_error {
+            self.tools
+                .skill_loaded(input["name"].as_str().unwrap_or_default());
+        }
         let first_lines: String = out.text.lines().take(6).collect::<Vec<_>>().join("\n");
         let state = if out.is_error {
             ToolState::Failed
@@ -2307,11 +2340,17 @@ fn summarize(call: &Call, tools: &Toolbox) -> String {
             command_line(&tools.redactor.text(arg("command")), net)
         }
         "fetch_url" => format!("fetch {}", arg("url")),
+        "skill" => format!("load the skill {}", arg("name")),
         other => match &call.preview {
             Preview::Mcp { server, tool, .. } => format!("MCP {server}: {tool}"),
             _ => other.to_owned(),
         },
     }
+}
+
+/// The bytes that go with every request: the system prompt and the tools.
+fn fixed_size(system: &str, tools: &[provider::ToolSpec]) -> usize {
+    system.len() + serde_json::to_string(tools).map_or(0, |s| s.len())
 }
 
 /// What stands in the window for a [`Block::Context`].

@@ -130,6 +130,49 @@ pub fn is_refused(e: &Error) -> bool {
     e.kind() == ErrorKind::InvalidData
 }
 
+/// `file`'s text when it is an ordinary file inside `top` of at most
+/// `limit` bytes. A link that leads out of the repository is not followed:
+/// it could name anything the user can read, and what is read here can end
+/// up in a prompt.
+pub fn read_inside(top: &Path, file: &Path, limit: u64) -> Option<String> {
+    let (text, whole) = read_start(top, file, limit)?;
+    whole.then_some(text)
+}
+
+/// The start of a file inside `top`, and whether that is all of it.
+pub fn read_start(top: &Path, file: &Path, limit: u64) -> Option<(String, bool)> {
+    let real = std::fs::canonicalize(file).ok()?;
+    let top = std::fs::canonicalize(top).ok()?;
+    if !real.starts_with(&top) || !std::fs::metadata(&real).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&real)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let whole = bytes.len() as u64 <= limit;
+    bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    // The same on a checkout with Windows' line ends.
+    Some((text_of(&bytes).replace("\r\n", "\n"), whole))
+}
+
+/// A file's text without the mark it may begin with. Windows' own shell writes
+/// UTF-16 (`echo … > AGENTS.md`).
+fn text_of(bytes: &[u8]) -> String {
+    let utf16 = |unit: fn([u8; 2]) -> u16| {
+        let units = bytes[2..].chunks_exact(2).map(|b| unit([b[0], b[1]]));
+        String::from_utf16_lossy(&units.collect::<Vec<_>>())
+    };
+    match bytes {
+        [0xff, 0xfe, ..] => utf16(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => utf16(u16::from_be_bytes),
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 #[cfg(not(unix))]
 fn owner(_dir: &Path) -> Option<u32> {
     None
@@ -201,6 +244,48 @@ mod tests {
             let top = std::fs::canonicalize(&top).expect("top");
             assert_eq!(folders(&link), [link.clone(), top.clone()]);
             assert_eq!(repository(&link), Some(top));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_link_outside_names_is_not_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let top = dir.path().join("clone");
+        std::fs::create_dir(&top).expect("mkdir");
+        std::fs::write(dir.path().join("secret"), "KEY=1").expect("write");
+        std::fs::write(top.join("AGENTS.md"), "rules\r\n").expect("write");
+        let link = |to: &str, name: &str| {
+            std::os::unix::fs::symlink(to, top.join(name)).expect("link");
+        };
+        link("../secret", "CLAUDE.md");
+        link("/dev/zero", "endless");
+        link("AGENTS.md", "inside");
+        let read = |name: &str, most| read_inside(&top, &top.join(name), most);
+        assert_eq!(read("CLAUDE.md", 100), None);
+        assert_eq!(read("endless", 100), None);
+        assert_eq!(read("inside", 100).as_deref(), Some("rules\n"));
+        assert_eq!(read("AGENTS.md", 3), None, "not a part of it");
+        let start = read_start(&top, &top.join("AGENTS.md"), 3);
+        assert_eq!(start, Some(("rul".into(), false)));
+    }
+
+    /// As Windows' own shell writes one with `>`.
+    #[test]
+    fn a_text_of_windows_is_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("AGENTS.md");
+        let text = "Gr\u{fc}\u{df}e\r\n@b.md";
+        let units: Vec<u16> = std::iter::once(0xfeff).chain(text.encode_utf16()).collect();
+        for bytes in [
+            units.iter().flat_map(|u| u.to_le_bytes()).collect(),
+            units.iter().flat_map(|u| u.to_be_bytes()).collect(),
+            format!("\u{feff}{text}").into_bytes(),
+        ] {
+            let bytes: Vec<u8> = bytes;
+            std::fs::write(&file, bytes).expect("write");
+            let read = read_inside(dir.path(), &file, 100);
+            assert_eq!(read.as_deref(), Some("Gr\u{fc}\u{df}e\n@b.md"));
         }
     }
 

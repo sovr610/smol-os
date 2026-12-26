@@ -264,7 +264,8 @@ enum Cmd {
     /// or not all of it could be checked.
     Check(check_cmd::CheckArgs),
     /// Whether a repository may run its own hooks, MCP servers, setup
-    /// commands and tasks when agents work there.
+    /// commands and tasks when agents work there, and whether TermOS's agent
+    /// works by its rules.
     Trust(trust_cmd::TrustArgs),
     /// TermOS's MCP server, for Claude Code and Codex CLI.
     Mcp {
@@ -1713,6 +1714,9 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
             home,
         )
         .with_center(std::sync::Arc::clone(&journal), opts.agents.clone())
+        .with_project(std::sync::Arc::new(termos_devkit::trust::Projects {
+            data_dir: paths.data_dir.clone(),
+        }))
         .with_turns(undo_cmd::hook(
             paths.state_dir.clone(),
             config_path.to_owned(),

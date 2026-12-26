@@ -19,7 +19,9 @@
 //! - [`redact`]: keeping secrets out of logs, records and commits.
 //! - [`trust`]: which repositories may run their own commands. [`git`]:
 //!   looking at one that may not. [`project`]: whose settings count.
-//!   [`rules`]: what a project tells agents, and the skills it brings.
+//!   [`rules`]: what a project tells agents. [`skills`]: instructions for
+//!   some task, from the project or the user. [`for_models`]: what others
+//!   wrote, before a model reads it.
 //! - [`agents`]: every agent at work, in one list: who writes it, who shows
 //!   it, and how a person's answer finds its question.
 //! - [`status`]: the words in which a program says what it is doing.
@@ -38,6 +40,7 @@ pub mod cast;
 pub mod clipboard;
 pub mod config;
 pub mod config_edit;
+pub mod for_models;
 pub mod git;
 pub mod ids;
 pub mod input;
@@ -57,6 +60,7 @@ pub mod redact;
 pub mod rules;
 pub mod runs;
 pub mod secret_env;
+pub mod skills;
 pub mod snippets;
 pub mod ssh_config;
 pub mod status;

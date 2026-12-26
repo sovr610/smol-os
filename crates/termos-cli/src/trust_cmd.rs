@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `termos trust`: which repositories may run their own hooks, MCP
 //! servers, setup commands and tasks (D-131), and the question before
-//! `termos worktree new` and `termos harness` let one.
+//! `termos worktree new` and `termos harness` let one. And whether agents
+//! are told a project's rules (D-154).
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use std::process::ExitCode;
 
 use anyhow::Context as _;
 use termos_core::paths::Paths;
+use termos_core::rules::ForAgents;
 use termos_core::trust::{Opens, TrustStore, visible};
 use termos_devkit::trust::{self, Check};
 use termos_devkit::worktrees::Worktree;
@@ -18,10 +20,10 @@ pub(crate) struct TrustArgs {
     /// The project (default: the current folder).
     #[arg(value_name = "DIR")]
     dir: Option<PathBuf>,
-    /// Trust it without asking.
+    /// Trust it, and use its rules for agents, without asking.
     #[arg(long, short, conflicts_with_all = ["no", "forget", "list"])]
     yes: bool,
-    /// Do not trust it: agents work there without its own commands.
+    /// Do not trust it: agents work there without its own commands and rules.
     #[arg(long, conflicts_with_all = ["forget", "list"])]
     no: bool,
     /// Forget the answer; TermOS asks again.
@@ -67,6 +69,7 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
             let more: String = [
                 ("language servers", t.servers),
                 ("checks without a sandbox", t.checks),
+                ("rules for agents", t.agents),
             ]
             .iter()
             .filter_map(|(name, a)| Some((name, if (*a)? { "yes" } else { "no" })))
@@ -166,9 +169,15 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
     }
     if check.items.is_empty() {
         println!(
-            "{} brings no commands of its own: nothing to ask about.",
-            check.repo.display()
+            "{} brings no commands of its own{}.",
+            check.repo.display(),
+            if ForAgents::find(&dir).is_empty() {
+                ": nothing to ask about"
+            } else {
+                ""
+            }
         );
+        rules(a, paths, &dir)?;
         return Ok(ExitCode::SUCCESS);
     }
     let answer = if a.yes {
@@ -187,10 +196,79 @@ pub(crate) fn trust_command(a: &TrustArgs, paths: &Paths) -> anyhow::Result<Exit
         } else {
             println!("Not answered yet (`--yes` or `--no` answers).");
         }
+        rules(a, paths, &dir)?;
         return Ok(ExitCode::SUCCESS);
     };
     save(&check, paths, answer)?;
+    rules(a, paths, &dir)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// What the project tells TermOS's own agent (D-154): the answer about it, or
+/// the question. `--yes` and `--no` are about it, too.
+fn rules(a: &TrustArgs, paths: &Paths, dir: &Path) -> anyhow::Result<()> {
+    let found = ForAgents::find(dir);
+    if found.is_empty() {
+        return Ok(());
+    }
+    let check = trust::for_agents(Some(&paths.data_dir), dir, &found.what());
+    if a.yes || a.no {
+        return save_rules(&check, paths, a.yes);
+    }
+    if check.unanswered() {
+        return settle_rules(paths, dir, &found, false);
+    }
+    println!(
+        "Its {}: TermOS's agent {} (`--forget` makes TermOS ask again).",
+        found.what(),
+        if check.allowed() {
+            "works by them"
+        } else {
+            "works without them"
+        }
+    );
+    Ok(())
+}
+
+fn save_rules(check: &Check, paths: &Paths, yes: bool) -> anyhow::Result<()> {
+    check
+        .save(&paths.data_dir, yes)
+        .context("cannot keep the answer")?;
+    println!(
+        "termos: agents work {} the project's {}",
+        if yes { "by" } else { "without" },
+        check.items[0].what
+    );
+    Ok(())
+}
+
+/// Asks whether agents may be told what the project around `dir` has for them,
+/// when that is open. `trust` (`--trust`) says yes then; without a terminal they
+/// are not told, and TermOS says so.
+pub(crate) fn settle_rules(
+    paths: &Paths,
+    dir: &Path,
+    found: &ForAgents,
+    trust: bool,
+) -> anyhow::Result<()> {
+    let what = found.what();
+    let check = trust::for_agents(Some(&paths.data_dir), dir, &what);
+    if !check.unanswered() {
+        return Ok(());
+    }
+    if trust {
+        return save_rules(&check, paths, true);
+    }
+    eprintln!(
+        "This project has {what}.\n\
+         They tell agents how to work here. What an agent may do stays the same. TermOS does not ask again when they change."
+    );
+    if std::io::stdin().is_terminal() {
+        let yes = ask("Use them?")?;
+        return save_rules(&check, paths, yes);
+    }
+    eprintln!("termos: not answered yet (`termos trust` asks)");
+    Ok(())
 }
 
 fn save(check: &Check, paths: &Paths, trusted: bool) -> anyhow::Result<()> {

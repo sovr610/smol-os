@@ -194,6 +194,18 @@ pub(crate) fn sent_back<'a>(
     })
 }
 
+/// Whether this server can take the marks of its model's chat template in any
+/// text it is sent for its own (llama.cpp does, by each API it speaks). Not
+/// where who makes the model runs it.
+pub(crate) fn reads_marks(cfg: &ProviderConfig) -> bool {
+    let base = base_url(cfg);
+    match cfg.kind {
+        ProviderKind::Openai => !base.is_some_and(is_openais_own),
+        ProviderKind::Anthropic | ProviderKind::Kimi => base != default_base_url(cfg.kind),
+        ProviderKind::OpenaiCompatible | ProviderKind::Local => true,
+    }
+}
+
 /// One chat turn to stream.
 #[derive(Debug, Clone, Default)]
 pub struct ChatRequest {
@@ -582,6 +594,40 @@ mod tests {
             ..plain
         };
         assert!((usage.cost(&cached) - (3.0 + 7.5 + 0.6)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn who_makes_a_model_keeps_its_marks_apart() {
+        for (kind, address, reads) in [
+            (ProviderKind::Anthropic, None, false),
+            (
+                ProviderKind::Anthropic,
+                Some("https://api.anthropic.com/"),
+                false,
+            ),
+            (ProviderKind::Kimi, None, false),
+            (ProviderKind::Openai, None, false),
+            (
+                ProviderKind::Openai,
+                Some("https://eu.api.openai.com/v1"),
+                false,
+            ),
+            // The same API from another server.
+            (ProviderKind::Openai, Some("http://127.0.0.1:8080/v1"), true),
+            (ProviderKind::Anthropic, Some("http://127.0.0.1:8080"), true),
+            (
+                ProviderKind::OpenaiCompatible,
+                Some("https://lab.example/v1"),
+                true,
+            ),
+            (ProviderKind::Local, None, true),
+        ] {
+            let cfg = ProviderConfig {
+                base_url: address.map(str::to_owned),
+                ..ProviderConfig::new(kind)
+            };
+            assert_eq!(reads_marks(&cfg), reads, "{kind:?} {address:?}");
+        }
     }
 
     /// What TermOS adds goes to the model with the user's words, and is never

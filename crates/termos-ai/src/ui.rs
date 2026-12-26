@@ -42,6 +42,7 @@ pub struct AgentLauncher {
     journal: Option<Arc<termos_core::journal::Journal>>,
     list: Option<Agents>,
     turns: Option<termos_core::turns::TurnHook>,
+    project: Option<Arc<dyn termos_core::rules::Source>>,
 }
 
 impl AgentLauncher {
@@ -58,7 +59,15 @@ impl AgentLauncher {
             journal: None,
             list: None,
             turns: None,
+            project: None,
         }
+    }
+
+    /// Where the rules and skills of the window's project come from (D-154).
+    #[must_use]
+    pub fn with_project(mut self, project: Arc<dyn termos_core::rules::Source>) -> Self {
+        self.project = Some(project);
+        self
     }
 
     /// Told where each turn begins and ends (D-141), also with `[agents] undo`
@@ -171,8 +180,8 @@ impl AgentLauncher {
             headless: crate::tools::Headless::Off,
             // It knows the settings of the moment.
             turns: self.turns.clone(),
-            rules: None,
-            skills: Vec::new(),
+            rules: self.project.clone(),
+            skills: agent::own_skills(self.home.as_deref()),
         }
     }
 }
@@ -737,7 +746,7 @@ impl App for AgentWindow {
     }
 
     fn handle_paste(&mut self, text: &str) -> AppEffect {
-        if matches!(self.phase(), Some(Phase::Starting)) {
+        if matches!(self.phase(), Some(Phase::Starting | Phase::UseRules { .. })) {
             // What the line will be for is not known yet.
             self.first_message(text);
         } else {
@@ -884,6 +893,18 @@ impl App for AgentWindow {
                         AppEffect::None
                     }
                 }
+            },
+            Phase::UseRules { question, .. } => match k.code {
+                KeyCode::Char(c @ ('y' | 'n')) if k.mods.is_empty() => {
+                    self.hasty = !calm || self.covered;
+                    if calm && self.asked == Some(question) {
+                        let yes = c == 'y';
+                        self.send(Input::UseRules { question, yes });
+                    }
+                    AppEffect::Redraw
+                }
+                _ if cancel => AppEffect::Close,
+                _ => AppEffect::None,
             },
             Phase::PickProvider { names } => match k.code {
                 KeyCode::Up => {
@@ -1041,6 +1062,7 @@ impl App for AgentWindow {
             }
             Phase::PickModel { .. } => "type to filter, or a model id · ↑↓ · Enter picks",
             Phase::PickProvider { .. } => "↑↓ · Enter picks",
+            Phase::UseRules { .. } => "Esc closes",
             Phase::Starting => "",
             Phase::Failed(_) => HOW_ELSE,
         };
@@ -1107,6 +1129,14 @@ impl App for AgentWindow {
             inner.height.saturating_sub(3),
         );
         match &view.phase {
+            Phase::UseRules { what, question } => {
+                self.asked = (!self.covered).then_some(*question);
+                if self.asked != before {
+                    self.calm = Calm::starts(Instant::now());
+                    self.hasty = false;
+                }
+                draw_lines(buf, mid, &use_rules(what, self.hasty, mid.width, theme), 0);
+            }
             Phase::PickProvider { names } => {
                 let mut lines = vec![Line::from(Span::styled(
                     "Pick a provider:".to_owned(),
@@ -1296,6 +1326,28 @@ fn draw_bottom(buf: &mut Buffer, area: TuiRect, lines: &[Line<'static>], scroll:
     let end = lines.len().saturating_sub(usize::from(scroll));
     let start = end.saturating_sub(h);
     draw_lines(buf, area, &lines[start..end], 0);
+}
+
+/// The question whether the agent may have what the project has for agents. The
+/// keys come before the explanation, which a small window cuts.
+fn use_rules(what: &str, hasty: bool, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+    let para = |text: &str, st: TuiStyle| wrap(text, width, st, Span::raw(""), "");
+    let bold = style(theme, |t| Style::new().fg(t.colors.fg).bold());
+    let mut lines = para(&format!("This project has {what}. Use them?"), bold);
+    let keys = if hasty {
+        "This has just come up: read it, then press again"
+    } else {
+        "y use them · n work without them"
+    };
+    lines.extend(para(keys, style(theme, |t| t.overlay_key)));
+    lines.push(Line::from(""));
+    lines.extend(para(
+        "They are text that somebody wrote for agents, and tell this one how to work here. What it \
+         does is still asked about as before. TermOS keeps your answer for this project, also when \
+         the text changes; `termos trust --forget` makes it ask again.",
+        style(theme, |t| t.overlay_muted),
+    ));
+    lines
 }
 
 fn render_confirm(

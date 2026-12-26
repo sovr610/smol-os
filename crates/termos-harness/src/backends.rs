@@ -28,10 +28,12 @@ use std::time::Duration;
 
 use termos_ai::agent::{SecretSlot, View};
 use termos_ai::tools::Headless;
+use termos_core::config::Config;
 use termos_core::config::agents::{AgentsConfig, SandboxMode};
-use termos_core::config::harness::BackendKind;
+use termos_core::config::harness::{BackendKind, Tier};
 use termos_core::journal::Journal;
 use termos_core::paths::Paths;
+use termos_core::rules::{ForAgents, MOST, Rules};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::watch;
 
@@ -143,6 +145,9 @@ pub struct Attempt {
     /// Code runs them in `-p` without asking; Codex does not in a project
     /// it does not trust.
     pub trusted: bool,
+    /// Whether agents may be told the project's rules (D-154): the user's
+    /// answer, if there is one.
+    pub rules: Option<bool>,
     /// Go on in an earlier session.
     pub resume: Option<Resume>,
     pub timeout: Duration,
@@ -258,37 +263,46 @@ const CLAUDE_EDIT_TOOLS: &[&str] = &[
     "mcp__*",
 ];
 
-/// The most of a project's rules passed as text.
-const MAX_RULES: usize = 32 * 1024;
-
-/// The project's `CLAUDE.md`, for a prompt: Claude Code does not read it
-/// itself when the project's settings are left out.
-fn project_rules(project: &Path) -> Option<String> {
-    let mut out = String::new();
-    let top = project.ancestors().find(|d| d.join(".git").exists());
-    let mut folders = vec![project];
-    if let Some(t) = top.filter(|t| *t != project) {
-        folders.insert(0, t);
-    }
-    for d in folders {
-        for name in ["CLAUDE.md", ".claude/CLAUDE.md"] {
-            // Not through a link out of the repository: it could name a
-            // file with keys, and this goes to the model.
-            let from = top.unwrap_or(project);
-            let Some(text) = termos_devkit::trust::read_inside(from, &d.join(name), 1 << 20) else {
-                continue;
-            };
-            let room = MAX_RULES.saturating_sub(out.len());
-            out.extend(text.chars().scan(0usize, |used, c| {
-                *used += c.len_utf8();
-                (*used <= room).then_some(c)
-            }));
-            out.push('\n');
-        }
-    }
-    (!out.trim().is_empty()).then(|| {
-        format!("\n\nThe project's CLAUDE.md, its conventions for work on it:\n<project-rules>\n{out}</project-rules>\n")
+/// Whether some backend is told by TermOS what the project has for agents
+/// (`found`), so that the user's answer about it matters: its own agent, and
+/// Claude Code of the rules where the project's settings are left out, and its
+/// `CLAUDE.md` with them. Codex reads an `AGENTS.md` by itself.
+pub fn passes(config: &Config, trusted: bool, found: &ForAgents) -> bool {
+    let all = crate::route::backends(config);
+    all.iter().any(|b| match b.kind {
+        // Without a model it is no backend.
+        BackendKind::Api => !found.is_empty() && b.model(Tier::Balanced).is_ok(),
+        BackendKind::Claude => !found.rules.files.is_empty() && !trusted,
+        BackendKind::Codex => false,
     })
+}
+
+/// What the agent of `a` may be told of what the project has for agents, or
+/// why it is not. Claude Code is told where nobody has answered, too: without
+/// the project's settings it gets the rules as text (D-130).
+fn rules_for(a: &Attempt) -> (ForAgents, Option<String>) {
+    let mut found = ForAgents::find(&a.project);
+    let claude = a.choice.backend.kind == BackendKind::Claude;
+    if claude {
+        found.skills.clear();
+    }
+    if found.is_empty() || a.rules == Some(true) || claude && a.rules.is_none() {
+        return (found, None);
+    }
+    let why = termos_devkit::trust::why_not(a.rules);
+    let note = format!("without the project's {}: {why}", found.what());
+    (ForAgents::default(), Some(note))
+}
+
+/// The project's rules, for a prompt.
+fn as_text(rules: &Rules) -> String {
+    if rules.files.is_empty() {
+        return String::new();
+    }
+    let text = rules.within(MOST).text;
+    // A line such as `@.env` can bring in more than advice.
+    let text = termos_core::redact::Redactor::new().text(&text);
+    format!("\n\nThe project's rules for work on it:\n\n{text}\n")
 }
 
 /// A command pattern as a Claude Code permission rule: `cargo test*` →
@@ -525,16 +539,15 @@ fn sandbox_note(a: &Attempt) -> String {
     )
 }
 
-/// The prompt of a session that begins.
-fn whole_prompt(a: &Attempt, trusted: bool, sandbox: bool) -> String {
+/// The prompt of a session that begins. `rules`: what Claude Code is told
+/// where it may not read the project's settings.
+fn whole_prompt(a: &Attempt, rules: &str, sandbox: bool) -> String {
     let mut p = match &a.resume {
         Some(r) => r.instead.clone(),
         None => a.prompt.clone(),
     };
     if a.choice.backend.kind == BackendKind::Claude {
-        if !trusted && let Some(rules) = project_rules(&a.project) {
-            p.push_str(&rules);
-        }
+        p.push_str(rules);
         if sandbox {
             p.push_str(&sandbox_note(a));
         }
@@ -577,6 +590,13 @@ async fn with_cli(
         .ok()
         .flatten();
     }
+    let mut rules = String::new();
+    if claude && !(a.trusted && how.as_ref().is_none_or(|h| h.project_settings)) {
+        let a2 = a.clone();
+        let (found, why_not) = aside(move || rules_for(&a2)).await.unwrap_or_default();
+        rules = as_text(&found.rules);
+        why_not.into_iter().for_each(note);
+    }
     let mut resume = a.resume.as_ref();
     if let Some(r) = resume.filter(|r| !is_session(&r.session)) {
         note(new_session(&format!("{:?} is no session's id", r.session)));
@@ -589,7 +609,8 @@ async fn with_cli(
         let prompt = if resume.is_some() {
             a.prompt.clone()
         } else {
-            whole_prompt(a, trusted, settings.is_some())
+            let left_out = if trusted { "" } else { rules.as_str() };
+            whole_prompt(a, left_out, settings.is_some())
         };
         let args = if claude {
             let commands = how.as_ref().map_or(&[][..], |h| &h.commands);
@@ -1063,11 +1084,16 @@ async fn run_api(
             }
         }
     }
+    let a2 = a.clone();
+    let (found, why_not) = aside(move || rules_for(&a2)).await.unwrap_or_default();
+    if let Some(why) = why_not {
+        progress(Progress::Note(why));
+    }
     let launch = termos_ai::agent::Launch {
         // Its work is in a worktree, and goes with that.
         turns: None,
-        rules: None,
-        skills: Vec::new(),
+        rules: Some(Arc::new(found)),
+        skills: termos_ai::agent::own_skills(api.home.as_deref()),
         agents: api.agents.clone(),
         secrets: Arc::clone(&api.secrets),
         paths: api.paths.clone(),

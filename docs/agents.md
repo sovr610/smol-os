@@ -91,6 +91,61 @@ with those of Claude Code, Codex and Gemini CLI. Conversations
 are kept in `~/.local/state/termos/agents/` (mode 0600, tool output redacted);
 `[agents] history = false` keeps none.
 
+## The project's rules and skills
+
+Many projects have a file that tells agents how to work in them, `AGENTS.md` or
+`CLAUDE.md`. TermOS's agent can work by it, and by the project's skills. You are
+asked once for each repository, before the first message:
+
+```text
+This project has rules for agents: AGENTS.md (3.1 KiB). Use them?
+y use them · n work without them
+```
+
+- **y** uses them, **n** works without them. TermOS keeps the answer, also when
+  the files change, and other windows that ask the same go on with it. What the
+  agent does is asked about as before: rules cannot allow anything. In a
+  [repository you trust](trust.md) TermOS does not ask.
+- **Which files:** from the top of the git repository down to the folder the agent
+  works in, in each folder the first of `AGENTS.md`, `CLAUDE.md` and
+  `.claude/CLAUDE.md` that says something. Where two differ, the nearer one counts.
+  A line that is only `@docs/style.md` stands for that file: a path from the file it
+  is in, four files deep, inside the repository. A link that leads out of the
+  repository is not read, and in a folder that is no repository there are no rules.
+- **How much:** an eighth of what the model takes, at most 32 KiB (8 KiB when it is
+  not known). The nearest files come first. When something is cut, the window and
+  the model are told, and the model can read the rest of these files without
+  asking, also above the folder it works in.
+- **What the model does not get:** HTML comments and characters that nobody sees,
+  as they can hide advice from you. Text that looks like a key is masked.
+- They go with your first message; the window shows `Rules: AGENTS.md (3.4 KiB)`.
+  When you open a conversation again and the files are others by then, the new
+  text goes with your next message.
+- `termos agent ask` cannot ask you: until you have answered, it works without them
+  and says so. **`termos trust`** in the project asks, shows your answer and changes it
+  ([trust.md](trust.md#rules-and-skills-for-agents)).
+
+**Skills** are instructions for one kind of task, in a folder with a `SKILL.md`. The
+agent sees their names and descriptions, and loads one with the tool `skill` when a
+task calls for it. It may then read that skill's folder without asking.
+
+- **Where they come from:** `.agents/skills` in the project (after a yes, as above)
+  and `~/.agents/skills`, your own. Of two with one name the project's is used, and
+  the window says so.
+- **Left out:** skills with `disable-model-invocation`, and TermOS's own that are for
+  other agents. `allowed-tools`, and commands in a skill's text (`` !`cmd` ``), mean
+  nothing here.
+- The list of skills takes 2% of what the model takes, at most 8,000 characters. Long
+  descriptions are cut first.
+
+**Chat marks.** Servers of local models read marks such as `<|im_start|>` in any text
+as the beginning of another message, so a file could speak as you. TermOS puts a
+space into such marks in everything a tool gives the agent, leaves out characters
+that nobody sees, and tells the agent so. It does this for the providers of kind
+`local` and `openai-compatible`, and for the others where `base-url` names another
+server. Your files keep both: when the agent writes to one with its own tools, what it did
+not change stays byte for byte, and marks get their form back.
+
 ## Providers
 
 ```toml
@@ -192,8 +247,8 @@ TermOS keeps room for the work:
   what was there and, where it can have it again, how:
   `[Left out by TermOS to save room: read_file src/net.rs, 312 lines. Read it again if you need it.]`
   The window says so.
-- **Never left out:** what you said, what the agent said, and the results the
-  model has not read yet.
+- **Never left out:** what you said, what the agent said, the project's rules, the
+  skills it loaded, and the results the model has not read yet.
 - **Nothing is lost:** the saved conversation has every result as the agent got
   it (`[agents] history = false` saves none).
 - **Anthropic** does this by itself, from 60% on. TermOS asks for it, because its
@@ -295,7 +350,7 @@ Each class of tool is `allow`, `ask` or `deny`:
 
 | Class | Tools |
 | --- | --- |
-| `read` | `read_file`, `list_dir`, `search_code`, `read_output` |
+| `read` | `read_file`, `list_dir`, `search_code`, `read_output`, `skill` |
 | `write` | `write_file`, `edit_file` |
 | `command` | `run_command` |
 | `network` | `fetch_url`, and commands that ask for the network |
@@ -758,6 +813,11 @@ presets` lists them.
   agent said is not summarised: in the end that alone fills the model's context.
   Then start a new conversation.
 - The agent sees text, not images.
+- An agent on a local model does not see characters without a shape, so it cannot find or
+  change them. In a command it runs, it has to write a chat mark without the space
+  itself.
+- An agent's commands cannot run what is in a skill's folder on Windows, unless the
+  skill is in the project: the sandbox there does not see it.
 - On macOS commands are confirm-only (no sandbox).
 - On Windows `cmd`'s `del` is refused in the sandbox. `rmdir` and
   PowerShell's `[IO.File]::Delete` work.

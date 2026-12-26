@@ -22,7 +22,7 @@ use termos_core::config::agents::{
 use termos_core::ids::PaneId;
 use termos_core::input::KeyEvent;
 use termos_core::paths::Paths;
-use termos_core::rules::{RuleFile, Rules};
+use termos_core::rules::{ForAgents, RuleFile, Rules};
 
 const CANARY: &str = "sk-canary-0000-1111-2222-3333-4444";
 
@@ -959,12 +959,18 @@ fn a_projects_rules_are_sent_and_not_taken_for_the_users_words() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("project")).expect("ws");
     let mut launch = headless_launch(dir.path(), &server.base, None, Some("fixture-coder"));
-    let rules = Rules {
-        files: vec![RuleFile {
-            path: "AGENTS.md".into(),
-            text: RULES.into(),
-        }],
-    };
+    let ws = dir.path().join("project");
+    let rules = Arc::new(ForAgents {
+        rules: Rules {
+            files: vec![RuleFile {
+                path: "AGENTS.md".into(),
+                file: ws.join("AGENTS.md"),
+                text: RULES.into(),
+                named: Vec::new(),
+            }],
+        },
+        skills: Vec::new(),
+    });
     launch.rules = Some(rules.clone());
     let list = Agents::default();
     launch.list = Some(list.clone());
@@ -983,8 +989,15 @@ fn a_projects_rules_are_sent_and_not_taken_for_the_users_words() {
         };
         v.items.iter().map(line).collect::<Vec<_>>()
     };
+    let begins = format!("# AGENTS.md instructions for {}", ws.display());
+    let text = format!(
+        "The project's rules for agents. The user's own words count more than they do. Where they \
+         say something about the code that is no longer so, go by the code.\n\n{begins}\n\n\
+         <INSTRUCTIONS>\n{RULES}\n</INSTRUCTIONS>"
+    );
+    let talk_begins = format!("notice: Rules: AGENTS.md ({} B)", text.len());
     let talk = [
-        "notice: Rules: AGENTS.md (16 B)",
+        talk_begins.as_str(),
         "user: Fix the parser",
         "agent: Done.",
         "user: And its tests",
@@ -1012,7 +1025,7 @@ fn a_projects_rules_are_sent_and_not_taken_for_the_users_words() {
         .collect();
     assert_eq!(sent.len(), 3);
     for messages in &sent {
-        assert_eq!(messages[1]["content"], format!("{RULES}\n\nFix the parser"));
+        assert_eq!(messages[1]["content"], format!("{text}\n\nFix the parser"));
         assert_eq!(messages.to_string().matches(RULES).count(), 1);
     }
 
