@@ -1,0 +1,71 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ Claude Code, Codex or Gemini CLI
+
+ ▸ Claude Code · signed in:
+   Claude Max · you@example.com
+   By Anthropic. For a paid
+   Claude plan, or an account
+   that pays by use.
+   [Open  o] [Sign in  s]
+   [API key  k]
+
+   Codex CLI · installed, not
+   signed in
+   By OpenAI. For a ChatGPT plan,
+   or an account that pays by
+   use.
+   [Open  o] [Sign in  s]
+   [API key  k]
+
+   Gemini CLI · not installed
+   By Google. For an API key from
+   Google AI Studio (press k), or
+   a company's Gemini Code Assist
+   licence.
+   [Install  i]
+
+ [Look again  r] [Back  Esc]
+
+ Esc back · ↑↓ choose
+── 70 columns ──
+ Claude Code, Codex or Gemini CLI
+
+ ▸ Claude Code · signed in: Claude Max · you@example.com
+   By Anthropic. For a paid Claude plan, or an account that pays by
+   use.
+   [Open  o] [Sign in  s] [API key  k]
+
+   Codex CLI · installed, not signed in
+   By OpenAI. For a ChatGPT plan, or an account that pays by use.
+   [Open  o] [Sign in  s] [API key  k]
+
+   Gemini CLI · not installed
+   By Google. For an API key from Google AI Studio (press k), or a
+   company's Gemini Code Assist licence.
+   [Install  i]
+
+ [Look again  r] [Back  Esc]
+
+ Esc back · ↑↓ choose · Enter: next step · r looks again
+── 106 columns ──
+ Claude Code, Codex or Gemini CLI
+
+ ▸ Claude Code · signed in: Claude Max · you@example.com
+   By Anthropic. For a paid Claude plan, or an account that pays by use.
+   [Open  o] [Sign in  s] [API key  k]
+
+   Codex CLI · installed, not signed in
+   By OpenAI. For a ChatGPT plan, or an account that pays by use.
+   [Open  o] [Sign in  s] [API key  k]
+
+   Gemini CLI · not installed
+   By Google. For an API key from Google AI Studio (press k), or a company's Gemini Code Assist licence.
+   [Install  i]
+
+ [Look again  r] [Back  Esc]
+
+ Esc back · ↑↓ choose · Enter: next step · r looks again

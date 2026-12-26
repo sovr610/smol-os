@@ -1,0 +1,61 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ Find a model
+
+ Search: ▏
+
+ [Search] [Back  Esc]
+
+ The most downloaded ones that
+ are not too large, the best for
+ this computer first.
+
+ ▸ fixture-lab/tiny-coder-GGUF
+   5.4 GB · good for agent work ·
+   fast: all on the graphics card
+   fixture-lab/slow-coder-GGUF
+   9.2 GB · good for agent work ·
+   slow: no graphics card for it
+   fixture-lab/giant-GGUF
+   190 GB · too large for this
+   computer
+
+ Esc back
+── 70 columns ──
+ Find a model
+
+ Search: ▏
+
+ [Search] [Back  Esc]
+
+ The most downloaded ones that are not too large, the best for this
+ computer first.
+
+ ▸ fixture-lab/tiny-coder-GGUF
+   5.4 GB · good for agent work · fast: all on the graphics card
+   fixture-lab/slow-coder-GGUF
+   9.2 GB · good for agent work · slow: no graphics card for it
+   fixture-lab/giant-GGUF
+   190 GB · too large for this computer
+
+ Esc back · Enter searches or opens · ↑↓ choose
+── 106 columns ──
+ Find a model
+
+ Search: ▏
+
+ [Search] [Back  Esc]
+
+ The most downloaded ones that are not too large, the best for this computer first.
+
+ ▸ fixture-lab/tiny-coder-GGUF
+   5.4 GB · good for agent work · fast: all on the graphics card
+   fixture-lab/slow-coder-GGUF
+   9.2 GB · good for agent work · slow: no graphics card for it
+   fixture-lab/giant-GGUF
+   190 GB · too large for this computer
+
+ Esc back · Enter searches or opens · ↑↓ choose

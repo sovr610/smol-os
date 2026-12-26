@@ -505,7 +505,7 @@ fn sign_in_how(paths: &Paths, a: &Account, how: How) -> anyhow::Result<ExitCode>
 
 /// What the CLI says about `a`'s sign-in. An account with a key in TermOS's
 /// store is not asked (that would mean reading the key).
-fn auth_status(program: &std::path::Path, a: &Account) -> accounts::AuthStatus {
+pub(crate) fn auth_status(program: &std::path::Path, a: &Account) -> accounts::AuthStatus {
     if a.meta.api_key.is_some() {
         return accounts::AuthStatus {
             signed_in: true,
@@ -591,7 +591,7 @@ fn set_key(
     match accounts::key_variable(a.tool) {
         Some(var) => {
             let name = accounts::key_secret(a.tool, &a.name);
-            let store = crate::agents::open_store(config, paths, true)?;
+            let store = crate::agents::open_store(config, paths, crate::agents::For::Storing)?;
             store.set(&name, key)?;
             let mut meta = a.meta.clone();
             meta.api_key = Some(name.clone());
@@ -647,7 +647,7 @@ fn forget_key(
                 println!("termos: {} has no API key", describe(a));
                 return Ok(ExitCode::SUCCESS);
             };
-            let store = crate::agents::open_store(config, paths, true)?;
+            let store = crate::agents::open_store(config, paths, crate::agents::For::Removing)?;
             store.remove(&name)?;
             let mut meta = a.meta.clone();
             meta.api_key = None;

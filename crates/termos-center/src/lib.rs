@@ -15,6 +15,9 @@
 //! - [`data`]: what the window shows, gathered on a thread of its own, and
 //!   the history's charts and totals.
 //! - [`background`]: Claude Code's sessions in the background.
+//! - [`start`]: the ways to an AI agent, for who has none yet (D-153);
+//!   [`start_data`]: what it offers and writes down; [`downloads`]: the
+//!   download of a model, which outlives the window.
 //! - [`app`]: the window; its list of agents is in `list`.
 
 pub mod app;
@@ -22,8 +25,11 @@ pub mod background;
 pub mod data;
 pub mod days;
 pub mod days_app;
+pub mod downloads;
 mod list;
 pub mod sampler;
+pub mod start;
+pub mod start_data;
 pub mod theirs;
 pub mod usage;
 pub mod usage_data;

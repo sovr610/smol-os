@@ -119,7 +119,7 @@ key for each command.
 | `C-b e` | Ask an agent about the last command here ([attention.md](attention.md)) |
 | `C-b v` | Review what changed in this folder ([review.md](review.md)) |
 | `C-b U` | Take back an agent's turn ([undo.md](undo.md)) |
-| `C-b a` / `C-b A` | AI agent: a new conversation / resume one ([agents.md](agents.md)) |
+| `C-b a` / `C-b A` | AI agent: a new conversation / resume one ([agents.md](agents.md)). With nothing set up yet, [the way to one](ai-start.md) |
 | `C-b r` | Reload the config file |
 | `C-b d` | Detach (everything keeps running; `termos` reattaches) |
 | `C-b (` / `C-b )` | Previous / next session |

@@ -57,6 +57,7 @@ use crate::whichkey;
 mod ask;
 mod attend;
 mod find;
+mod instead;
 mod kept;
 mod listing;
 mod menus;
@@ -1660,6 +1661,7 @@ impl Desktop {
             Command::CenterOpen => Some((LaunchKind::Center, "")),
             Command::UsageOpen => Some((LaunchKind::Usage, "")),
             Command::PackagesOpen => Some((LaunchKind::Packages, "")),
+            Command::StartOpen => Some((LaunchKind::Start, "")),
             Command::AgentDays => Some((LaunchKind::AgentDays, "")),
             Command::ReviewOpen(dir) => Some((LaunchKind::Review, dir.as_str())),
             Command::ReviewSince(arg) => Some((LaunchKind::ReviewSince, arg.as_str())),
@@ -2288,10 +2290,7 @@ impl Desktop {
             .collect();
         if !unsent.is_empty() {
             self.copy_quietly(unsent.join("\n\n"), ClipSource::App("review".into()));
-            self.notify(
-                Level::Info,
-                "the comments were not sent: they are on the clipboard",
-            );
+            self.notify(Level::Info, "not sent: what you wrote is on the clipboard");
         }
     }
 
@@ -3086,6 +3085,12 @@ impl Desktop {
                 self.on_paste(&text);
             }
             AppEffect::GoTo(place) => self.go_to(&place),
+            AppEffect::Instead {
+                command,
+                dir,
+                first,
+            } => self.open_instead(id, &command, dir, first.as_deref()),
+            AppEffect::OpenUrl(url) => self.open_url(&url),
             AppEffect::TellAgent {
                 worktree,
                 dir,
@@ -3577,6 +3582,10 @@ impl Desktop {
                 self.notify(Level::Info, "clipboard history cleared (pins kept)");
             }
             Command::AgentOpen(arg) => self.launch(termos_core::app::LaunchKind::Agent, &arg),
+            Command::AgentWith(arg) => {
+                self.launch(termos_core::app::LaunchKind::AgentWith, &arg);
+            }
+            Command::StartOpen => self.launch(termos_core::app::LaunchKind::Start, ""),
             Command::AgentResume(arg) => {
                 self.launch(termos_core::app::LaunchKind::AgentResume, &arg)
             }
@@ -3835,7 +3844,7 @@ impl Desktop {
                 self.ui.prompt = Some(Prompt::confirm(
                     Confirmed::Quit,
                     if unsent {
-                        "close this session and all its panes (comments not sent go to the clipboard)"
+                        "close this session and all its panes (what was not sent goes to the clipboard)"
                     } else {
                         "close this session and all its panes"
                     },

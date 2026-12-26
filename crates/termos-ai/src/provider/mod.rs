@@ -13,6 +13,7 @@
 //! long (`crate::room`).
 
 pub mod anthropic;
+pub mod check;
 pub mod errors;
 pub mod http;
 pub mod local;
@@ -476,6 +477,14 @@ fn is_openais_own(base: &str) -> bool {
         .is_some_and(|h| h == "api.openai.com" || h.ends_with(".api.openai.com"))
 }
 
+/// Whether nothing can be asked of this kind of provider without a key.
+pub fn needs_key(kind: ProviderKind) -> bool {
+    match kind {
+        ProviderKind::Anthropic | ProviderKind::Openai | ProviderKind::Kimi => true,
+        ProviderKind::OpenaiCompatible | ProviderKind::Local => false,
+    }
+}
+
 /// Builds the provider `name` from its config, with its key (if it has
 /// one) already read from the secret store.
 pub fn build(
@@ -504,9 +513,7 @@ pub fn build(
     }
     check_api(name, cfg)?;
     let key = match (cfg.kind, key) {
-        (ProviderKind::Anthropic | ProviderKind::Openai | ProviderKind::Kimi, None) => {
-            return Err(missing_key(name));
-        }
+        (kind, None) if needs_key(kind) => return Err(missing_key(name)),
         (_, key) => key,
     };
     let api: Box<dyn Api> = match (cfg.kind, key) {

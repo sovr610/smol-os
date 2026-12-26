@@ -41,6 +41,23 @@ pub struct Found {
     pub likes: u64,
     #[serde(default)]
     pub pipeline_tag: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// `false`, or how access is given (`"auto"`, `"manual"`).
+    #[serde(default)]
+    pub gated: Value,
+}
+
+impl Found {
+    /// The licence its page names (`apache-2.0`).
+    pub fn licence(&self) -> Option<&str> {
+        self.tags.iter().find_map(|t| t.strip_prefix("license:"))
+    }
+
+    /// The files are only for who has asked for access on its page.
+    pub fn is_gated(&self) -> bool {
+        self.gated.as_bool().unwrap_or(!self.gated.is_null())
+    }
 }
 
 /// A file in a repository at a commit.
@@ -229,6 +246,17 @@ impl Hub {
         gguf: bool,
         limit: u32,
     ) -> Result<Vec<Found>, HubError> {
+        self.search_up_to(query, gguf, limit, None).await
+    }
+
+    /// [`Hub::search`] for models with `billions` of parameters at most.
+    pub async fn search_up_to(
+        &self,
+        query: &str,
+        gguf: bool,
+        limit: u32,
+        billions: Option<u64>,
+    ) -> Result<Vec<Found>, HubError> {
         let mut url = format!(
             "{}/api/models?search={}&sort=downloads&direction=-1&limit={limit}",
             self.base,
@@ -236,6 +264,12 @@ impl Hub {
         );
         if gguf {
             url.push_str("&filter=gguf");
+        }
+        if let Some(b) = billions {
+            url.push_str(&format!("&num_parameters={}", enc(&format!("max:{b}B"))));
+        }
+        for property in ["downloads", "likes", "pipeline_tag", "tags", "gated"] {
+            url.push_str(&format!("&expand={property}"));
         }
         let (v, _) = self.json(&url, query).await?;
         serde_json::from_value(v).map_err(|e| HubError::Protocol(e.to_string()))

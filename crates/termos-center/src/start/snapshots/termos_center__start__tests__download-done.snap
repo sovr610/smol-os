@@ -1,0 +1,43 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ fixture-lab/tiny-coder-GGUF
+
+ So far   ██████████████████ 100%
+ done, 5.4 GB
+
+ The model is here. Its first
+ answer takes a while: TermOS
+ then gets llama.cpp, the program
+ that runs it, and loads the
+ model.
+
+ [Talk to it  Enter] [Back  Esc]
+
+ Esc back
+── 70 columns ──
+ fixture-lab/tiny-coder-GGUF
+
+ So far   ██████████████████████████████████████████████ 100%
+ done, 5.4 GB
+
+ The model is here. Its first answer takes a while: TermOS then gets
+ llama.cpp, the program that runs it, and loads the model.
+
+ [Talk to it  Enter] [Back  Esc]
+
+ Esc back
+── 106 columns ──
+ fixture-lab/tiny-coder-GGUF
+
+ So far   ██████████████████████████████████████████████ 100%
+ done, 5.4 GB
+
+ The model is here. Its first answer takes a while: TermOS then gets llama.cpp, the program that runs it,
+ and loads the model.
+
+ [Talk to it  Enter] [Back  Esc]
+
+ Esc back

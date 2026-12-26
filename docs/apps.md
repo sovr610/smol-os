@@ -7,6 +7,7 @@ move, resize, minimize or tile like any other. Open them from the palette
 | App | Palette | Command | Key |
 | --- | --- | --- | --- |
 | Command center ([center.md](center.md)) | "Command center" | `center.open` | prefix `C` |
+| AI: get started ([ai-start.md](ai-start.md)) | "AI: get started" | `start.open` | prefix `a`, with nothing set up |
 | Files | "Files" | `files.open [FOLDER]` | |
 | System monitor | "System monitor" | `monitor.open` | |
 | Clipboard history | "Clipboard history" | `clipboard.open` | prefix `=` |

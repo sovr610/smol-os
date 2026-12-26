@@ -152,8 +152,8 @@ impl SoundPage {
             }
             let saved = config.map(|path| {
                 termos_core::config_edit::edit(&path, |d| {
-                    termos_core::config_edit::table(d, "sound")
-                        .insert("device", toml_edit::value(name.as_str()));
+                    let table = termos_core::config_edit::table(d, "sound");
+                    termos_core::config_edit::set(table, "device", name.as_str());
                 })
             });
             match saved {

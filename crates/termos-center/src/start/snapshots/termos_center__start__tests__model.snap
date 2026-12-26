@@ -1,0 +1,44 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ fixture-lab/slow-coder-GGUF
+
+ Download: 9.2 GB
+ Licence: apache-2.0
+ Here: good for agent work ·
+ slow: no graphics card for it
+ Context: 32768 tokens, what it
+ can keep in mind at once
+ File:
+ slow-coder-GGUF-Q4_K_M.gguf
+
+ [Download  Enter]
+ [Its page  Ctrl+O] [Back  Esc]
+
+ Esc back
+── 70 columns ──
+ fixture-lab/slow-coder-GGUF
+
+ Download: 9.2 GB
+ Licence: apache-2.0
+ Here: good for agent work · slow: no graphics card for it
+ Context: 32768 tokens, what it can keep in mind at once
+ File: slow-coder-GGUF-Q4_K_M.gguf
+
+ [Download  Enter] [Its page  Ctrl+O] [Back  Esc]
+
+ Esc back
+── 106 columns ──
+ fixture-lab/slow-coder-GGUF
+
+ Download: 9.2 GB
+ Licence: apache-2.0
+ Here: good for agent work · slow: no graphics card for it
+ Context: 32768 tokens, what it can keep in mind at once
+ File: slow-coder-GGUF-Q4_K_M.gguf
+
+ [Download  Enter] [Its page  Ctrl+O] [Back  Esc]
+
+ Esc back

@@ -106,6 +106,10 @@ pub enum Command {
     ClipboardClear,
     /// A new agent window (a profile name, or empty: the default).
     AgentOpen(String),
+    /// The same with a provider and perhaps a model: "openai fixture-model".
+    AgentWith(String),
+    /// The ways to an AI agent, for who has none yet (D-153).
+    StartOpen,
     /// Resume a saved agent conversation (empty: pick one).
     AgentResume(String),
     /// An external CLI agent (Claude Code, Codex…) in a terminal window.
@@ -419,6 +423,10 @@ pub const COMMANDS: &[CommandInfo] = &[
     info("settings.open", "Settings"),
     info("clipboard.open", "Clipboard history"),
     info("clipboard.clear", "Forget the clipboard history"),
+    info(
+        "start.open",
+        "AI: get started (an agent CLI, an API key or a model on this computer)",
+    ),
     info("agent.open", "AI agent: a new conversation"),
     CommandInfo {
         name: "agent.open",
@@ -848,6 +856,17 @@ impl FromStr for Command {
         {
             return Ok(Command::HarnessOpen(rest.trim().to_owned()));
         }
+        // A provider, and a model.
+        if let Some(rest) = s.trim_start().strip_prefix("agent.with")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            if rest.trim().is_empty() {
+                return Err(CommandError(
+                    "`agent.with` needs a provider's name, and may have a model's".into(),
+                ));
+            }
+            return Ok(Command::AgentWith(rest.trim().to_owned()));
+        }
         // A path is the rest of the line, spaces and all.
         for (name, optional) in PATH_COMMANDS {
             if let Some(rest) = s.trim_start().strip_prefix(name)
@@ -976,6 +995,7 @@ impl FromStr for Command {
             },
             "worktree.review" => Ok(Command::WorktreeReview(arg.unwrap_or("").to_owned())),
             "agent.open" => Ok(Command::AgentOpen(arg.unwrap_or("").to_owned())),
+            "start.open" => no_arg(Command::StartOpen),
             "agent.resume" => Ok(Command::AgentResume(arg.unwrap_or("").to_owned())),
             "agent.external" => match arg {
                 Some(a) => Ok(Command::AgentExternal(a.to_owned())),
@@ -1182,6 +1202,8 @@ impl fmt::Display for Command {
             Command::ClipboardClear => f.write_str("clipboard.clear"),
             Command::AgentOpen(p) if p.is_empty() => f.write_str("agent.open"),
             Command::AgentOpen(p) => write!(f, "agent.open {p}"),
+            Command::AgentWith(a) => write!(f, "agent.with {a}"),
+            Command::StartOpen => f.write_str("start.open"),
             Command::AgentResume(id) if id.is_empty() => f.write_str("agent.resume"),
             Command::AgentResume(id) => write!(f, "agent.resume {id}"),
             Command::AgentExternal(n) => write!(f, "agent.external {n}"),

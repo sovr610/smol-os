@@ -228,7 +228,7 @@ pub(crate) fn plan(paths: &Paths, tool: Tool, account: Option<&str>) -> anyhow::
 /// file's passphrase in a terminal).
 fn read_key(paths: &Paths, name: &str) -> anyhow::Result<SecretString> {
     let config = crate::agents::load_config(&paths.config_file())?;
-    let store = crate::agents::open_store(&config, paths, true)?;
+    let store = crate::agents::open_store(&config, paths, crate::agents::For::Reading(name))?;
     store.get(name).map_err(|e| anyhow::anyhow!("{e}"))
 }
 

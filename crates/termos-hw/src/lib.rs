@@ -459,6 +459,29 @@ fn disks(list: &sysinfo::Disks) -> Vec<DiskSample> {
     out
 }
 
+/// The room left on the disk `path` is on, or would be: the nearest folder
+/// that exists counts. `None`: the system does not say.
+pub fn disk_free(path: &std::path::Path) -> Option<u64> {
+    let there = path.ancestors().find(|p| p.exists())?;
+    #[cfg(unix)]
+    {
+        let s = rustix::fs::statvfs(there).ok()?;
+        Some(s.f_bavail.saturating_mul(s.f_frsize))
+    }
+    #[cfg(not(unix))]
+    {
+        let there = there.canonicalize().ok()?;
+        // Without the prefix that Windows gives a full path: the disks have none.
+        let name = there.to_string_lossy().replace(r"\\?\", "");
+        let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
+        disks
+            .iter()
+            .filter(|d| std::path::Path::new(&name).starts_with(d.mount_point()))
+            .max_by_key(|d| d.mount_point().as_os_str().len())
+            .map(sysinfo::Disk::available_space)
+    }
+}
+
 /// Asks process `pid` to end (the command center's Kill, D-093): SIGTERM
 /// on Unix, so it can clean up; Windows has no such request for other
 /// programs, so there it is terminated. TermOS's own process and the
@@ -490,6 +513,14 @@ pub fn end_process(pid: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_that_is_not_there_yet_has_its_disks_room() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let room = disk_free(dir.path()).expect("room");
+        assert!(room > 0);
+        assert!(disk_free(&dir.path().join("not/there/yet")).is_some());
+    }
 
     #[test]
     fn processes_sort_busiest_first() {

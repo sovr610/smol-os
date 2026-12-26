@@ -1,0 +1,36 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ Another server
+
+ Its address, like
+ localhost:11434 or
+ https://ai.example.com/v1.
+
+ Address: ai.example.com:8080▏
+
+ [Go on  Enter] [Back  Esc]
+
+ Esc back · Enter goes on
+── 70 columns ──
+ Another server
+
+ Its address, like localhost:11434 or https://ai.example.com/v1.
+
+ Address: ai.example.com:8080▏
+
+ [Go on  Enter] [Back  Esc]
+
+ Esc back · Enter goes on
+── 106 columns ──
+ Another server
+
+ Its address, like localhost:11434 or https://ai.example.com/v1.
+
+ Address: ai.example.com:8080▏
+
+ [Go on  Enter] [Back  Esc]
+
+ Esc back · Enter goes on

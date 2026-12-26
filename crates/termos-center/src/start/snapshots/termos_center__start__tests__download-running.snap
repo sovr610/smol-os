@@ -1,0 +1,41 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ fixture-lab/tiny-coder-GGUF
+
+ So far   ███████▍··········· 39%
+ 2.1 GB of 5.4 GB
+
+ You can close this window: the
+ download goes on as long as
+ TermOS runs, and TermOS says
+ when it is done.
+
+ [Stop  s] [Back  Esc]
+
+ Esc back
+── 70 columns ──
+ fixture-lab/tiny-coder-GGUF
+
+ So far   ██████████████████▎···························· 39%
+ 2.1 GB of 5.4 GB
+
+ You can close this window: the download goes on as long as TermOS
+ runs, and TermOS says when it is done.
+
+ [Stop  s] [Back  Esc]
+
+ Esc back
+── 106 columns ──
+ fixture-lab/tiny-coder-GGUF
+
+ So far   ██████████████████▎···························· 39%
+ 2.1 GB of 5.4 GB
+
+ You can close this window: the download goes on as long as TermOS runs, and TermOS says when it is done.
+
+ [Stop  s] [Back  Esc]
+
+ Esc back

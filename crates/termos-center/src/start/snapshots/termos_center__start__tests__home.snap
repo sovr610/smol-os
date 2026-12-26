@@ -1,0 +1,99 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ Three ways to an AI agent
+
+ An AI agent is a program you
+ talk to. It answers questions,
+ and in a project it can read
+ files, change them and run
+ commands, when you allow it.
+
+ Your message is kept: it goes to
+ the agent you choose here.
+
+ ▸ 1 Claude Code, Codex or Gemini
+     CLI
+     For a plan or an account you
+     have with Anthropic, OpenAI
+     or Google. TermOS installs
+     the program, and you sign in
+     there.
+
+   2 An API key
+     For TermOS's own agent. A
+     key is a password for
+     programs; you pay the
+     company for what you use.
+
+   3 A model on this computer
+     Free, and nothing you write
+     leaves this computer. It is
+     a large download, and the
+     answers are slower and
+     weaker.
+
+   4 Open TermOS's agent
+     Set up already, with
+     anthropic.
+
+ With the first two, what you
+ write and the files the agent
+ reads go to that company.
+
+ Esc close · ↑↓ choose
+── 70 columns ──
+ Three ways to an AI agent
+
+ An AI agent is a program you talk to. It answers questions, and in a
+ project it can read files, change them and run commands, when you
+ allow it.
+
+ Your message is kept: it goes to the agent you choose here.
+
+ ▸ 1 Claude Code, Codex or Gemini CLI
+     For a plan or an account you have with Anthropic, OpenAI or
+     Google. TermOS installs the program, and you sign in there.
+
+   2 An API key
+     For TermOS's own agent. A key is a password for programs; you
+     pay the company for what you use.
+
+   3 A model on this computer
+     Free, and nothing you write leaves this computer. It is a large
+     download, and the answers are slower and weaker.
+
+   4 Open TermOS's agent
+     Set up already, with anthropic.
+
+ With the first two, what you write and the files the agent reads go
+ to that company.
+
+ Esc close · ↑↓ choose · Enter opens
+── 106 columns ──
+ Three ways to an AI agent
+
+ An AI agent is a program you talk to. It answers questions, and in a project it can read files, change
+ them and run commands, when you allow it.
+
+ Your message is kept: it goes to the agent you choose here.
+
+ ▸ 1 Claude Code, Codex or Gemini CLI
+     For a plan or an account you have with Anthropic, OpenAI or Google. TermOS installs the program, and
+     you sign in there.
+
+   2 An API key
+     For TermOS's own agent. A key is a password for programs; you pay the company for what you use.
+
+   3 A model on this computer
+     Free, and nothing you write leaves this computer. It is a large download, and the answers are slower
+     and weaker.
+
+   4 Open TermOS's agent
+     Set up already, with anthropic.
+
+ With the first two, what you write and the files the agent reads go to that company.
+
+ Esc close · ↑↓ choose · Enter opens

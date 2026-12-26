@@ -160,6 +160,18 @@ impl UsageApp {
         changed
     }
 
+    /// Nobody is signed in, and no tokens were used: the accounts in the list
+    /// are only those that each CLI would begin with.
+    fn is_unused(&self) -> bool {
+        let unused = |a: &AccountRow| {
+            matches!(a.who.as_str(), "" | "not signed in")
+                && a.limits.is_none()
+                && a.week.tokens == 0
+                && a.today.tokens == 0
+        };
+        self.loaded && self.usage.termos.is_empty() && self.usage.accounts.iter().all(unused)
+    }
+
     fn account(&self) -> Option<&AccountRow> {
         self.usage.accounts.get(self.selected)
     }
@@ -290,13 +302,13 @@ impl UsageApp {
                 y += 1;
             }
         }
-        if self.loaded && self.usage.accounts.is_empty() {
-            ui.text(
-                x,
-                y,
-                "No Claude Code or Codex yet: termos agent install claude",
-                ui.muted(),
-            );
+        if self.is_unused() {
+            if y > area.y + 2 {
+                y += 1;
+            }
+            let said = ui.text(x, y, "No agent has been used here yet.", ui.muted());
+            let start = Button::Run("start.open".into());
+            ui.flow(said + 1, x, y, vec![("Get started  g", start)]);
         }
         // The footer.
         let fy = area.bottom().saturating_sub(1);
@@ -520,6 +532,7 @@ impl App for UsageApp {
             KeyCode::Char('b') => self.act("budget"),
             KeyCode::Char('a') => self.act("add"),
             KeyCode::Char('r') => self.press(Button::Refresh),
+            KeyCode::Char('g') if self.is_unused() => self.press(Button::Run("start.open".into())),
             _ => AppEffect::None,
         }
     }
@@ -742,6 +755,38 @@ mod tests {
         assert!(screen.contains("220.0k of 2.0M · resets 16:00"), "{screen}");
         assert!(screen.contains("plan pro"), "{screen}");
         assert!(screen.contains("anthropic"), "{screen}");
+    }
+
+    /// Nobody has used an agent here: a way to one, not only words.
+    #[test]
+    fn an_empty_window_leads_to_the_start_page() {
+        let start = AppEffect::Command("start.open".into());
+        // The list always has the account that a CLI would begin with.
+        let mut first = row("claude", "default", "default", true);
+        first.who = "not signed in".into();
+        let mut a = app(Usage {
+            accounts: vec![first, row("codex", "default", "default", true)],
+            ..Usage::default()
+        });
+        let screen = render(&mut a);
+        assert!(
+            screen.contains("No agent has been used here yet."),
+            "{screen}"
+        );
+        assert_eq!(
+            click(&mut a, &screen, "[Get started", "[Get started"),
+            start
+        );
+        assert_eq!(a.handle_key(KeyEvent::ch('g')), start);
+        // With one that is signed in it is no key of this window.
+        let mut signed_in = row("codex", "default", "default", true);
+        signed_in.who = "signed in".into();
+        let mut a = app(Usage {
+            accounts: vec![signed_in],
+            ..Usage::default()
+        });
+        render(&mut a);
+        assert_eq!(a.handle_key(KeyEvent::ch('g')), AppEffect::None);
     }
 
     #[test]

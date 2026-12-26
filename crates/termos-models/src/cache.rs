@@ -11,10 +11,11 @@
 //! ```
 //!
 //! Downloads resume with HTTP range requests from what an interrupted one
-//! left, and a file is kept only if its SHA-256 (LFS files) or git blob id
-//! (small files) and size match what the Hub lists.
+//! left, one at a time (the unfinished file is locked meanwhile), and a file
+//! is kept only if its SHA-256 (LFS files) or git blob id (small files) and
+//! size match what the Hub lists.
 
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -61,12 +62,19 @@ pub enum PullError {
         expected: u64,
         got: u64,
     },
+    #[error("{path} is being downloaded already, by another window or program: wait for that")]
+    Busy { path: String },
+    #[error("the disk is full: make room, then run the same command to go on")]
+    Full,
     #[error("{0}")]
     Io(String),
 }
 
-fn io(e: impl std::fmt::Display) -> PullError {
-    PullError::Io(e.to_string())
+fn io(e: std::io::Error) -> PullError {
+    match e.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => PullError::Full,
+        _ => PullError::Io(e.to_string()),
+    }
 }
 
 /// A cache.
@@ -142,24 +150,79 @@ impl Cache {
         progress: &mut (dyn FnMut(Progress) + Send),
     ) -> Result<(), PullError> {
         let partial = blob.with_extension("incomplete");
-        let mut offset = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+        let mut out = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&partial)
+            .map_err(io)?;
+        // Held until this is over: two that write into one file spoil it.
+        match out.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(PullError::Busy {
+                    path: file.path.clone(),
+                });
+            }
+            // Some network folders have no locks.
+            Err(std::fs::TryLockError::Error(e)) => {
+                tracing::warn!("cannot lock {}: {e}", partial.display());
+            }
+        }
+        if std::fs::metadata(blob).is_ok_and(|m| m.len() == file.size) {
+            // Another one was done just before the lock was free.
+            return Ok(());
+        }
+        let went = self
+            .fetch(hub, repo, commit, file, &mut out, progress)
+            .await;
+        match went {
+            Ok(()) => std::fs::rename(&partial, blob).map_err(io),
+            Err(e) => {
+                let empty = out.metadata().is_ok_and(|m| m.len() == 0);
+                if empty || matches!(e, PullError::Checksum { .. } | PullError::Size { .. }) {
+                    let _ = std::fs::remove_file(&partial);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Fetches what `out` lacks of the file, and checks all of it.
+    async fn fetch(
+        &self,
+        hub: &Hub,
+        repo: &str,
+        commit: &str,
+        file: &RepoFile,
+        out: &mut std::fs::File,
+        progress: &mut (dyn FnMut(Progress) + Send),
+    ) -> Result<(), PullError> {
+        let mut offset = out.metadata().map_err(io)?.len();
         if offset > file.size {
+            out.set_len(0).map_err(io)?;
             offset = 0;
         }
         let mut hasher = Hasher::new(file);
         if offset > 0 {
+            progress(Progress {
+                done: offset,
+                total: file.size,
+                resumed: offset,
+            });
             // Hash what an earlier download already fetched.
-            let mut f = std::fs::File::open(&partial).map_err(io)?;
             let mut buf = vec![0u8; 1 << 20];
             let mut left = offset;
             while left > 0 {
-                let n = f.read(&mut buf).map_err(io)?;
+                let n = out.read(&mut buf).map_err(io)?;
                 if n == 0 {
                     break;
                 }
-                let n = n.min(usize::try_from(left).unwrap_or(n));
                 hasher.update(&buf[..n]);
-                left -= n as u64;
+                left = left.saturating_sub(n as u64);
+                // Seconds, for a large one: it can be stopped meanwhile.
+                tokio::task::yield_now().await;
             }
         }
         let resumed = offset;
@@ -172,14 +235,10 @@ impl Cache {
             // Nothing left to fetch: the earlier download was complete.
         } else {
             let resp = hub.check(resp, repo).await?;
-            let mut out = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&partial)
-                .map_err(io)?;
             if resp.status().as_u16() != 206 && offset > 0 {
                 // The server ignored the range: start over.
                 out.set_len(0).map_err(io)?;
+                out.rewind().map_err(io)?;
                 offset = 0;
                 hasher = Hasher::new(file);
             }
@@ -231,14 +290,12 @@ impl Cache {
         let got = hasher.finish();
         let expected = file.etag().to_ascii_lowercase();
         if got != expected {
-            let _ = std::fs::remove_file(&partial);
             return Err(PullError::Checksum {
                 path: file.path.clone(),
                 expected,
                 got,
             });
         }
-        std::fs::rename(&partial, blob).map_err(io)?;
         Ok(())
     }
 

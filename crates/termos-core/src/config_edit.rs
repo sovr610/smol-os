@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{DocumentMut, Item, Table, Value};
 
 /// `config` with `edit` applied (a missing file is empty).
 pub fn edit(config: &Path, edit: impl FnOnce(&mut DocumentMut)) -> Result<(), String> {
@@ -54,6 +54,20 @@ pub fn table<'a>(parent: &'a mut Table, name: &str) -> &'a mut Table {
     item.as_table_mut().expect("made one above")
 }
 
+/// Sets `key`. The comments above it and behind the old value stay
+/// (`Table::insert` would drop the first with the old key).
+pub fn set(table: &mut Table, key: &str, value: impl Into<Value>) {
+    let mut new = value.into();
+    let Some(old) = table.get_mut(key) else {
+        table.insert(key, Item::Value(new));
+        return;
+    };
+    if let Some(old) = old.as_value() {
+        *new.decor_mut() = old.decor().clone();
+    }
+    *old = Item::Value(new);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +97,23 @@ mod tests {
         })
         .expect("saved");
         assert!(new.exists());
+    }
+
+    #[test]
+    fn a_new_value_keeps_the_comments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("config.toml");
+        let text = "# all\n\n[agents]\n# why\nundo = true # mine\nhistory = false\n";
+        std::fs::write(&file, text).expect("write");
+        edit(&file, |d| {
+            set(table(d, "agents"), "undo", false);
+            set(table(d, "agents"), "undo-days", 3);
+        })
+        .expect("saved");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "# all\n\n[agents]\n# why\nundo = false # mine\nhistory = false\nundo-days = 3\n"
+        );
     }
 
     /// `[agents.providers.lab]`, and what the user wrote in short form.

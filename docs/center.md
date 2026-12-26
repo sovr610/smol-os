@@ -39,13 +39,14 @@ The first tab has the most important things on one screen:
   script. A sign and a word say what each one does, with how far it is where it
   says so, and the number at the right for how long. Below the chosen one stands
   what it asks, or says of its work, and what you can do.
-  See [the list of agents](#the-list-of-agents).
+  See [the list of agents](#the-list-of-agents). With none, `n` starts TermOS's
+  own, and `g` leads to [the ways to one](ai-start.md).
 - **Usage by model** over the range: turns, tokens in and out, cost.
 - **Tool calls** by decision (allowed, approved, denied, refused,
   cancelled) and the most used tools.
 - **Audit:** every session's hash chain, checked; a broken chain is named.
-- **Local models:** the router's address when it runs, and the models in
-  the cache.
+- **Local models:** the router's address when it runs, and the models that
+  are downloaded.
 - **MCP servers** from your config, and **CLI agents** (Claude Code, Codex
   and the rest), with how many windows run each; a click opens one.
 - **Claude Code and Codex CLI** usage is counted too, from their own logs

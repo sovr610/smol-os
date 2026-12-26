@@ -145,7 +145,7 @@ fn home() -> Option<PathBuf> {
 fn hf_token(config: &Config, paths: &Paths) -> anyhow::Result<Option<SecretString>> {
     if let Some(r) = &config.models.token {
         let store = termos_ai::secrets::SecretStore::open(config.secrets.store, &paths.data_dir);
-        if store.is_locked() {
+        if store.needs_passphrase(r.name()) {
             if !std::io::stdin().is_terminal() {
                 bail!("the secrets file is locked: run this in a terminal to enter its passphrase");
             }
@@ -247,7 +247,7 @@ fn kept_number(
 }
 
 /// The llama.cpp build the router uses, and `model info` counts with.
-fn build_of(config: &Config, hw: &Accelerators) -> LlamaBuild {
+pub(crate) fn build_of(config: &Config, hw: &Accelerators) -> LlamaBuild {
     if own_server(config).is_some() {
         llama::choose_own(config.models.llama_cpp, hw)
     } else {
@@ -449,6 +449,17 @@ pub(crate) fn model_command(
                 cache.snapshot_dir(&plan.repo, &plan.commit).display()
             );
             out!("serve it as: {}", ids.join(", "));
+            if matches!(plan.kind, Kind::Gguf { .. }) && plan.chat {
+                // Who has another provider gets that one with prefix a.
+                out!(
+                    "TermOS's agent can use it now: {}",
+                    if crate::local_provider::is_taken(&config) {
+                        "prefix a"
+                    } else {
+                        "“Get started” in the TermOS menu (AI agents) opens it"
+                    }
+                );
+            }
             if matches!(plan.kind, Kind::Gguf { .. })
                 && let Ok(llama::Source::Release { dir, .. }) =
                     llama_source(&config, paths, &hw, build)
@@ -562,6 +573,11 @@ pub(crate) fn model_command(
             out!(
                 "As a guide, Q4_K_M files take about 0.6 GB per billion parameters, Q8_0 about 1.1 GB."
             );
+            if query.is_none() {
+                out!(
+                    "`termos model recommend WORD` names models of the Hub that fit; “Get started” in the TermOS menu (AI agents) finds and downloads one."
+                );
+            }
             if let Some(q) = query {
                 let hub = Hub::new(hf_token(&config, paths)?)?;
                 let rt = rt()?;

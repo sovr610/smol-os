@@ -455,8 +455,8 @@ impl BluetoothTab {
                         b.power(&adapter.path, on)?;
                         if let Some(path) = config {
                             termos_core::config_edit::edit(&path, |d| {
-                                termos_core::config_edit::table(d, "bluetooth")
-                                    .insert("enabled", toml_edit::value(on));
+                                let table = termos_core::config_edit::table(d, "bluetooth");
+                                termos_core::config_edit::set(table, "enabled", on);
                             })?;
                         }
                         Ok(format!("Bluetooth {}", if on { "on" } else { "off" }))

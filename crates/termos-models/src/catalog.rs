@@ -248,6 +248,8 @@ pub struct Plan {
     pub placement: Option<fit::Placement>,
     /// False: its chat template has no tools ([`NO_TOOLS`]).
     pub tools: bool,
+    /// False: it answers no chat (embeddings, speech).
+    pub chat: bool,
 }
 
 /// Said of a model whose chat template has no tools: llama.cpp cannot tell it
@@ -339,6 +341,27 @@ pub async fn plan(
     gpu: bool,
     context: Context,
 ) -> Result<Plan, PlanError> {
+    let plan = look(hub, r, hw, gpu, context).await?;
+    if r.selector.is_none()
+        && !plan.choices.is_empty()
+        && plan.placement == Some(fit::Placement::TooBig)
+    {
+        return Err(PlanError::Choice(format!(
+            "none of {}'s files fits this machine: pick one with {}:<quant> to fetch it anyway",
+            r.repo, r.repo
+        )));
+    }
+    Ok(plan)
+}
+
+/// The same for who only looks: where no file fits, the smallest is named.
+pub async fn look(
+    hub: &Hub,
+    r: &ModelRef,
+    hw: &Accelerators,
+    gpu: bool,
+    context: Context,
+) -> Result<Plan, PlanError> {
     let commit = hub.commit(&r.repo, &r.revision).await?;
     let all = hub.files(&r.repo, &commit).await?;
     let ggufs: Vec<&RepoFile> = all
@@ -387,15 +410,14 @@ pub async fn plan(
         let choices = fit::rank(&sized, shape.as_ref(), context, hw, gpu);
         let pick = match chosen {
             Some(p) => p,
-            None => match choices.first() {
-                Some(c) if c.placement != fit::Placement::TooBig => c.file.clone(),
-                _ => {
-                    return Err(PlanError::Choice(format!(
-                        "none of {}'s files fits this machine: pick one with {}:<quant> to fetch it anyway",
-                        r.repo, r.repo
-                    )));
-                }
-            },
+            None => {
+                let best = choices.first();
+                let best = match best.filter(|c| c.placement != fit::Placement::TooBig) {
+                    Some(c) => Some(c),
+                    None => choices.iter().min_by_key(|c| c.estimate.files()),
+                };
+                best.map(|c| c.file.clone()).unwrap_or(probe)
+            }
         };
         let choice = choices.iter().find(|c| c.file == pick).cloned();
         let files: Vec<RepoFile> = parts_of(&pick, &all).into_iter().cloned().collect();
@@ -408,6 +430,7 @@ pub async fn plan(
             files,
             kind: Kind::Gguf { file: pick },
             choices,
+            chat: header.as_ref().is_none_or(gguf::Header::is_chat),
             tools: header.is_none_or(|h| h.has_tools()),
         });
     }
@@ -440,6 +463,7 @@ pub async fn plan(
             kind: Kind::Embedding,
             choices: Vec::new(),
             tools: false,
+            chat: false,
         });
     }
     Err(PlanError::Choice(format!(

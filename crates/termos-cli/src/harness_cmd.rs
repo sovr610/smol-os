@@ -145,14 +145,15 @@ impl ShimPrograms {
 }
 
 /// The API backends' providers that need a key.
-fn keyed_providers(config: &Config) -> bool {
-    route::backends(config).iter().any(|b| {
-        b.kind == BackendKind::Api
-            && b.provider
-                .as_ref()
-                .and_then(|p| config.agents.providers.get(p))
-                .is_some_and(|p| p.key.is_some())
-    })
+fn keys(config: &Config) -> Vec<String> {
+    route::backends(config)
+        .iter()
+        .filter(|b| b.kind == BackendKind::Api)
+        .filter_map(|b| {
+            let p = config.agents.providers.get(b.provider.as_ref()?)?;
+            Some(p.key.as_ref()?.name().to_owned())
+        })
+        .collect()
 }
 
 /// Everything the harness needs, for the terminal.
@@ -170,9 +171,7 @@ fn context(
         .canonicalize()
         .with_context(|| format!("cannot open {}", project.display()))?;
     let store = SecretStore::open(config.secrets.store, &paths.data_dir);
-    if keyed_providers(&config)
-        && store.is_locked()
-        && store.file_exists()
+    if keys(&config).iter().any(|k| store.needs_passphrase(k))
         && (std::io::stdin().is_terminal() || std::io::stderr().is_terminal())
     {
         store.unlock(crate::agents::read_hidden(&format!(

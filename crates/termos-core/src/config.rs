@@ -1275,9 +1275,9 @@ undo-days = 7                 # for so many days, also when undo is switched off
 # install = true
 
 [secrets]
-# Where API keys live: auto | keyring | file. auto uses the secrets file if
-# there is one, else the OS keyring when it works, else the file (an age
-# file locked with a passphrase you choose).
+# Where API keys live: auto | keyring | file. auto stores a key in the OS
+# keyring where one answers, else in the secrets file (an age file locked with
+# a passphrase you choose), and looks for one in both.
 store = "auto"
 
 [models]

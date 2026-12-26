@@ -249,3 +249,23 @@ fn model_info_says_how_long_a_conversation_can_be() {
     let pulled = l.ok(&["model", "pull", "org/m-GGUF:q4_k_m", "-y"]);
     assert!(pulled.contains("131072 tokens of context"), "{pulled}");
 }
+
+/// With another provider in the config, prefix `a` does not lead to the model.
+#[test]
+fn a_pull_says_where_the_agent_finds_the_model() {
+    let hub = hub::MockHub::start();
+    hub.add("org/m-GGUF", "m-Q4_K_M.gguf", &chat_file());
+    let pulled = |config: &str| {
+        let l = Local::new(config, &[], vec![("HF_ENDPOINT", PathBuf::from(&hub.base))]);
+        l.ok(&["model", "pull", "org/m-GGUF", "-y"])
+    };
+    let alone = pulled("");
+    assert!(alone.contains("can use it now: prefix a"), "{alone}");
+    let other =
+        "[agents.providers.box]\nkind = \"openai-compatible\"\nbase-url = \"http://box/v1\"";
+    let beside = pulled(other);
+    assert!(
+        beside.contains("can use it now: “Get started”") && !beside.contains("prefix a"),
+        "{beside}"
+    );
+}

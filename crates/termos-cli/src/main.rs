@@ -39,6 +39,7 @@ mod review_cmd;
 mod shadow;
 mod shim;
 mod skills_cmd;
+mod start_page;
 mod status_cmd;
 mod term_input;
 mod tos;
@@ -1721,6 +1722,7 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
         answers: answers::Answers::new(paths.state_dir.clone(), std::sync::Arc::clone(&journal)),
         journal,
         list: opts.agents.clone(),
+        downloads: termos_center::downloads::Downloads::default(),
     }));
     // Where no agent works any more, nobody else does it. Not with settings
     // that cannot be read: they may say longer.

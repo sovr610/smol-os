@@ -26,6 +26,12 @@ pub struct State {
     pub log: Vec<(String, Option<String>)>,
     /// Paths that need this bearer token.
     pub token: Option<String>,
+    /// What a search says of a repository besides its name.
+    pub about: BTreeMap<String, serde_json::Value>,
+    /// It knows no model's number of parameters.
+    pub no_sizes: bool,
+    /// The pause before each 64 KiB of a file.
+    pub slow: Option<std::time::Duration>,
 }
 
 pub struct MockHub {
@@ -119,7 +125,8 @@ fn serve(mut s: TcpStream, st: &Mutex<State>) {
         );
         return;
     }
-    let (path, _query) = path.split_once('?').unwrap_or((&path, ""));
+    let path_and_query = path.clone();
+    let (path, query) = path.split_once('?').unwrap_or((&path, ""));
     if let Some(rest) = path.strip_prefix("/api/models/") {
         if let Some((repo, _rev)) = rest.split_once("/revision/") {
             if st.files.contains_key(repo) {
@@ -168,20 +175,30 @@ fn serve(mut s: TcpStream, st: &Mutex<State>) {
             );
             return;
         }
-        if path == "/api/models" {
-            let found: Vec<serde_json::Value> = st
-                .files
-                .keys()
-                .map(|r| serde_json::json!({"id": r, "downloads": 5}))
-                .collect();
-            reply(
-                &mut s,
-                "200 OK",
-                &[],
-                serde_json::to_string(&found).expect("json").as_bytes(),
-            );
-            return;
-        }
+    }
+    if path == "/api/models" {
+        // By name, as the Hub does; the other filters are only in the log.
+        let query = query.split('&').find_map(|p| p.strip_prefix("search="));
+        let query = query.unwrap_or_default().to_ascii_lowercase();
+        let found: Vec<serde_json::Value> = st
+            .files
+            .keys()
+            .filter(|r| r.to_ascii_lowercase().contains(&query))
+            .filter(|_| !(st.no_sizes && path_and_query.contains("num_parameters=")))
+            .map(|r| {
+                let mut v = st.about.get(r).cloned().unwrap_or(serde_json::json!({}));
+                v["id"] = serde_json::json!(r);
+                v["downloads"] = serde_json::json!(5);
+                v
+            })
+            .collect();
+        reply(
+            &mut s,
+            "200 OK",
+            &[],
+            serde_json::to_string(&found).expect("json").as_bytes(),
+        );
+        return;
     }
     // /<org>/<name>/resolve/<commit>/<path>
     let Some((repo, file)) = path.trim_start_matches('/').split_once("/resolve/") else {
@@ -239,6 +256,24 @@ fn serve(mut s: TcpStream, st: &Mutex<State>) {
         let _ = s.flush();
         drop(st);
         let _ = s.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    let whole = range.as_deref().is_none_or(|r| r.ends_with('-'));
+    if let Some(pause) = st.slow.filter(|_| whole) {
+        let body = body.to_vec();
+        // The others are answered meanwhile.
+        drop(st);
+        let head = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = s.write_all(head.as_bytes());
+        for piece in body.chunks(64 * 1024) {
+            std::thread::sleep(pause);
+            if s.write_all(piece).is_err() {
+                return;
+            }
+        }
         return;
     }
     reply(&mut s, status, &headers, body);

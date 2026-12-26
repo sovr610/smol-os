@@ -970,7 +970,10 @@ impl CommandCenter {
         if rows.is_empty() {
             ui.heading(x, y, "Agents");
             let nx = ui.text(x, y + 1, "No agent is running.", muted) + 1;
-            let new = vec![("New agent", Button::Command("agent.open".into()))];
+            let new = vec![
+                ("New agent  n", Button::Command("agent.open".into())),
+                ("Get started  g", Button::Command("start.open".into())),
+            ];
             y = ui.flow(nx, x, y + 1, new);
         }
         if let Some(text) = self.background_line() {
@@ -1529,6 +1532,10 @@ impl App for CommandCenter {
             KeyCode::Char('d') => self.answer_key(Answer::Deny, calm),
             KeyCode::Char('e') if !calm && self.tab == Tab::System => self.too_soon(),
             KeyCode::Char('s') if in_list => self.agent_key(|b| matches!(b, Button::Stop(_)), calm),
+            KeyCode::Char(c @ ('g' | 'n')) if in_list && self.agents.rows().is_empty() => {
+                let command = if c == 'g' { "start.open" } else { "agent.open" };
+                AppEffect::Command(command.into())
+            }
             KeyCode::Char('g') | KeyCode::Enter if in_list => {
                 self.agent_key(|b| matches!(b, Button::Go(_) | Button::Attach(_)), calm)
             }
@@ -2008,6 +2015,28 @@ mod tests {
             click(&mut app, &screen, "[claude (1 open)]"),
             AppEffect::Command("agent.external claude".into())
         );
+    }
+
+    #[test]
+    fn who_has_no_agent_gets_a_way_to_one() {
+        let (mut app, _, seat) = center();
+        seat.set(Vec::new());
+        loaded(&mut app);
+        app.handle_key(KeyEvent::ch('2'));
+        let screen = render(&mut app);
+        let command = |c: &str| AppEffect::Command(c.into());
+        assert_eq!(
+            click(&mut app, &screen, "[Get started  g]"),
+            command("start.open")
+        );
+        assert_eq!(app.handle_key(KeyEvent::ch('g')), command("start.open"));
+        assert_eq!(app.handle_key(KeyEvent::ch('n')), command("agent.open"));
+        // With agents, `g` goes to the chosen one.
+        seat.set(vec![own(State::WORKING, "s1")]);
+        render(&mut app);
+        look(&mut app);
+        assert_ne!(app.handle_key(KeyEvent::ch('g')), command("start.open"));
+        assert_eq!(app.handle_key(KeyEvent::ch('n')), AppEffect::None);
     }
 
     /// What was on the screen is what is answered, or nothing.

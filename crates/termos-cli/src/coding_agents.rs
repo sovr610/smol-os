@@ -534,7 +534,7 @@ pub(crate) fn status(paths: &Paths) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn tool_supported(tool: Tool, p: Platform) -> bool {
+pub(crate) fn tool_supported(tool: Tool, p: Platform) -> bool {
     match tool {
         Tool::Claude => p.claude().is_some(),
         Tool::Codex => p.codex().is_some(),
@@ -812,23 +812,45 @@ pub(crate) fn resume_args_here(
     }
 }
 
+/// What became of an agent CLI's window.
+pub(crate) enum Resolved {
+    /// To be run so.
+    Launch(Box<crate::shim::Launch>),
+    /// Not a CLI TermOS knows, or none TermOS can install here: its own
+    /// command is tried.
+    AsItIs,
+    /// It is not here, and the user does not want it, or it could not be
+    /// installed.
+    NotHere,
+}
+
+/// Ends the window of who has no agent CLI in the end: says where the other
+/// ways are, and stays until that is read.
+pub(crate) fn show_other_ways() {
+    eprintln!(
+        "termos: other ways to an AI agent: “AI agents”, “Get started” in the TermOS menu\n\n\
+         [press Enter to close]"
+    );
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
+
 /// The program and environment for an external agent preset whose
 /// program is `program`: for Claude Code and Codex, the real program as
 /// `account` (else the pinned one, else the one in use, D-097); when it
 /// is not installed and TermOS can install it, it asks (in the agent's
-/// window). `None`: not one of them, or nothing to run.
+/// window).
 pub(crate) fn resolve_external(
     paths: &Paths,
     config: &Config,
     program: &str,
     account: Option<&str>,
-) -> anyhow::Result<Option<crate::shim::Launch>> {
+) -> anyhow::Result<Resolved> {
     let Some(tool) = Tool::from_name(program) else {
-        return Ok(None);
+        return Ok(Resolved::AsItIs);
     };
     if program_of(paths, tool).is_none() {
         if !std::io::stdin().is_terminal() || !tool_supported(tool, Platform::here()) {
-            return Ok(None);
+            return Ok(Resolved::AsItIs);
         }
         print!(
             "{} is not installed. Install it now (the official program from {}, checked against its SHA-256)? [Y/n] ",
@@ -843,11 +865,12 @@ pub(crate) fn resolve_external(
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
         if answer.trim().to_ascii_lowercase().starts_with('n') {
-            return Ok(None);
+            return Ok(Resolved::NotHere);
         }
         if let Err(e) = install_tool(paths, config, tool, None) {
             eprintln!("termos: {e:#}");
-            return Ok(None);
+            show_other_ways();
+            return Ok(Resolved::NotHere);
         }
     }
     let launch = crate::shim::plan(paths, tool, account)?;
@@ -856,7 +879,7 @@ pub(crate) fn resolve_external(
     {
         println!("termos: {}", describe(a));
     }
-    Ok(Some(launch))
+    Ok(Resolved::Launch(Box::new(launch)))
 }
 
 #[cfg(test)]

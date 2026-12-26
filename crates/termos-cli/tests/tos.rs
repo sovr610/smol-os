@@ -325,16 +325,16 @@ fn ending_tos_run_ends_only_the_waiting() {
     assert_eq!(kill_process(left, Signal::KILL), Ok(()));
     assert_eq!(out.status.code(), Some(4));
 
-    // Ctrl+C.
-    let child = start(&["run", "-p", "--wait", "sleep", "600"]);
-    wait("the pane", || panes(&env).len() == 2);
+    // Ctrl+C, once it has said which pane it waits for.
+    let mut child = start(&["run", "-p", "--wait", "sleep", "600"]);
+    let mut said = String::new();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped"));
+    std::io::BufRead::read_line(&mut stdout, &mut said).expect("a line");
     let id = panes(&env)[1]["id"].as_u64().expect("an id");
-    std::thread::sleep(Duration::from_millis(300));
-    let tos = Pid::from_child(&child);
-    kill_process(tos, Signal::INT).expect("sent");
+    assert_eq!(said.trim(), id.to_string());
+    kill_process(Pid::from_child(&child), Signal::INT).expect("sent");
     let out = end_of("the waiting", child);
     assert_eq!(out.status.code(), None, "{out:?}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), id.to_string());
     assert!(panes(&env).iter().any(|p| p["id"] == id), "it goes on");
 
     // Closed while somebody waits, and before.

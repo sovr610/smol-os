@@ -1,0 +1,49 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ fixture-lab/tiny-coder-GGUF
+
+ Download: 5.4 GB
+ Licence: apache-2.0
+ Here: good for agent work ·
+ fast: all on the graphics card
+ Context: 65536 tokens, what it
+ can keep in mind at once
+ File:
+ tiny-coder-GGUF-Q4_K_M.gguf
+
+ It takes 6.0 GB of the 10.0 GB
+ that are free on this disk.
+ Download it all the same?
+ [Yes  y] [No  n]
+
+ y yes · n no
+── 70 columns ──
+ fixture-lab/tiny-coder-GGUF
+
+ Download: 5.4 GB
+ Licence: apache-2.0
+ Here: good for agent work · fast: all on the graphics card
+ Context: 65536 tokens, what it can keep in mind at once
+ File: tiny-coder-GGUF-Q4_K_M.gguf
+
+ It takes 6.0 GB of the 10.0 GB that are free on this disk. Download
+ it all the same?
+ [Yes  y] [No  n]
+
+ y yes · n no
+── 106 columns ──
+ fixture-lab/tiny-coder-GGUF
+
+ Download: 5.4 GB
+ Licence: apache-2.0
+ Here: good for agent work · fast: all on the graphics card
+ Context: 65536 tokens, what it can keep in mind at once
+ File: tiny-coder-GGUF-Q4_K_M.gguf
+
+ It takes 6.0 GB of the 10.0 GB that are free on this disk. Download it all the same?
+ [Yes  y] [No  n]
+
+ y yes · n no

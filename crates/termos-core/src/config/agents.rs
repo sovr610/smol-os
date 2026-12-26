@@ -523,8 +523,8 @@ pub struct ExternalAgentConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SecretStoreKind {
-    /// The secrets file if there is one, else the OS keyring when it
-    /// works, else the secrets file.
+    /// The OS keyring where it answers, else the secrets file; a key is
+    /// looked for in both.
     #[default]
     Auto,
     /// The OS keyring (Secret Service, Keychain, Credential Manager).

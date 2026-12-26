@@ -11,7 +11,7 @@ mod common;
 use common::{COMMIT, MockHub, git_oid, sha256};
 use secrecy::SecretString;
 use termos_models::cache::{Cache, Progress, PullError};
-use termos_models::hub::{Hub, HubError};
+use termos_models::hub::{Hub, HubError, RepoFile};
 
 fn content(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i * 7 % 251) as u8).collect()
@@ -255,4 +255,144 @@ fn the_model_is_chosen_not_what_belongs_to_it() {
         let file = "m-Q4_0.gguf".to_owned();
         assert_eq!(planned.expect("a plan").kind, Kind::Gguf { file });
     }
+}
+
+#[test]
+fn a_search_says_the_licence_and_can_leave_out_large_models() {
+    let hub_srv = MockHub::start();
+    hub_srv.add("org/coder-GGUF", "coder-Q4_K_M.gguf", b"x");
+    hub_srv.add("org/talker-GGUF", "talker-Q4_K_M.gguf", b"x");
+    let about = |v| ("org/coder-GGUF".to_owned(), v);
+    hub_srv.state.lock().expect("lock").about.extend([about(
+        serde_json::json!({"tags": ["gguf", "license:apache-2.0"], "gated": "manual"}),
+    )]);
+    let hub = Hub::at(&hub_srv.base, None).expect("hub");
+    let rt = rt();
+    let found = rt
+        .block_on(hub.search_up_to("", true, 7, Some(12)))
+        .expect("found");
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].licence(), Some("apache-2.0"));
+    assert!(found[0].is_gated() && !found[1].is_gated());
+    assert_eq!(found[1].licence(), None);
+    let asked = hub_srv.state.lock().expect("lock").log[0].0.clone();
+    for part in [
+        "filter=gguf",
+        "limit=7",
+        "num_parameters=max%3A12B",
+        "expand=tags",
+    ] {
+        assert!(asked.contains(part), "{asked}");
+    }
+    let found = rt.block_on(hub.search("CODER", true, 7)).expect("found");
+    assert_eq!(found.len(), 1);
+    let asked = hub_srv.state.lock().expect("lock").log[1].0.clone();
+    assert!(!asked.contains("num_parameters"), "{asked}");
+}
+
+/// The repository's one file, and where its unfinished download is.
+fn one(srv: &MockHub, cache: &Cache, model: &[u8]) -> (Hub, RepoFile, std::path::PathBuf) {
+    srv.add("org/one", "one-Q4_K_M.gguf", model);
+    let hub = Hub::at(&srv.base, None).expect("hub");
+    let files = rt().block_on(hub.files("org/one", COMMIT)).expect("files");
+    let blobs = cache.repo_dir("org/one").join("blobs");
+    std::fs::create_dir_all(&blobs).expect("mkdir");
+    let part = blobs.join(format!("{}.incomplete", sha256(model)));
+    (hub, files[0].clone(), part)
+}
+
+/// The start page and `termos model pull` in a pane, at the same time: both
+/// wrote into the same file, and gigabytes were thrown away.
+#[test]
+fn one_file_is_fetched_by_one_at_a_time() {
+    let srv = MockHub::start();
+    let model = content(400_000);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = Cache::new(dir.path().to_owned());
+    let (hub, file, part) = one(&srv, &cache, &model);
+    srv.state.lock().expect("lock").slow = Some(std::time::Duration::from_millis(30));
+    let rt = rt();
+    let second = std::cell::RefCell::new(None);
+    let went = rt.block_on(async {
+        let begun = tokio::sync::Notify::new();
+        let mut on = |_| begun.notify_one();
+        let first = cache.pull(&hub, "org/one", COMMIT, &file, &mut on);
+        let other = async {
+            begun.notified().await;
+            let mut on = |_| {};
+            let went = cache.pull(&hub, "org/one", COMMIT, &file, &mut on).await;
+            *second.borrow_mut() = Some(went);
+        };
+        tokio::join!(first, other).0
+    });
+    let path = went.expect("the first one is not disturbed");
+    assert!(std::fs::read(path).expect("read") == model);
+    let second = second.into_inner().expect("it was tried");
+    assert!(matches!(second, Err(PullError::Busy { .. })), "{second:?}");
+    assert!(!part.exists());
+    // Afterwards it is simply there.
+    let again = rt.block_on(cache.pull(&hub, "org/one", COMMIT, &file, &mut |_| {}));
+    assert!(again.is_ok());
+}
+
+/// More than the whole file is there (two wrote at once, before): it is not
+/// kept in front of the new download.
+#[test]
+fn too_much_of_a_file_is_thrown_away() {
+    let srv = MockHub::start();
+    let model = content(50_000);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = Cache::new(dir.path().to_owned());
+    let (hub, file, part) = one(&srv, &cache, &model);
+    std::fs::write(&part, vec![1u8; 60_000]).expect("write");
+    let path = rt()
+        .block_on(cache.pull(&hub, "org/one", COMMIT, &file, &mut |_| {}))
+        .expect("downloaded");
+    assert!(std::fs::read(path).expect("read") == model, "spoiled");
+}
+
+/// What is here of a large model takes a while to read. It is shown at once,
+/// and between the pieces the user can stop it.
+#[test]
+fn reading_what_is_here_can_be_stopped() {
+    use std::future::Future as _;
+    use std::task::Poll;
+    let srv = MockHub::start();
+    let model = content(9_000_000);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = Cache::new(dir.path().to_owned());
+    let (_, file, part) = one(&srv, &cache, &model);
+    std::fs::write(&part, &model[..8_000_000]).expect("write");
+    // Nobody is there: once all is read, the download fails at once.
+    let nobody = Hub::at("http://127.0.0.1:9", None).expect("hub");
+    let mut done = Vec::new();
+    let reads = rt().block_on(async {
+        let mut on = |p: Progress| done.push(p.done);
+        let mut pull = std::pin::pin!(cache.pull(&nobody, "org/one", COMMIT, &file, &mut on));
+        let mut times = 0;
+        std::future::poll_fn(|cx| {
+            times += 1;
+            match pull.as_mut().poll(cx) {
+                Poll::Pending if times < 7 => Poll::Pending,
+                Poll::Pending => Poll::Ready(true),
+                Poll::Ready(_) => Poll::Ready(false),
+            }
+        })
+        .await
+    });
+    assert!(reads, "it was read to its end in one go");
+    assert_eq!(done, [8_000_000]);
+}
+
+/// A refusal leaves nothing behind that looks like a download.
+#[test]
+fn a_refused_file_leaves_nothing_behind() {
+    let srv = MockHub::start();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = Cache::new(dir.path().to_owned());
+    let (hub, file, part) = one(&srv, &cache, &content(5_000));
+    srv.state.lock().expect("lock").token = Some("fixture".into());
+    let went = rt().block_on(cache.pull(&hub, "org/one", COMMIT, &file, &mut |_| {}));
+    assert!(matches!(went, Err(PullError::Hub(_))), "{went:?}");
+    assert!(!part.exists());
 }

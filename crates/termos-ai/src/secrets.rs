@@ -15,6 +15,10 @@
 //!   process. The server, its windows and `termos secret` in a pane all use
 //!   it: each looks before it reads or writes whether another has changed
 //!   it, and writes under a lock (`secrets.lock`).
+//! - **Both** (`store = "auto"`, D-153): a new key goes into the keyring where
+//!   one answers, else into the file. One is looked for in both, the keyring
+//!   first: a shell without a keyring (ssh) makes a file, and the keys in the
+//!   keyring must not be gone by that.
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -90,9 +94,46 @@ struct FileBody {
     secrets: BTreeMap<String, String>,
 }
 
-/// Where secrets are read and written.
+/// The keyring's side of a [`SecretStore`] (tests have one of their own).
+trait Ring: Send + Sync {
+    fn get(&self, name: &str) -> Result<Option<SecretString>, SecretError>;
+    fn set(&self, name: &str, value: &SecretString) -> Result<(), SecretError>;
+    /// Whether it was there.
+    fn remove(&self, name: &str) -> Result<bool, SecretError>;
+}
+
+/// The system's own.
+struct Os;
+
+impl Ring for Os {
+    fn get(&self, name: &str) -> Result<Option<SecretString>, SecretError> {
+        match keyring_entry(name)?.get_password() {
+            Ok(v) => Ok(Some(SecretString::from(v))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(keyring_err(&e)),
+        }
+    }
+
+    fn set(&self, name: &str, value: &SecretString) -> Result<(), SecretError> {
+        keyring_entry(name)?
+            .set_password(value.expose_secret())
+            .map_err(|e| keyring_err(&e))
+    }
+
+    fn remove(&self, name: &str) -> Result<bool, SecretError> {
+        match keyring_entry(name)?.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(e) => Err(keyring_err(&e)),
+        }
+    }
+}
+
+/// Where secrets are read and written: the keyring, the file, or both.
 pub struct SecretStore {
-    backend: Backend,
+    ring: Option<Box<dyn Ring>>,
+    /// The secrets file is used.
+    file: bool,
     path: PathBuf,
     unlocked: Mutex<Option<Unlocked>>,
     /// scrypt work factor (log2 N) for writing the file; `None`: age's
@@ -103,7 +144,7 @@ pub struct SecretStore {
 impl std::fmt::Debug for SecretStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecretStore")
-            .field("backend", &self.backend)
+            .field("backend", &self.backend())
             .field("path", &self.path)
             .field("locked", &self.is_locked())
             .finish_non_exhaustive()
@@ -111,31 +152,39 @@ impl std::fmt::Debug for SecretStore {
 }
 
 impl SecretStore {
-    /// The store `kind` names. `auto` is the secrets file if it exists,
-    /// else the keyring when it answers, else the file. Resolving `auto`
-    /// may ask the keyring service (a D-Bus call), so call this off the
-    /// event loop.
+    /// The store `kind` names. `auto` is the keyring, when it answers, and
+    /// the secrets file. Finding that out may ask the keyring service (a D-Bus
+    /// call), so call this off the event loop.
     pub fn open(kind: SecretStoreKind, data_dir: &Path) -> Self {
         let path = file_path(data_dir);
-        let backend = match kind {
-            SecretStoreKind::Keyring => Backend::Keyring,
-            SecretStoreKind::File => Backend::File,
-            SecretStoreKind::Auto if path.exists() => Backend::File,
-            SecretStoreKind::Auto => match keyring_works() {
-                Ok(()) => Backend::Keyring,
-                Err(e) => {
-                    tracing::info!("using the secrets file: the keyring is not available: {e}");
-                    Backend::File
-                }
-            },
-        };
-        Self::with_backend(backend, path)
+        match kind {
+            SecretStoreKind::Keyring => Self::with_backend(Backend::Keyring, path),
+            SecretStoreKind::File => Self::with_backend(Backend::File, path),
+            SecretStoreKind::Auto => {
+                let ring: Option<Box<dyn Ring>> = match keyring_works() {
+                    Ok(()) => Some(Box::new(Os)),
+                    Err(e) => {
+                        tracing::info!("using the secrets file: the keyring is not available: {e}");
+                        None
+                    }
+                };
+                Self::with(ring, true, path)
+            }
+        }
     }
 
-    /// A store using `backend`, with the secrets file at `path`.
+    /// A store using `backend` alone, with the secrets file at `path`.
     pub fn with_backend(backend: Backend, path: PathBuf) -> Self {
+        match backend {
+            Backend::Keyring => Self::with(Some(Box::new(Os)), false, path),
+            Backend::File => Self::with(None, true, path),
+        }
+    }
+
+    fn with(ring: Option<Box<dyn Ring>>, file: bool, path: PathBuf) -> Self {
         Self {
-            backend,
+            ring,
+            file,
             path,
             unlocked: Mutex::new(None),
             work_factor: None,
@@ -149,22 +198,49 @@ impl SecretStore {
         self
     }
 
+    /// Where a key is stored.
     pub fn backend(&self) -> Backend {
-        self.backend
+        if self.ring.is_some() {
+            Backend::Keyring
+        } else {
+            Backend::File
+        }
     }
 
     pub fn file(&self) -> &Path {
         &self.path
     }
 
-    /// Whether the secrets file exists.
+    /// Whether a secrets file is there and used.
     pub fn file_exists(&self) -> bool {
-        self.path.exists()
+        self.file && self.path.exists()
     }
 
-    /// Whether reading needs [`SecretStore::unlock`] first.
+    /// Whether the secrets file is there and needs [`SecretStore::unlock`]
+    /// first. The keyring may have a key all the same: see
+    /// [`SecretStore::needs_passphrase`].
     pub fn is_locked(&self) -> bool {
-        self.backend == Backend::File && self.file_exists() && self.lock().is_none()
+        self.file_exists() && self.lock().is_none()
+    }
+
+    /// Whether `name` cannot be read without the file's passphrase.
+    pub fn needs_passphrase(&self, name: &str) -> bool {
+        matches!(self.get(name), Err(SecretError::Locked))
+    }
+
+    /// Where a key that was just stored is, in the user's words: other shells
+    /// may not see it.
+    pub fn stored_in(&self) -> String {
+        match (self.backend(), self.file) {
+            (Backend::Keyring, true) if self.is_locked() => format!(
+                "{}. The secrets file ({}) may have an older one of that name, which is used where \
+                 no keyring answers",
+                Backend::Keyring,
+                self.path.display()
+            ),
+            (Backend::Keyring, _) => Backend::Keyring.to_string(),
+            (Backend::File, _) => format!("{} ({})", Backend::File, self.path.display()),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Unlocked>> {
@@ -280,105 +356,122 @@ impl SecretStore {
 
     /// The secret called `name`.
     pub fn get(&self, name: &str) -> Result<SecretString, SecretError> {
-        check_name(name)?;
-        match self.backend {
-            Backend::Keyring => {
-                let entry = keyring_entry(name)?;
-                match entry.get_password() {
-                    Ok(v) => Ok(SecretString::from(v)),
-                    Err(keyring::Error::NoEntry) => Err(SecretError::NotFound(name.to_owned())),
-                    Err(e) => Err(keyring_err(&e)),
-                }
-            }
-            Backend::File => {
-                let mut open = self.lock();
-                self.current(&mut open)?
-                    .and_then(|u| u.values.get(name))
-                    .map(|v| SecretString::from(v.expose_secret().to_owned()))
-                    .ok_or_else(|| SecretError::NotFound(name.to_owned()))
-            }
-        }
+        self.find(name).map(|(v, _)| v)
     }
 
-    /// Stores `value` as `name` (replacing any old value). The file store
-    /// must be unlocked (or created) first.
-    pub fn set(&self, name: &str, value: SecretString) -> Result<(), SecretError> {
+    /// The secret called `name`, and which of the two has it.
+    pub fn find(&self, name: &str) -> Result<(SecretString, Backend), SecretError> {
         check_name(name)?;
-        match self.backend {
-            Backend::Keyring => keyring_entry(name)?
-                .set_password(value.expose_secret())
-                .map_err(|e| keyring_err(&e)),
-            Backend::File => {
-                let mut open = self.lock();
-                // Not worth waiting for.
-                if self.current(&mut open)?.is_none() {
-                    return Err(SecretError::NoFile);
-                }
-                let _held = self.hold()?;
-                let known = self.current(&mut open)?.ok_or(SecretError::NoFile)?;
-                let old = known.values.insert(name.to_owned(), value);
-                match self.write_file(&known.values, &known.passphrase) {
-                    Ok(sealed) => known.sealed = sealed,
-                    Err(e) => {
-                        // Keep memory and disk the same.
-                        match old {
-                            Some(v) => known.values.insert(name.to_owned(), v),
-                            None => known.values.remove(name),
-                        };
-                        return Err(e);
-                    }
-                }
-                Ok(())
-            }
+        let missing = || SecretError::NotFound(name.to_owned());
+        let in_ring = match &self.ring {
+            Some(ring) => match ring.get(name) {
+                Ok(Some(v)) => return Ok((v, Backend::Keyring)),
+                Ok(None) => missing(),
+                // The file may have it.
+                Err(e) => e,
+            },
+            None => missing(),
+        };
+        if !self.file {
+            return Err(in_ring);
         }
+        let mut open = self.lock();
+        self.current(&mut open)?
+            .and_then(|u| u.values.get(name))
+            .map(|v| SecretString::from(v.expose_secret().to_owned()))
+            .map(|v| (v, Backend::File))
+            .ok_or(in_ring)
     }
 
-    /// Removes `name`; whether it existed.
+    /// Stores `value` as `name` (replacing any old value), and says where.
+    /// The secrets file must be unlocked (or created) first when it goes
+    /// there ([`SecretStore::backend`]).
+    pub fn set(&self, name: &str, value: SecretString) -> Result<Backend, SecretError> {
+        check_name(name)?;
+        let Some(ring) = &self.ring else {
+            self.set_in_file(name, value)?;
+            return Ok(Backend::File);
+        };
+        ring.set(name, &value)?;
+        // An older one in the file would be what a shell without the keyring
+        // finds.
+        let old = {
+            let mut open = self.lock();
+            self.file
+                && matches!(self.current(&mut open), Ok(Some(u)) if u.values.contains_key(name))
+        };
+        if old && let Err(e) = self.set_in_file(name, value) {
+            tracing::warn!("the secrets file keeps an older {name}: {e}");
+        }
+        Ok(Backend::Keyring)
+    }
+
+    fn set_in_file(&self, name: &str, value: SecretString) -> Result<(), SecretError> {
+        let mut open = self.lock();
+        // Not worth waiting for.
+        if self.current(&mut open)?.is_none() {
+            return Err(SecretError::NoFile);
+        }
+        let _held = self.hold()?;
+        let known = self.current(&mut open)?.ok_or(SecretError::NoFile)?;
+        let old = known.values.insert(name.to_owned(), value);
+        match self.write_file(&known.values, &known.passphrase) {
+            Ok(sealed) => known.sealed = sealed,
+            Err(e) => {
+                // Keep memory and disk the same.
+                match old {
+                    Some(v) => known.values.insert(name.to_owned(), v),
+                    None => known.values.remove(name),
+                };
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes `name` wherever it is; whether it existed.
     pub fn remove(&self, name: &str) -> Result<bool, SecretError> {
         check_name(name)?;
-        match self.backend {
-            Backend::Keyring => match keyring_entry(name)?.delete_credential() {
-                Ok(()) => Ok(true),
-                Err(keyring::Error::NoEntry) => Ok(false),
-                Err(e) => Err(keyring_err(&e)),
-            },
-            Backend::File => {
-                let mut open = self.lock();
-                if self.current(&mut open)?.is_none() {
-                    return Ok(false);
-                }
-                let _held = self.hold()?;
-                let Some(known) = self.current(&mut open)? else {
-                    return Ok(false);
-                };
-                let Some(old) = known.values.remove(name) else {
-                    return Ok(false);
-                };
-                match self.write_file(&known.values, &known.passphrase) {
-                    Ok(sealed) => known.sealed = sealed,
-                    Err(e) => {
-                        known.values.insert(name.to_owned(), old);
-                        return Err(e);
-                    }
-                }
-                Ok(true)
+        let from_ring = match &self.ring {
+            Some(ring) => ring.remove(name)?,
+            None => false,
+        };
+        Ok(self.file && self.remove_from_file(name)? || from_ring)
+    }
+
+    fn remove_from_file(&self, name: &str) -> Result<bool, SecretError> {
+        let mut open = self.lock();
+        if self.current(&mut open)?.is_none() {
+            return Ok(false);
+        }
+        let _held = self.hold()?;
+        let Some(known) = self.current(&mut open)? else {
+            return Ok(false);
+        };
+        let Some(old) = known.values.remove(name) else {
+            return Ok(false);
+        };
+        match self.write_file(&known.values, &known.passphrase) {
+            Ok(sealed) => known.sealed = sealed,
+            Err(e) => {
+                known.values.insert(name.to_owned(), old);
+                return Err(e);
             }
         }
+        Ok(true)
     }
 
     /// The names in the secrets file (it must be unlocked). The keyring
-    /// cannot list what it holds: `None`.
+    /// cannot list what it holds: `None` where there is only that.
     pub fn names(&self) -> Result<Option<Vec<String>>, SecretError> {
-        match self.backend {
-            Backend::Keyring => Ok(None),
-            Backend::File => {
-                let mut open = self.lock();
-                let known = self.current(&mut open)?;
-                Ok(Some(known.map_or_else(Vec::new, |u| {
-                    u.values.keys().cloned().collect()
-                })))
-            }
+        if !self.file {
+            return Ok(None);
         }
+        let mut open = self.lock();
+        let known = self.current(&mut open)?;
+        Ok(Some(known.map_or_else(Vec::new, |u| {
+            u.values.keys().cloned().collect()
+        })))
     }
 
     /// Writes the file, for whoever holds it ([`Self::hold`]), and gives back
@@ -711,6 +804,95 @@ mod tests {
             Err(SecretError::File { .. })
         ));
         assert!(std::fs::read(&file).expect("file").ends_with(b"broken"));
+    }
+
+    /// A keyring in memory; `false`: it does not answer any more.
+    #[derive(Default)]
+    struct FakeRing(
+        Mutex<BTreeMap<String, String>>,
+        std::sync::atomic::AtomicBool,
+    );
+
+    impl FakeRing {
+        fn answers(&self) -> Result<(), SecretError> {
+            if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(SecretError::NoKeyring("gone".into()));
+            }
+            Ok(())
+        }
+    }
+
+    impl Ring for std::sync::Arc<FakeRing> {
+        fn get(&self, name: &str) -> Result<Option<SecretString>, SecretError> {
+            self.answers()?;
+            Ok(self.0.lock().expect("ring").get(name).map(|v| s(v)))
+        }
+
+        fn set(&self, name: &str, value: &SecretString) -> Result<(), SecretError> {
+            self.answers()?;
+            let v = value.expose_secret().to_owned();
+            self.0.lock().expect("ring").insert(name.to_owned(), v);
+            Ok(())
+        }
+
+        fn remove(&self, name: &str) -> Result<bool, SecretError> {
+            self.answers()?;
+            Ok(self.0.lock().expect("ring").remove(name).is_some())
+        }
+    }
+
+    /// `store = "auto"`: a shell without a keyring makes a file. The keys in
+    /// the keyring are there all the same, and those of the file too.
+    #[test]
+    fn a_key_is_found_in_whichever_of_the_two_has_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("secrets.age");
+        let ring = std::sync::Arc::new(FakeRing::default());
+        let desktop = || {
+            SecretStore::with(Some(Box::new(ring.clone())), true, path.clone()).with_work_factor(2)
+        };
+        let value = |st: &SecretStore, name: &str| {
+            let v = st
+                .find(name)
+                .map(|(v, at)| (v.expose_secret().to_owned(), at));
+            v.map_err(|e| e.to_string())
+        };
+        let is = |v: &str, at| Ok((v.to_owned(), at));
+        let before = desktop();
+        assert_eq!(before.set("one", s("1")).expect("set"), Backend::Keyring);
+        assert_eq!(before.stored_in(), "the OS keyring");
+        // Over ssh.
+        let ssh = store(dir.path());
+        ssh.create(s("pass phrase")).expect("create");
+        assert_eq!(ssh.set("two", s("2")).expect("set"), Backend::File);
+        assert!(ssh.stored_in().contains("secrets.age"));
+        // A new process on the desktop, and the one that ran already. No
+        // passphrase for what the keyring has.
+        for st in [desktop(), before] {
+            assert_eq!(value(&st, "one"), is("1", Backend::Keyring));
+            assert!(!st.needs_passphrase("one") && st.needs_passphrase("two"));
+            st.unlock(s("pass phrase")).expect("unlock");
+            assert_eq!(value(&st, "two"), is("2", Backend::File));
+            assert!(matches!(st.get("three"), Err(SecretError::NotFound(_))));
+        }
+        // New ones go where they went before the file was there. An older one
+        // in the file does not stay behind.
+        let st = desktop();
+        assert_eq!(st.set("three", s("3")).expect("set"), Backend::Keyring);
+        assert!(st.stored_in().contains("may have an older one"));
+        st.unlock(s("pass phrase")).expect("unlock");
+        assert_eq!(st.set("two", s("new")).expect("set"), Backend::Keyring);
+        assert_eq!(value(&ssh, "two"), is("new", Backend::File));
+        assert!(ssh.get("three").is_err(), "nothing else is copied there");
+        // Gone is gone, from both.
+        assert!(st.remove("two").expect("remove"));
+        assert!(matches!(st.get("two"), Err(SecretError::NotFound(_))));
+        assert!(matches!(ssh.get("two"), Err(SecretError::NotFound(_))));
+        // A keyring that has stopped answering does not hide the file.
+        ssh.set("two", s("2")).expect("set");
+        ring.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(value(&st, "two"), is("2", Backend::File));
+        assert!(matches!(st.get("one"), Err(SecretError::NoKeyring(_))));
     }
 
     /// Nothing to ask a passphrase for.

@@ -1,0 +1,63 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ The key for lab
+
+ Your settings have lab at
+ http://lab.example.com/v1, but
+ not its key. Paste it here.
+
+ ! The way there is not
+ encrypted: others in the network
+ could read the key and what you
+ write.
+
+ Key: ▏
+
+ [Check and store  Enter]
+ [Back  Esc]
+
+ TermOS asks
+ http://lab.example.com/v1 for
+ its list of models with it. Only
+ a key that works is stored: in
+ this computer's keyring, or in a
+ file locked with a passphrase.
+ Never in your settings.
+
+ Esc back · Enter goes on
+── 70 columns ──
+ The key for lab
+
+ Your settings have lab at http://lab.example.com/v1, but not its
+ key. Paste it here.
+
+ ! The way there is not encrypted: others in the network could read
+ the key and what you write.
+
+ Key: ▏
+
+ [Check and store  Enter] [Back  Esc]
+
+ TermOS asks http://lab.example.com/v1 for its list of models with
+ it. Only a key that works is stored: in this computer's keyring, or
+ in a file locked with a passphrase. Never in your settings.
+
+ Esc back · Enter goes on
+── 106 columns ──
+ The key for lab
+
+ Your settings have lab at http://lab.example.com/v1, but not its key. Paste it here.
+
+ ! The way there is not encrypted: others in the network could read the key and what you write.
+
+ Key: ▏
+
+ [Check and store  Enter] [Back  Esc]
+
+ TermOS asks http://lab.example.com/v1 for its list of models with it. Only a key that works is stored:
+ in this computer's keyring, or in a file locked with a passphrase. Never in your settings.
+
+ Esc back · Enter goes on

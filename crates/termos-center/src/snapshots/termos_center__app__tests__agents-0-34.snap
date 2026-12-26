@@ -5,7 +5,8 @@ expression: screen
   Overview   AI   System   History
 ──────────────────────────────────
  Agents
- No agent is running. [New agent]
+ No agent is running.
+ [New agent  n] [Get started  g]
 
  Usage · last 24 h
    fixture/fixture-coder         …
@@ -15,7 +16,6 @@ expression: screen
  Models      router not running ·…
  MCP servers files (mcp-files)
  CLI agents  [claude (1 open)]
-
 
 
 

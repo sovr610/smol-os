@@ -18,6 +18,10 @@ tools to work with its windows, and shows their usage in the command center.
 
 ## Quick start
 
+Press `C-b a`. With nothing set up yet, [AI: get started](ai-start.md) opens: it
+takes a key, tries it, stores it and writes the settings, or finds a model for
+your computer. By hand it goes like this:
+
 1. Add a provider to `~/.config/termos/config.toml`:
 
    ```toml
@@ -214,7 +218,7 @@ The window says what is wrong and what to do.
 | What it says | What TermOS does |
 | --- | --- |
 | too many requests, overloaded, failed, no connection | tries again, four times in all, unless a part of the answer is there. It waits as long as the server asks, up to a minute; if that is longer, it says when to come back |
-| the key is missing, wrong, or may not do this | stops. Store the right key, then open the conversation again (`C-b A`) |
+| the key is missing, wrong, or may not do this | stops. Store the right key ([AI: get started](ai-start.md) tries it first), then open the conversation again (`C-b A`) |
 | no credit left, or a spending limit reached | stops: asking again would not help |
 | the conversation is too long for the model | leaves out old results of tools and tries again, twice at most ([more](#when-a-conversation-gets-long)). Then it stops: `n` and Enter starts a new conversation |
 | an answer TermOS does not understand, such as a web page | stops. The `base-url` is wrong, the server does not have the API you set with `api`, or something else answered: a proxy, or a network that wants you to sign in |
@@ -247,13 +251,18 @@ kept in:
 store = "auto"   # auto | keyring | file
 ```
 
-`auto` uses the secrets file if there is one, else the keyring when it works,
-else the file.
+`auto` stores a key in the keyring where one answers, else in the secrets file,
+and looks for one in both, the keyring first. So a shell without a keyring (over
+SSH, say) can make the file, and the keys in your keyring are still found on the
+desktop. Such a shell does not see the keyring's keys: store them once more
+there. When you store a key in the keyring while the file is open, an older one
+of that name in the file is replaced too; a locked file keeps it, and
+`termos secret set` says so.
 
 ```sh
-termos secret set NAME      # asks for the value (or reads it from stdin)
-termos secret rm NAME
-termos secret list          # which keys the config names, and whether each is set
+termos secret set NAME      # asks for the value (or reads it from stdin), and says where it is
+termos secret rm NAME       # from both
+termos secret list          # which keys the config names, and whether and where each is set
 ```
 
 Keys are kept out of logs, audit records, saved conversations and snapshots.
@@ -264,7 +273,8 @@ credentials (`*_KEY`, `*_TOKEN`, `*SECRET*`, `AWS_*`, `SSH_AUTH_SOCK`…).
 
 A profile says which provider and model to use and what the agent may do.
 `agent.open` uses `[agents] default-profile` ("default"); `agent.open NAME`
-picks another.
+picks another. `agent.with PROVIDER [MODEL]` uses the default one with another
+provider.
 
 ```toml
 [agents.profiles.default]

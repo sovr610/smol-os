@@ -1,0 +1,47 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ A passphrase for your keys
+
+ The key works. This computer has
+ no keyring that TermOS can use,
+ so TermOS keeps keys in a file
+ of its own, locked with a
+ passphrase that you choose. You
+ type it once each time TermOS
+ has started. Nobody can open the
+ file without it, so write it
+ down.
+
+ New passphrase: ▏
+
+ [Go on  Enter] [Back  Esc]
+
+ Esc back · Enter goes on
+── 70 columns ──
+ A passphrase for your keys
+
+ The key works. This computer has no keyring that TermOS can use, so
+ TermOS keeps keys in a file of its own, locked with a passphrase
+ that you choose. You type it once each time TermOS has started.
+ Nobody can open the file without it, so write it down.
+
+ New passphrase: ▏
+
+ [Go on  Enter] [Back  Esc]
+
+ Esc back · Enter goes on
+── 106 columns ──
+ A passphrase for your keys
+
+ The key works. This computer has no keyring that TermOS can use, so TermOS keeps keys in a file of its
+ own, locked with a passphrase that you choose. You type it once each time TermOS has started. Nobody can
+ open the file without it, so write it down.
+
+ New passphrase: ▏
+
+ [Go on  Enter] [Back  Esc]
+
+ Esc back · Enter goes on

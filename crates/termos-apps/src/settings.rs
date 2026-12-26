@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect as TuiRect;
 use termos_core::app::{App, AppEffect, tui_style};
-use termos_core::config::{Config, DEFAULT_CONFIG};
+use termos_core::config::DEFAULT_CONFIG;
+use termos_core::config_edit;
 use termos_core::input::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseKind};
 use termos_render::cell::{Attrs, Style};
 use termos_render::theme::Theme;
-use toml_edit::{DocumentMut, Item, Table, Value};
+use toml_edit::{DocumentMut, Item, Value};
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -511,13 +512,7 @@ impl std::fmt::Debug for Settings {
 
 impl Settings {
     pub fn open(path: PathBuf) -> Self {
-        let doc = match std::fs::read_to_string(&path) {
-            Ok(text) => text
-                .parse::<DocumentMut>()
-                .map_err(|e| format!("{}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
-            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
-        };
+        let doc = read(&path);
         Self {
             path,
             doc,
@@ -636,34 +631,25 @@ impl Settings {
     }
 
     fn save(&mut self, s: &Setting, value: Value) -> AppEffect {
-        let Ok(doc) = &self.doc else {
+        if self.doc.is_err() {
             return AppEffect::None;
-        };
-        let mut edited = doc.clone();
-        if s.table.is_empty() {
-            edited[s.key] = Item::Value(value);
-        } else {
-            if !edited.contains_table(s.table) {
-                let mut t = Table::new();
-                t.set_implicit(false);
-                edited.insert(s.table, Item::Table(t));
-            }
-            edited[s.table][s.key] = Item::Value(value);
         }
-        let text = edited.to_string();
-        // Never write a file TermOS would refuse.
-        if let Err(e) = Config::parse(&text, &self.path) {
-            self.message = Some((format!("not saved: {e}"), true));
-            return AppEffect::Redraw;
-        }
-        match write_atomically(&self.path, &text) {
+        // The file as it is now: another window may have changed it.
+        let saved = config_edit::edit(&self.path, |doc| {
+            let table = match s.table {
+                "" => doc.as_table_mut(),
+                name => config_edit::table(doc, name),
+            };
+            config_edit::set(table, s.key, value);
+        });
+        match saved {
             Ok(()) => {
-                self.doc = Ok(edited);
+                self.doc = read(&self.path);
                 self.message = Some((format!("saved to {}", self.path.display()), false));
                 AppEffect::Command("config.reload".into())
             }
             Err(e) => {
-                self.message = Some((format!("cannot save {}: {e}", self.path.display()), true));
+                self.message = Some((e, true));
                 AppEffect::Redraw
             }
         }
@@ -742,13 +728,15 @@ fn render_zones(p: &ZonePicker, area: TuiRect, buf: &mut Buffer, theme: &Theme) 
     );
 }
 
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+/// The user's file; an empty one where there is none.
+fn read(path: &Path) -> Result<DocumentMut, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text
+            .parse::<DocumentMut>()
+            .map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
 }
 
 impl App for Settings {
@@ -935,6 +923,7 @@ impl App for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use termos_core::config::Config;
 
     #[test]
     fn every_setting_has_a_default_and_parses() {
@@ -1087,6 +1076,70 @@ mod tests {
             .map(|l| format!("{l}\n"))
             .collect();
         insta::assert_snapshot!("settings-window", snap);
+    }
+
+    fn change(s: &mut Settings, key: &str) {
+        let is_it = |x: &Setting| x.key == key;
+        s.selected = SETTINGS.iter().position(is_it).expect("listed");
+        assert_eq!(
+            s.handle_key(KeyEvent::plain(KeyCode::Right)),
+            AppEffect::Command("config.reload".into()),
+            "{:?}",
+            s.message
+        );
+    }
+
+    /// `agents = { … }` on one line, and what another window wrote meanwhile.
+    #[test]
+    fn nothing_else_in_the_file_is_lost() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let short = "agents = { history = false, providers = { lab = { kind = \"local\" } } }\n";
+        std::fs::write(&path, short).expect("write");
+        let mut s = Settings::open(path.clone());
+        change(&mut s, "undo");
+        config_edit::edit(&path, |d| {
+            let agents = config_edit::table(d, "agents");
+            let providers = config_edit::table(agents, "providers");
+            config_edit::set(config_edit::table(providers, "later"), "kind", "local");
+        })
+        .expect("another window");
+        change(&mut s, "claude-lsp");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let agents = Config::parse(&text, &path).expect("valid").agents;
+        assert!(
+            !agents.history && !agents.undo && agents.claude_lsp,
+            "{text}"
+        );
+        let names: Vec<&String> = agents.providers.keys().collect();
+        assert_eq!(names, ["lab", "later"], "{text}");
+    }
+
+    #[test]
+    fn a_comment_behind_a_value_stays() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[agents]\nundo = true # mine\n").expect("write");
+        change(&mut Settings::open(path.clone()), "undo");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(text, "[agents]\nundo = false # mine\n");
+    }
+
+    /// Many keep it with their other settings, and link to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_config_stays_linked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (real, link) = (
+            dir.path().join("dotfiles.toml"),
+            dir.path().join("config.toml"),
+        );
+        std::fs::write(&real, "[agents]\nundo = true\n").expect("write");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        change(&mut Settings::open(link.clone()), "undo");
+        assert!(link.is_symlink());
+        let text = std::fs::read_to_string(&real).expect("read");
+        assert_eq!(text, "[agents]\nundo = false\n");
     }
 
     #[test]

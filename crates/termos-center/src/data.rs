@@ -497,21 +497,29 @@ impl Live {
             .map(|e| e.url)
             .filter(|url| answers(url));
         let get = |k: &str| std::env::var(k).ok();
-        let dir = termos_models::cache::default_dir(self.config.models.cache.as_deref(), &get);
-        let installed = termos_models::cache::Cache::new(dir)
-            .repos()
-            .into_iter()
-            .map(|r| {
-                let size = r
-                    .snapshots
-                    .iter()
-                    .map(termos_models::cache::Snapshot::size)
-                    .sum();
-                (r.repo, size)
-            })
-            .collect();
-        ModelsInfo { router, installed }
+        ModelsInfo {
+            router,
+            installed: installed(&self.config.models, &get),
+        }
     }
+}
+
+/// The downloaded models, by the names the router gives them. The cache is
+/// shared with other programs, whose repositories need not be models at all.
+fn installed(
+    config: &termos_core::config::models::ModelsConfig,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, u64)> {
+    let home = get(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let own = config.cache.as_deref();
+    let own = own.map(|p| termos_ai::policy::expand_home(p, home.as_deref()));
+    let cache =
+        termos_models::cache::Cache::new(termos_models::cache::default_dir(own.as_deref(), get));
+    termos_models::catalog::scan(&cache, &config.servers)
+        .into_iter()
+        .filter(|m| m.missing == 0)
+        .map(|m| (m.id, m.size))
+        .collect()
 }
 
 /// Whether something listens at `url`'s host and port.
@@ -780,6 +788,29 @@ mod tests {
         let w = history(&records, Range::Week, NOW);
         assert_eq!(w.total_cost(), Some(9.75));
         assert_eq!(w.cpu.len(), 168);
+    }
+
+    /// `~` in `[models] cache`, and repositories that hold no model.
+    #[test]
+    fn models_are_counted_and_nothing_else() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let cache = termos_models::cache::Cache::new(home.path().join("models"));
+        for (repo, file) in [
+            ("org/talker", "talker-Q4_K_M.gguf"),
+            ("org/words", "tokenizer.json"),
+            ("org/half", "half-00001-of-00002.gguf"),
+        ] {
+            let dir = cache.snapshot_dir(repo, &"a".repeat(40));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(dir.join(file), "12345").expect("write");
+        }
+        let config = termos_core::config::models::ModelsConfig {
+            cache: Some("~/models".into()),
+            ..Default::default()
+        };
+        let there = home.path().display().to_string();
+        let get = |k: &str| matches!(k, "HOME" | "USERPROFILE").then(|| there.clone());
+        assert_eq!(installed(&config, &get), [("org/talker".to_owned(), 5)]);
     }
 
     #[test]

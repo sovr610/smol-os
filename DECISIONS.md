@@ -2185,6 +2185,20 @@ rewrite history.
 - **Alternatives:** a summary by the model (costs a request, and the owner wants no words changed); shortening a little each round (loses the cache each time); shortening at Anthropic, too (loses the thinking); a tokenizer for each model (many, and still an estimate); a fixed number of bytes a token (dense text ended conversations); setting Ollama's context from here (its owner does that).
 - **Known limits:** what was said, and files the agent writes, are never shortened and can fill a window alone; so can one pasted text. The length is an estimate until the provider has counted. That a server silently read less is a guess from its counts. Kept outputs go after 50 runs or 7 days. Anthropic's clearing is a beta.
 
+## D-153: M14f: a start page instead of an error
+- **Status:** Accepted · 2026-12-26 · amends D-058 (where a key is stored and looked for), D-066 (how a model is downloaded), D-094 ("no" to an installation), D-097 (an unused usage window) and D-148 (when the implicit provider is there)
+- **Context:** Every "AI" entry opened TermOS's own agent. Without a provider that was an error about `config.toml`, and what the user had typed was lost. A downloaded model or a CLI was not mentioned. With `store = "auto"`, one shell without a keyring hid all keys in the keyring from then on.
+- **Decision:**
+  - **One page with three ways,** each to the end: an agent CLI, an API key, a model on this computer. It opens where no configured provider could work (a router without a model, a company without a key, a default provider that is not there), and from an agent window that could not start. It says what is wrong with the settings and offers the missing key first.
+  - **The agent comes in the page's place,** in the same folder. TermOS's agent gets what was typed in its prompt, not sent; a CLI gets it as its first message. When the agent cannot be opened, the page stays.
+  - **A key goes only to the address the page names.** A provider of the same kind at another address is another one. The key is tried before it is stored, by listing the models, or, where a service lists them for everybody, at an address only a key opens. The page then says where the key is.
+  - **The provider is written into `config.toml`.** One that is there only gets its key. The default profile names the new one if it named none, or one that is not there, and there was one other at most.
+  - **Models of the Hub** are ranked by what fits with 32K of context and has tools, then by where they run, then by downloads. A list nobody has searched for leaves out models whose names say that they refuse nothing.
+  - **The download belongs to the server:** one at a time, it outlives its window and resumes. The unfinished file is locked, for `termos model pull` too. A question comes first when it takes more than half of the free disk.
+  - **`store = "auto"` is both:** a key goes into the keyring where one answers, else into the file, and is looked for in both, the keyring first. An older copy in an open file is renewed.
+- **Alternatives:** a wizard at the first start (most people come for a terminal first); a key asked for in the agent's window (one way of three); the config's address for a company's key (it would go where nobody was told); the file first (its passphrase each time, for keys the keyring has); storing a key untried (the error comes later, elsewhere); fixed recommendations of models (names would be in the code, and old soon).
+- **Known limits:** a shell without a keyring does not see the keyring's keys, and two copies of a key can differ. Who has both a keyring and a file may be asked to open the keyring; `store = "file"` avoids that. The size of a model is known only as far as the Hub knows it. Other programs that use the same cache do not know the lock. The words for what a computer is good for are a rule of thumb.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

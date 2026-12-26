@@ -5676,6 +5676,7 @@ dependencies = [
  "insta",
  "jiff",
  "ratatui-core",
+ "secrecy",
  "serde",
  "serde_json",
  "tempfile",

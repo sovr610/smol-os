@@ -54,6 +54,17 @@ pub enum AppEffect {
         dir: std::path::PathBuf,
         text: String,
     },
+    /// The window goes, and what `command` opens (`agent.open`, `agent.with`,
+    /// `agent.external`, `start.open`) comes in its place, for the folder
+    /// `dir`. `first`: what the user has typed already, for its prompt.
+    Instead {
+        command: String,
+        dir: Option<std::path::PathBuf>,
+        first: Option<String>,
+    },
+    /// Open a web address in the user's browser, or copy it where TermOS
+    /// cannot.
+    OpenUrl(String),
 }
 
 /// What the agent that works in a folder last said, when its turn ended.
@@ -381,9 +392,14 @@ impl std::fmt::Debug for dyn Launcher {
 pub enum LaunchKind {
     /// A new agent session (`agent.open [profile]`).
     Agent,
+    /// The same with a provider and perhaps a model: "PROVIDER [MODEL]"
+    /// (`agent.with`).
+    AgentWith,
     /// A saved agent conversation, or a list to pick one
     /// (`agent.resume [id]`).
     AgentResume,
+    /// The ways to an AI agent, for who has none yet (`start.open`, D-153).
+    Start,
     /// The audit log viewer (`audit.open [session]`).
     Audit,
     /// The command center (`center.open`, D-093).

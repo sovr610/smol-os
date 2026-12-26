@@ -1,0 +1,31 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ The key works
+
+ It is stored in the OS keyring,
+ as lab. New conversations use
+ lab.
+
+ [Talk to the agent  Enter]
+ [Back  Esc]
+
+ Esc back
+── 70 columns ──
+ The key works
+
+ It is stored in the OS keyring, as lab. New conversations use lab.
+
+ [Talk to the agent  Enter] [Back  Esc]
+
+ Esc back
+── 106 columns ──
+ The key works
+
+ It is stored in the OS keyring, as lab. New conversations use lab.
+
+ [Talk to the agent  Enter] [Back  Esc]
+
+ Esc back

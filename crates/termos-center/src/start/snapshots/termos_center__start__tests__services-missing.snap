@@ -1,0 +1,69 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ An API key
+
+ Whose key is it? With no key
+ yet, choose a company: the next
+ page says where to get one.
+
+ ▸ 1 lab
+     In your settings already,
+     but its key is missing. At
+     http://lab.example.com/v1.
+   2 Anthropic
+   3 OpenAI
+     In your settings already,
+     but its key is missing.
+   4 Moonshot (Kimi)
+   5 OpenRouter
+   6 Another server
+     One of your own or your
+     company's: Ollama, LM
+     Studio, vLLM and others that
+     speak OpenAI's API.
+
+ [Back  Esc]
+
+ Esc back · ↑↓ choose
+── 70 columns ──
+ An API key
+
+ Whose key is it? With no key yet, choose a company: the next page
+ says where to get one.
+
+ ▸ 1 lab
+     In your settings already, but its key is missing. At
+     http://lab.example.com/v1.
+   2 Anthropic
+   3 OpenAI
+     In your settings already, but its key is missing.
+   4 Moonshot (Kimi)
+   5 OpenRouter
+   6 Another server
+     One of your own or your company's: Ollama, LM Studio, vLLM and
+     others that speak OpenAI's API.
+
+ [Back  Esc]
+
+ Esc back · ↑↓ choose · Enter opens
+── 106 columns ──
+ An API key
+
+ Whose key is it? With no key yet, choose a company: the next page says where to get one.
+
+ ▸ 1 lab
+     In your settings already, but its key is missing. At http://lab.example.com/v1.
+   2 Anthropic
+   3 OpenAI
+     In your settings already, but its key is missing.
+   4 Moonshot (Kimi)
+   5 OpenRouter
+   6 Another server
+     One of your own or your company's: Ollama, LM Studio, vLLM and others that speak OpenAI's API.
+
+ [Back  Esc]
+
+ Esc back · ↑↓ choose · Enter opens

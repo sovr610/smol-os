@@ -16,6 +16,9 @@ other tool that speaks the OpenAI API can use it too.
 
 ## Quick start
 
+In a window: [AI: get started](ai-start.md#a-model-on-this-computer) finds models
+that fit your computer, downloads one and opens the agent with it. In a shell:
+
 ```sh
 termos model recommend                  # what this machine can run
 termos model search qwen                # GGUF models on the Hub
@@ -64,9 +67,10 @@ more bits keep more quality. Models split into parts (`-00001-of-00003.gguf`) ar
 whole.
 
 Downloads **resume**: run the same command again after an interruption and it
-continues where it stopped. Each file is checked against the Hub's SHA-256
-(or git checksum, for small files) and deleted if it does not match. A pull
-pins the commit the revision pointed to, so a branch that moves meanwhile
+continues where it stopped. A file is downloaded by one window or command at a
+time; a second one says so and ends. Each file is checked against the Hub's
+SHA-256 (or git checksum, for small files) and deleted if it does not match. A
+pull pins the commit the revision pointed to, so a branch that moves meanwhile
 never mixes files.
 
 **Gated and private models** need a Hugging Face token. Store it once and

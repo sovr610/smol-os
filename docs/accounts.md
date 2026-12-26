@@ -165,6 +165,9 @@ or `tos usage`. For every account of each CLI:
 Below them, TermOS's own agents by provider, with their cost where prices
 are known. The command center counts every account's tokens too.
 
+When no agent has been used here yet, `g` or **[Get started]** leads to
+[the ways to one](ai-start.md).
+
 ## What TermOS reads
 
 The numbers come from the logs the CLIs keep in each account's folder

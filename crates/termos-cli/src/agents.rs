@@ -5,6 +5,7 @@
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use clap::Subcommand;
@@ -13,6 +14,15 @@ use termos_ai::secrets::{Backend, SecretError, SecretStore};
 use termos_ai::{audit, external, history, sandbox};
 use termos_core::config::Config;
 use termos_core::paths::Paths;
+
+use crate::coding_agents::Resolved;
+
+const NO_PROVIDER: &str = "no providers are configured: “Get started” in the TermOS menu (AI agents) \
+                           sets one up, or add one under [agents.providers.<name>] in config.toml \
+                           (docs/agents.md)";
+
+/// An agent CLI that fails within this time has not been used.
+const AT_ONCE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum SecretCmd {
@@ -291,6 +301,9 @@ fn ask_command(
     // the terminal to type its passphrase.
     // A downloaded model needs no settings.
     let agents = &crate::local_provider::with(config);
+    if agents.providers.is_empty() {
+        bail!(NO_PROVIDER);
+    }
     let profile = agents
         .profiles
         .get(&ask.profile)
@@ -301,14 +314,12 @@ fn ask_command(
             .then(|| agents.providers.keys().next().cloned())
             .flatten()
     });
-    let needs_key = provider
+    let key = provider
         .as_ref()
         .and_then(|p| agents.providers.get(p))
-        .is_some_and(|p| p.key.is_some());
+        .and_then(|p| p.key.as_ref());
     let store = SecretStore::open(config.secrets.store, &paths.data_dir);
-    if needs_key
-        && store.is_locked()
-        && store.file_exists()
+    if key.is_some_and(|k| store.needs_passphrase(k.name()))
         && (std::io::stdin().is_terminal() || std::io::stderr().is_terminal())
     {
         store.unlock(read_hidden(&format!(
@@ -570,15 +581,33 @@ pub(crate) fn read_hidden(prompt: &str) -> anyhow::Result<SecretString> {
     result.map(|()| SecretString::from(text))
 }
 
-/// Opens the configured store, unlocking (or creating) the secrets file
-/// when `need_open` says so.
+/// What the secret store is opened for: whether that needs the secrets file,
+/// and so its passphrase.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum For<'a> {
+    Looking,
+    /// To read this one.
+    Reading(&'a str),
+    Storing,
+    Removing,
+}
+
+/// Opens the configured store, unlocking (or creating) the secrets file where
+/// it is needed: the keyring may have the key, or be the place for it.
 pub(crate) fn open_store(
     config: &Config,
     paths: &Paths,
-    need_open: bool,
+    what: For<'_>,
 ) -> anyhow::Result<SecretStore> {
     let store = SecretStore::open(config.secrets.store, &paths.data_dir);
-    if store.backend() == Backend::File && need_open {
+    let stores_in_file = matches!(what, For::Storing) && store.backend() == Backend::File;
+    let needed = match what {
+        For::Looking => false,
+        For::Reading(name) => store.needs_passphrase(name),
+        For::Storing => stores_in_file,
+        For::Removing => store.is_locked(),
+    };
+    if needed {
         if store.file_exists() {
             let pass = read_hidden(&format!("Passphrase for {}", store.file().display()))?;
             store.unlock(pass)?;
@@ -638,12 +667,12 @@ pub(crate) fn secret_command(
             if value.expose_secret().is_empty() {
                 bail!("the value is empty");
             }
-            let store = open_store(&config, paths, true)?;
+            let store = open_store(&config, paths, For::Storing)?;
             store.set(name, value)?;
-            println!("stored {name} in {}", store.backend());
+            println!("stored {name} in {}", store.stored_in());
         }
         SecretCmd::Remove { name } => {
-            let store = open_store(&config, paths, true)?;
+            let store = open_store(&config, paths, For::Removing)?;
             if store.remove(name)? {
                 println!("removed {name}");
             } else {
@@ -651,13 +680,17 @@ pub(crate) fn secret_command(
             }
         }
         SecretCmd::List => {
-            let store = open_store(&config, paths, false)?;
-            match store.backend() {
-                Backend::Keyring => println!(
+            let store = open_store(&config, paths, For::Looking)?;
+            let ring = store.backend() == Backend::Keyring;
+            if ring {
+                println!(
                     "store: the OS keyring (service `{}`)",
                     termos_ai::secrets::KEYRING_SERVICE
-                ),
-                Backend::File => println!("store: {} (age, passphrase)", store.file().display()),
+                );
+            }
+            let both = ring && store.file_exists();
+            if both || !ring {
+                println!("store: {} (age, passphrase)", store.file().display());
             }
             let locked = store.is_locked();
             if locked && std::io::stdin().is_terminal() {
@@ -665,7 +698,10 @@ pub(crate) fn secret_command(
                 store.unlock(pass)?;
             }
             for (name, used_by) in referenced(&config) {
-                let state = match store.get(&name) {
+                let state = match store.find(&name) {
+                    // Which of the two, where there are two.
+                    Ok((_, Backend::Keyring)) if both => "keyring",
+                    Ok((_, Backend::File)) if both => "file",
                     Ok(_) => "set",
                     Err(SecretError::NotFound(_)) => "MISSING",
                     Err(SecretError::Locked) => "locked",
@@ -675,8 +711,9 @@ pub(crate) fn secret_command(
             }
             if let Ok(Some(names)) = store.names() {
                 let used: Vec<String> = referenced(&config).into_iter().map(|(n, _)| n).collect();
+                let state = if both { "file" } else { "set" };
                 for n in names.iter().filter(|n| !used.contains(n)) {
-                    println!("  {n:<20} set      (not used by the config)");
+                    println!("  {n:<20} {state:<8} (not used by the config)");
                 }
             }
         }
@@ -735,7 +772,7 @@ pub(crate) fn agent_command(
                 println!("{name:<16} {provider:<14} {model}");
             }
             if agents.providers.is_empty() {
-                println!("no providers: add one under [agents.providers.<name>] (docs/agents.md)");
+                println!("{NO_PROVIDER}");
             }
         }
         AgentCmd::Models { provider } => {
@@ -745,13 +782,7 @@ pub(crate) fn agent_command(
             };
             let key = match &cfg.key {
                 Some(r) => {
-                    let store = open_store(&config, paths, false)?;
-                    if store.is_locked() {
-                        store.unlock(read_hidden(&format!(
-                            "Passphrase for {}",
-                            store.file().display()
-                        ))?)?;
-                    }
+                    let store = open_store(&config, paths, For::Reading(r.name()))?;
                     Some(store.get(r.name())?)
                 }
                 None => None,
@@ -959,10 +990,12 @@ fn external_command(
     // is none (D-094).
     let mut preset = preset.clone();
     let mut chosen = None;
-    if let Some(program) = preset.command.first().cloned()
-        && let Some(launch) =
-            crate::coding_agents::resolve_external(paths, config, &program, account)?
-    {
+    let program = preset.command.first().cloned().unwrap_or_default();
+    let resolved = crate::coding_agents::resolve_external(paths, config, &program, account)?;
+    if matches!(resolved, Resolved::NotHere) {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Resolved::Launch(launch) = resolved {
         let here = std::env::current_dir()?;
         match resume {
             Resume::No => {}
@@ -1056,12 +1089,18 @@ fn external_command(
     if let Some(launch) = &chosen {
         launch.apply(&mut cmd);
     }
+    let since = Instant::now();
     match cmd.status() {
-        Ok(s) => Ok(if s.success() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        }),
+        Ok(s) if s.success() => Ok(ExitCode::SUCCESS),
+        Ok(s) => {
+            // It never ran: its window would be gone before anybody could
+            // read why.
+            if chosen.is_some() && since.elapsed() < AT_ONCE && std::io::stdin().is_terminal() {
+                eprintln!("\ntermos: {} ended at once ({s})", preset.description);
+                crate::coding_agents::show_other_ways();
+            }
+            Ok(ExitCode::FAILURE)
+        }
         Err(e) => {
             eprintln!("termos: cannot start {}: {e}", preset.command[0]);
             if termos_devkit::cli_agents::Tool::from_name(name).is_some() {

@@ -125,7 +125,8 @@ impl DisplaysPage {
         let (rows, mirror) = (&self.rows, self.mirror);
         let saved = termos_core::config_edit::edit(&self.config, |doc| {
             let kms = termos_core::config_edit::table(doc, "kms");
-            kms.insert("displays", value(if mirror { "mirror" } else { "extend" }));
+            let how = if mirror { "mirror" } else { "extend" };
+            termos_core::config_edit::set(kms, "displays", how);
             let mut list = ArrayOfTables::new();
             for r in rows {
                 let mut t = Table::new();

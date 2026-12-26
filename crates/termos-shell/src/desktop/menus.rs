@@ -62,6 +62,7 @@ impl Desktop {
             ));
         }
         agents.extend([
+            Entry::item("Get started", Command::StartOpen),
             Entry::item("Harness: plan a goal", Command::HarnessOpen(String::new())),
             Entry::item(
                 "New worktree for a task",

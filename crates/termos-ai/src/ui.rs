@@ -15,7 +15,7 @@ use termos_core::agents::{Agents, Calm, Place, QuestionId};
 use termos_core::app::{
     App, AppAttention, AppEffect, AppWaker, LaunchContext, LaunchKind, Launcher, tui_style,
 };
-use termos_core::input::{KeyCode, KeyEvent, Mods, MouseEvent, MouseKind};
+use termos_core::input::{KeyCode, KeyEvent, Mods, MouseButton, MouseEvent, MouseKind};
 use termos_render::cell::{Attrs, Style};
 use termos_render::grid::{Grid, Rect};
 use termos_render::theme::Theme;
@@ -111,6 +111,29 @@ impl AgentLauncher {
         )
     }
 
+    /// A new conversation with this provider, and this model or one that is
+    /// asked for: what the user has just chosen (D-153).
+    pub fn open_with(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+        ctx: &LaunchContext<'_>,
+    ) -> Result<Box<dyn App>, String> {
+        let name = ctx.config.agents.default_profile.clone();
+        let mut launch = self.launch(ctx, name.clone(), None);
+        if let Some(p) = launch.agents.profiles.get_mut(&name)
+            && p.provider.as_deref() != Some(provider)
+        {
+            // That model is another provider's.
+            p.model = None;
+        }
+        launch.provider = Some(provider.to_owned());
+        launch.model = model.map(str::to_owned);
+        Ok(Box::new(
+            AgentWindow::start(launch).map_err(|e| format!("cannot start the agent: {e}"))?,
+        ))
+    }
+
     fn launch(&self, ctx: &LaunchContext<'_>, profile: String, resume: Option<String>) -> Launch {
         let secrets = self
             .secrets
@@ -154,6 +177,24 @@ impl AgentLauncher {
     }
 }
 
+/// `PROVIDER [MODEL]`. The user may have given a provider a name with
+/// spaces in it.
+fn chosen<'a>(
+    arg: &'a str,
+    agents: &termos_core::config::agents::AgentsConfig,
+) -> (&'a str, Option<&'a str>) {
+    let ends = |rest: &str| rest.is_empty() || rest.starts_with(' ');
+    let known = agents.providers.keys();
+    let at = known
+        .filter(|n| arg.strip_prefix(n.as_str()).is_some_and(ends))
+        .map(String::len)
+        .max()
+        .or_else(|| arg.find(' '))
+        .unwrap_or(arg.len());
+    let (provider, model) = arg.split_at(at);
+    (provider, Some(model.trim()).filter(|m| !m.is_empty()))
+}
+
 impl Launcher for AgentLauncher {
     fn open(
         &self,
@@ -173,6 +214,10 @@ impl Launcher for AgentLauncher {
                     AgentWindow::start(launch)
                         .map_err(|e| format!("cannot start the agent: {e}"))?,
                 ))
+            }
+            LaunchKind::AgentWith => {
+                let (provider, model) = chosen(arg.trim(), &ctx.config.agents);
+                self.open_with(provider, model, ctx)
             }
             LaunchKind::AgentResume => {
                 let launch = self.launch(ctx, ctx.config.agents.default_profile.clone(), None);
@@ -198,6 +243,7 @@ impl Launcher for AgentLauncher {
             // launcher has none.
             LaunchKind::Center => Err("the command center is not part of this build".into()),
             LaunchKind::Usage => Err("the usage app is not part of this build".into()),
+            LaunchKind::Start => Err("the start page is not part of this build".into()),
             LaunchKind::Harness => Err("the harness is not part of this build".into()),
             LaunchKind::Packages => Err("the package manager is not part of this build".into()),
             LaunchKind::AgentDays => {
@@ -448,7 +494,12 @@ pub struct AgentWindow {
     place: Option<Place>,
     /// The transcript's height at the last draw (for paging).
     page: u16,
+    /// Where a click leads to the start page, once it has failed.
+    way_out: TuiRect,
 }
+
+/// The way on for a window that could not start.
+const HOW_ELSE: &str = "Enter: other ways to an AI agent · Esc closes";
 
 impl std::fmt::Debug for AgentWindow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -493,6 +544,23 @@ impl AgentWindow {
             waker: None,
             place: None,
             page: 10,
+            way_out: TuiRect::default(),
+        }
+    }
+
+    /// The start page in this window's place, with what was typed here.
+    fn start_page(&mut self) -> AppEffect {
+        if matches!(self.phase(), Some(Phase::PickModel { .. })) {
+            // Not meant for the agent.
+            self.input.clear();
+        }
+        let view = self.handle.as_ref().and_then(|h| h.view.lock().ok());
+        let dir = view.map(|v| v.workspace.clone());
+        let typed = self.first.take().unwrap_or_default() + &self.input.take();
+        AppEffect::Instead {
+            command: "start.open".into(),
+            dir,
+            first: (!typed.is_empty()).then_some(typed),
         }
     }
 
@@ -682,6 +750,12 @@ impl App for AgentWindow {
         self.first.is_some() || !self.input.text.is_empty()
     }
 
+    fn unsent(&self) -> Option<String> {
+        // What came for a prompt that never was. Not what is typed: that can
+        // be a passphrase.
+        self.first.clone()
+    }
+
     fn first_message(&mut self, text: &str) {
         // Until it is ready the same line takes a passphrase or a model.
         self.first.get_or_insert_default().push_str(text);
@@ -697,6 +771,11 @@ impl App for AgentWindow {
 
     fn handle_mouse(&mut self, event: MouseEvent) -> AppEffect {
         match event.kind {
+            MouseKind::Down(MouseButton::Left)
+                if self.way_out.contains((event.x, event.y).into()) =>
+            {
+                self.start_page()
+            }
             MouseKind::ScrollUp => {
                 self.scroll = self.scroll.saturating_add(3);
                 AppEffect::Redraw
@@ -785,6 +864,7 @@ impl App for AgentWindow {
                     AppEffect::None
                 }
             }
+            Phase::Failed(_) if k.code == KeyCode::Enter => self.start_page(),
             Phase::Failed(_) | Phase::Starting
                 if cancel || k.code == KeyCode::Char('q') && matches!(phase, Phase::Failed(_)) =>
             {
@@ -824,6 +904,10 @@ impl App for AgentWindow {
                 _ if cancel => AppEffect::Close,
                 _ => AppEffect::None,
             },
+            // A key that is refused, a server that is gone.
+            Phase::PickModel { error: Some(_), .. } if k == KeyEvent::ctrl('o') => {
+                self.start_page()
+            }
             Phase::PickModel { models, .. } => {
                 let shown = Self::filtered_models(&models, &self.input.text);
                 match k.code {
@@ -890,6 +974,7 @@ impl App for AgentWindow {
 
     fn render(&mut self, area: TuiRect, buf: &mut Buffer, theme: &Theme) {
         let before = self.asked.take();
+        self.way_out = TuiRect::default();
         if area.width < 10 || area.height < 4 {
             return;
         }
@@ -951,10 +1036,13 @@ impl App for AgentWindow {
             Phase::Busy => "Esc cancels",
             Phase::Confirm(_) => "",
             Phase::NeedPassphrase { .. } => "Enter unlocks · Esc closes",
+            Phase::PickModel { error: Some(_), .. } => {
+                "type a model id · Enter · Ctrl+O: other ways to an AI agent"
+            }
             Phase::PickModel { .. } => "type to filter, or a model id · ↑↓ · Enter picks",
             Phase::PickProvider { .. } => "↑↓ · Enter picks",
             Phase::Starting => "",
-            Phase::Failed(_) => "Esc closes",
+            Phase::Failed(_) => HOW_ELSE,
         };
         let mut status = vec![Span::styled("─ ".to_owned(), style(theme, |t| t.border))];
         if !view.status.is_empty() {
@@ -988,6 +1076,12 @@ impl App for AgentWindow {
                 style(theme, |t| t.overlay_muted)
             };
             put_line(buf, right, status_y, &Line::from(Span::styled(text, st)));
+        }
+        if matches!(
+            view.phase,
+            Phase::Failed(_) | Phase::PickModel { error: Some(_), .. }
+        ) {
+            self.way_out = TuiRect::new(left.x, left.y + status_y, left.width, 1);
         }
         put_line(buf, left, status_y, &Line::from(status));
         let masked = matches!(view.phase, Phase::NeedPassphrase { .. });
@@ -1682,6 +1776,111 @@ impl App for AuditViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use termos_core::app::render_app;
+    use termos_core::config::Config;
+    use termos_core::paths::Paths;
+
+    /// A window for `config`, once `ready` holds of what it shows.
+    fn window(config: &str, kind: LaunchKind, arg: &str, ready: &str) -> Box<dyn App> {
+        let dir = tempfile::tempdir().expect("tempdir").keep();
+        let config = Config::parse(config, Path::new("config.toml")).expect("a config");
+        let paths = Paths {
+            config_dir: dir.join("config"),
+            state_dir: dir.join("state"),
+            runtime_dir: dir.join("run"),
+            data_dir: dir.join("data"),
+        };
+        let ctx = LaunchContext {
+            config: &config,
+            paths: &paths,
+            cwd: Some(Path::new("/work")),
+            socket: None,
+            session: "main",
+        };
+        let launcher = AgentLauncher::new(None, None, None);
+        let mut w = launcher.open(kind, arg, &ctx).expect("a window");
+        let until = Instant::now() + std::time::Duration::from_secs(20);
+        while !shown(w.as_mut()).contains(ready) {
+            let shown = shown(w.as_mut());
+            assert!(Instant::now() < until, "no {ready:?} on\n{shown}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        w
+    }
+
+    fn shown(w: &mut dyn App) -> String {
+        let mut grid = Grid::new(70, 12);
+        render_app(w, &Theme::default(), &mut grid, Rect::new(0, 0, 70, 12));
+        grid.to_text()
+    }
+
+    /// Nothing to talk to: a key and a click lead to the start page, with
+    /// what was typed for the agent.
+    #[test]
+    fn a_window_that_cannot_start_leads_to_the_start_page() {
+        let there = |first: Option<&str>| AppEffect::Instead {
+            command: "start.open".into(),
+            dir: Some("/work".into()),
+            first: first.map(str::to_owned),
+        };
+        let mut w = window("", LaunchKind::Agent, "", "other ways to an AI agent");
+        w.first_message("why?");
+        assert_eq!(w.unsent().as_deref(), Some("why?"));
+        let enter = KeyEvent::plain(KeyCode::Enter);
+        assert_eq!(w.handle_key(enter), there(Some("why?")));
+        let screen = shown(w.as_mut());
+        let y = screen.lines().position(|l| l.contains("other ways"));
+        let click = MouseEvent {
+            kind: MouseKind::Down(MouseButton::Left),
+            x: 5,
+            y: u16::try_from(y.expect("there")).expect("short"),
+            mods: Mods::empty(),
+        };
+        assert_eq!(w.handle_mouse(click), there(None));
+        assert_eq!(
+            w.handle_mouse(MouseEvent { y: 0, ..click }),
+            AppEffect::None
+        );
+        assert_eq!(
+            w.handle_key(KeyEvent::plain(KeyCode::Esc)),
+            AppEffect::Close
+        );
+    }
+
+    /// The provider that was chosen, and not the model of the profile's own.
+    #[test]
+    fn a_chosen_provider_is_taken_without_the_profiles_model() {
+        let config = "[agents.providers.cloud]\nkind = \"openai-compatible\"\nbase-url = \"http://127.0.0.1:9/v1\"\n\
+                      [agents.providers.\"my box\"]\nkind = \"openai-compatible\"\nbase-url = \"http://127.0.0.1:9/v1\"\n\
+                      [agents.profiles.default]\nprovider = \"cloud\"\nmodel = \"cloud-model\"\n";
+        let mut w = window(
+            config,
+            LaunchKind::AgentWith,
+            "my box",
+            "Pick a model from my box",
+        );
+        // Nobody answers there: this window has a way out too. What was typed
+        // was for the model's name.
+        assert!(shown(w.as_mut()).contains("other ways"));
+        w.first_message("why?");
+        w.handle_key(KeyEvent::ch('x'));
+        assert_eq!(
+            w.handle_key(KeyEvent::ctrl('o')),
+            AppEffect::Instead {
+                command: "start.open".into(),
+                dir: Some("/work".into()),
+                first: Some("why?".into()),
+            }
+        );
+        window(config, LaunchKind::AgentWith, "cloud", "cloud-model");
+        window(
+            config,
+            LaunchKind::AgentWith,
+            "my box org/m 1",
+            "my box org/m 1",
+        );
+    }
 
     #[test]
     fn numbers_stay_short() {

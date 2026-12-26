@@ -11,6 +11,7 @@ use termos_center::data::{Gather, Live};
 use termos_core::agents::{Agents, Answer, Row};
 use termos_core::app::WorktreeLayout;
 use termos_core::app::{AccountInfo, App, LaunchContext, LaunchKind, Launcher};
+use termos_core::config::Config;
 use termos_core::config::worktrees::WorktreeAgent;
 use termos_core::journal::Journal;
 use termos_devkit::accounts::Accounts;
@@ -70,9 +71,34 @@ pub(crate) struct Windows {
     pub(crate) journal: Arc<Journal>,
     pub(crate) list: Agents,
     pub(crate) answers: crate::answers::Answers,
+    /// The model that is being downloaded: it outlives the start page.
+    pub(crate) downloads: termos_center::downloads::Downloads,
+}
+
+/// `ctx` with other settings.
+fn with_config<'a>(ctx: &LaunchContext<'a>, config: &'a Config) -> LaunchContext<'a> {
+    LaunchContext { config, ..*ctx }
 }
 
 impl Windows {
+    /// The start page: the ways to an AI agent (D-153).
+    fn start(&self, ctx: &LaunchContext<'_>) -> Box<dyn App> {
+        let (secrets, _, config_file, home) = self.agents.shared(ctx);
+        let live = crate::start_page::Live {
+            paths: ctx.paths.clone(),
+            config_file: config_file.unwrap_or_else(|| ctx.paths.config_file()),
+            secrets,
+            downloads: self.downloads.clone(),
+            socket: ctx.socket.map(std::path::Path::to_owned),
+        };
+        let dir = ctx.cwd.map(std::path::Path::to_owned).or(home);
+        Box::new(termos_center::start::StartPage::open(
+            Arc::new(live),
+            self.downloads.clone(),
+            dir,
+        ))
+    }
+
     /// The harness for the window's folder (D-100), with the agents'
     /// secrets, the CLIs through their shims, and worktrees (D-113).
     fn harness(&self, ctx: &LaunchContext<'_>) -> Result<termos_harness::runner::Harness, String> {
@@ -223,21 +249,34 @@ impl Launcher for Windows {
                 let own = find_soon(dir)?;
                 Ok(Box::new(ReviewApp::open_own(own, since, state)))
             }
-            // A downloaded model needs no settings.
+            LaunchKind::Start => Ok(self.start(ctx)),
+            // A downloaded model needs no settings. Who has nothing that could
+            // answer gets the ways to something.
             LaunchKind::Agent | LaunchKind::AgentResume => {
-                let Some(agents) = crate::local_provider::soon(ctx.config) else {
+                let profile = match arg {
+                    p if kind == LaunchKind::Agent && !p.is_empty() => p,
+                    _ => &ctx.config.agents.default_profile,
+                };
+                let agents = crate::local_provider::soon(ctx.config, profile);
+                let Some(agents) = agents else {
+                    if kind == LaunchKind::Agent {
+                        return Ok(self.start(ctx));
+                    }
                     return self.agents.open(kind, arg, ctx);
                 };
                 let mut config = ctx.config.clone();
                 config.agents = agents;
-                let ctx = LaunchContext {
-                    config: &config,
-                    paths: ctx.paths,
-                    cwd: ctx.cwd,
-                    socket: ctx.socket,
-                    session: ctx.session,
-                };
-                self.agents.open(kind, arg, &ctx)
+                self.agents.open(kind, arg, &with_config(ctx, &config))
+            }
+            LaunchKind::AgentWith => {
+                // The start page may have just written it into the file, and
+                // the desktop has not read that yet.
+                let (_, _, file, _) = self.agents.shared(ctx);
+                let file = file.unwrap_or_else(|| ctx.paths.config_file());
+                let mut config = Config::load(&file).unwrap_or_else(|_| ctx.config.clone());
+                let provider = arg.split_whitespace().next().unwrap_or_default();
+                config.agents = crate::local_provider::named(&config, provider);
+                self.agents.open(kind, arg, &with_config(ctx, &config))
             }
             _ => self.agents.open(kind, arg, ctx),
         }
@@ -343,5 +382,89 @@ impl Launcher for Windows {
             tool.title(),
             a.title()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termos_core::paths::Paths;
+    use termos_render::grid::{Grid, Rect};
+
+    /// The title of what opens for `kind`, and what it shows once `ready` is
+    /// there.
+    fn opened(desktop: &str, file: &str, kind: LaunchKind, arg: &str, ready: &str) -> String {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = |name: &str| dir.path().join(name);
+        let paths = Paths {
+            config_dir: at("config"),
+            state_dir: at("state"),
+            runtime_dir: at("run"),
+            data_dir: at("data"),
+        };
+        std::fs::write(at("config.toml"), file).expect("write");
+        // Never this machine's own models.
+        let none = format!("[models]\ncache = {:?}\n", at("models"));
+        let config = Config::parse(&format!("{none}{desktop}"), &at("config.toml"));
+        let journal = Arc::new(Journal::new(&paths.state_dir, 1));
+        let list = Agents::default();
+        let windows = Windows {
+            agents: AgentLauncher::new(None, Some(at("config.toml")), None),
+            answers: crate::answers::Answers::new(paths.state_dir.clone(), Arc::clone(&journal)),
+            journal,
+            list,
+            downloads: termos_center::downloads::Downloads::default(),
+        };
+        let ctx = LaunchContext {
+            config: &config.expect("a config"),
+            paths: &paths,
+            cwd: Some(dir.path()),
+            socket: None,
+            session: "main",
+        };
+        let mut app = windows.open(kind, arg, &ctx).expect("a window");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let mut grid = Grid::new(70, 24);
+            let theme = termos_render::theme::Theme::default();
+            termos_core::app::render_app(app.as_mut(), &theme, &mut grid, Rect::new(0, 0, 70, 24));
+            let text = grid.to_text();
+            if text.contains(ready) {
+                return app.title();
+            }
+            assert!(std::time::Instant::now() < until, "no {ready:?} on\n{text}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    const LAB: &str = "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"http://127.0.0.1:9/v1\"\n";
+
+    /// Every way to TermOS's agent comes here: prefix `a`, the menu, the
+    /// wallpaper, the command center, a question about a command.
+    #[test]
+    fn who_has_no_provider_gets_the_start_page() {
+        let open = |config: &str, ready: &str| opened(config, "", LaunchKind::Agent, "", ready);
+        assert_eq!(open("", "Three ways to an AI agent"), "AI: get started");
+        let router = "[agents.providers.box]\nkind = \"local\"\n";
+        assert_eq!(open(router, "Three ways to an AI agent"), "AI: get started");
+        assert!(open(LAB, "Pick a model from lab").starts_with("Agent"));
+        // One that was resumed is somewhere else.
+        let kind = LaunchKind::AgentResume;
+        opened("", "", kind, "", "Resume a conversation");
+    }
+
+    /// The start page has written the provider, and the desktop has not read
+    /// the file again yet.
+    #[test]
+    fn what_was_just_written_is_known() {
+        let ready = "Pick a model from lab";
+        opened("", LAB, LaunchKind::AgentWith, "lab", ready);
+        opened(
+            "",
+            LAB,
+            LaunchKind::AgentWith,
+            "gone",
+            "no provider named gone",
+        );
     }
 }
