@@ -49,8 +49,8 @@ questions (DECISIONS.md, "Open questions").
 | M14a | Trust and repairs: a question before a repository's own commands run, a sandbox around `.git`, secrets found before a commit, the agent CLIs' changes (D-129 to D-132) | 🔍 |
 | M14b | Build, test and failing commands: a project's real tasks, whole outputs kept, a failing command handed to an agent, language servers for Claude Code (D-129, D-133, D-134) | 🔍 |
 | M14c | Review where you work: the review window on any git folder, commits in your own checkout, what the agents did each day (D-129, D-139) | ✅ |
-| M14d | Checks and undo: agents' work checked before it is merged, and taken back (D-129, D-140, D-141) | 🔍 |
-| M14e | Status and waiting: programs' own status on tabs, waiting for a command, one list of all agents, Allow and Deny in it (D-129, D-142) | 🔍 |
+| M14d | Checks and undo: agents' work checked before it is merged, and taken back (D-129, D-140, D-141) | ✅ |
+| M14e | Status and waiting: programs' own status on tabs, waiting for a command, one list of all agents, Allow and Deny in it (D-129, D-142) | ✅ |
 | M14f | First use and local models: a start page, a fitting context size, conversations that survive a full context, `AGENTS.md` (D-129, D-148–D-154) | 🔍 |
 | M14g | Longer unattended work: a pull request's checks and comments followed, summaries, the harness's Claude Code in the sandbox (D-129) | ⏳ |
 | M9b | Platform gaps: the Windows agent sandbox and input, snapshots and sensors on macOS and Windows, Kitty keyboard flags, app windows in sessions, the KMS console's clipboard, bell and images (D-077, D-101–D-108) | 🔍 |
@@ -1319,7 +1319,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14d — Checks and undo
-**Status:** 🔍 done, awaiting review (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14d--checks-and-undo)) · Owner answers (D-140): after the third failed check a task is merged and marked as failing; snapshots live in the repository; checks without a sandbox are asked about once per project. Design: D-141. User guides: [docs/checks.md](docs/checks.md), [docs/undo.md](docs/undo.md), [docs/harness.md](docs/harness.md#checks).
+**Status:** ✅ done, accepted by the owner (2026-12-26) (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14d--checks-and-undo)) · Owner answers (D-140): after the third failed check a task is merged and marked as failing; snapshots live in the repository; checks without a sandbox are asked about once per project. Design: D-141. User guides: [docs/checks.md](docs/checks.md), [docs/undo.md](docs/undo.md), [docs/harness.md](docs/harness.md#checks).
 
 **Deliverables**
 - [x] TermOS runs the project's checks after each harness edit and on demand (`termos check`, `x` in the review); results are tied to the exact code; failures go back to the agent, and the checks run at most three times on a task.
@@ -1330,7 +1330,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14e — Status and waiting
-**Status:** 🔍 done, awaiting review (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14e--status-and-waiting)) · Owner answers (D-142): Allow and Deny on, and can be turned off; an agent at work holds back the sleep on battery for two hours at most; the newer MCP version and its tasks in this milestone. Design: D-144 to D-147. User guides: [docs/attention.md](docs/attention.md), [docs/center.md](docs/center.md#the-list-of-agents), [docs/sessions.md](docs/sessions.md#waiting-for-a-pane), [docs/tos.md](docs/tos.md), [docs/agents.md](docs/agents.md).
+**Status:** ✅ done, accepted by the owner (2026-12-26) (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14e--status-and-waiting)) · Owner answers (D-142): Allow and Deny on, and can be turned off; an agent at work holds back the sleep on battery for two hours at most; the newer MCP version and its tasks in this milestone. Design: D-144 to D-147. User guides: [docs/attention.md](docs/attention.md), [docs/center.md](docs/center.md#the-list-of-agents), [docs/sessions.md](docs/sessions.md#waiting-for-a-pane), [docs/tos.md](docs/tos.md), [docs/agents.md](docs/agents.md).
 
 **Deliverables**
 - [x] Programs' own status (OSC 7501) on tabs, in the command center and passed on; `tos status`.
@@ -1342,7 +1342,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M14f — First use and local models
-**Status:** 🔍 ready for review (D-129, D-148–D-154; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14f--first-use-and-local-models)) · Owner answers (D-143): after M14e; old results of tools may be shortened, the full text stays on disk.
+**Status:** 🔍 done, awaiting review (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14f--first-use-and-local-models)) · Owner answers (D-143): after M14e; old results of tools may be shortened, the full text stays on disk. Design: D-148 to D-154. User guides: [docs/ai-start.md](docs/ai-start.md), [docs/models.md](docs/models.md), [docs/agents.md](docs/agents.md), [docs/trust.md](docs/trust.md#rules-and-skills-for-agents).
 
 **Deliverables**
 - [x] A start page instead of an error: a CLI, an API key or a local model (D-153).
