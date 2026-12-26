@@ -3371,6 +3371,8 @@ mod tests {
         assert_eq!(disk(top)["a.txt"], "one\ntwo\nthree\n");
         // The user edits it by its new name, and wants the old one back.
         git(top, &["reset", "-q", "--hard"]);
+        // Git can have written it with other line ends.
+        let was = disk(top)["a.txt"].clone();
         let done = turn(&t, &own, |top| {
             git(top, &["mv", "a.txt", "A.txt"]);
         });
@@ -3380,7 +3382,7 @@ mod tests {
         let all: BTreeSet<_> = plan.steps.iter().map(|s| s.path.clone()).collect();
         let back = t.undo(&plan, &all).expect("undone");
         assert!(back.kept.is_empty(), "{:?}", back.kept);
-        assert_eq!(disk(top)["a.txt"], "one\ntwo\nthree\n");
+        assert_eq!(disk(top)["a.txt"], was);
         // What was edited is kept (git still has the new name).
         let plan = t.plan(&back.turn, None).expect("a plan");
         t.undo(&plan, &all).expect("undone");
