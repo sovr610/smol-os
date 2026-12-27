@@ -20,7 +20,11 @@ name: Agent CLIs
 # in its settings and an account of its own; each CLI is asked who each
 # account is signed in as (no one, here). Antigravity CLI (M14g, D-156)
 # comes from Google's own server, checked against its SHA-512; it is
-# asked whether somebody is signed in, and lists TermOS's server. In a git
+# asked whether somebody is signed in, and lists TermOS's server. Codex on a
+# local model (M14g, D-160) runs through TermOS's router with a script in the
+# model's place (`trial-codex/codex_local.py`): Codex changes often, and TermOS
+# translates what it sends; at night the script is silent for longer than Codex
+# waits for an event. In a git
 # repository (M12a,
 # D-113) the harness gives the plan a branch and each edit a worktree of
 # its own: the CLIs work there. On Linux Claude Code then runs in TermOS's
@@ -57,6 +61,15 @@ on:
       - ".github/scripts/claude-box.py"
       - "crates/termos-ai/src/sandbox.rs"
       - "crates/termos-ai/src/sandbox/**"
+      - ".github/scripts/trial-codex/codex_local.py"
+      - ".github/scripts/trial-codex/standin.py"
+      - ".github/scripts/trial-codex/trial.py"
+      - "crates/termos-models/src/relay.rs"
+      - "crates/termos-models/src/responses.rs"
+      - "crates/termos-models/src/router/**"
+      - "crates/termos-devkit/src/codex_local.rs"
+      - "crates/termos-devkit/src/codex_local/**"
+      - "crates/termos-cli/src/codex_local.rs"
       - "crates/termos-harness/**"
       - "crates/termos-cli/src/harness_cmd.rs"
       - "crates/termos-devkit/src/worktrees.rs"
@@ -200,6 +213,33 @@ jobs:
           test -f "$XDG_DATA_HOME"/termos/agents/codex/*/codex-package.json
           cd "$RUNNER_TEMP/work"
           python3 "$GITHUB_WORKSPACE/.github/scripts/codex-window.py" "$XDG_DATA_HOME/termos/bin/codex"
+      # The real Codex as `termos agent external codex --local` starts it: a
+      # command, a second turn, a tool of TermOS's MCP server, a prompt that is
+      # too long, a silent model, its window, and which other computers that
+      # asks for something: docs/models.md names them. TermOS and the "model"
+      # have folders of their own. A failure names the case, what Codex said and
+      # what it most likely means; then come the router's last lines.
+      # (On Windows a script cannot stand in for llama-server.)
+      - name: Codex CLI on a local model
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os != 'Windows' }}
+        env:
+          SILENT: ${{ github.event_name == 'schedule' && '330' || '20' }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            # Its sandbox for commands; Ubuntu 24.04 lets it start only
+            # without this rule.
+            sudo apt-get install -y -qq bubblewrap
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          fi
+          dir="$RUNNER_TEMP/local"
+          mkdir -p "$dir/out/logs" "$dir/run" && chmod 700 "$dir/run"
+          export TRIAL_DIR="$dir" TRIAL_TERMOS="$PWD/target/debug/termos" HF_HUB_CACHE="$dir/hub"
+          export XDG_CONFIG_HOME="$dir/config" XDG_STATE_HOME="$dir/state" XDG_RUNTIME_DIR="$dir/run"
+          python3 .github/scripts/trial-codex/codex_local.py --strict --window --silent "$SILENT" scripted
+      - name: What Codex said on a local model
+        if: ${{ failure() && runner.os != 'Windows' }}
+        run: tail -n 40 "$RUNNER_TEMP"/local/out/logs/* || true
       - name: A second account of each, separate and registered
         env:
           DISABLE_AUTOUPDATER: "1"

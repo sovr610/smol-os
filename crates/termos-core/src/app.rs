@@ -308,6 +308,12 @@ pub trait Launcher: Send + Sync {
         Err(format!("{cli} has no accounts here"))
     }
 
+    /// The models on this computer that answer a chat (D-160). The desktop
+    /// waits for it: what takes long is left out.
+    fn local_models(&self, _ctx: &LaunchContext<'_>) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The worktree `name` (empty: the one `ctx.cwd` is in; its folder: that
     /// one, whatever others are called) as a workspace is laid out (D-114).
     fn worktree(&self, name: &str, _ctx: &LaunchContext<'_>) -> Result<WorktreeLayout, String> {
@@ -406,7 +412,8 @@ pub enum LaunchKind {
     /// A saved agent conversation, or a list to pick one
     /// (`agent.resume [id]`).
     AgentResume,
-    /// The ways to an AI agent, for who has none yet (`start.open`, D-153).
+    /// The ways to an AI agent, for who has none yet (`start.open`, D-153);
+    /// with `local` at the models on this computer.
     Start,
     /// The audit log viewer (`audit.open [session]`).
     Audit,

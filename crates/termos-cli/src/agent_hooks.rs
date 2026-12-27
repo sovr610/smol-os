@@ -230,6 +230,17 @@ pub(crate) fn in_background(env: impl Fn(&str) -> Option<String>) -> bool {
         || env("CLAUDE_CODE_SESSION_KIND").is_some_and(|k| k == "bg")
 }
 
+/// The account `tool` runs as, or what stands in its place in a window on a
+/// model on this computer (D-160): the window comes back with that model.
+fn account_of(tool: Tool, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let set = |k: &str| env(k).filter(|v| !v.is_empty());
+    let local = || {
+        let model = set(crate::codex_local::MODEL_VARIABLE).filter(|_| tool == Tool::Codex)?;
+        Some(format!("{}{model}", termos_core::agents::LOCAL_MODEL))
+    };
+    set(&crate::shim::pin_variable(tool)).or_else(local)
+}
+
 /// `termos agent event --cli NAME [waits|JSON]`: what a hook runs.
 pub(crate) fn event(cli: &str, arg: Option<&str>) -> ExitCode {
     let waits = arg == Some(ca::WAITS);
@@ -287,9 +298,7 @@ fn report(cli: &str, waits: bool, json_arg: Option<&str>) -> anyhow::Result<()> 
     };
     let pane = (!in_background(|k| std::env::var(k).ok())).then_some(pane);
     let tool = Tool::from_name(cli);
-    let account = tool
-        .and_then(|t| std::env::var(crate::shim::pin_variable(t)).ok())
-        .filter(|a| !a.is_empty());
+    let account = tool.and_then(|t| account_of(t, &env));
     // Claude Code runs a hook where its shell is by then.
     let folder = std::env::var("CLAUDE_PROJECT_DIR")
         .ok()
@@ -508,7 +517,8 @@ pub(crate) fn ensure(config: &termos_core::config::Config, account: &Account) {
         return;
     }
     match register(account) {
-        Ok((true, how)) => say(&how),
+        // What the CLI itself prints may be for a program.
+        Ok((true, how)) => eprintln!("termos: {how}"),
         Ok((false, _)) => {}
         Err(e) => eprintln!(
             "termos: could not add TermOS's hooks to {}: {e:#}",
@@ -530,7 +540,8 @@ pub(crate) fn refresh(paths: &Paths, config: &termos_core::config::Config) {
         return;
     };
     let is_another = |p: &std::path::PathBuf| *p != termos && p.exists();
-    for account in Tool::WITH_ACCOUNTS.iter().flat_map(|t| all.list(*t)) {
+    let every = |t: &Tool| crate::codex_local::every(paths, &all, *t);
+    for account in Tool::WITH_ACCOUNTS.iter().flat_map(every) {
         let has = file_of(&account).and_then(|f| read(&f).ok());
         let programs = has.map(|text| ca::hook_programs(&text)).unwrap_or_default();
         if programs.is_empty() || programs.iter().any(is_another) {
@@ -559,7 +570,7 @@ pub(crate) fn command(paths: &Paths, remove: bool, name: Option<&str>) -> anyhow
     }
     let mut failed = false;
     for tool in tools {
-        for account in accounts(paths)?.list(tool) {
+        for account in crate::codex_local::every(paths, &accounts(paths)?, tool) {
             if remove {
                 match unregister(&account) {
                     Ok(true) => say(&format!(
@@ -597,6 +608,23 @@ mod tests {
     fn kind(cli: &str, j: &str) -> Option<(&'static str, String, Option<String>)> {
         let v: Value = serde_json::from_str(j).expect("json");
         translate(cli, &v).map(|r| (r.kind, r.message, r.conversation))
+    }
+
+    #[test]
+    fn a_window_on_a_local_model_says_so() {
+        let of = |tool, vars: &[(&str, &str)]| {
+            account_of(tool, &|k| {
+                let found = vars.iter().find(|(name, _)| *name == k);
+                found.map(|(_, v)| (*v).to_owned())
+            })
+        };
+        let local = ("TERMOS_LOCAL_MODEL", "org/m:q4");
+        assert_eq!(of(Tool::Codex, &[local]), Some("local:org/m:q4".into()));
+        // Another CLI that was started from there has nothing to do with it.
+        assert_eq!(of(Tool::Claude, &[local]), None);
+        let pinned = ("TERMOS_ACCOUNT_CODEX", "work");
+        assert_eq!(of(Tool::Codex, &[local, pinned]), Some("work".into()));
+        assert_eq!(of(Tool::Codex, &[("TERMOS_LOCAL_MODEL", "")]), None);
     }
 
     #[test]

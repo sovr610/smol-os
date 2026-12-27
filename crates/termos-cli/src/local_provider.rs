@@ -62,6 +62,21 @@ pub(crate) fn models(config: &Config) -> Vec<String> {
     termos_models::catalog::chats(&cache, &config.models.servers)
 }
 
+/// The same for what the whole desktop waits for. `None`: the cache takes too
+/// long (a network folder that is gone).
+pub(crate) fn models_soon(config: &Config) -> Option<Vec<String>> {
+    let (tx, rx) = mpsc::channel();
+    let asked = config.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(models(&asked));
+    });
+    let models = rx.recv_timeout(SOON).ok();
+    if models.is_none() {
+        tracing::warn!("the folder of downloaded models does not answer");
+    }
+    models
+}
+
 /// The agents' settings with the provider, for a command.
 pub(crate) fn with(config: &Config) -> AgentsConfig {
     let mut agents = config.agents.clone();
@@ -73,8 +88,7 @@ pub(crate) fn with(config: &Config) -> AgentsConfig {
 
 /// The same for a window, which the whole desktop waits for. `None`: no
 /// provider there is could work, so there is nothing an agent window could
-/// do (D-153). Where the cache takes too long (a network folder that is
-/// gone), the window finds out.
+/// do (D-153). Where the cache takes too long, the window finds out.
 pub(crate) fn soon(config: &Config, profile: &str) -> Option<AgentsConfig> {
     // Asked only where it matters: it takes a moment.
     let names_router = chosen(&config.agents, profile)
@@ -83,13 +97,7 @@ pub(crate) fn soon(config: &Config, profile: &str) -> Option<AgentsConfig> {
     if !wanted(&config.agents) && !names_router {
         return can_work(&config.agents, profile, false).then(|| config.agents.clone());
     }
-    let (tx, rx) = mpsc::channel();
-    let asked = config.clone();
-    std::thread::spawn(move || {
-        let _ = tx.send(models(&asked));
-    });
-    let Ok(models) = rx.recv_timeout(SOON) else {
-        tracing::warn!("the folder of downloaded models does not answer");
+    let Some(models) = models_soon(config) else {
         return Some(config.agents.clone());
     };
     let mut agents = config.agents.clone();

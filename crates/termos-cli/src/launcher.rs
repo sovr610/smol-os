@@ -82,7 +82,7 @@ fn with_config<'a>(ctx: &LaunchContext<'a>, config: &'a Config) -> LaunchContext
 
 impl Windows {
     /// The start page: the ways to an AI agent (D-153).
-    fn start(&self, ctx: &LaunchContext<'_>) -> Box<dyn App> {
+    fn start(&self, ctx: &LaunchContext<'_>) -> termos_center::start::StartPage {
         let (secrets, _, config_file, home) = self.agents.shared(ctx);
         let live = crate::start_page::Live {
             paths: ctx.paths.clone(),
@@ -92,11 +92,8 @@ impl Windows {
             socket: ctx.socket.map(std::path::Path::to_owned),
         };
         let dir = ctx.cwd.map(std::path::Path::to_owned).or(home);
-        Box::new(termos_center::start::StartPage::open(
-            Arc::new(live),
-            self.downloads.clone(),
-            dir,
-        ))
+        let downloads = self.downloads.clone();
+        termos_center::start::StartPage::open(Arc::new(live), downloads, dir)
     }
 
     /// The harness for the window's folder (D-100), with the agents'
@@ -250,7 +247,8 @@ impl Launcher for Windows {
                 let own = find_soon(dir)?;
                 Ok(Box::new(ReviewApp::open_own(own, since, state)))
             }
-            LaunchKind::Start => Ok(self.start(ctx)),
+            LaunchKind::Start if arg == "local" => Ok(Box::new(self.start(ctx).for_codex())),
+            LaunchKind::Start => Ok(Box::new(self.start(ctx))),
             // A downloaded model needs no settings. Who has nothing that could
             // answer gets the ways to something.
             LaunchKind::Agent | LaunchKind::AgentResume => {
@@ -261,7 +259,7 @@ impl Launcher for Windows {
                 let agents = crate::local_provider::soon(ctx.config, profile);
                 let Some(agents) = agents else {
                     if kind == LaunchKind::Agent {
-                        return Ok(self.start(ctx));
+                        return Ok(Box::new(self.start(ctx)));
                     }
                     return self.agents.open(kind, arg, ctx);
                 };
@@ -369,6 +367,10 @@ impl Launcher for Windows {
             .collect()
     }
 
+    fn local_models(&self, ctx: &LaunchContext<'_>) -> Vec<String> {
+        crate::local_provider::models_soon(ctx.config).unwrap_or_default()
+    }
+
     fn use_account(
         &self,
         cli: &str,
@@ -452,6 +454,14 @@ mod tests {
         // One that was resumed is somewhere else.
         let kind = LaunchKind::AgentResume;
         opened("", "", kind, "", "Resume a conversation");
+    }
+
+    /// "Codex on a local model" where there is none, or more than one (D-160).
+    #[test]
+    fn who_wants_codex_on_a_model_gets_the_page_for_it() {
+        let ready = "Codex needs a model. There is none on this computer yet.";
+        let title = opened("", "", LaunchKind::Start, "local", ready);
+        assert_eq!(title, "AI: get started");
     }
 
     /// The start page has written the provider, and the desktop has not read

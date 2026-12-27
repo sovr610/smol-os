@@ -1362,7 +1362,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 - [x] Summaries of long conversations in TermOS's agent; the user's words stay word for word (D-158).
 - [x] The harness's Claude Code inside TermOS's Linux sandbox, with its own sandbox inside (D-159).
 - [x] Antigravity CLI (trial 2): in windows only, with one account, typed into by the user alone (D-156).
-- [ ] Trial 1 with a decision: Codex on a local model.
+- [x] Trial 1: Codex on a local model. It works, no better than TermOS's own agent and slower; built at the owner's wish (D-160).
 - [ ] Trial 3: sign-in and questions of MCP servers in TermOS's own agent.
 
 ---

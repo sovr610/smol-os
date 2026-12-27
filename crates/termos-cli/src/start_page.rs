@@ -477,6 +477,7 @@ impl Setup for Live {
             has: has(&hw, gpu),
             good_for: good_for(&hw, gpu).1,
             models: here,
+            codex: coding_agents::program_of(&self.paths, Tool::Codex).is_some(),
         }
     }
 

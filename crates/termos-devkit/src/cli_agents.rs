@@ -1002,7 +1002,7 @@ pub fn codex_config(existing: &str, termos: &Path) -> Result<String, AgentError>
 
 /// `doc` as text. The parser makes all line ends `\n`; a file that had
 /// Windows' keeps them.
-fn with_its_line_ends(before: &str, doc: &toml_edit::DocumentMut) -> String {
+pub(crate) fn with_its_line_ends(before: &str, doc: &toml_edit::DocumentMut) -> String {
     let text = doc.to_string();
     let breaks = before.matches('\n').count();
     if breaks > 0 && before.matches("\r\n").count() == breaks {

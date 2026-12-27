@@ -1,0 +1,86 @@
+---
+source: crates/termos-center/src/start/tests.rs
+expression: t.everywhere()
+---
+── 34 columns ──
+ A model on this computer
+
+ This computer has 32 GB of
+ memory, 20 GB of it free, and
+ the graphics card Fixture 9000
+ (12 GB).
+ Models of up to about 14.0 GB
+ run here with room for agent
+ work, those up to 8.0 GB on the
+ graphics card, which is much
+ faster.
+
+ Which model is Codex to use?
+
+ Here already:
+ ▸ fixture-lab/tiny-coder-GGUF
+   5.4 GB · good for agent work ·
+   fast: all on the graphics card
+   [Codex  Enter]
+   [TermOS's agent  t]
+   fixture-lab/old-talker-GGUF
+   2.1 GB · can talk, but hardly
+   work with files · slow: no
+   graphics card for it
+
+   Find a model
+   On the Hugging Face Hub, where
+   they are published. The ones
+   that fit this computer come
+   first.
+
+ [Back  Esc]
+
+ Esc back · ↑↓ choose
+── 70 columns ──
+ A model on this computer
+
+ This computer has 32 GB of memory, 20 GB of it free, and the
+ graphics card Fixture 9000 (12 GB).
+ Models of up to about 14.0 GB run here with room for agent work,
+ those up to 8.0 GB on the graphics card, which is much faster.
+
+ Which model is Codex to use?
+
+ Here already:
+ ▸ fixture-lab/tiny-coder-GGUF
+   5.4 GB · good for agent work · fast: all on the graphics card
+   [Codex  Enter] [TermOS's agent  t]
+   fixture-lab/old-talker-GGUF
+   2.1 GB · can talk, but hardly work with files · slow: no graphics
+   card for it
+
+   Find a model
+   On the Hugging Face Hub, where they are published. The ones that
+   fit this computer come first.
+
+ [Back  Esc]
+
+ Esc back · ↑↓ choose · Enter opens
+── 106 columns ──
+ A model on this computer
+
+ This computer has 32 GB of memory, 20 GB of it free, and the graphics card Fixture 9000 (12 GB).
+ Models of up to about 14.0 GB run here with room for agent work, those up to 8.0 GB on the graphics
+ card, which is much faster.
+
+ Which model is Codex to use?
+
+ Here already:
+ ▸ fixture-lab/tiny-coder-GGUF
+   5.4 GB · good for agent work · fast: all on the graphics card
+   [Codex  Enter] [TermOS's agent  t]
+   fixture-lab/old-talker-GGUF
+   2.1 GB · can talk, but hardly work with files · slow: no graphics card for it
+
+   Find a model
+   On the Hugging Face Hub, where they are published. The ones that fit this computer come first.
+
+ [Back  Esc]
+
+ Esc back · ↑↓ choose · Enter opens

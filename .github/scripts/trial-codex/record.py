@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Step 1 of the trial (`.github/workflows/trial-codex-local.yml`): what the
-real Codex sends to a model it does not know. A stand-in takes every request,
-writes it down and gives a short answer.
+real Codex sends when TermOS starts it on a local model. A stand-in takes every
+request, writes it down and gives a short answer.
 
 Shows the tools by type and name, the items of the input in their order, the
 size of it all, and which hosts Codex tries to reach besides the model: with
-TermOS's MCP server and without, on a second request and in a second turn.
+TermOS's MCP server and without, on a second request and in a second turn, and
+what reaches the model once TermOS's router has translated it.
 
 Usage: record.py
 """
@@ -14,29 +15,12 @@ import json
 import os
 import re
 import shutil
-import socketserver
 import threading
 from collections import Counter
 
 import standin
 import trial
 from trial import OUT, ROOT, result, say, short
-
-HOSTS = Counter()
-
-
-class Wall(socketserver.StreamRequestHandler):
-    """A proxy for Codex's other requests that lets none through, and remembers
-    where they were to go."""
-
-    def handle(self):
-        first = self.rfile.readline(4096).decode("latin-1").split()
-        if len(first) > 1:
-            HOSTS[re.sub(r"^https?://([^/]+).*", r"\1", first[1])] += 1
-        while self.rfile.readline(65536).strip():
-            pass
-        self.wfile.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-
 
 def size(value):
     return len(json.dumps(value, ensure_ascii=False).encode())
@@ -76,30 +60,33 @@ def main():
         trial.broken("Codex does not run")
     result("record", "version", "info", " ".join(line for _, line in ran["lines"]))
 
-    base = trial.base_prompt()
-    result("record", "base prompt", "info", f"{len(base.encode())} bytes", bytes=len(base.encode()))
-    trial.catalog(["trial/answer", "trial/shell"], base)
-    first = trial.recorded(ROOT / "first.jsonl")[0]
+    # What the router sends on; Codex is told to ask another one below.
+    after = ROOT / "after.jsonl"
+    after.unlink(missing_ok=True)
+    trial.config(more=trial.pretend(["trial/answer", "trial/shell"], after))
 
-    def ask(name, model="trial/answer", resume=None, env=None, before=(), **how):
+    def ask(name, model="trial/answer", options=(), **how):
         record = ROOT / f"{name.replace(' ', '-')}.jsonl"
         record.unlink(missing_ok=True)
         backend = standin.serve(record=record, lenient=True)
         threading.Thread(target=backend.serve_forever, daemon=True).start()
-        ran = trial.codex("Say hello.", f"http://127.0.0.1:{backend.server_address[1]}", model, 180,
-                          f"record-{name.replace(' ', '-')}", resume=resume, env=env, before=before,
-                          **how)
+        url = f"http://127.0.0.1:{backend.server_address[1]}/v1"
+        ran = trial.codex("Say hello.", model, 180, f"record-{name.replace(' ', '-')}",
+                          options=[f'model_providers.termos-local.base_url="{url}"', *options], **how)
         backend.shutdown()
         return ran, trial.recorded(record)
 
-    seen = {"without a catalog": first}
-    for name, how in (("as in the plan", {}), ("without MCP", {"mcp": False}),
-                      ("fewer tools", {"options": trial.LEAN}),
-                      ("fewer tools and no MCP", {"options": trial.LEAN, "mcp": False})):
+    seen = {}
+    for name, how in (("the first question", {}), ("without MCP", {"mcp": False})):
         ran, bodies = ask(name, **how)
         if not bodies:
             trial.broken(f"no request in the run {name!r}: {trial.why(ran)}")
         seen[name] = bodies[0]
+    ran = trial.codex("Say hello.", "trial/answer", 180, "record-through-termos")
+    bodies = trial.recorded(after)
+    if not bodies:
+        trial.broken(f"nothing came through TermOS's router: {trial.why(ran)}\n{trial.router_log()}")
+    seen["the same, from the router to the model"] = bodies[-1]
     for name, body in seen.items():
         about = describe(name, body)
         tools = "; ".join(f"{k}: {', '.join(v)}" for k, v in about["tools"].items())
@@ -119,18 +106,13 @@ def main():
 
     # Other hosts. What goes through a proxy as the environment asks is turned
     # away and counted; what does not is in the list of connections.
-    wall = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Wall)
-    wall.daemon_threads = True
-    threading.Thread(target=wall.serve_forever, daemon=True).start()
-    at = f"http://127.0.0.1:{wall.server_address[1]}"
-    env = {k: at for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY")}
-    env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
     calls = ROOT / "connections.txt"
     before = (["strace", "-f", "-qq", "-e", "trace=connect", "-o", str(calls)]
               if shutil.which("strace") else [])
-    ran, _ = ask("other hosts", env=env, before=before)
-    names = ", ".join(f"{h} ({n} times)" for h, n in HOSTS.most_common()) or "none"
-    result("record", "other hosts, by proxy", "info", names, hosts=dict(HOSTS))
+    ran, _ = ask("other hosts", env=trial.behind_a_wall(), before=before)
+    names = ", ".join(f"{h} ({n} times)" for h, n in trial.Wall.hosts.most_common()) or "none"
+    trial.termos("models", "stop", limit=60)
+    result("record", "other hosts, by proxy", "info", names, hosts=dict(trial.Wall.hosts))
     if calls.is_file():
         text = calls.read_text(encoding="utf-8", errors="replace")
         found = Counter(f"{ip}:{port}" for port, ip in

@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""What the steps of the trial share (`.github/workflows/trial-codex-local.yml`:
-Codex CLI on a local model): starting Codex and TermOS's own agent, finding the
-llama-server that TermOS started, the coding tasks, and writing down results.
+"""What the runs of the real Codex CLI on a local model share (`codex_local.py`,
+and the trial, `.github/workflows/trial-codex-local.yml`): starting Codex as
+TermOS does, and TermOS's own agent, finding the llama-server that TermOS
+started, the coding tasks, and writing down results.
 
 A failure of Codex or of a model is a result (`result`). Only what makes the
 trial itself worthless ends a job (`broken`).
 
 The environment (`setup.sh` sets it): TRIAL_DIR is the folder for everything,
-TRIAL_TERMOS the `termos` binary, TRIAL_CONTEXT the context in tokens.
+TRIAL_TERMOS the `termos` binary, TRIAL_CONTEXT the context in tokens. TermOS's
+own folders (XDG_STATE_HOME and so on) and HF_HUB_CACHE have to be set, too.
 """
 
 import atexit
@@ -16,6 +18,8 @@ import os
 import re
 import shutil
 import signal
+import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,9 +27,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from pathlib import Path
-
-import standin
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get("TRIAL_DIR") or tempfile.gettempdir()) / "."
@@ -135,57 +138,25 @@ def run(args, limit, cwd=None, env=None, stdin="", log=None):
 
 # Codex
 
-def catalog(slugs, base):
-    """Codex's catalog of models for `slugs`, with `base` as its base prompt:
-    without one, Codex takes a model it does not know for one with 272,000
-    tokens of context."""
-    path = ROOT / "catalog.json"
-    path.write_text(json.dumps({"models": [{
-        "slug": slug, "display_name": slug, "description": None, "context_window": CONTEXT,
-        "shell_type": "unified_exec", "visibility": "list", "supported_in_api": True,
-        "priority": 0, "base_instructions": base,
-        "truncation_policy": {"mode": "bytes", "limit": 10000}, "input_modalities": ["text"],
-        "support_verbosity": False, "supported_reasoning_levels": [],
-        "experimental_supported_tools": [],
-    } for slug in slugs]}), encoding="utf-8")
-    return path
-
-
-# What leaves out more of Codex's own tools (goals, and questions to the user),
-# and lets it wait for an MCP server longer than a second.
-LEAN = ["features.goals=false", "tools.experimental_request_user_input.enabled=false",
-        "mcp_optional_startup_grace_ms=0"]
-
-
-def codex_args(url, model, options=(), mcp=True, with_catalog=True, resume=None, cwd=None):
-    """Codex's arguments: those of TermOS's harness, and a provider and a
-    catalog for this run alone. The user's config.toml stays as it is."""
-    settings = [
-        'model_provider="termos-local"',
-        'model_providers.termos-local.name="TermOS"',
-        f'model_providers.termos-local.base_url="{url}/v1"',
-        'model_providers.termos-local.env_key="TRIAL_MODEL_KEY"',
-        'web_search="disabled"', "agents.enabled=false",
-        f'model_catalog_json="{ROOT / "catalog.json"}"' if with_catalog
-        else f"model_context_window={CONTEXT}",
-        *options,
-    ]
-    if not mcp:
-        settings.append("mcp_servers.termos.enabled=false")
-    args = [CODEX, "exec", "--json", "--skip-git-repo-check", "--cd", str(cwd or REPO),
-            "--sandbox", "workspace-write", "--model", model]
-    for s in settings:
+def codex_args(model, options=(), mcp=True, resume=None, cwd=None):
+    """`termos` with Codex's arguments, those of TermOS's harness. The address,
+    the key, the catalog of models and the settings come from TermOS; `options`
+    are more of Codex's `-c`, which count after them."""
+    args = [TERMOS, "--config", str(CONFIG), "agent", "external", "codex", "--local", model, "exec",
+            "--json", "--skip-git-repo-check", "--cd", str(cwd or REPO), "--sandbox",
+            "workspace-write"]
+    for s in [*options, *([] if mcp else ["mcp_servers.termos.enabled=false"])]:
         args += ["-c", s]
     return args + (["resume", resume] if resume else []) + ["-"]
 
 
-def codex(prompt, url, model, limit, name, key="none", env=None, before=(), **how):
-    """One run of `codex exec`, and what came of it. `before`: a program to
-    start it with."""
+def codex(prompt, model, limit, name, env=None, before=(), **how):
+    """One run of `codex exec` on a local model, and what came of it. `before`:
+    a program to start it with."""
     cwd = Path(how.get("cwd") or REPO)
     cwd.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, **(env or {}), "TRIAL_MODEL_KEY": key}
-    ran = run([*before, *codex_args(url, model, **how)], limit, cwd, env, prompt,
+    env = {**os.environ, **(env or {})}
+    ran = run([*before, *codex_args(model, **how)], limit, cwd, env, prompt,
               OUT / "logs" / f"{name}.log")
     out = {"exit": ran["exit"], "seconds": ran["seconds"], "late": ran["late"], "thread": None,
            "completed": False, "problems": [], "answer": "", "commands": 0, "mcp": [],
@@ -220,8 +191,8 @@ def codex(prompt, url, model, limit, name, key="none", env=None, before=(), **ho
                 say(f"   Codex notes: {short(item.get('message'))}")
     if ran["late"]:
         out["problems"].append(f"stopped after {limit} s")
-    if not ran["lines"]:
-        # It did not even begin: its last words are on stderr.
+    if not out["thread"]:
+        # It did not even begin: its last words, or TermOS's, are on stderr.
         last = " / ".join(line for _, line in ran["errors"][-4:])
         out["problems"].append(f"it said nothing (exit {ran['exit']}): {last}")
     say(f"   codex {name}: {out['seconds']} s, exit {out['exit']}, "
@@ -235,26 +206,31 @@ def codex(prompt, url, model, limit, name, key="none", env=None, before=(), **ho
     return out
 
 
-def base_prompt():
-    """Codex's own base prompt for a model it does not know: what it sends first
-    to a stand-in that takes everything."""
-    record = ROOT / "first.jsonl"
-    record.unlink(missing_ok=True)
-    backend = standin.serve(record=record, lenient=True)
-    threading.Thread(target=backend.serve_forever, daemon=True).start()
-    fresh(REPO)
-    codex("Say hello.", f"http://127.0.0.1:{backend.server_address[1]}", "trial/answer", 180,
-          "first", with_catalog=False)
-    backend.shutdown()
-    bodies = recorded(record)
-    if not bodies:
-        broken("Codex sent the stand-in no request (logs/first.log)")
-    for item in bodies[0].get("input") or []:
-        words = "\n".join(c.get("text") or "" for c in item.get("content") or []
-                          if isinstance(c, dict))
-        if item.get("role") == "developer" and len(words) > 1000:
-            return words
-    broken("Codex's first request has no base prompt")
+class Wall(socketserver.StreamRequestHandler):
+    """A proxy for Codex's requests to other computers that lets none through,
+    and remembers where they were to go."""
+
+    hosts = Counter()
+
+    def handle(self):
+        first = self.rfile.readline(4096).decode("latin-1").split()
+        if len(first) > 1:
+            Wall.hosts[re.sub(r"^(https?://)?([^/:]+).*", r"\2", first[1])] += 1
+        while self.rfile.readline(65536).strip():
+            pass
+        self.wfile.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+
+def behind_a_wall():
+    """The environment of a program whose requests to other computers end at a
+    `Wall`. TermOS itself takes this computer out of it."""
+    wall = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Wall)
+    wall.daemon_threads = True
+    threading.Thread(target=wall.serve_forever, daemon=True).start()
+    at = f"http://127.0.0.1:{wall.server_address[1]}"
+    env = {k: at for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY",
+                           "all_proxy")}
+    return {**env, "NO_PROXY": "", "no_proxy": ""}
 
 
 def recorded(record):
@@ -265,6 +241,25 @@ def recorded(record):
     return [json.loads(e["body"]) for e in entries if e["path"] == "/v1/responses"]
 
 
+def asked():
+    """What the router's log says of each request of Codex, never what was in
+    it."""
+    out = []
+    for log in sorted(Path(os.environ["XDG_STATE_HOME"]).rglob("models.log*")):
+        for model, size, tools, less in re.findall(
+                r"(\S+): /v1/responses: (\d+) bytes, (\d+) tools, left out: (.*)",
+                log.read_text(encoding="utf-8", errors="replace")):
+            out.append({"model": model, "bytes": int(size), "tools": int(tools), "left out": less})
+    return out
+
+
+def router_log(most=60):
+    """The end of the router's log, for who has to find out what went wrong."""
+    logs = sorted(Path(os.environ["XDG_STATE_HOME"]).rglob("models.log*"))
+    text = logs[-1].read_text(encoding="utf-8", errors="replace") if logs else "(none)"
+    return "\n".join(text.splitlines()[-most:])
+
+
 def why(ran):
     """In words, what a run of Codex came to."""
     problems = list(dict.fromkeys(ran["problems"]))
@@ -272,6 +267,40 @@ def why(ran):
 
 
 # The model: TermOS's router, and the llama-server it starts
+
+def pretend(names, record=None):
+    """Models named `names` that a script answers (`standin.py`), so that Codex,
+    TermOS and its MCP server are looked at, whatever a small model can do.
+    Returns the setting that makes TermOS start the stand-in as llama-server;
+    `record`: where that writes the requests down."""
+    def text(value):
+        data = value.encode()
+        return struct.pack("<Q", len(data)) + data
+
+    def field(key, value):
+        kind, data = (8, text(value)) if isinstance(value, str) else (10, struct.pack("<Q", value))
+        return text(key) + struct.pack("<I", kind) + data
+
+    # The header of a GGUF file, which is all that TermOS reads: a small model
+    # whose chat template knows tools.
+    fields = {"general.architecture": "llama", "llama.block_count": 2,
+              "llama.context_length": 131072, "llama.embedding_length": 64,
+              "llama.attention.head_count": 4,
+              "tokenizer.chat_template": "{{ tools }}{{ messages }}"}
+    header = b"GGUF" + struct.pack("<IQQ", 3, 0, len(fields))
+    header += b"".join(field(k, v) for k, v in fields.items())
+    for name in names:
+        folder = Path(os.environ["HF_HUB_CACHE"]) / f"models--{name.replace('/', '--')}"
+        folder = folder / "snapshots" / ("0" * 40)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "model.gguf").write_bytes(header + bytes(1000))
+    server = ROOT / "stand-in"
+    more = f" --record '{record}'" if record else ""
+    server.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{HERE / 'standin.py'}'{more} \"$@\"\n",
+                      encoding="utf-8")
+    server.chmod(0o755)
+    return f'llama-server = "{server}"\n'
+
 
 def get(url, key=None, body=None, limit=60):
     """An answer as text; an error's text, too. Raises when nobody answers."""

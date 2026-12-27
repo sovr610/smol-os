@@ -47,6 +47,81 @@ The first request starts the model router in the background, and the first
 chat with a GGUF model installs llama.cpp for this machine (through
 [mise](languages.md), once). Both are then reused.
 
+## Codex on a local model
+
+Codex CLI can work with a model on this computer: its window, its sandbox and
+its conversations, without an account, and nothing you write goes to a company.
+
+- **◆ Menu → AI agents → Codex on a local model**, or "Codex CLI on a model on
+  this computer" in the palette (`agent.codex-local`). With one model it opens
+  at once. With several, or none, [the page](ai-start.md#a-model-on-this-computer)
+  opens where you choose one or get one.
+- In a shell:
+
+  ```sh
+  termos agent external codex --local                        # the only model
+  termos agent external codex --local Qwen/Qwen3-4B-GGUF     # this one
+  termos agent external codex --local exec "fix the test"    # Codex's own commands
+  ```
+
+A session that comes back opens Codex with the same model and conversation.
+`/model` in Codex shows the other downloaded models it can work with.
+
+**What it needs:** Codex 0.180 or newer, a model that was made to use tools, and
+16K of context, better 32K. With less it is not started, and the window says
+why.
+
+**What to expect:**
+
+- **It is slow without a graphics card.** Codex's first question is long. In our
+  trial on four CPU cores the first answer took more than five minutes, the next
+  ones much less; TermOS has since made the question shorter. TermOS's own agent
+  (`C-b a`) asks with less still and begins much sooner.
+- **It solves no more than TermOS's own agent does** with the same model. In our
+  trial of eight small tasks it solved as many with one model and fewer with
+  another. Take Codex for its window, not for better answers.
+- Codex may think for long before it says a word. `Esc` stops it.
+- At the first start Codex asks two things: whether you trust the folder, and
+  whether you trust TermOS's hooks, which mark the window that needs you.
+- When a conversation gets long, Codex sums it up by itself, at three quarters of
+  the context. A small model can fail to come to an end there. The window says so:
+  start a new conversation then.
+- Small models are easier to mislead, by a file or a web page that gives them
+  orders. TermOS's own agent takes some of that apart before the model reads it;
+  Codex does not. Keep Codex's sandbox on, and read what it asks you.
+
+**Its settings are its own,** in `<data>/accounts/codex-local/home`
+(`~/.local/share/termos/…` on Linux). TermOS makes the folder once; from then on
+its `config.toml` is yours. Your usual Codex (`~/.codex`) is not touched and not
+used: your MCP servers and plugins would fill a small model's context before the
+first word, and conversations with a local model would stand among the others,
+where Codex cannot open them. Arguments that you gave Codex in
+`[agents.external.codex]` do not count here either. Two things are shared:
+
+- `AGENTS.md`, what you tell Codex everywhere, is linked from `~/.codex` (on
+  Windows without Developer Mode it is a copy, made once). A file of your own in
+  the folder takes its place;
+- skills in `~/.agents/skills`.
+
+TermOS's [MCP server](agents.md#termoss-mcp-server) is there with five of its
+tools (`enabled_tools` in that `config.toml`): each tool is more to read before
+the first word. Codex gets a short text on how to work, in place of its own long
+one.
+
+**No account belongs to it.** It is in no list of accounts, its use is not
+counted, and its conversations do not go on as those of an account, nor the other
+way round. "What they did each day" shows them, as `local model`.
+
+**What still leaves the computer.** The model answers here, and TermOS switches
+off Codex's statistics, its look for updates, its question to OpenAI which new
+features to switch on, its plugins and its web search (in that `config.toml`).
+Codex 0.180 has no switch for one thing: at each start it fetches short
+announcements from GitHub (`raw.githubusercontent.com`). None of your words are
+in that. Commands that Codex runs with your permission can use the network as
+always.
+
+The [harness](harness.md) does not use it.
+
 ## Finding and downloading models
 
 | Command | What it does |
@@ -186,6 +261,7 @@ speaks the OpenAI API:
 | `POST /v1/chat/completions` | streamed (`"stream": true`) or not |
 | `POST /v1/chat/completions/input_tokens` | how many tokens a chat is, without an answer |
 | `POST /v1/completions` | |
+| `POST /v1/responses` | OpenAI's newer API, as Codex CLI speaks it, streamed or not ([below](#v1responses)) |
 | `POST /v1/embeddings` | embedding models |
 | `GET /health` | no token needed |
 
@@ -213,6 +289,29 @@ the request that began it is gone. While a model loads or reads a long prompt, a
 streamed request gets comment lines (`: waiting for the model`), so that clients
 do not give up; what fails after that comes as an `error` event in the stream.
 A start that would fail again answers 422, which clients do not repeat.
+
+### `/v1/responses`
+
+llama.cpp speaks this API too, but not all that Codex says in it. TermOS
+translates, both ways, and leaves the rest of a request and of an answer as it
+is:
+
+- the instructions become one text at the start; a later note of the program,
+  and what it passes on as the output of a tool that nobody called, become marked
+  messages;
+- the tools of an MCP server get plain names (`mcp__termos__read_pane`), and
+  their own ones back in the answer. Tools that only OpenAI's servers can run are
+  left out, and the router's log says so;
+- while the model loads or thinks there are `response.in_progress` events;
+- an answer that stops because the context is full is an error
+  (`context_length_exceeded`), also in the middle;
+- errors have codes that Codex knows. What would fail again is a 400
+  (`invalid_prompt`), so that nobody loads a model five times for it.
+
+Not known: `previous_response_id`, `custom` tools, files, and items that only
+OpenAI's servers make. An unknown item is refused by its name.
+
+### Memory and turns
 
 When loading a model would pass the memory budget (`[models] memory-budget`, by
 default 90% of RAM plus GPU memory), the least recently used ones are stopped
@@ -346,6 +445,9 @@ Sizes take `K`, `M`, `G` and `T` (powers of 1024) or a number of bytes.
   [how long a conversation can be](#how-long-a-conversation-can-be).
 - **"… is not complete"**: a part of a split model is missing. The message has
   the command that fetches the rest.
+- **Codex says "stream disconnected" and asks again:** the model router ended,
+  or the model did. The next question starts them again; the router's log says
+  why.
 - **"llama.cpp publishes no … build"**: pick another `llama-cpp` build, or set
   `llama-server`.
 - **A gated model** answers 401/403: accept its license on the Hub, then set

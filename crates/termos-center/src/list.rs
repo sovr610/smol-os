@@ -12,7 +12,7 @@
 use std::time::{Duration, Instant};
 
 use ratatui_core::layout::Rect as TuiRect;
-use termos_core::agents::{Answer, Key, Kind, Question, QuestionId, Row, State};
+use termos_core::agents::{Answer, Key, Kind, Question, QuestionId, Row, State, local_model};
 use termos_render::cell::{Attrs, Style};
 use termos_render::color::Color;
 use termos_render::icons::{IconSet, Mark};
@@ -82,7 +82,10 @@ pub(crate) fn called(r: &Row) -> String {
     match (r.kind, r.account.as_deref()) {
         // Its profile.
         (Kind::Own, profile) => profile.unwrap_or("agent").to_owned(),
-        (_, Some(account)) if account != "default" => format!("{}@{account}", r.who),
+        (_, Some(account)) if account != "default" => match local_model(account) {
+            Some(model) => format!("{} on {model}", r.who),
+            None => format!("{}@{account}", r.who),
+        },
         _ => r.who.clone(),
     }
 }
@@ -473,7 +476,10 @@ impl Below {
         if let Some(account) = r.account.as_ref().filter(|a| *a != "default")
             && r.kind != Kind::Own
         {
-            about.push(format!("account {account}"));
+            about.push(match local_model(account) {
+                Some(model) => format!("{model}, on this computer"),
+                None => format!("account {account}"),
+            });
         }
         // A question says itself where it is asked.
         let more = r.question.as_ref().map(Question::more).unwrap_or_default();
@@ -604,6 +610,27 @@ mod tests {
         assert_eq!(lines_of("", 4), [""]);
         let long = "a b  c ".repeat(30);
         assert_eq!(lines_of(&long, 11).concat(), long);
+    }
+
+    /// Codex on a model on this computer has no account (D-160).
+    #[test]
+    fn a_local_model_is_not_called_an_account() {
+        let mut r = Row::new(
+            Key::fresh(),
+            Kind::Cli,
+            "codex",
+            State::Idle,
+            Instant::now(),
+        );
+        r.account = Some("local:org/m".into());
+        assert_eq!(called(&r), "codex on org/m");
+        assert_eq!(
+            Below::of(&r, 40, 10, false).about,
+            "org/m, on this computer"
+        );
+        r.account = Some("work".into());
+        assert_eq!(called(&r), "codex@work");
+        assert_eq!(Below::of(&r, 40, 10, false).about, "account work");
     }
 
     /// A command cannot write what looks like a word of TermOS.

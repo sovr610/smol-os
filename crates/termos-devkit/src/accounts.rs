@@ -575,6 +575,11 @@ impl Accounts {
         all.filter(|_| !tool.by_hand())
     }
 
+    /// The folder they are all in.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     fn dir_of(&self, tool: Tool, name: &str) -> PathBuf {
         self.root.join(tool.name()).join(name)
     }
@@ -765,7 +770,7 @@ pub fn only_one(tool: Tool) -> Result<(), AccountError> {
     Ok(())
 }
 
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
@@ -805,7 +810,7 @@ fn share(tool: Tool, from: &Path, to: &Path) -> io::Result<()> {
 
 /// A symbolic link where the system allows one (Unix; Windows with
 /// Developer Mode), else a copy.
-fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(src, dst)

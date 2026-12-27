@@ -311,6 +311,11 @@ const GIB: u64 = 1024;
 
 impl Rig {
     async fn new(config: ModelsConfig) -> Self {
+        Self::patient(config, Duration::from_millis(100)).await
+    }
+
+    /// `every`: between two signs of life.
+    async fn patient(config: ModelsConfig, every: Duration) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache = Cache::new(dir.path().to_owned());
         let free = Arc::new(AtomicU64::new(64 * GIB));
@@ -328,7 +333,7 @@ impl Rig {
             token: "router-token".into(),
             patience: Patience {
                 first: Duration::from_millis(300),
-                every: Duration::from_millis(100),
+                every,
             },
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -921,5 +926,285 @@ async fn a_model_that_was_removed_is_stopped() {
     assert_eq!(all["data"].as_array().map(Vec::len), Some(1), "{all}");
     assert_eq!(rig.router.loaded().await, [other]);
     assert!(!running(&file.display().to_string()));
+    rig.stop().await;
+}
+
+// ----- `/v1/responses`, as Codex CLI speaks it (D-160) ----------------------
+
+/// A question of Codex: two system texts, a tool of an MCP server, one that
+/// OpenAI's servers would run.
+fn of_codex(model: &str, more: &[serde_json::Value]) -> serde_json::Value {
+    let say = |role: &str, text: &str| {
+        serde_json::json!({"type": "message", "role": role,
+            "content": [{"type": "input_text", "text": text}]})
+    };
+    let mut input = vec![
+        say("developer", "You are an agent."),
+        say("developer", "A sandbox."),
+        say("user", "/work"),
+        say("user", "Do it."),
+    ];
+    input.extend_from_slice(more);
+    serde_json::json!({"model": model, "stream": true, "input": input, "tools": [
+        {"type": "web_search"},
+        {"type": "namespace", "name": "mcp__termos", "description": "Windows.", "tools": [
+            {"type": "function", "name": "list_panes", "parameters": {"type": "object"}}]},
+    ]})
+}
+
+impl Rig {
+    async fn respond(&self, body: serde_json::Value) -> (u16, String) {
+        post(&self.base, "router-token", "/v1/responses", body).await
+    }
+
+    /// The questions its server got.
+    fn questions(&self, repo: &str) -> Vec<serde_json::Value> {
+        let file = self.cache.snapshot_dir(repo, COMMIT).join("m.gguf.asked");
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        text.lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect()
+    }
+}
+
+/// The events of a stream; nothing else may be in it.
+fn events_of(text: &str) -> Vec<serde_json::Value> {
+    text.split_terminator("\n\n")
+        .map(|e| {
+            let data = e.split_once("\ndata: ").unwrap_or_else(|| panic!("{e:?}"));
+            serde_json::from_str(data.1).unwrap_or_else(|x| panic!("{x}: {e:?}"))
+        })
+        .collect()
+}
+
+fn kinds_of(events: &[serde_json::Value]) -> Vec<&str> {
+    events
+        .iter()
+        .map(|e| {
+            let kind = e["type"].as_str().expect("a type");
+            kind.trim_start_matches("response.")
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_turn_of_codex_with_a_tool() {
+    let rig = Rig::new(ModelsConfig::default()).await;
+    let m = rig.model("m", serde_json::json!({}));
+    // Loaded, so that nothing but the answer is in it.
+    assert_eq!(rig.chat(&m, false).await.0, 200);
+    let (status, text) = rig.respond(of_codex(&m, &[])).await;
+    assert_eq!(status, 200, "{text}");
+    let events = events_of(&text);
+    assert_eq!(
+        kinds_of(&events),
+        [
+            "created",
+            "output_item.added",
+            "output_item.done",
+            "completed"
+        ]
+    );
+    let call = events[2]["item"].clone();
+    assert_eq!(
+        (&call["namespace"], &call["name"]),
+        (&"mcp__termos".into(), &"list_panes".into()),
+        "{call}"
+    );
+    // With what the tool said, in the same conversation.
+    let output = serde_json::json!({"type": "function_call_output", "call_id": "call_1",
+        "output": "two panes"});
+    let (status, text) = rig.respond(of_codex(&m, &[call, output])).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("it said: two panes"), "{text}");
+    let asked = rig.questions(&m);
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        asked[1]["instructions"],
+        "You are an agent.\n\nA sandbox.\n\nTools whose names begin with mcp__termos__: Windows."
+    );
+    assert_eq!(asked[1]["input"][1]["name"], "mcp__termos__list_panes");
+    rig.stop().await;
+}
+
+/// Codex gives up when it has not heard an event for 300 s, and a comment is
+/// none.
+#[tokio::test(flavor = "current_thread")]
+async fn codex_gets_signs_of_life_it_counts() {
+    let rig = Rig::new(ModelsConfig::default()).await;
+    for (name, odd) in [
+        ("loads", serde_json::json!({"loads": 1.5})),
+        ("reads", serde_json::json!({"reads": 1.5})),
+        // Also after its first words.
+        ("thinks", serde_json::json!({"thinks": 1.5})),
+    ] {
+        let m = rig.model(name, odd);
+        let (status, text) = rig.respond(of_codex(&m, &[])).await;
+        assert_eq!(status, 200, "{text}");
+        let events = events_of(&text);
+        let kinds = kinds_of(&events);
+        assert_eq!(kinds[0], "created", "{name}: {kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| **k == "created").count(), 1);
+        let waits = kinds.iter().filter(|k| **k == "in_progress").count();
+        assert!(waits >= 5, "{name}: {kinds:?}");
+        assert_eq!(kinds.last(), Some(&"completed"), "{name}: {kinds:?}");
+        let id = &events[0]["response"]["id"];
+        let last = events.last().expect("an event");
+        assert_eq!(&last["response"]["id"], id, "{name}");
+    }
+    rig.stop().await;
+}
+
+/// Codex asks again after every other status, five times, and the model would
+/// load each time.
+#[tokio::test(flavor = "current_thread")]
+async fn what_would_fail_again_is_asked_once() {
+    let rig = Rig::new(ModelsConfig::default()).await;
+    let code = |text: &str| error_of(text)["code"].clone();
+    let dies = rig.model(
+        "dies",
+        serde_json::json!({"dies": "unknown model architecture"}),
+    );
+    let (status, text) = rig.respond(of_codex(&dies, &[])).await;
+    if status == 200 {
+        // It took longer than the first silence.
+        let events = events_of(&text);
+        let last = events.last().expect("an event");
+        assert_eq!(
+            last["response"]["error"]["code"], "invalid_prompt",
+            "{text}"
+        );
+    } else {
+        assert_eq!(
+            (status, code(&text)),
+            (400, "invalid_prompt".into()),
+            "{text}"
+        );
+    }
+    assert!(text.contains("unknown model architecture"), "{text}");
+    // Another try may do.
+    let port = rig.model(
+        "port",
+        serde_json::json!({"dies": "couldn't bind HTTP server socket", "loads": 1.0}),
+    );
+    let (status, text) = rig.respond(of_codex(&port, &[])).await;
+    if status == 200 {
+        assert!(text.contains("\"code\":\"server_error\""), "{text}");
+    } else {
+        assert_eq!(
+            (status, code(&text)),
+            (503, "server_error".into()),
+            "{text}"
+        );
+    }
+    let (status, text) = rig.respond(of_codex("org/missing", &[])).await;
+    assert_eq!((status, code(&text)), (404, "model_not_found".into()));
+    assert!(text.contains("termos model pull org/missing"), "{text}");
+    // What the translation refuses does not reach the model.
+    let long = rig.model("long", serde_json::json!({"limit": 2_000}));
+    let strange = serde_json::json!({"type": "local_shell_call"});
+    let (status, text) = rig.respond(of_codex(&long, &[strange])).await;
+    assert_eq!((status, code(&text)), (400, "invalid_prompt".into()));
+    assert!(text.contains("local_shell_call"), "{text}");
+    assert!(rig.starts(&long).is_empty());
+    // Too long, soon and late.
+    assert_eq!(rig.chat(&long, false).await.0, 200);
+    let words = serde_json::json!({"type": "message", "role": "user", "content": "x".repeat(3000)});
+    let (status, text) = rig
+        .respond(of_codex(&long, std::slice::from_ref(&words)))
+        .await;
+    assert_eq!(
+        (status, code(&text)),
+        (400, "context_length_exceeded".into())
+    );
+    let slow = rig.model("slow", serde_json::json!({"loads": 1.0, "limit": 2_000}));
+    let (status, text) = rig.respond(of_codex(&slow, &[words])).await;
+    assert_eq!(status, 200);
+    let events = events_of(&text);
+    let last = events.last().expect("an event");
+    assert_eq!(last["type"], "response.failed");
+    assert_eq!(last["response"]["error"]["code"], "context_length_exceeded");
+    // The context is full in the middle of the answer.
+    let fills = rig.model("fills", serde_json::json!({"fills": true}));
+    let (_, text) = rig.respond(of_codex(&fills, &[])).await;
+    let events = events_of(&text);
+    let last = events.last().expect("an event");
+    assert_eq!(last["response"]["error"]["code"], "context_length_exceeded");
+    assert!(!text.contains("output_item.done"), "{text}");
+    // Of a summary Codex would ask again for hours.
+    let mut summary = of_codex(&fills, &[]);
+    summary["client_metadata"] = serde_json::json!({
+        "x-codex-turn-metadata": r#"{"request_kind":"compaction"}"#});
+    let (_, text) = rig.respond(summary).await;
+    let events = events_of(&text);
+    let last = events.last().expect("an event");
+    assert_eq!(last["response"]["error"]["code"], "invalid_prompt");
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_answer_that_nobody_reads_stops() {
+    // At once, and not when it has something to say again.
+    let rig = Rig::patient(ModelsConfig::default(), Duration::from_mins(10)).await;
+    let m = rig.model("m", serde_json::json!({"thinks": 600}));
+    let mut r = termos_models::hub::client()
+        .expect("client")
+        .post(format!("{}/v1/responses", rig.base))
+        .bearer_auth("router-token")
+        .json(&of_codex(&m, &[]))
+        .send()
+        .await
+        .expect("request");
+    let mut heard = String::new();
+    // Its own first words are there: it thinks now.
+    while !heard.contains("response.created") {
+        let chunk = r.chunk().await.expect("a chunk").expect("not the end");
+        heard.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    let asked = Instant::now();
+    while rig.questions(&m).is_empty() {
+        assert!(asked.elapsed() < Duration::from_mins(1), "it is not asked");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(r);
+    let gone = rig.cache.snapshot_dir(&m, COMMIT).join("m.gguf.gone");
+    let since = Instant::now();
+    while !gone.exists() {
+        assert!(since.elapsed() < Duration::from_mins(1), "it thinks on");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn responses_without_a_stream() {
+    let rig = Rig::new(ModelsConfig::default()).await;
+    let m = rig.model("m", serde_json::json!({}));
+    let mut body = of_codex(&m, &[]);
+    body["stream"] = false.into();
+    let (status, text) = rig.respond(body).await;
+    assert_eq!(status, 200, "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(v["output"][0]["namespace"], "mcp__termos", "{v}");
+    // A plain client's request goes through as it is.
+    let plain = serde_json::json!({"model": m, "input": "hi"});
+    let (status, text) = rig.respond(plain.clone()).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains(&format!("served {m}")), "{text}");
+    assert_eq!(rig.questions(&m).pop(), Some(plain));
+    let fails = rig.model("fails", serde_json::json!({"fails": 0.0}));
+    let (status, text) = rig
+        .respond(serde_json::json!({"model": fails, "input": "hi"}))
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(error_of(&text)["message"], "it does not like this");
+    // An embedding model answers no chat here either.
+    termos_models::embed::write_tiny_model(&rig.cache.snapshot_dir("org/bert", COMMIT))
+        .expect("bert");
+    let (status, text) = rig
+        .respond(serde_json::json!({"model": "org/bert", "input": "hi"}))
+        .await;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("answers no chat"), "{text}");
     rig.stop().await;
 }

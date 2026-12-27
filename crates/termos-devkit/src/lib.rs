@@ -15,6 +15,7 @@
 //!   is remembered of them (D-140);
 //! - [`accounts`], [`cli_agents`], [`conversations`]: Claude Code and
 //!   Codex CLI, their accounts and conversations (D-095, D-097);
+//! - [`codex_local`]: Codex CLI on a model on this computer (D-160);
 //! - [`antigravity`]: Google's Antigravity CLI, which only the user drives
 //!   (D-156);
 //! - [`talks`]: what those conversations were about, by title and folder,
@@ -48,6 +49,7 @@ pub mod checkout;
 pub mod checks;
 pub mod claude_lsp;
 pub mod cli_agents;
+pub mod codex_local;
 pub mod conversations;
 pub mod devroot;
 pub mod editor;

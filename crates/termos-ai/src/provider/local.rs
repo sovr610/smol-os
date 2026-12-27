@@ -9,6 +9,7 @@
 //! token stays with TermOS.
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use secrecy::{ExposeSecret as _, SecretString};
@@ -22,12 +23,24 @@ use super::{ErrorKind, ProviderError};
 /// later, on the first request for a GGUF model, so this is short).
 const START: Duration = Duration::from_secs(30);
 
+/// The client for this computer's own address: a proxy that the environment
+/// names would look for the router on its own machine.
+fn here() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            // It sets TLS up, which reqwest wants for any client.
+            super::http::client().ok()?;
+            reqwest::Client::builder().no_proxy().build().ok()
+        })
+        .as_ref()
+}
+
 /// The router's endpoint, if its file names one that answers.
 pub async fn live(paths: &Paths) -> Option<ModelsEndpoint> {
     let e = models_endpoint::read(paths)?;
     let health = format!("{}/health", e.url.trim_end_matches("/v1"));
-    let client = super::http::client().ok()?;
-    let r = client
+    let r = here()?
         .get(health)
         .timeout(Duration::from_secs(3))
         .send()
@@ -105,8 +118,7 @@ pub async fn router(
 /// than after it: a context too short for it, no tools. `None` also when it
 /// does not answer; the first question will tell why.
 pub async fn note(url: &str, token: &SecretString, model: &str) -> Option<String> {
-    let models: Value = super::http::client()
-        .ok()?
+    let models: Value = here()?
         .get(format!("{url}/models"))
         .bearer_auth(token.expose_secret())
         .timeout(Duration::from_secs(10))

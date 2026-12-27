@@ -206,7 +206,7 @@ fn interactive_codex(args: &[String]) -> bool {
 
 /// The version of the Codex at `program`: TermOS knows its own; another
 /// one is asked.
-fn codex_version(data_dir: &Path, program: &Path) -> Option<String> {
+pub(crate) fn codex_version(data_dir: &Path, program: &Path) -> Option<String> {
     if let Some(i) = ca::installed(data_dir, Tool::Codex).filter(|i| i.path == program) {
         return Some(i.version);
     }

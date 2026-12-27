@@ -446,6 +446,10 @@ pub const COMMANDS: &[CommandInfo] = &[
         description: "External agent (Claude Code, Codex…)",
         arg: Some("claude"),
     },
+    info(
+        "agent.codex-local",
+        "Codex CLI on a model on this computer, without an account",
+    ),
     CommandInfo {
         name: "agent.install",
         description: "Install Claude Code, Codex, Gemini or Antigravity CLI (checked)",
@@ -879,6 +883,10 @@ impl FromStr for Command {
             }
             return Ok(Command::AgentWith(rest.trim().to_owned()));
         }
+        // Named after a file, a model on this computer can have spaces (D-160).
+        if let Some(command) = crate::desktop::codex_local::on_a_model(s) {
+            return Ok(command);
+        }
         // A path is the rest of the line, spaces and all.
         for (name, optional) in PATH_COMMANDS {
             if let Some(rest) = s.trim_start().strip_prefix(name)
@@ -1015,6 +1023,7 @@ impl FromStr for Command {
                     "`agent.external` needs a name: claude, codex, gemini, antigravity, aider, opencode or one from [agents.external]".into(),
                 )),
             },
+            "agent.codex-local" => no_arg(crate::desktop::codex_local::any()),
             "agent.install" => match arg {
                 Some(a) => Ok(Command::AgentInstall(a.to_owned())),
                 None => Err(CommandError(
@@ -1218,6 +1227,8 @@ impl fmt::Display for Command {
             Command::StartOpen => f.write_str("start.open"),
             Command::AgentResume(id) if id.is_empty() => f.write_str("agent.resume"),
             Command::AgentResume(id) => write!(f, "agent.resume {id}"),
+            // By the name that says what it is.
+            c if *c == crate::desktop::codex_local::any() => f.write_str("agent.codex-local"),
             Command::AgentExternal(n) => write!(f, "agent.external {n}"),
             Command::AgentInstall(n) => write!(f, "agent.install {n}"),
             Command::AgentUpdate => f.write_str("agent.update"),
@@ -1337,6 +1348,18 @@ mod tests {
             assert_eq!(again, cmd, "{text}");
             assert!(!cmd.description().is_empty(), "{text} has no description");
         }
+    }
+
+    #[test]
+    fn a_models_name_can_have_spaces() {
+        let command = "agent.external codex@local:org/m:My File.gguf";
+        let model = Command::AgentExternal("codex@local:org/m:My File.gguf".into());
+        assert_eq!(command.parse(), Ok(model.clone()));
+        assert_eq!(model.to_string(), command);
+        let any = Ok(Command::AgentExternal("codex@local:".into()));
+        assert_eq!("agent.codex-local".parse::<Command>(), any);
+        assert!("agent.external codex now".parse::<Command>().is_err());
+        assert!("agent.codex-local org/m".parse::<Command>().is_err());
     }
 
     #[test]

@@ -325,7 +325,7 @@ jobs:
             fi
           }
           export -f one
-          for name in vt_advance config_parse keyspec_parse input_decode proto_decode caps_reply sixel_decode apc_dcs_intercept osc_signals program_status markdown_layout sse_parse provider_errors responses_events gguf_parse ppm_parse mcp_message plan_parse cli_events link_detect layout_parse ssh_config uevent_parse gallery_index wpctl_parse command_line repo_text skill_file task_files talks git_changes snapshots check_failures forge_replies; do
+          for name in vt_advance config_parse keyspec_parse input_decode proto_decode caps_reply sixel_decode apc_dcs_intercept osc_signals program_status markdown_layout sse_parse provider_errors responses_events codex_responses gguf_parse ppm_parse mcp_message plan_parse cli_events link_detect layout_parse ssh_config uevent_parse gallery_index wpctl_parse command_line repo_text skill_file task_files talks git_changes snapshots check_failures forge_replies; do
             echo "$name"
           done | xargs -P "$(nproc)" -I{} bash -c 'one {}'
 
@@ -418,7 +418,7 @@ jobs:
   # Hub, llama.cpp's official release installed through mise, chat and
   # embeddings through the router, agents' `local` provider finding it, and
   # the memory estimate against llama.cpp's own log with two small real
-  # models (about 1 GB).
+  # models (about 1 GB). Codex CLI does two turns on one of them (M14g).
   models:
     name: Local models (Hugging Face, llama.cpp, candle)
     runs-on: ubuntu-24.04

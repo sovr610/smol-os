@@ -1,23 +1,19 @@
 name: "Trial: Codex on a local model"
 
-# A trial, started by hand and for one decision: is it worth it to build a
-# translation into TermOS's model router, so that OpenAI's Codex CLI works on a
-# model on this computer? Or should TermOS only document other ways, or drop it?
-# Codex speaks OpenAI's Responses API, which the router does not have, and
-# llama.cpp's llama-server only in part.
+# Codex CLI on a model on this computer (D-160), looked at closely and by hand:
+# after a new Codex or llama.cpp, or to see what a change to the prompt, the tools
+# or the settings does (`crates/termos-devkit/src/codex_local/`). It began as the
+# trial that the feature was decided on; the first results are in DECISIONS.md.
 #
-# 1. "What Codex sends": the real Codex, installed by TermOS, against a stand-in
-#    that writes everything down: its tools, the order of its input, the size of
-#    its prompt, other hosts it wants to reach.
-# 2. "As it is": Codex against the router and against the llama-server that
-#    TermOS installs, with two small real models. What breaks, in Codex's words.
-# 3. "With a translation": `proxy.py` between the two does what the router would
-#    have to do. First with a stand-in for the model, which calls tools for sure
-#    and is silent for more than 300 s, then with the small models, then with
-#    the ones of the comparison.
-# 4. "Tasks": eight small coding tasks, each run a few times by Codex through the
-#    translation and by TermOS's own agent, on the same model, the same context
-#    and the same machine. The task's test decides, outside the agent.
+# 1. "What Codex sends": the real Codex, installed and started by TermOS, against
+#    a stand-in that writes everything down: its tools, the order of its input,
+#    the size of its prompt, other hosts it wants to reach.
+# 2. "Codex as TermOS starts it": through TermOS's router, first with a stand-in
+#    for the model, which calls tools for sure and is silent for more than 300 s,
+#    then with two small models, then with the ones of the comparison.
+# 3. "Tasks": eight small coding tasks, each run a few times by Codex and by
+#    TermOS's own agent, on the same model, the same context and the same
+#    machine. The task's test decides, outside the agent.
 # The last job puts all of it on one page: the summary of this run. The artifact
 # `trial-codex-local` has every result as a line of JSON, the others have the
 # logs.
@@ -53,7 +49,7 @@ on:
         description: "Models for the tasks, as for `termos model pull`, with spaces between"
         default: "openbmb/MiniCPM5-15B-A2.5B-GGUF:q4_k_m ggml-org/gpt-oss-20b-GGUF:mxfp4"
       small:
-        description: "Small models for parts 2 and 3"
+        description: "Small models for part 2"
         default: "ggml-org/Qwen3.5-0.8B-GGUF:q4_0 Qwen/Qwen2.5-0.5B-Instruct-GGUF:q4_0"
       context:
         description: "Context in tokens"
@@ -101,7 +97,7 @@ env:
 
 jobs:
   build:
-    name: Check the trial, build TermOS
+    name: Check the tasks, build TermOS
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
     outputs:
@@ -128,7 +124,7 @@ jobs:
               for m in models for r in range(1, runs + 1) for p in range(1, parts + 1)]}))
           PY
           cat "$GITHUB_OUTPUT"
-      - name: The tasks and the translation are in order
+      - name: The tasks are in order
         run: python3 "$TRIAL/check.py"
       - uses: actions-rust-lang/setup-rust-toolchain@v1
       - name: Build
@@ -161,34 +157,8 @@ jobs:
           name: trial-1-record
           path: ${{ runner.temp }}/trial/out
 
-  as-is:
-    name: 2. As it is
-    needs: build
-    if: inputs.steps != 'tasks'
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Codex and llama.cpp, installed by TermOS
-        uses: ./.github/scripts/trial-codex
-        with:
-          codex: ${{ inputs.codex }}
-      - name: Codex against the router and llama-server as they are
-        env:
-          SMALL: ${{ inputs.small }}
-        run: |
-          read -ra models <<< "$SMALL"
-          python3 "$TRIAL/as_is.py" "${models[@]}"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: trial-2-as-is
-          path: ${{ runner.temp }}/trial/out
-
-  translated:
-    name: 3. With a translation
+  through:
+    name: 2. Codex as TermOS starts it
     needs: build
     if: inputs.steps != 'tasks'
     runs-on: ${{ inputs.runner }}
@@ -202,22 +172,22 @@ jobs:
         with:
           codex: ${{ inputs.codex }}
       - name: A stand-in for the model
-        run: python3 "$TRIAL/translated.py" scripted
+        run: python3 "$TRIAL/codex_local.py" --window --silent 330 scripted
       - name: The small models
         if: ${{ !cancelled() }}
         env:
           SMALL: ${{ inputs.small }}
         run: |
           read -ra models <<< "$SMALL"
-          python3 "$TRIAL/translated.py" "${models[@]}"
+          python3 "$TRIAL/codex_local.py" "${models[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: trial-3-translated
+          name: trial-2-through
           path: ${{ runner.temp }}/trial/out
 
   real:
-    name: "3. With a translation: ${{ matrix.model }}"
+    name: "2. Codex as TermOS starts it: ${{ matrix.model }}"
     needs: build
     if: inputs.steps != 'tasks'
     runs-on: ${{ inputs.runner }}
@@ -237,15 +207,15 @@ jobs:
       - name: The model of the tasks
         env:
           MODEL: ${{ matrix.model }}
-        run: python3 "$TRIAL/translated.py" "$MODEL"
+        run: python3 "$TRIAL/codex_local.py" "$MODEL"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: trial-3-real-${{ strategy.job-index }}
+          name: trial-2-real-${{ strategy.job-index }}
           path: ${{ runner.temp }}/trial/out
 
   tasks:
-    name: "4. Tasks: ${{ matrix.name }}, run ${{ matrix.run }}, part ${{ matrix.part }}"
+    name: "3. Tasks: ${{ matrix.name }}, run ${{ matrix.run }}, part ${{ matrix.part }}"
     needs: build
     if: inputs.steps != 'protocol'
     runs-on: ${{ inputs.runner }}
@@ -274,12 +244,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: trial-4-${{ matrix.name }}-${{ matrix.run }}-${{ matrix.part }}
+          name: trial-3-${{ matrix.name }}-${{ matrix.run }}-${{ matrix.part }}
           path: ${{ runner.temp }}/trial/out
 
   report:
     name: The page with all results
-    needs: [build, record, as-is, translated, real, tasks]
+    needs: [build, record, through, real, tasks]
     if: always() && needs.build.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10

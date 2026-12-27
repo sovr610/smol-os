@@ -36,6 +36,17 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, atomic::Ordering::Relaxed)
 }
 
+/// What stands in the place of an agent CLI's account where a model on this
+/// computer answers it (D-160): `local:org/model`, or `local:` while none is
+/// chosen. No account can have such a name.
+pub const LOCAL_MODEL: &str = "local:";
+
+/// The model on this computer that `account` stands for; empty: not chosen
+/// yet.
+pub fn local_model(account: &str) -> Option<&str> {
+    account.strip_prefix(LOCAL_MODEL)
+}
+
 /// Names one agent for as long as its writer lists it; never used again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key(u64);

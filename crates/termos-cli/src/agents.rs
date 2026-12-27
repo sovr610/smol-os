@@ -15,6 +15,7 @@ use termos_ai::{audit, external, history, sandbox};
 use termos_core::config::Config;
 use termos_core::paths::Paths;
 
+use crate::codex_local;
 use crate::coding_agents::Resolved;
 
 const NO_PROVIDER: &str = "no providers are configured: “Get started” in the TermOS menu (AI agents) \
@@ -153,7 +154,7 @@ pub(crate) enum AgentCmd {
     /// Run an external agent preset here (what `agent.external` opens).
     External {
         /// For Claude Code and Codex: the account (default: the one in
-        /// use).
+        /// use). `local:MODEL` for Codex on a model on this computer.
         #[arg(long)]
         account: Option<String>,
         /// Continue this folder's latest conversation from that account
@@ -168,7 +169,8 @@ pub(crate) enum AgentCmd {
         #[arg(long, requires = "resume")]
         conversation: Option<String>,
         name: String,
-        /// Arguments for the agent.
+        /// Arguments for the agent. `codex --local [MODEL]` runs Codex on a
+        /// model on this computer (docs/models.md).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -1020,8 +1022,30 @@ fn external_command(
     // is none (D-094).
     let mut preset = preset.clone();
     let mut chosen = None;
-    let program = preset.command.first().cloned().unwrap_or_default();
-    let resolved = crate::coding_agents::resolve_external(paths, config, &program, account)?;
+    let mut program = preset.command.first().cloned().unwrap_or_default();
+    // Codex on a model on this computer (D-160).
+    let is_here = |model: &str| {
+        let all = crate::local_provider::models(config);
+        all.iter().any(|m| m == model)
+    };
+    let local = codex_local::asked(name, &program, account, args, &is_here)?;
+    let args = local.as_ref().map_or(args, |l| l.args);
+    let resolved = if let Some(asked) = &local {
+        if matches!(resume, Resume::From(_)) {
+            bail!(codex_local::NOT_FROM_THERE);
+        }
+        let Some(ready) = codex_local::open(paths, config, config_path, asked)? else {
+            return Ok(ExitCode::FAILURE);
+        };
+        // What the user has set for their own Codex (a model, a profile) does
+        // not count here.
+        "codex".clone_into(&mut program);
+        preset.command = vec![program.clone()];
+        preset.command.extend(ready.options);
+        Resolved::Launch(Box::new(ready.launch))
+    } else {
+        crate::coding_agents::resolve_external(paths, config, &program, account)?
+    };
     if matches!(resolved, Resolved::NotHere) {
         return Ok(ExitCode::SUCCESS);
     }
@@ -1062,7 +1086,8 @@ fn external_command(
                 tool,
                 &launch.program,
                 &given,
-                config.agents.codex_daemon,
+                // The shared server would have another window's address.
+                config.agents.codex_daemon && local.is_none(),
             ) {
                 preset.command.insert(1, flag.to_owned());
             }

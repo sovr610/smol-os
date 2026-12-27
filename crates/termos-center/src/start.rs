@@ -21,7 +21,9 @@ use std::time::Instant;
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect as TuiRect;
 use secrecy::{ExposeSecret as _, SecretString};
+use termos_core::agents::LOCAL_MODEL;
 use termos_core::app::{App, AppEffect, AppWaker};
+use termos_core::config::models::{AGENT_CONTEXT, tokens};
 use termos_core::input::{KeyCode, KeyEvent, Mods, MouseButton, MouseEvent, MouseKind};
 use termos_core::trust::visible;
 use termos_models::catalog::Plan;
@@ -41,6 +43,8 @@ const PASSPHRASE: usize = 8;
 /// At most so many dots stand for what is typed hidden: how long it is, is
 /// nobody's business either.
 const DOTS: usize = 12;
+const TOO_LARGE: &str = "That model is too large for this computer.";
+const GONE: &str = "The model is not here any more.";
 /// The room for a stranger's words: a licence, a file's name.
 const THEIRS: u16 = 60;
 
@@ -98,6 +102,8 @@ enum Button {
     Back,
     Url(String),
     UseModel(String),
+    /// Codex CLI on this model.
+    CodexOn(String),
     Offer(usize),
     Download,
     Yes,
@@ -123,6 +129,8 @@ enum Done {
     Started(Result<(), String>),
     /// The provider and the model to begin with.
     Local(Result<(String, String), String>),
+    /// The model Codex CLI is to use.
+    ForCodex(Option<String>),
 }
 
 /// Where a thread's answer goes, and whether it is still wanted.
@@ -156,6 +164,9 @@ pub struct StartPage {
     dir: Option<PathBuf>,
     /// The way here, each page with the choice on it.
     pages: Vec<(Page, usize)>,
+    /// The user asked for Codex CLI on a model on this computer: what they
+    /// choose is for that.
+    for_codex: bool,
     /// What was typed for an agent before there was one.
     first: Option<String>,
     providers: Vec<Configured>,
@@ -447,6 +458,7 @@ impl StartPage {
             downloads,
             dir,
             pages: vec![(Page::Home, 0)],
+            for_codex: false,
             first: None,
             providers: Vec::new(),
             clis: None,
@@ -483,6 +495,14 @@ impl StartPage {
         };
         page.look_at_providers();
         page
+    }
+
+    /// The same at the models on this computer, for Codex CLI (D-160): there
+    /// is none yet, or more than one.
+    pub fn for_codex(mut self) -> Self {
+        self.for_codex = true;
+        self.go(Page::Local);
+        self
     }
 
     fn page(&self) -> Page {
@@ -644,6 +664,8 @@ impl StartPage {
             Done::Started(Err(e)) => self.problem = Some(e),
             Done::Local(Ok((provider, model))) => self.open_agent(&provider, Some(&model)),
             Done::Local(Err(e)) => self.problem = Some(e),
+            Done::ForCodex(Some(model)) => self.open_codex(&model),
+            Done::ForCodex(None) => self.problem = Some(GONE.into()),
         }
         self.follow = true;
     }
@@ -666,6 +688,34 @@ impl StartPage {
     fn open_agent(&mut self, provider: &str, model: Option<&str>) {
         let model = model.map(|m| format!(" {m}")).unwrap_or_default();
         self.instead(format!("agent.with {provider}{model}"));
+    }
+
+    /// Codex CLI on the model, in this window's place.
+    fn open_codex(&mut self, model: &str) {
+        self.instead(format!("agent.external codex@{LOCAL_MODEL}{model}"));
+    }
+
+    /// What keeps Codex from working with the model `id`. It says so itself,
+    /// too, but in a window that has taken this one's place.
+    fn not_for_codex(&self, id: &str) -> Option<String> {
+        let mut models = self.machine.iter().flat_map(|m| &m.models);
+        let f = models.find(|m| m.id == id)?.fitness;
+        if !f.fits() {
+            return Some(TOO_LARGE.into());
+        }
+        if !f.tools {
+            return Some(
+                "That model was not made to use tools, and Codex works with nothing else.".into(),
+            );
+        }
+        (f.context < AGENT_CONTEXT).then(|| {
+            format!(
+                "That model would get {} of context here. Codex needs {}, better 32K. TermOS's own \
+                 agent makes do with less.",
+                tokens(f.context),
+                tokens(AGENT_CONTEXT)
+            )
+        })
     }
 
     fn look_at_providers(&self) {
@@ -916,7 +966,7 @@ impl StartPage {
     fn use_model(&mut self, id: impl FnOnce(&dyn Setup) -> Option<String> + Send + 'static) {
         self.ask("Getting it ready".into(), move |s, a| {
             let went = id(s)
-                .ok_or_else(|| "The model is not here any more.".to_owned())
+                .ok_or_else(|| GONE.to_owned())
                 .and_then(|id| Ok((s.local_provider()?, id)));
             a.send(Done::Local(went));
         });
@@ -967,11 +1017,15 @@ impl StartPage {
             Button::UseModel(id) => {
                 let models = self.machine.iter().flat_map(|m| &m.models);
                 if models.clone().any(|m| m.id == id && !m.fitness.fits()) {
-                    self.problem = Some("That model is too large for this computer.".into());
+                    self.problem = Some(TOO_LARGE.into());
                 } else {
                     self.use_model(|_| Some(id));
                 }
             }
+            Button::CodexOn(id) => match self.not_for_codex(&id) {
+                Some(why) => self.problem = Some(why),
+                None => self.open_codex(&id),
+            },
             Button::Offer(n) => {
                 if let Some(o) = self.offers.get(n) {
                     self.offer = Some(o.clone());
@@ -998,11 +1052,15 @@ impl StartPage {
                     self.open_agent(&s.provider, s.model.as_deref());
                 }
             }
-            Button::UseDownload => {
-                if let Some(d) = self.downloads.now() {
-                    self.use_model(move |s| s.id_of(&d.plan));
+            Button::UseDownload => match self.downloads.now() {
+                Some(d) if self.for_codex => {
+                    self.ask("Getting it ready".into(), move |s, a| {
+                        a.send(Done::ForCodex(s.id_of(&d.plan)));
+                    });
                 }
-            }
+                Some(d) => self.use_model(move |s| s.id_of(&d.plan)),
+                None => {}
+            },
         }
         AppEffect::Redraw
     }
@@ -1405,14 +1463,40 @@ impl StartPage {
         s.say(&m.has, Tone::Plain);
         s.say(&m.good_for, Tone::Plain);
         s.gap();
+        if self.for_codex {
+            let ask = if m.models.is_empty() {
+                "Codex needs a model. There is none on this computer yet."
+            } else {
+                "Which model is Codex to use?"
+            };
+            s.say(ask, Tone::Good);
+            s.gap();
+        }
         if !m.models.is_empty() {
             s.say("Here already:", Tone::Plain);
-            for d in &m.models {
-                s.choice(
+            for (n, d) in m.models.iter().enumerate() {
+                let (own, codex) = (
                     Button::UseModel(d.id.clone()),
-                    &d.id,
-                    &format!("{} · {}", size(d.size), d.fitness.words()),
+                    Button::CodexOn(d.id.clone()),
                 );
+                let about = format!("{} · {}", size(d.size), d.fitness.words());
+                let buttons = if self.for_codex {
+                    s.choice(codex.clone(), &d.id, &about);
+                    vec![
+                        ("Codex  Enter".to_owned(), codex),
+                        ("TermOS's agent  t".to_owned(), own),
+                    ]
+                } else {
+                    s.choice(own.clone(), &d.id, &about);
+                    vec![
+                        ("TermOS's agent  Enter".to_owned(), own),
+                        ("Codex  c".to_owned(), codex),
+                    ]
+                };
+                // Without Codex there is nothing to choose between.
+                if s.chosen == n && (m.codex || self.for_codex) {
+                    s.buttons(2, buttons);
+                }
             }
             s.gap();
         }
@@ -1844,6 +1928,20 @@ impl App for StartPage {
                     (Page::Clis, 'k') => Some(Button::KeyFor(at)),
                     (Page::Clis, 'o') => Some(Button::OpenCli(at)),
                     (Page::Clis, 'r') => Some(Button::LookAgain),
+                    (Page::Local, 'c' | 't') => {
+                        let chosen = sheet.choices.get(at).map(|(b, _)| b.clone());
+                        let codex =
+                            self.for_codex || self.machine.as_ref().is_some_and(|m| m.codex);
+                        match chosen {
+                            Some(Button::UseModel(id) | Button::CodexOn(id)) if c == 't' => {
+                                Some(Button::UseModel(id))
+                            }
+                            Some(Button::UseModel(id) | Button::CodexOn(id)) if codex => {
+                                Some(Button::CodexOn(id))
+                            }
+                            _ => None,
+                        }
+                    }
                     (Page::Model, 'y') if self.much.is_some() => Some(Button::Yes),
                     (Page::Model, 'n') if self.much.is_some() => Some(Button::No),
                     (Page::Download, 's') => Some(Button::Stop),

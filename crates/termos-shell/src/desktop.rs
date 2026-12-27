@@ -57,6 +57,7 @@ use crate::whichkey;
 mod ask;
 mod attend;
 mod by_hand;
+pub(crate) mod codex_local;
 mod find;
 mod instead;
 mod kept;
@@ -215,9 +216,9 @@ fn agent_window_args(
         args.extend(["--resume-from".to_owned(), from.to_owned()]);
     }
     args.push(preset.to_owned());
-    let title = match account {
-        Some(a) if a != "default" => format!("agent: {preset} ({a})"),
-        _ => format!("agent: {preset}"),
+    let title = match codex_local::title(account) {
+        Some(whose) => format!("agent: {preset} ({whose})"),
+        None => format!("agent: {preset}"),
     };
     (args, title)
 }
@@ -1939,10 +1940,9 @@ impl Desktop {
 
     /// An external CLI agent (`termos agent external NAME`) in a float.
     fn open_external_agent(&mut self, name: &str, area: Rect) {
-        // `claude@work`: as that account.
-        let (name, chosen) = match name.split_once('@') {
-            Some((n, a)) => (n, Some(a.to_owned())),
-            None => (name, None),
+        let (name, chosen) = codex_local::with_account(name);
+        let Some(chosen) = self.with_a_model(chosen) else {
+            return;
         };
         let account = chosen.or_else(|| {
             self.agent_accounts()
@@ -1951,7 +1951,12 @@ impl Desktop {
                 .map(|a| a.name)
         });
         let cwd = self.focused_cwd();
-        self.open_agent_window(name, account, None, area, cwd);
+        if self
+            .open_agent_window(name, account.clone(), None, area, cwd)
+            .is_some()
+        {
+            self.say_it_is_slow(account.as_deref());
+        }
     }
 
     /// An agent window for `preset` as `account`, continuing `resume_from`'s
@@ -1976,9 +1981,10 @@ impl Desktop {
         Some(id)
     }
 
-    /// An agent CLI as the account in use, in a tiled pane in `cwd` (a
-    /// worktree's first pane), with `prompt` as its first message; where only
-    /// the user types, that is for them to paste.
+    /// An agent CLI as the account in use, or as the one behind its name
+    /// (`claude@work`), in a tiled pane in `cwd` (a worktree's first pane),
+    /// with `prompt` as its first message; where only the user types, that is
+    /// for them to paste.
     fn spawn_agent_pane(
         &mut self,
         preset: &str,
@@ -1986,11 +1992,13 @@ impl Desktop {
         size: (u16, u16),
         prompt: Option<&str>,
     ) -> io::Result<PaneId> {
-        let account = self
-            .agent_accounts()
-            .into_iter()
-            .find(|a| a.cli == preset && a.active)
-            .map(|a| a.name);
+        let (preset, chosen) = codex_local::with_account(preset);
+        let account = chosen.or_else(|| {
+            self.agent_accounts()
+                .into_iter()
+                .find(|a| a.cli == preset && a.active)
+                .map(|a| a.name)
+        });
         let exe = self
             .termos_exe()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no termos program"))?;
@@ -1999,6 +2007,7 @@ impl Desktop {
             args.extend(first_prompt_args(preset, p));
         }
         let id = self.spawn_pane(cwd, size, Some((exe.display().to_string(), args)))?;
+        self.say_it_is_slow(account.as_deref());
         if let Some(p) = self.panes.get_mut(&id) {
             p.title = title;
             p.agent = Some(AgentWindow {
@@ -2130,6 +2139,13 @@ impl Desktop {
             self.notify(
                 Level::Error,
                 "Antigravity CLI has one account: there is no other to go on with",
+            );
+            return;
+        }
+        if codex_local::is_local(agent.account.as_deref()) {
+            self.notify(
+                Level::Error,
+                "a conversation with a local model does not go on with an account",
             );
             return;
         }

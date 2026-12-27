@@ -501,6 +501,8 @@ pub struct Machine {
     pub good_for: String,
     /// The models that answer a chat, those that fit first.
     pub models: Vec<Downloaded>,
+    /// Codex CLI is here, and can use them as well (D-160).
+    pub codex: bool,
 }
 
 /// A model that is here.

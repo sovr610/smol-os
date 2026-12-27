@@ -22,6 +22,9 @@ That makes the folder, shares your settings, instructions (`CLAUDE.md`,
 sign in. Sign in later with `termos account sign-in claude work`.
 Your login is never shared or copied between accounts.
 
+A window of [Codex on a local model](models.md#codex-on-a-local-model) belongs
+to no account: it is not in these lists, and nothing it uses is counted.
+
 ## Signing in
 
 Sign each account in once; from then on every TermOS window starts that

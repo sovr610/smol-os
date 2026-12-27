@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""A stand-in for llama.cpp's llama-server in the trial
-(`.github/workflows/trial-codex-local.yml`): it speaks the same two APIs
-and refuses the same things as build b13171, but a script takes the place of
-the model. So the trial sees whether Codex, the translation (`proxy.py`) and
-TermOS's MCP server work together, whatever a small model does.
+"""A stand-in for llama.cpp's llama-server, for the real Codex CLI on a local
+model (`codex_local.py`): it speaks the same two APIs and refuses the same
+things as build b13171, but a script takes the place of the model. So one sees
+whether Codex, TermOS's model router and TermOS's MCP server work together,
+whatever a small model does.
 
 What it says depends on the model that is asked for:
 - `trial/answer`: a sentence;
@@ -11,9 +11,7 @@ What it says depends on the model that is asked for:
   came back; the command is in $TRIAL_COMMAND;
 - `trial/mcp`: the same with TermOS's `list_panes`;
 - `trial/silent`: says nothing for $TRIAL_SILENT seconds, not even headers,
-  as llama-server does while it reads a long prompt; then a sentence;
-- `trial/comments`: the same, but with headers and comments, as TermOS's
-  router does.
+  as llama-server does while it reads a long prompt; then a sentence.
 Any other name follows $TRIAL_SCRIPT (`answer`). A conversation longer than
 --ctx-size (four bytes a token) is refused as llama-server refuses it.
 
@@ -264,12 +262,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-        if script == "comments":
-            end = time.monotonic() + silent
-            while time.monotonic() < end:
-                self.wfile.write(b": waiting for the model\n\n")
-                self.wfile.flush()
-                time.sleep(min(10, max(0.1, end - time.monotonic())))
         usage = (tokens, said)
         if responses:
             events = response_events(n, thinking, text, calls, usage)

@@ -14,6 +14,8 @@
 //!   in-process.
 //! - [`router`]: `termos models serve`, one OpenAI-compatible endpoint
 //!   that starts backends on demand within a memory budget.
+//! - [`responses`]: what the router changes so that Codex CLI works on such a
+//!   model; [`relay`]: how a Codex window finds the router.
 //!
 //! Hardware detection is `termos_hw::accel`; the endpoint file agents
 //! read is `termos_core::models_endpoint`.
@@ -26,5 +28,7 @@ pub mod fit;
 pub mod gguf;
 pub mod hub;
 pub mod llama;
+pub mod relay;
+pub mod responses;
 pub mod router;
 pub mod shape;

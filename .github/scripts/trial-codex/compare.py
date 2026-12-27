@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Step 4 of the trial (`.github/workflows/trial-codex-local.yml`): the same
-small coding tasks for Codex CLI, through the translation (`proxy.py`), and for
-TermOS's own agent, through TermOS's router. Both on the same model, run by the
-same llama-server with the same context, on the same machine, in the same
-folder, one after the other.
+"""Step 3 of the trial (`.github/workflows/trial-codex-local.yml`): the same
+small coding tasks for Codex CLI and for TermOS's own agent, both through
+TermOS's router: on the same model, run by the same llama-server with the same
+context, on the same machine, in the same folder, one after the other.
 
 Whether a task is solved says its test, run outside the agent on a copy with
 the test as it was. Each agent first gets a question that does not count: the
@@ -17,12 +16,10 @@ them together.
 """
 
 import os
-import re
 import shutil
 import sys
 import time
 
-import proxy
 import trial
 from trial import OUT, REPO, result, say
 
@@ -42,14 +39,12 @@ def main(wanted, repetition, part, parts):
     # The fixes are for `check.py`. No agent may find them.
     shutil.rmtree(trial.HERE / "fixes", ignore_errors=True)
     trial.config()
-    base = trial.base_prompt()
     status, text = trial.termos("model", "pull", wanted, "--yes")
     if status != 0:
         trial.broken(f"cannot download {wanted}: {trial.short(text, 1000)}")
     router = trial.Router()
     model = router.id_of(wanted)
     trial.config(model, MINUTES)
-    trial.catalog([model], base)
     say(trial.termos("harness", "status")[1])
     say(trial.termos("sandbox", "status")[1])
     server = router.load(model)
@@ -57,26 +52,22 @@ def main(wanted, repetition, part, parts):
     result("machine", model, "info", f"{about}; {free} MiB free with the model loaded",
            repetition=repetition, part=part)
     say(f"llama-server, started by TermOS: {' '.join(server[2]).strip()}")
-    name = re.sub(r"[^A-Za-z0-9.]+", "-", model)
-    p = proxy.Proxy(0, server[0], server[1], OUT / "logs" / f"proxy-{name}.jsonl").begin()
 
     def ask(agent, prompt, limit, log):
         """One run, with what llama-server counted meanwhile."""
         now = router.server(model)
-        if now is None or now[:2] != (p.upstream, p.key):
-            say("llama-server is another one now: loading the model again")
+        if now is None:
+            say("llama-server has ended: loading the model again")
             now = router.load(model)
-            p.upstream, p.key = now[:2]
         trial.settled(now)
-        before, asked = trial.counts(now), len(p.entries)
+        before, asked = trial.counts(now), len(trial.asked())
         if agent == "codex":
-            ran = trial.codex(prompt, p.url, model, limit, log, options=trial.LEAN)
+            ran = trial.codex(prompt, model, limit, log)
         else:
             # The harness has the same limit, in minutes, and ends by itself.
             ran = trial.own_agent(prompt, limit + 20, log)
         ran.update(trial.used(before, trial.counts(now)))
-        ran["requests"] = len(p.entries) - asked
-        ran["refused"] = [e["error"] for e in p.entries[asked:] if e.get("error")]
+        ran["requests"] = len(trial.asked()) - asked
         return ran
 
     mine = trial.tasks()[part - 1::parts]
@@ -106,7 +97,7 @@ def main(wanted, repetition, part, parts):
                    seconds=ran["seconds"], late=ran["late"], completed=ran["completed"],
                    commands=ran["commands"], read=ran.get("read"), said=ran.get("said"),
                    read_seconds=ran.get("read_seconds"), said_seconds=ran.get("said_seconds"),
-                   usage=ran.get("usage"), requests=ran["requests"], refused=ran["refused"],
+                   usage=ran.get("usage"), requests=ran["requests"],
                    problems=[trial.short(w, 500) for w in dict.fromkeys(ran["problems"])])
 
 

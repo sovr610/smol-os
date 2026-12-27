@@ -654,6 +654,14 @@ use the server anyway:
 codex-daemon = true
 ```
 
+### Codex on a local model
+
+Codex can also ask a model on this computer, without an account: **◆ Menu → AI
+agents → Codex on a local model**, or `termos agent external codex --local`. It
+has a folder of its own then, and your usual Codex settings do not apply. What it
+needs, and what to expect of it:
+[Codex on a local model](models.md#codex-on-a-local-model).
+
 ### Antigravity CLI
 
 Google's coding agent for personal Google accounts, `agy`. TermOS installs it

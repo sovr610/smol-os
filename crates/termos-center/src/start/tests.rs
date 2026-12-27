@@ -42,6 +42,7 @@ struct Fake {
     providers: Vec<Configured>,
     needs: Needs,
     models: Vec<Downloaded>,
+    codex: bool,
     offers: Vec<Offer>,
     room: Room,
     /// All that was asked, in words; keys as they came.
@@ -146,6 +147,7 @@ fn fake() -> Fake {
                 fitness: fitness(Placement::Cpu, 8_192, false),
             },
         ],
+        codex: false,
         offers: vec![
             offer("fixture-lab/tiny-coder-GGUF", 5_400_000_000, small),
             offer("fixture-lab/slow-coder-GGUF", 9_200_000_000, slow),
@@ -221,6 +223,7 @@ impl Setup for Fake {
                 .into(),
             good_for: crate::start_data::good_for(14_000_000_000, Some(8_000_000_000)),
             models: self.models.clone(),
+            codex: self.codex,
         }
     }
 
@@ -802,6 +805,97 @@ fn the_first_message_is_kept() {
             Some("Why does this fail?")
         )
     );
+}
+
+/// Where Codex is installed, a model here can answer it too (D-160).
+#[test]
+fn codex_can_use_a_model_of_this_computer() {
+    let short = Downloaded {
+        id: "fixture-lab/short-GGUF".into(),
+        size: 1_000_000_000,
+        fitness: fitness(Placement::Gpu, 8_192, true),
+    };
+    let mut models = fake().models;
+    models.push(short);
+    let with = |codex| {
+        let mut t = open(Fake {
+            codex,
+            models: models.clone(),
+            ..fake()
+        });
+        t.keys("3");
+        t.sees("Here already");
+        t
+    };
+    let mut t = with(true);
+    insta::assert_snapshot!("local-codex", t.everywhere());
+    let on = |model: &str| {
+        instead(
+            &format!("agent.external codex@local:fixture-lab/{model}"),
+            None,
+        )
+    };
+    t.keys("c");
+    assert_eq!(t.does(), on("tiny-coder-GGUF"));
+    t.click("[Codex  c]");
+    assert_eq!(t.does(), on("tiny-coder-GGUF"));
+    // Enter is still for TermOS's agent.
+    t.keys("\n");
+    let own = instead("agent.with local fixture-lab/tiny-coder-GGUF", None);
+    assert_eq!(t.does(), own);
+    // What Codex would refuse is said here, where there are others.
+    t.keys("↓c");
+    t.sees("! That model was not made to use tools, and Codex works with nothing");
+    t.keys("↓c");
+    t.sees("! That model would get 8K of context here. Codex needs 16K, better");
+    assert_eq!(t.page.deadline(), None);
+    // Nothing to choose from without it.
+    let mut t = with(false);
+    assert!(!t.text().contains("Codex"), "{}", t.text());
+    assert_eq!(t.keys("c"), AppEffect::None);
+    assert_eq!(t.page.deadline(), None);
+}
+
+/// "Codex on a local model" in the menu: what is chosen here is for that.
+#[test]
+fn who_asked_for_codex_chooses_a_model_for_it() {
+    let for_codex = |fake: Fake| {
+        let mut t = open(fake);
+        t.page = std::mem::replace(&mut t.page, open(self::fake()).page).for_codex();
+        t
+    };
+    let mut t = for_codex(fake());
+    t.sees("Which model is Codex to use?");
+    insta::assert_snapshot!("for-codex", t.everywhere());
+    t.page.first_message("Why does this fail?");
+    let first = Some("Why does this fail?");
+    let codex = "agent.external codex@local:fixture-lab/tiny-coder-GGUF";
+    t.keys("\n");
+    assert_eq!(t.does(), instead(codex, first));
+    t.keys("t");
+    let own = "agent.with local fixture-lab/tiny-coder-GGUF";
+    assert_eq!(t.does(), instead(own, first));
+
+    let mut t = for_codex(Fake {
+        models: Vec::new(),
+        ..fake()
+    });
+    t.sees("Codex needs a model. There is none on this computer yet.");
+    // Also the one that was downloaded for it.
+    t.downloads.pretend(Download {
+        plan: plan("fixture-lab/tiny-coder-GGUF", 5_400_000_000),
+        done: 5_400_000_000,
+        total: 5_400_000_000,
+        state: State::Running,
+    });
+    t.sees("The download");
+    t.keys("↓\n");
+    let mut now = t.downloads.now().expect("a download");
+    now.state = State::Done;
+    t.downloads.pretend(now);
+    t.sees("The model is here");
+    t.keys("\n");
+    assert_eq!(t.does(), instead(codex, None));
 }
 
 /// What is set up is opened as it is, or replaced.

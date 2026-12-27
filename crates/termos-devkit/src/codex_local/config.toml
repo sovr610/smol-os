@@ -1,0 +1,35 @@
+# Codex's settings for models on this computer. TermOS made this file, and
+# from now on it is yours: TermOS only keeps its own MCP server and hooks in it
+# up to date. The model, its address and its size come from TermOS at each
+# start. Your other Codex settings (~/.codex) are not used here.
+#
+# What is off here would make each first answer slower: a small model has to
+# read the description of every tool.
+
+# OpenAI's statistics, the look for updates (TermOS updates Codex), and plugins.
+check_for_update_on_startup = false
+web_search = "disabled"
+# Of a project's AGENTS.md files.
+project_doc_max_bytes = 8192
+# Wait for TermOS's MCP server, however long it takes to start.
+mcp_optional_startup_grace_ms = 0
+
+[analytics]
+enabled = false
+
+[agents]
+enabled = false
+
+[features]
+apps = false
+goals = false
+plugins = false
+# Codex would ask OpenAI's server which of its new features to switch on.
+statsig_gates = false
+view_image = false
+
+[tools.experimental_request_user_input]
+enabled = false
+
+[tui]
+auto_recap = false

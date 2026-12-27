@@ -143,13 +143,14 @@ pub struct Found {
 
 /// The folders of every account of every CLI, those that exist: `default`
 /// as the CLI finds it (Claude Code's also under `~/.config/claude`), then
-/// the others.
+/// the others; last what Codex does on local models, which is no account's.
 pub fn homes(
     all: Option<&Accounts>,
     get: &dyn Fn(&str) -> Option<String>,
     home: Option<&Path>,
 ) -> Vec<Home> {
     let mut out: Vec<Home> = Vec::new();
+    let local = all.map(|a| crate::codex_local::in_accounts(a.root()));
     for tool in Tool::WITH_ACCOUNTS {
         let accounts = match all {
             Some(a) => a.list(tool),
@@ -164,6 +165,7 @@ pub fn homes(
             .iter()
             .filter(|a| !a.is_default())
             .filter_map(|a| a.home(get, home))
+            .chain(local.clone().filter(|_| tool == Tool::Codex))
             .collect();
         // In a window of another account the CLI's variable names that one's
         // folder: `default` is then where it is without.
@@ -212,6 +214,13 @@ pub fn homes(
                 }
             }
         }
+    }
+    if let Some(dir) = local.filter(|d| d.is_dir()) {
+        out.push(Home {
+            tool: Tool::Codex,
+            account: crate::codex_local::NAME.to_owned(),
+            dir,
+        });
     }
     out
 }

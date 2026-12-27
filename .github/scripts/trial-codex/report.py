@@ -81,8 +81,6 @@ def compare(rows):
         for r in here:
             for p in r.get("problems") or []:
                 errors[NAMES[r["agent"]], p] += 1
-            for e in r.get("refused") or []:
-                errors["the model server, to Codex", f"{e.get('code')}: {e.get('message')}"] += 1
         if errors:
             print("What the agents reported as errors:\n")
             table(["who", "times", "what"], [[w, n, p] for (w, p), n in sorted(
@@ -103,17 +101,13 @@ def main(folder, everything):
           "The logs, the requests and the changes of each run are in the artifacts.\n")
     print("## 1. What Codex sends\n")
     table(["", ""], [[r["case"], r["detail"]] for r in steps.pop("record", [])])
-    print("## 2. As it is\n")
-    table(["Codex against", "", "time", "what it said"], [
-        [r["case"], r["outcome"], f"{r.get('seconds')} s", r["detail"]]
-        for r in steps.pop("as is", [])])
-    print("## 3. With a translation\n")
+    print("## 2. Codex as TermOS starts it\n")
     print("First a stand-in in the model's place, which calls the tools for sure; then the models.\n")
+    others = ("compare", "first question", "machine")
     table(["model", "", "", "time", "what it said"], [
-        [step.partition(", ")[2] or "stand-in", r["case"], r["outcome"], f"{r.get('seconds')} s",
-         r["detail"]] for step in [s for s in steps if s.startswith("translated")]
-        for r in steps[step]])
-    print("## 4. Coding tasks\n")
+        [step, r["case"], r["outcome"], f"{r.get('seconds') or '?'} s", r["detail"]]
+        for step in [s for s in steps if s not in others] for r in steps[step]])
+    print("## 3. Coding tasks\n")
     if steps["compare"]:
         compare(steps["compare"])
     else:

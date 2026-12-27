@@ -17,6 +17,7 @@ mod antigravity;
 mod background;
 mod check_cmd;
 mod client;
+mod codex_local;
 mod coding_agents;
 mod devroot_cmd;
 mod gallery_cmd;
@@ -1347,7 +1348,7 @@ fn debug_hw() -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+pub(crate) fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

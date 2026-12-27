@@ -3,9 +3,14 @@
 
 It takes llama-server's arguments (--port, --api-key or LLAMA_API_KEY,
 --alias, anything else is kept), checks the key, and answers /health, /v1/models,
-/v1/chat/completions (streamed or not) and its /input_tokens, and
-/v1/embeddings, saying which model it serves and the arguments it was started
-with.
+/v1/chat/completions (streamed or not) and its /input_tokens, /v1/responses,
+and /v1/embeddings, saying which model it serves and the arguments it was
+started with.
+
+/v1/responses refuses what llama-server b13171 refuses (`server-chat.cpp`):
+kinds of items it does not know, and, as many chat templates, a system message
+that is not the first. When there is a tool, it calls the last one, and then
+says what came back.
 
 `<the model's file>.fake`, a JSON object, makes it behave otherwise:
   memory  the longest context it gets its memory for: with a longer one it
@@ -17,6 +22,11 @@ with.
   crashes ends at the first question after its first start
   reads   seconds until it answers a chat, as for a long prompt
   limit   the longest prompt in bytes; a longer one is refused
+  thinks  seconds after the headers of a stream of /v1/responses in which it
+          only sends comments; when nobody reads them any more, it writes
+          `<the model's file>.gone`
+  fills   its context is full in the middle of an answer of /v1/responses
+  fails   seconds after which it refuses a question of /v1/responses
 With `--mute` it takes connections and says nothing.
 Every start is a line with its arguments in `<the model's file>.starts`.
 """
@@ -116,6 +126,8 @@ class H(BaseHTTPRequestHandler):
                 "message": "request (%d tokens) exceeds the available context size (%d tokens), try increasing it" % (size, CONTEXT),
             }}, indent=1))
         time.sleep(odd.get("reads", 0))
+        if self.path == "/v1/responses":
+            return self.respond(body, size)
         said = "served %s as %s with %s" % (body.get("model"), ALIAS, " ".join(args))
         if self.path == "/v1/embeddings":
             return self.send(200, json.dumps({"data": [{"embedding": [0.5, 0.5]}], "model": ALIAS}))
@@ -127,6 +139,66 @@ class H(BaseHTTPRequestHandler):
             data = "".join("data: %s\n\n" % json.dumps(c) for c in chunks) + "data: [DONE]\n\n"
             return self.send(200, data, "text/event-stream")
         self.send(200, json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": said}, "finish_reason": "stop"}]}))
+
+
+    def refuse(self, why):
+        self.send(400, json.dumps({"error": {"code": 400, "message": why, "type": "invalid_request_error"}}))
+
+    def respond(self, body, size):
+        if MODEL:
+            with open(MODEL + ".asked", "a") as f:
+                f.write(json.dumps(body) + "\n")
+        if "fails" in odd:
+            time.sleep(odd["fails"])
+            return self.refuse("it does not like this")
+        items = body["input"]
+        if isinstance(items, str):
+            items = [{"type": "message", "role": "user", "content": items}]
+        for item in items:
+            if item.get("type") not in ("message", "function_call", "function_call_output", "reasoning"):
+                return self.refuse("Cannot determine type of 'item'")
+            if item.get("role") in ("system", "developer"):
+                return self.refuse("System message must be at the beginning.")
+        # Others are dropped without a word.
+        tools = [t["name"] for t in body.get("tools", []) if t["type"] == "function"]
+        last = items[-1]
+        if last["type"] == "function_call_output":
+            text = "it said: %s" % last["output"]
+        else:
+            text = "served %s as %s with %s" % (body.get("model"), ALIAS, " ".join(args))
+        done = {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": text, "annotations": []}]}
+        if tools and last["type"] != "function_call_output":
+            done = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": tools[-1],
+                    "arguments": "{}", "status": "completed"}
+        start = {"id": "resp_theirs", "object": "response", "status": "in_progress"}
+        said = 10 if not odd.get("fills") else CONTEXT - 100
+        whole = dict(start, status="completed", output=[done], usage={
+            "input_tokens": 100, "output_tokens": said, "total_tokens": 100 + said})
+        if not body.get("stream"):
+            return self.send(200, json.dumps(whole))
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            self.events([{"type": "response.created", "response": start}])
+            until = time.monotonic() + odd.get("thinks", 0)
+            while time.monotonic() < until:
+                self.wfile.write(b":\n\n")
+                time.sleep(0.05)
+            self.events([
+                {"type": "response.output_item.added", "item": dict(done, status="in_progress")},
+                {"type": "response.output_item.done", "item": done},
+                {"type": "response.completed", "response": whole},
+            ])
+        except (BrokenPipeError, ConnectionResetError):
+            open(MODEL + ".gone", "w").close()
+
+    def events(self, events):
+        for e in events:
+            self.wfile.write(("event: %s\ndata: %s\n\n" % (e["type"], json.dumps(e))).encode())
 
 
 class Server(ThreadingHTTPServer):

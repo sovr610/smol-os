@@ -245,6 +245,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "codex_responses"
+path = "fuzz_targets/codex_responses.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "skill_file"
 path = "fuzz_targets/skill_file.rs"
 test = false

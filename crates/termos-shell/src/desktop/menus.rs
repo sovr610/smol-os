@@ -16,7 +16,7 @@ use termos_wm::hit::{Button, CLOSE_OFFSET, Hit, MINIMIZE_OFFSET};
 use termos_wm::layout::Preset;
 use termos_wm::workspace::{Placement, Snap, SplitHow};
 
-use super::{Desktop, Hover, PaneKind, power};
+use super::{Desktop, Hover, PaneKind, codex_local, power};
 use crate::commands::Command;
 use crate::menu::{self, Entry, Menu, MenuAction};
 use crate::notify::Level;
@@ -77,11 +77,12 @@ impl Desktop {
             Entry::item("Audit logs", Command::AuditOpen(String::new())),
             Entry::Separator,
         ]);
-        agents.extend(
-            EXTERNAL_AGENTS
-                .iter()
-                .map(|(name, title)| Entry::item(*title, Command::AgentExternal((*name).into()))),
-        );
+        for (name, title) in EXTERNAL_AGENTS {
+            agents.push(Entry::item(*title, Command::AgentExternal((*name).into())));
+            if *name == "codex" {
+                agents.push(Entry::item("Codex on a local model", codex_local::any()));
+            }
+        }
         // Accounts (D-097): switch which one new windows use.
         let accounts = self.agent_accounts();
         let mut switch: Vec<Entry> = Vec::new();
@@ -305,7 +306,8 @@ impl Desktop {
         }
         v.push(Entry::item("Rename", Command::PaneRename));
         // An agent CLI's window: continue it as another account (D-097).
-        if let Some(agent) = self.panes.get(&pane).and_then(|p| p.agent.clone()) {
+        let agent = self.panes.get(&pane).and_then(|p| p.agent.clone());
+        if let Some(agent) = agent.filter(|a| !codex_local::is_local(a.account.as_deref())) {
             let current = agent.account.unwrap_or_else(|| "default".into());
             let others: Vec<Entry> = self
                 .agent_accounts()

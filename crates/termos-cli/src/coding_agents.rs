@@ -258,7 +258,12 @@ pub(crate) fn register_tool(program: &Path, account: &Account) -> anyhow::Result
                 Err(e) => return Err(e).with_context(|| format!("cannot read {}", file.display())),
             };
             let after = if tool == Tool::Codex {
-                ca::codex_config(&before, &termos)?
+                let all = ca::codex_config(&before, &termos)?;
+                if account.name == termos_devkit::codex_local::NAME {
+                    termos_devkit::codex_local::with_few_tools(&all)?
+                } else {
+                    all
+                }
             } else {
                 // TermOS's own install updates through TermOS.
                 ca::gemini_settings(&before, &termos, is_ours(program, tool))?
@@ -349,7 +354,7 @@ pub(crate) fn register(paths: &Paths, name: Option<&str>) -> anyhow::Result<Exit
             }
             continue;
         };
-        for account in accounts(paths)?.list(tool) {
+        for account in crate::codex_local::every(paths, &accounts(paths)?, tool) {
             match register_tool(&program, &account) {
                 Ok(how) => say(&how),
                 Err(e) => {
@@ -369,7 +374,7 @@ pub(crate) fn register(paths: &Paths, name: Option<&str>) -> anyhow::Result<Exit
 /// `termos mcp unregister [NAME]`.
 pub(crate) fn unregister(paths: &Paths, name: Option<&str>) -> anyhow::Result<ExitCode> {
     for tool in tools_named(name)? {
-        for account in accounts(paths)?.list(tool) {
+        for account in crate::codex_local::every(paths, &accounts(paths)?, tool) {
             unregister_tool(paths, &account)?;
         }
     }

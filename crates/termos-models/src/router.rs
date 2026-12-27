@@ -5,7 +5,8 @@
 //! - `GET /v1/models` lists the chat models that are there, each with the
 //!   context it has or would get (`context_length`); `?all=true` also what
 //!   answers no chat. `POST /v1/chat/completions`, its `/input_tokens`,
-//!   `/v1/completions` and `/v1/embeddings` go to the model the body names.
+//!   `/v1/completions`, `/v1/embeddings` and `/v1/responses` go to the model
+//!   the body names; the last one is translated (`responses`, D-160).
 //! - Every request carries the router's token (`Authorization: Bearer`);
 //!   it listens on localhost (or a Unix socket) only.
 //! - A model's backend starts on its first request: `llama-server` for
@@ -46,10 +47,12 @@ use crate::catalog::{self, Kind, LocalModel};
 use crate::fit::{self, Estimate, Placement};
 use crate::llama;
 
-type Body = BoxBody<Bytes, std::io::Error>;
+mod responses;
+
+pub(crate) type Body = BoxBody<Bytes, std::io::Error>;
 
 /// The largest request body (a long conversation).
-const MAX_BODY: usize = 32 << 20;
+pub(crate) const MAX_BODY: usize = 32 << 20;
 
 /// How long a server that starts may take to say how it is. The client has
 /// no limit of its own, and nothing else starts meanwhile.
@@ -139,12 +142,18 @@ impl Backend {
 struct InUse {
     backend: Arc<Backend>,
     users: watch::Sender<usize>,
+    /// The context it has, as it says itself.
+    context: Option<u64>,
 }
 
 impl InUse {
-    fn new(backend: Arc<Backend>, users: watch::Sender<usize>) -> Arc<Self> {
+    fn new(backend: Arc<Backend>, users: watch::Sender<usize>, context: Option<u64>) -> Arc<Self> {
         users.send_modify(|n| *n += 1);
-        Arc::new(Self { backend, users })
+        Arc::new(Self {
+            backend,
+            users,
+            context,
+        })
     }
 }
 
@@ -205,7 +214,7 @@ impl Loaded {
 
     fn take(&mut self) -> Arc<InUse> {
         self.used = Instant::now();
-        InUse::new(Arc::clone(&self.backend), self.users.clone())
+        InUse::new(Arc::clone(&self.backend), self.users.clone(), self.context)
     }
 }
 
@@ -304,7 +313,7 @@ type Asking = Pin<Box<dyn Future<Output = Result<Answer, Refusal>> + Send>>;
 /// The HTTP client for the servers the router started. Unlike the Hub's it
 /// waits as long as they work (a CPU reads a long prompt for minutes, and
 /// says nothing), and never goes through a proxy.
-fn client() -> Result<&'static reqwest::Client, String> {
+pub(crate) fn client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
@@ -322,7 +331,7 @@ fn client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
-fn json_response(status: StatusCode, v: &Value) -> Response<Body> {
+pub(crate) fn json_response(status: StatusCode, v: &Value) -> Response<Body> {
     let body = Full::new(Bytes::from(v.to_string()))
         .map_err(|never: Infallible| match never {})
         .boxed();
@@ -344,7 +353,7 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response<Body> {
 }
 
 /// Compares in time independent of where the inputs differ.
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -483,7 +492,8 @@ impl Router {
                 "/v1/chat/completions"
                 | "/v1/chat/completions/input_tokens"
                 | "/v1/completions"
-                | "/v1/embeddings",
+                | "/v1/embeddings"
+                | responses::PATH,
             ) => {
                 let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
                     Ok(b) => b.to_bytes(),
@@ -491,7 +501,11 @@ impl Router {
                         return error(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large");
                     }
                 };
-                self.forward(&path, body).await
+                if path == responses::PATH {
+                    self.respond(&body).await
+                } else {
+                    self.forward(&path, &body).await
+                }
             }
             _ => error(StatusCode::NOT_FOUND, format!("no such endpoint: {path}")),
         }
@@ -668,29 +682,41 @@ impl Router {
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
-    async fn forward(self: &Arc<Self>, path: &str, body: Bytes) -> Response<Body> {
-        let v: Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    format!("the body is not JSON: {e}"),
-                );
-            }
-        };
-        let Some(id) = v.get("model").and_then(Value::as_str).map(str::to_owned) else {
-            return error(StatusCode::BAD_REQUEST, "the body names no `model`");
+    /// The request in `body`, and the model it names.
+    async fn read(self: &Arc<Self>, body: &[u8]) -> Result<(LocalModel, Value), Refusal> {
+        let v: Value = serde_json::from_slice(body).map_err(|e| {
+            Refusal::new(
+                StatusCode::BAD_REQUEST,
+                format!("the body is not JSON: {e}"),
+            )
+        })?;
+        let Some(id) = v.get("model").and_then(Value::as_str) else {
+            return Err(Refusal::new(
+                StatusCode::BAD_REQUEST,
+                "the body names no `model`",
+            ));
         };
         let models = self.models().await;
-        let Some(model) = catalog::find(&models, &id).cloned() else {
-            return error(
+        let Some(model) = catalog::find(&models, id).cloned() else {
+            return Err(Refusal::new(
                 StatusCode::NOT_FOUND,
                 format!("no local model `{id}`: `termos model pull {id}` fetches it"),
-            );
+            ));
         };
         if let Some(why) = model.incomplete() {
-            return error(StatusCode::NOT_FOUND, format!("{id} is {why}"));
+            return Err(Refusal::new(
+                StatusCode::NOT_FOUND,
+                format!("{id} is {why}"),
+            ));
         }
+        Ok((model, v))
+    }
+
+    async fn forward(self: &Arc<Self>, path: &str, body: &[u8]) -> Response<Body> {
+        let (model, v) = match self.read(body).await {
+            Ok(read) => read,
+            Err(refusal) => return refusal.response(),
+        };
         #[cfg(feature = "candle")]
         if model.kind == Kind::Embedding {
             return self.embed(&model, path, &v).await;
@@ -798,20 +824,7 @@ impl Router {
                 }
             }
         });
-        let stream = futures_util::stream::unfold(rx, |mut rx| async {
-            rx.recv().await.map(|frame| (frame, rx))
-        });
-        Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/event-stream")
-            .header("cache-control", "no-cache")
-            .body(BodyExt::boxed(StreamBody::new(stream)))
-            .unwrap_or_else(|_| {
-                error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "cannot build the response",
-                )
-            })
+        event_stream(rx)
     }
 
     #[cfg(feature = "candle")]
@@ -1495,9 +1508,35 @@ fn refused(model: &LocalModel, e: &StartError) -> Refusal {
     }
 }
 
+/// The answer to a request for a stream, as it is sent to `rx`.
+fn event_stream(rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>) -> Response<Body> {
+    let stream = futures_util::stream::unfold(rx, |mut rx| async {
+        rx.recv().await.map(|frame| (frame, rx))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .body(BodyExt::boxed(StreamBody::new(stream)))
+        .unwrap_or_else(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot build the response",
+            )
+        })
+}
+
 /// Hands a model's answer on as it comes.
 fn pass_on(answer: Answer) -> Response<Body> {
-    let Answer { response, in_use } = answer;
+    // The model is in use as long as this is read.
+    pass(answer.response, answer.in_use)
+}
+
+/// Hands a server's answer on as it comes, and keeps `with` until it is read.
+pub(crate) fn pass(
+    response: reqwest::Response,
+    with: impl Send + Sync + 'static,
+) -> Response<Body> {
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = response
@@ -1507,8 +1546,7 @@ fn pass_on(answer: Answer) -> Response<Body> {
         .unwrap_or("application/json")
         .to_owned();
     let stream = response.bytes_stream().map(move |r| {
-        // The model is in use as long as this is read.
-        let _in_use = &in_use;
+        let _with = &with;
         r.map(Frame::data).map_err(std::io::Error::other)
     });
     Response::builder()

@@ -5,7 +5,9 @@
 # machine, serve both through the router, let agents' `local` provider
 # find (and start) it, then stop everything. Then two small real models, a
 # plain and a hybrid one, with the context TermOS chooses: its estimate of
-# their memory against what llama.cpp says it took. Runs in an isolated home.
+# their memory against what llama.cpp says it took. Last Codex CLI on the plain
+# one (M14g): two turns that end well, whatever so small a model says in them.
+# Runs in an isolated home.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 T="$(realpath "${1:?usage: models-e2e.sh <termos binary>}")"
@@ -172,6 +174,16 @@ for model in "$PLAIN" "$HYBRID"; do
 done
 termos models status
 termos models stop
+
+# What the stand-in of agents.yml cannot show: that the pinned llama-server takes
+# what TermOS makes of Codex's requests, and Codex what TermOS makes of its
+# answers. When this fails and agents.yml does not, look at llama.cpp's
+# tools/server/server-chat.cpp and server-task.cpp (`termos_models::responses`).
+step "Codex CLI on a local model"
+export CODEX_HOME="$base/their-codex"
+termos agent install codex
+TRIAL_DIR="$base/codex" TRIAL_TERMOS="$T" \
+  python3 .github/scripts/trial-codex/codex_local.py --strict --turns "$PLAIN"
 
 step "remove, gc"
 termos model rm "$EMBED"

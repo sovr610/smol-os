@@ -84,7 +84,10 @@ asked each time.
 ## A model on this computer
 
 The page says what your computer is good for, and which models are here already.
-Enter on one of them opens the agent with it.
+Enter on one of them opens TermOS's agent with it. Where Codex CLI is installed,
+`c` opens [Codex on it](models.md#codex-on-a-local-model), without an account.
+**Codex on a local model** in the menu leads here as well, when there is no model
+yet or more than one; then Enter is for Codex, and `t` for TermOS's agent.
 
 **Find a model** searches the [Hugging Face Hub](https://huggingface.co), where
 models are published. With nothing typed you see the most downloaded ones of a
