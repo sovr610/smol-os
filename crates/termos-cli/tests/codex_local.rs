@@ -519,7 +519,8 @@ fn the_desktop_opens_it_on_the_one_model() {
     let w = World::new("", &["org/m"]);
     // It stays for a second question.
     std::fs::write(w.dir.path().join("twice"), "").expect("write");
-    let t = Termos::start_in(Arc::clone(&w.env));
+    // macOS has long names for its temporary folders, and all is to be seen.
+    let t = Termos::spawn_sized(Arc::clone(&w.env), &[], (200, 50));
     t.wait_ready();
     let out = t.run(&["msg", "agent.codex-local"]);
     assert!(out.status.success(), "{out:?}");
