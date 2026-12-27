@@ -9,6 +9,7 @@ their lines go to ALL.jsonl.
 
 import json
 import math
+import os
 import statistics
 import sys
 from collections import defaultdict
@@ -64,8 +65,9 @@ def compare(rows):
                    f"{middle([r.get('read') for r in done])} / {middle([r.get('said') for r in done])}",
                    f"{speed(done, 'read', 'read_seconds')} / {speed(done, 'said', 'said_seconds')}",
                ] for agent in NAMES for done in [[
-                   r for r in here if r["agent"] == agent and r["outcome"] != "skipped"]]])
-        n = min(sum(r["agent"] == a and r["outcome"] != "skipped" for r in here) for a in NAMES)
+                   r for r in here if r["agent"] == agent and r["outcome"] != "skipped"]] if done])
+        n = min(sum(r["agent"] == a and r["outcome"] != "skipped" for r in here)
+                for a in {r["agent"] for r in here})
         print(f"With {n} runs for each agent, a difference of fewer than {math.ceil(math.sqrt(2 * n))} "
               "solved runs can well be chance.\n")
         print("Each task, solved runs and the time of each run (✓ solved, ✗ not, … out of time):\n")
@@ -99,6 +101,7 @@ def main(folder, everything):
     print("# Trial: Codex CLI on a local model\n")
     print("What each part is and how it was measured: `.github/workflows/trial-codex-local.yml`. "
           "The logs, the requests and the changes of each run are in the artifacts.\n")
+    print(f"Codex's base prompt: {os.environ.get('TRIAL_PROMPT') or 'ours'}.\n")
     print("## 1. What Codex sends\n")
     table(["", ""], [[r["case"], r["detail"]] for r in steps.pop("record", [])])
     print("## 2. Codex as TermOS starts it\n")

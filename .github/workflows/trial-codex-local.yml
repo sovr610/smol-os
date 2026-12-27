@@ -66,6 +66,16 @@ on:
       codex:
         description: "Codex's version (empty: the newest)"
         default: ""
+      agents:
+        description: "Who does the tasks"
+        type: choice
+        options: ["codex termos", codex, termos]
+        default: "codex termos"
+      prompt:
+        description: "Codex's base prompt: ours, or its own (name its version too)"
+        type: choice
+        options: [ours, its own]
+        default: ours
       runner:
         description: "Runner"
         type: choice
@@ -76,7 +86,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: trial-codex-local-${{ github.ref }}
+  # Two prompts are compared side by side.
+  group: trial-codex-local-${{ github.ref }}-${{ inputs.prompt }}
   cancel-in-progress: false
 
 env:
@@ -88,6 +99,8 @@ env:
   TRIAL: .github/scripts/trial-codex
   TRIAL_CONTEXT: ${{ inputs.context }}
   TRIAL_MINUTES: ${{ inputs.minutes }}
+  TRIAL_AGENTS: ${{ inputs.agents }}
+  TRIAL_PROMPT: ${{ inputs.prompt }}
   # llama-server, started by TermOS, reads these from its environment: how long
   # a model may think, and counters of tokens and time. The same for both agents.
   LLAMA_ARG_THINK_BUDGET: ${{ inputs.thinking }}
@@ -127,6 +140,15 @@ jobs:
       - name: The tasks are in order
         run: python3 "$TRIAL/check.py"
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Codex's own base prompt in place of ours
+        if: inputs.prompt == 'its own'
+        env:
+          VERSION: ${{ inputs.codex }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Which version of Codex?"; exit 1; }
+          curl -fsSL -o crates/termos-devkit/src/codex_local/prompt.md \
+            "https://raw.githubusercontent.com/openai/codex/rust-v$VERSION/codex-rs/models-manager/prompt.md"
+          wc -c crates/termos-devkit/src/codex_local/prompt.md
       - name: Build
         run: cargo build --locked -p termos-cli
       - uses: actions/upload-artifact@v4

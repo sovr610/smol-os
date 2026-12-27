@@ -24,6 +24,7 @@ import trial
 from trial import OUT, REPO, result, say
 
 MINUTES = int(os.environ.get("TRIAL_MINUTES") or 9)
+AGENTS = (os.environ.get("TRIAL_AGENTS") or "codex termos").split()
 UNTIL = time.monotonic() + 60 * int(os.environ.get("TRIAL_JOB_MINUTES") or 100)
 
 
@@ -72,7 +73,7 @@ def main(wanted, repetition, part, parts):
 
     mine = trial.tasks()[part - 1::parts]
     # Who begins changes, in case the machine gets slower or faster.
-    agents = ["codex", "termos"] if (repetition + part) % 2 else ["termos", "codex"]
+    agents = AGENTS if (repetition + part) % 2 else AGENTS[::-1]
     for agent in agents:
         say(f"\n--- {agent}: a first question, which does not count")
         trial.fresh(REPO)
