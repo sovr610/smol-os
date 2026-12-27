@@ -1086,27 +1086,61 @@ fn external_command(
         }
         chosen = Some(launch);
     }
-    let own = chosen
-        .as_ref()
-        .and_then(|l| l.account.as_ref()?.dir.clone());
+    let account = chosen.as_ref().and_then(|l| l.account.as_ref());
+    let own = account.and_then(|a| a.dir.clone());
+    let home = home();
+    if own.is_some() {
+        // The default account's folder is another one's, also where the config
+        // names it for that one's windows. What else the user named counts.
+        let real = |p: &PathBuf| termos_ai::policy::expand_home(p, home.as_deref());
+        let default: Vec<PathBuf> = external::own_paths(&program).iter().map(real).collect();
+        preset.write_paths.retain(|p| !default.contains(&real(p)));
+    }
     // Its conversations and a renewed sign-in are kept there.
     preset.write_paths.extend(own.clone());
+    let claude = program == termos_devkit::cli_agents::Tool::Claude.name();
+    if claude {
+        // Sign-ins of the Console, renewed there.
+        let profiles = crate::harness_cmd::anthropic_profiles(home.as_deref());
+        preset.write_paths.extend(profiles);
+    }
     let preset = &preset;
     let here = std::env::current_dir()?;
     let helper = std::env::current_exe().ok();
     let caps = sandbox::probe_now(helper.as_deref());
     let recordings = config.record.folder(config_path);
     let private = sandbox::private_from_clis(paths, recordings.as_deref(), own.as_deref());
-    let argv = external::command_line(
-        preset,
-        args,
-        &here,
-        home().as_deref(),
-        &caps,
-        helper.as_deref(),
-        &private,
-    )
-    .map_err(|e| anyhow::anyhow!(e))?;
+    let get = &crate::coding_agents::env;
+    let shared = account
+        .map(|a| a.shared(get, home.as_deref()))
+        .unwrap_or_default();
+    let mut place = external::Place {
+        workspace: &here,
+        home: home.as_deref(),
+        private: &private,
+        shared: &shared,
+        nested: false,
+    };
+    if claude && preset.sandbox && caps.bwrap.is_some() {
+        let dir = match account {
+            Some(a) => a.home(get, home.as_deref()),
+            None => termos_devkit::accounts::default_home(
+                termos_devkit::cli_agents::Tool::Claude,
+                get,
+                home.as_deref(),
+            ),
+        };
+        if dir.is_some_and(|d| termos_harness::claude_sandbox::is_on(&d)) {
+            match nests(preset, place, &caps, helper.as_deref()) {
+                Ok(()) => place.nested = true,
+                Err(why) => println!(
+                    "termos: Claude Code's own sandbox, which its settings switch on, does not start inside TermOS's ({why}): TermOS's alone holds its commands"
+                ),
+            }
+        }
+    }
+    let argv = external::command_line(preset, args, place, &caps, helper.as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?;
     if preset.sandbox {
         println!(
             "termos: {} ({})",
@@ -1143,6 +1177,38 @@ fn external_command(
             let _ = std::io::stdin().read_line(&mut line);
             Ok(ExitCode::FAILURE)
         }
+    }
+}
+
+/// Whether the sandbox that Claude Code makes for its commands starts in the
+/// one around its window, else why not.
+fn nests(
+    preset: &external::Preset,
+    place: external::Place<'_>,
+    caps: &sandbox::Capabilities,
+    helper: Option<&Path>,
+) -> Result<(), String> {
+    let bwrap = caps.bwrap.as_deref().ok_or("there is no bubblewrap")?;
+    let probe = external::Preset {
+        command: sandbox::around::nested_probe(bwrap),
+        ..preset.clone()
+    };
+    let place = external::Place {
+        nested: true,
+        ..place
+    };
+    let argv = external::command_line(&probe, &[], place, caps, helper)?;
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    let limit = std::time::Duration::from_secs(10);
+    match termos_devkit::cli_agents::output_within(cmd, limit) {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let said = String::from_utf8_lossy(&o.stderr);
+            let line = said.lines().map(str::trim).find(|l| !l.is_empty());
+            Err(line.map_or_else(|| o.status.to_string(), str::to_owned))
+        }
+        Err(e) => Err(e.to_string()),
     }
 }
 

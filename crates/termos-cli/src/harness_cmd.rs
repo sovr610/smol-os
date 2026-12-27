@@ -22,6 +22,7 @@ use termos_core::trust::visible;
 use termos_devkit::accounts::{self, Account};
 use termos_devkit::cli_agents::Tool;
 use termos_harness::backends::{ApiContext, Program, Programs};
+use termos_harness::claude_box::{self, Around};
 use termos_harness::claude_sandbox;
 use termos_harness::plan::Plan;
 use termos_harness::route;
@@ -95,6 +96,8 @@ pub(crate) enum HarnessCmd {
 /// install or the one on `PATH`, as the account.
 pub(crate) struct ShimPrograms {
     pub paths: Paths,
+    /// Where pane recordings go, if the config says so.
+    pub record_dir: Option<PathBuf>,
 }
 
 impl Programs for ShimPrograms {
@@ -115,6 +118,9 @@ impl Programs for ShimPrograms {
         } else {
             (None, Vec::new())
         };
+        let around = (tool == Tool::Claude)
+            .then(|| self.around(l.account.as_ref()))
+            .flatten();
         Ok(Program {
             path: l.program,
             env: l.env,
@@ -124,6 +130,7 @@ impl Programs for ShimPrograms {
             version,
             config_dir,
             hide,
+            around,
         })
     }
 }
@@ -145,6 +152,36 @@ impl ShimPrograms {
         let hide = claude_sandbox::other_sign_ins(&all, dir.as_deref(), get, home);
         Ok((dir, hide))
     }
+
+    /// For TermOS's sandbox around Claude Code (D-159).
+    fn around(&self, account: Option<&Account>) -> Option<Around> {
+        let (get, home) = (&crate::coding_agents::env, crate::coding_agents::home());
+        let state_file = match account {
+            Some(a) => a.claude_settings(get, home.as_deref()),
+            None => termos_devkit::cli_agents::claude_settings(get, home.as_deref()),
+        };
+        Some(Around {
+            helper: std::env::current_exe().ok()?,
+            paths: self.paths.clone(),
+            record_dir: self.record_dir.clone(),
+            state_file,
+            shared: account
+                .map(|a| a.shared(get, home.as_deref()))
+                .unwrap_or_default(),
+            profile: anthropic_profiles(home.as_deref()),
+            home,
+        })
+    }
+}
+
+/// The folder where Claude Code and Anthropic's other programs keep sign-ins
+/// of the Console and renew them, if there is one.
+pub(crate) fn anthropic_profiles(home: Option<&Path>) -> Option<PathBuf> {
+    crate::coding_agents::env("ANTHROPIC_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(home?.join(".config/anthropic")))
+        .filter(|d| d.is_dir())
 }
 
 /// The API backends' providers that need a key.
@@ -199,6 +236,7 @@ fn context(
         }),
         programs: Arc::new(ShimPrograms {
             paths: paths.clone(),
+            record_dir: config.record.folder(config_path),
         }),
         data_dir: Some(paths.data_dir.clone()),
         sandbox: None,
@@ -844,8 +882,11 @@ fn status(
         let Ok(p) = ctx.programs.cli(b.kind, b.account.as_deref()) else {
             continue;
         };
-        let how = claude_sandbox::describe(ctx.config.harness.claude_sandbox, &p);
+        let h = &ctx.config.harness;
+        let how = claude_sandbox::describe(h.claude_sandbox, &p);
         println!("{} runs them {how}", b.title());
+        let how = claude_box::describe(h, &p, &ctx.project);
+        println!("{} itself runs {how}", b.title());
     }
     for n in route::unknown_names(&ctx.config) {
         println!("note: [harness] names `{n}`, which is not a backend");

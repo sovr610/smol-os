@@ -11,7 +11,8 @@
 //!
 //! What it does not close, by Claude Code's own word: hooks, local MCP
 //! servers, language servers of plugins, and the file and web tools, which
-//! are not commands. Some of the user's own settings open it, and
+//! are not commands. That is for the sandbox around it
+//! ([`crate::claude_box`]). Some of the user's own settings open it, and
 //! `--settings` cannot take that back: what they let out counts as commands
 //! without a sandbox ([`How::open`]).
 
@@ -23,6 +24,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use termos_ai::sandbox::around::nested_probe;
 use termos_core::config::agents::SandboxMode;
 use termos_core::config::harness::HarnessConfig;
 use termos_core::redact::Redactor;
@@ -39,6 +41,10 @@ use crate::events::one_line;
 /// environment. While it is set, the sandbox lets commands write outside
 /// the project (seen with 2.1.358), so the harness never passes it on.
 pub const SCRUB: &str = "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB";
+
+/// Claude Code's own variable that keeps it from updating itself: not while
+/// several of it are at work and nobody looks.
+pub const NO_UPDATES: &str = "DISABLE_AUTOUPDATER";
 
 /// `[harness] claude-sandbox`, `claude-hosts` and `claude-writable`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -94,7 +100,7 @@ pub fn how(a: &Attempt, p: &Program) -> Result<How, String> {
         };
         reach
             .and_then(|()| available(p))
-            .and_then(|()| settings(w, p, &a.project))
+            .and_then(|()| settings(w, p, &a.project, &a.claude_box.env))
     };
     match made {
         Ok((settings, missing)) => within(a, p, settings, &missing),
@@ -110,7 +116,7 @@ pub fn describe(mode: SandboxMode, p: &Program) -> String {
     let must = mode == SandboxMode::Required;
     match (available(p), own.describe()) {
         _ if mode == SandboxMode::Off => {
-            "without a sandbox ([harness] claude-sandbox is off)".into()
+            "without its own sandbox ([harness] claude-sandbox is off)".into()
         }
         (Ok(()), None) => "in its own sandbox".into(),
         (Ok(()), Some(why)) if !(must && own.all_out()) => {
@@ -119,7 +125,7 @@ pub fn describe(mode: SandboxMode, p: &Program) -> String {
         (Ok(()), Some(why)) | (Err(why), _) if must => {
             format!("not at all: {}", required(&why))
         }
-        (Ok(()), Some(why)) | (Err(why), _) => format!("without a sandbox: {why}"),
+        (Ok(()), Some(why)) | (Err(why), _) => format!("without its own sandbox: {why}"),
     }
 }
 
@@ -155,7 +161,7 @@ const NO_YES: &str = "you have not said yes to that";
 /// when the user said yes to that.
 pub fn without(a: &Attempt, why: &str) -> How {
     let yes = a.unsandboxed_commands;
-    let mut note = format!("Claude Code runs its commands without a sandbox: {why}");
+    let mut note = format!("Claude Code runs its commands without its own sandbox: {why}");
     if !yes {
         note.push_str(&left_out(a, NO_YES));
     }
@@ -230,6 +236,53 @@ pub struct Own {
 /// The most of a `settings.json` that is read.
 const MAX_SETTINGS: u64 = 1024 * 1024;
 
+/// A settings file of the user's or the system's: `Ok(None)` when it is not
+/// there, an error when it cannot be read.
+pub(crate) fn settings_file(file: &Path) -> Result<Option<String>, ()> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    match std::fs::File::open(file) {
+        Ok(f) => match f.take(MAX_SETTINGS).read_to_string(&mut text) {
+            Ok(_) => Ok(Some(text)),
+            Err(_) => Err(()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// The settings files of a project that are there (`None`: one that cannot be
+/// read): of the folders up to the repository's top, and the user's own of
+/// the main checkout, which Claude Code reads in a worktree too.
+pub(crate) fn projects_settings(project: &Path) -> Vec<Option<String>> {
+    let (folders, top) = match project::repository(project) {
+        Some(top) => (project::folders(project), top),
+        None => (vec![project.to_owned()], project.to_owned()),
+    };
+    let main = worktrees::main_checkout(&top);
+    let mut files: Vec<(&Path, PathBuf)> = folders
+        .iter()
+        .flat_map(|d| ["settings.json", "settings.local.json"].map(|n| (d, n)))
+        .map(|(d, n)| (top.as_path(), d.join(".claude").join(n)))
+        .collect();
+    files.push((&main, main.join(".claude/settings.local.json")));
+    files
+        .into_iter()
+        .filter(|(_, f)| f.symlink_metadata().is_ok())
+        .map(|(top, f)| project::read_inside(top, &f, MAX_SETTINGS))
+        .collect()
+}
+
+/// Whether the settings of the account in `config_dir` switch Claude Code's
+/// own sandbox on.
+pub fn is_on(config_dir: &Path) -> bool {
+    let text = settings_file(&config_dir.join("settings.json"))
+        .ok()
+        .flatten();
+    text.and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| v.pointer("/sandbox/enabled") == Some(&Value::Bool(true)))
+}
+
 impl Own {
     fn unread() -> Self {
         Self {
@@ -248,45 +301,21 @@ impl Own {
     }
 
     fn of_account(config_dir: Option<&Path>) -> Self {
-        use std::io::Read as _;
-        let Some(file) = config_dir.map(|d| d.join("settings.json")) else {
-            return Self::unread();
-        };
-        let mut text = String::new();
-        match std::fs::File::open(&file) {
-            Ok(f) => match f.take(MAX_SETTINGS).read_to_string(&mut text) {
-                Ok(_) => Self::parse(&text),
-                Err(_) => Self::unread(),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(_) => Self::unread(),
+        match config_dir.map(|d| settings_file(&d.join("settings.json"))) {
+            Some(Ok(text)) => text.map_or_else(Self::default, |t| Self::parse(&t)),
+            None | Some(Err(())) => Self::unread(),
         }
     }
 
-    /// Of the folders up to the repository's top, and the user's own of the
-    /// main checkout, which Claude Code reads in a worktree too. What they
-    /// exclude does not count: without `allowUnsandboxedCommands` Claude
-    /// Code does not listen to a project there.
+    /// What they exclude does not count: without `allowUnsandboxedCommands`
+    /// Claude Code does not listen to a project there.
     fn of_project(project: &Path) -> Vec<Self> {
-        let (folders, top) = match project::repository(project) {
-            Some(top) => (project::folders(project), top),
-            None => (vec![project.to_owned()], project.to_owned()),
-        };
-        let main = worktrees::main_checkout(&top);
-        let mut files: Vec<(&Path, PathBuf)> = folders
-            .iter()
-            .flat_map(|d| ["settings.json", "settings.local.json"].map(|n| (d, n)))
-            .map(|(d, n)| (top.as_path(), d.join(".claude").join(n)))
-            .collect();
-        files.push((&main, main.join(".claude/settings.local.json")));
-        files
+        projects_settings(project)
             .into_iter()
-            .filter(|(_, f)| f.symlink_metadata().is_ok())
-            .map(|(top, f)| Self {
+            .map(|text| Self {
                 excluded: Vec::new(),
                 project: true,
-                ..termos_core::project::read_inside(top, &f, MAX_SETTINGS)
-                    .map_or_else(Self::unread, |t| Self::parse(&t))
+                ..text.map_or_else(Self::unread, |t| Self::parse(&t))
             })
             .collect()
     }
@@ -383,36 +412,42 @@ fn names(excluded: &str, command: &str) -> bool {
 const FRESH: Duration = Duration::from_secs(60);
 
 /// The longest a program that is only asked something may take.
-const LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const LIMIT: Duration = Duration::from_secs(10);
 
-/// An answer of [`available`]: to which program, and with which `PATH`.
-struct Seen {
-    of: (PathBuf, OsString, Option<String>),
-    at: Instant,
-    said: Result<(), String>,
+/// Answers that count for [`FRESH`].
+pub(crate) struct Seen<K, V>(Mutex<Vec<(K, Instant, V)>>);
+
+impl<K: PartialEq, V: Clone> Seen<K, V> {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    /// The answer for `of`, found out when there is no fresh one.
+    pub(crate) fn get(&self, of: K, find_out: impl FnOnce(&K) -> V) -> V {
+        if let Ok(mut seen) = self.0.lock() {
+            seen.retain(|(_, at, _)| at.elapsed() < FRESH);
+            if let Some((_, _, said)) = seen.iter().find(|(k, _, _)| *k == of) {
+                return said.clone();
+            }
+        }
+        let said = find_out(&of);
+        if let Ok(mut seen) = self.0.lock() {
+            seen.push((of, Instant::now(), said.clone()));
+        }
+        said
+    }
 }
+
+/// A program, the `PATH` it gets, and its version where that is known.
+type Which = (PathBuf, OsString, Option<String>);
 
 /// Whether the Claude Code at `p` can run commands in its sandbox here,
 /// else why not. It is not left to Claude Code: with a bubblewrap that does
 /// not work it starts, and refuses every command.
 pub fn available(p: &Program) -> Result<(), String> {
-    static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+    static SEEN: Seen<Which, Result<(), String>> = Seen::new();
     let of = (p.path.clone(), search_path(p), p.version.clone());
-    if let Ok(mut seen) = SEEN.lock() {
-        seen.retain(|s| s.at.elapsed() < FRESH);
-        if let Some(s) = seen.iter().find(|s| s.of == of) {
-            return s.said.clone();
-        }
-    }
-    let said = find_out(p, &of.1);
-    if let Ok(mut seen) = SEEN.lock() {
-        seen.push(Seen {
-            of,
-            at: Instant::now(),
-            said: said.clone(),
-        });
-    }
-    said
+    SEEN.get(of, |of| find_out(p, &of.1))
 }
 
 fn find_out(p: &Program, path: &OsStr) -> Result<(), String> {
@@ -444,7 +479,7 @@ fn find_out(p: &Program, path: &OsStr) -> Result<(), String> {
 /// The program `name` that Claude Code will find on `path`: it takes the
 /// first there is. An error when an agent could have put it there, or can
 /// ([`programs::is_safe`]).
-fn first(name: &str, path: &OsStr) -> Result<Option<PathBuf>, String> {
+pub(crate) fn first(name: &str, path: &OsStr) -> Result<Option<PathBuf>, String> {
     let home = std::env::home_dir();
     for dir in std::env::split_paths(path) {
         let file = dir.join(name);
@@ -497,18 +532,13 @@ fn in_reach(path: &OsStr, w: &Wanted, project: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Whether bubblewrap can make the namespaces that Claude Code needs, as its
-/// own message says to try. Ubuntu, containers and some kernels forbid them.
+/// Whether bubblewrap can make the namespaces that Claude Code needs, both
+/// levels of them: with the second one missing it starts, and refuses every
+/// command. Ubuntu, containers and some kernels forbid them.
 fn works(bwrap: &Path) -> Result<(), String> {
-    let mut c = Command::new(bwrap);
-    c.args([
-        "--unshare-user",
-        "--unshare-net",
-        "--dev-bind",
-        "/",
-        "/",
-        "true",
-    ]);
+    let probe = nested_probe(bwrap);
+    let mut c = Command::new(&probe[0]);
+    c.args(&probe[1..]);
     match cli_agents::output_within(c, LIMIT) {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => {
@@ -523,11 +553,21 @@ fn works(bwrap: &Path) -> Result<(), String> {
     }
 }
 
-/// The version of a Claude Code that TermOS did not install.
-fn version(p: &Program) -> Option<String> {
+/// The version of the Claude Code at `p`; one that TermOS did not install is
+/// asked.
+pub(crate) fn version(p: &Program) -> Option<String> {
+    static SEEN: Seen<Which, Option<String>> = Seen::new();
+    p.version.clone().or_else(|| {
+        let of = (p.path.clone(), search_path(p), None);
+        SEEN.get(of, |_| ask_version(p))
+    })
+}
+
+fn ask_version(p: &Program) -> Option<String> {
     let mut c = Command::new(&p.path);
     c.arg("--version")
         .envs(p.env.iter().map(|(k, v)| (k, v)))
+        .env(NO_UPDATES, "1")
         .env_remove("TERMOS_PANE");
     for v in &p.unset {
         c.env_remove(v);
@@ -537,7 +577,7 @@ fn version(p: &Program) -> Option<String> {
 }
 
 /// The `PATH` Claude Code gets.
-fn search_path(p: &Program) -> OsString {
+pub(crate) fn search_path(p: &Program) -> OsString {
     p.env
         .iter()
         .rev()
@@ -549,8 +589,14 @@ fn search_path(p: &Program) -> OsString {
 
 /// `--settings` for a run in `project`, and the folders of
 /// `claude-writable` that are not there. An error when something it has to
-/// protect cannot be named in it.
-fn settings(w: &Wanted, p: &Program, project: &Path) -> Result<(String, Vec<PathBuf>), String> {
+/// protect cannot be named in it. `let_in`: the variables with secrets that
+/// its commands get.
+fn settings(
+    w: &Wanted,
+    p: &Program,
+    project: &Path,
+    let_in: &[String],
+) -> Result<(String, Vec<PathBuf>), String> {
     let name = |f: &Path| {
         f.to_str()
             // It can take these for a pattern, and the folder is open then.
@@ -601,30 +647,47 @@ fn settings(w: &Wanted, p: &Program, project: &Path) -> Result<(String, Vec<Path
         },
         "network": {"strictAllowlist": true, "allowedDomains": w.hosts},
         "credentials": {
-            "envVars": deny("name", key_variables(p)),
+            "envVars": deny("name", key_variables(p, inherited(p), let_in)),
             "files": deny("path", hide),
         },
     }});
     Ok((v.to_string(), missing))
 }
 
-/// The sign-in variables of the CLIs that Claude Code would pass on to its
-/// commands.
-fn key_variables(p: &Program) -> Vec<String> {
-    let mut out: BTreeSet<String> = p.secrets.names().map(str::to_owned).collect();
+/// The variables with secrets that Claude Code would pass on to its commands:
+/// the sign-ins of the CLIs, and whatever else looks like one, but for what
+/// the user lets in by name. `mine`: what it gets from TermOS's environment.
+fn key_variables(
+    p: &Program,
+    mine: impl Iterator<Item = String>,
+    let_in: &[String],
+) -> Vec<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
     // Always: how a key for Claude Code comes, also from its own settings.
     out.insert("ANTHROPIC_API_KEY".into());
-    for v in Tool::WITH_ACCOUNTS
-        .iter()
-        .flat_map(|t| accounts::credential_variables(*t))
-        .filter(|v| is_secret_env(v))
-    {
-        let set = std::env::var_os(v).is_some() && !p.unset.iter().any(|u| u == v);
-        if set || p.env.iter().any(|(k, _)| k == v) {
-            out.insert((*v).to_owned());
-        }
-    }
+    out.extend(
+        mine.chain(p.env.iter().map(|(k, _)| k.clone()))
+            // Of others Claude Code could not read the name in its settings,
+            // and would not start.
+            .filter(|v| is_secret_env(v) && is_name(v)),
+    );
+    out.retain(|v| !let_in.contains(v));
+    // The account's own key is TermOS's to give.
+    out.extend(p.secrets.names().map(str::to_owned));
     out.into_iter().collect()
+}
+
+/// The variables that a program started for `p` gets from TermOS's own
+/// environment.
+pub(crate) fn inherited(p: &Program) -> impl Iterator<Item = String> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| (!v.is_empty()).then(|| k.into_string().ok()).flatten())
+        .filter(|k| !p.unset.contains(k) && !termos_core::outer_terminal::is_about_it(k))
+}
+
+fn is_name(v: &str) -> bool {
+    !v.starts_with(|c: char| c.is_ascii_digit())
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The git folders around `project`: its `.git` (a worktree's is a file),
@@ -934,22 +997,63 @@ mod tests {
         assert_eq!(hidden, [gemini]);
     }
 
+    /// GitHub's, a cloud's, the CLIs' own: an agent's tests need none of them,
+    /// but where the user says so.
     #[test]
-    fn keys_that_commands_would_inherit_are_named() {
+    fn secrets_are_kept_from_commands_unless_named() {
         let mut p = Program {
             env: vec![("CODEX_API_KEY".into(), "fixture".into())],
             ..Program::default()
         };
         p.secrets.set("FIXTURE_TOKEN", "fixture".into());
-        // What this test's own environment has is not known.
-        p.unset = Tool::WITH_ACCOUNTS
-            .iter()
-            .flat_map(|t| accounts::credential_variables(*t))
-            .map(|v| (*v).to_owned())
-            .collect();
+        let mine = [
+            "PATH",
+            "GITHUB_TOKEN",
+            "AWS_PROFILE",
+            "DB_PASSWORD",
+            // No name that Claude Code's settings can have.
+            "BASH_FUNC_key%%",
+            "1TOKEN",
+        ];
+        let named = |let_in: &[&str]| {
+            let let_in: Vec<String> = let_in.iter().map(|v| (*v).to_owned()).collect();
+            key_variables(&p, mine.iter().map(|v| (*v).to_owned()), &let_in)
+        };
         assert_eq!(
-            key_variables(&p),
-            ["ANTHROPIC_API_KEY", "CODEX_API_KEY", "FIXTURE_TOKEN"]
+            named(&[]),
+            [
+                "ANTHROPIC_API_KEY",
+                "AWS_PROFILE",
+                "CODEX_API_KEY",
+                "DB_PASSWORD",
+                "FIXTURE_TOKEN",
+                "GITHUB_TOKEN"
+            ]
         );
+        // But not the account's own key.
+        assert_eq!(
+            named(&["GITHUB_TOKEN", "DB_PASSWORD", "FIXTURE_TOKEN"]),
+            [
+                "ANTHROPIC_API_KEY",
+                "AWS_PROFILE",
+                "CODEX_API_KEY",
+                "FIXTURE_TOKEN"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_accounts_settings_switch_its_sandbox_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!is_on(dir.path()));
+        for (text, on) in [
+            (r#"{"sandbox": {"enabled": true}}"#, true),
+            (r#"{"sandbox": {"enabled": false}}"#, false),
+            (r#"{"sandbox": {}}"#, false),
+            ("{", false),
+        ] {
+            std::fs::write(dir.path().join("settings.json"), text).expect("write");
+            assert_eq!(is_on(dir.path()), on, "{text}");
+        }
     }
 }

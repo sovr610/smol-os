@@ -151,6 +151,7 @@ pub const SENSITIVE_IN_HOME: &[&str] = &[
     ".config/glab-cli",
     ".claude",
     ".claude.json",
+    ".config/anthropic",
     ".codex",
     ".gemini",
     ".cargo/credentials.toml",

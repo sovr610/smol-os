@@ -108,17 +108,17 @@ impl Windows {
             .map(std::path::Path::to_owned)
             .or_else(|| home.clone())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let settings = config_file
+            .clone()
+            .unwrap_or_else(|| ctx.paths.config_file());
+        let record_dir = ctx.config.record.folder(&settings);
         let context = termos_harness::runner::Context {
             api: Some(termos_harness::backends::ApiContext {
                 agents: ctx.config.agents.clone(),
                 secrets,
                 paths: ctx.paths.clone(),
                 helper,
-                record_dir: ctx.config.record.folder(
-                    &config_file
-                        .clone()
-                        .unwrap_or_else(|| ctx.paths.config_file()),
-                ),
+                record_dir: record_dir.clone(),
                 config_file,
                 home,
                 journal: Some(Arc::clone(&self.journal)),
@@ -126,6 +126,7 @@ impl Windows {
             config: ctx.config.clone(),
             programs: Arc::new(crate::harness_cmd::ShimPrograms {
                 paths: ctx.paths.clone(),
+                record_dir,
             }),
             state_dir: ctx.paths.state_dir.clone(),
             data_dir: Some(ctx.paths.data_dir.clone()),

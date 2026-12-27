@@ -1255,6 +1255,8 @@ summaries = "auto"            # auto | ask | off: a full conversation goes on wi
 # claude-sandbox = "auto"       # auto | required | off: Claude Code's sandbox for its commands
 # claude-hosts = []             # hosts its commands may reach, e.g. ["registry.npmjs.org"]
 # claude-writable = []          # folders they may write to besides the project (they must exist)
+# claude-box = "auto"           # auto | required | off: TermOS's sandbox around all of Claude Code (Linux)
+# claude-env = []               # variables with secrets it gets all the same, e.g. ["GITHUB_TOKEN"]
 # [harness.backends.claude]
 # models = { frontier = "…", balanced = "…", fast = "…" }   # docs/model-guide.md
 # [harness.routes]

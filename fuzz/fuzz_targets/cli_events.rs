@@ -22,6 +22,7 @@ fuzz_target!(|data: &[u8]| {
     }
     for line in text.lines() {
         let _ = events::claude_line(line);
+        let _ = events::claude_began(line);
         let _ = events::codex_line(line);
         let _ = events::is_limit(line);
     }

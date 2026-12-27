@@ -467,18 +467,20 @@ On Linux, `run_command` runs under **bubblewrap**:
   that changes the repository (`git commit`) asks, and then runs with
   `.git` writable, when it is not chained with other programs;
 - `~/.ssh`, `~/.gnupg`, `~/.aws`, keyrings and similar folders hidden;
-- the sign-ins of the coding agents (`~/.claude`, `~/.codex`, `~/.gemini`) and
-  of package registries (`~/.cargo/credentials.toml`, `~/.npmrc`, `~/.pypirc`)
-  hidden, also where a variable such as `CLAUDE_CONFIG_DIR` puts them. An agent
-  CLI in the sandbox sees its own; `write-paths` shows a folder again;
+- the sign-ins of the coding agents (`~/.claude`, `~/.config/anthropic`,
+  `~/.codex`, `~/.gemini`) and of package registries
+  (`~/.cargo/credentials.toml`, `~/.npmrc`, `~/.pypirc`) hidden, also where a
+  variable such as `CLAUDE_CONFIG_DIR` puts them. An agent CLI in the sandbox sees
+  its own; `write-paths` shows a folder again;
 - git's, GitHub's, GitLab's and Gradle's own hidden too (`~/.git-credentials`,
   `~/.config/git/credentials`, `~/.config/gh`, `~/.config/glab-cli`,
   `~/.gradle/gradle.properties`). `~/.m2/settings.xml` is not: Maven needs it;
 - the runtime folder (D-Bus, ssh-agent and TermOS's own sockets) hidden, and
-  every other Unix socket a program listens on when the command starts. The
-  network does not matter for these. (An MCP server you set up still finds a
-  database's.) Docker's and Podman's are always hidden: who may use one can
-  start a container that has all of the computer's files;
+  every other Unix socket a program listens on when the command starts, except
+  those that tell it the names of users (SSSD). The network does not matter for
+  these. (An MCP server you set up still finds a database's.) Docker's and
+  Podman's are always hidden: who may use one can start a container that has all of
+  the computer's files. So are those with which WSL starts programs of Windows;
 - what TermOS keeps about you hidden: conversations, audit logs, pane
   recordings, its log, the outputs of other runs, the accounts' sign-ins (an
   agent CLI in the sandbox sees its own account's);
@@ -942,11 +944,19 @@ description = "My agent"
 ```
 
 In the sandbox they keep their environment (their own keys) but see the system
-read-only, can write only the workspace, their own settings folders and the
-folder of the account in use, and do not see your other credentials and
-accounts. TermOS's own tools only read there (list, read and wait for panes): what they do
-is written to an audit log, which the sandbox cannot write. `termos agent
-presets` lists them.
+read-only, can write only the workspace and their own settings folders, and do not
+see your other credentials and accounts. TermOS's own tools only read there (list,
+read and wait for panes): what they do is written to an audit log, which the sandbox
+cannot write. `termos agent presets` lists them.
+
+- **A window of another account** writes in that account's folder instead of the
+  default one, which it does not see, apart from the settings and skills the two
+  share and the scripts and texts that these can name: these are read-only. Other folders of yours in `write-paths` count there
+  too.
+- **Claude Code's own sandbox** can start inside this one when your settings for
+  Claude Code switch it on (`sandbox.enabled`). TermOS then leaves out its rules
+  from inside (Landlock) for files, with which it could not start. When it cannot
+  start in there at all, the window says so.
 
 ## Limits
 

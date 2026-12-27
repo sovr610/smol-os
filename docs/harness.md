@@ -104,6 +104,8 @@ A backend is passed over when:
 - the plan's API budget is spent;
 - `claude-sandbox = "required"` is set, the task changes files, and Claude
   Code's sandbox cannot be used here;
+- `claude-box = "required"` is set, and [TermOS's sandbox](#termoss-sandbox-around-claude-code)
+  cannot go around Claude Code;
 - its plan's limit was reached earlier in this run.
 
 **Fallback.** When a task fails on a backend, it goes to the next one. When
@@ -297,6 +299,9 @@ each backend a fixed set of permissions:
 | Codex CLI (`codex exec`) | its `workspace-write` sandbox: the project writable, no network | its `read-only` sandbox |
 | API (TermOS's agent) | read and change files in the project; run only the allowed commands, in TermOS's sandbox | read, list and search files |
 
+On Linux, all of Claude Code also runs in
+[TermOS's own sandbox](#termoss-sandbox-around-claude-code), for both kinds of task.
+
 Anything else the agent tries is refused and shown in the task's log ("not
 allowed: …").
 
@@ -328,7 +333,8 @@ the harness turns it on for that run, whatever the project's settings say:
   network;
 - `.git` is read-only for them: TermOS makes the commits;
 - they cannot read the sign-ins of your other accounts, Codex and Gemini, nor
-  the variables with keys for these CLIs.
+  variables that look like secrets (`GITHUB_TOKEN`, `AWS_*`), except those you
+  name in `claude-env`.
 
 It needs Claude Code 2.1.325 or newer. On Linux it also needs `bubblewrap` and
 `socat`, and a system that lets programs make namespaces. On macOS there is
@@ -357,11 +363,110 @@ whether it can be used, and why not. A task's log says how its commands ran.
   project you trust set it, it is as if there were no sandbox.
 - **Some files cannot be made by a command** in it, such as `.gitmodules` and
   `.claude/settings.json`. A task about them may fail.
-- It holds commands only. Hooks, local MCP servers and plugins of yours run as
-  you.
+- It holds commands only. What holds hooks, local MCP servers and plugins of
+  yours is [TermOS's sandbox](#termoss-sandbox-around-claude-code), on Linux. Elsewhere they
+  run as you.
+- **When it fails for single commands** (`bwrap:` or `apply-seccomp:` in place of
+  their output), these are not run, and the task's log counts them.
 - When a run has to be killed, the sandbox can leave empty read-only files
   behind (`.bashrc`, `.mcp.json`). TermOS removes them from the task's
   worktree before it commits.
+
+### TermOS's sandbox around Claude Code
+
+Claude Code's own sandbox holds the commands it runs, but not its hooks, its MCP
+servers and its file tools. Nobody watches a plan's tasks, so on Linux TermOS puts
+all of Claude Code in a sandbox of its own (bubblewrap). Claude Code's goes on
+inside.
+
+- **It can write** in the project (a task that changes files) and in its account's
+  folder, where it renews its sign-in and keeps its conversations. `/tmp` is a
+  private one. `claude-writable` counts here too, except for the project in a
+  task that only reads.
+- **It cannot see** your keys (`~/.ssh`, `~/.aws` and
+  [the others](agents.md#the-sandbox)), other accounts and other CLIs' sign-ins,
+  what TermOS keeps about you, or the sockets of other programs: Docker, D-Bus,
+  the ssh-agent, TermOS itself, and another Claude Code of yours.
+- **Read-only in the account's folder:** settings (also those your company
+  sends), `CLAUDE.md`, hooks, commands, agents, skills, plugins, output styles,
+  rules, workflows, an old Claude Code in `local`, and scripts and texts (`.md`)
+  beside them, such as the one for your status line. A second account also finds
+  the scripts in `~/.claude` that the settings you share with it can name.
+- **Empty at first in the account's folder:** what your other Claude Codes keep
+  there while they work, such as the scripts they run before each command, their
+  sessions in the background and the key to your editor. Each run has folders of
+  its own for these.
+- **`.claude.json` is a copy** for each run, which goes when the run ends. So
+  what a run changes there, such as a new MCP server, is not kept. When you use
+  the same account at the same time, a run can come to see the real file instead
+  (that of the default account read-only).
+- **Variables that look like secrets** are left out, but for Claude Code's own.
+  The task's log names them.
+- **TermOS's MCP server** is not there for Claude Code's tasks, in the sandbox or not:
+  with it a task could run commands in a window, outside of every sandbox.
+
+It needs Claude Code 2.1.348 or newer and bubblewrap 0.5 or newer. TermOS tries it
+before each run. `termos harness status` says whether it can be used, and each
+task's log how it ran.
+
+| `claude-box` | The sandbox works | It does not |
+| --- | --- | --- |
+| `"auto"` | used | Claude Code runs without it, and the log says why |
+| `"required"` | used | Claude Code gets no task at all; the next backend does |
+| `"off"` | not used | not used |
+
+**It is left out, and the log says so, when:**
+
+- TermOS runs as root;
+- Claude Code signs in at a cloud provider (Bedrock, Vertex AI, Foundry and the
+  like), its settings get the key from a program (`apiKeyHelper`), or it reaches
+  its model through a socket (`ANTHROPIC_UNIX_SOCKET`): what they need is hidden
+  in it;
+- the project has your whole home folder in it;
+- Claude Code's own sandbox works, but not inside this one. Then that one is kept,
+  as it also keeps the commands from the network and your sign-in;
+- Claude Code did not begin in it. The task then starts once more without, and this
+  Claude Code gets no such sandbox until TermOS starts again. A task that began is
+  never run twice for this.
+
+**What hooks, servers and tools can miss in it:**
+
+| Missing | What to do |
+| --- | --- |
+| Writing to `~/.npm` and `~/.cache`: servers started with `npx` or `uvx` may not start | name the folders in `claude-writable` (your commands may then write there too) |
+| Variables with secrets, such as `GITHUB_TOKEN` | name them in `claude-env` (commands then get them too) |
+| Folders elsewhere that links in the account's folder lead to, such as `projects` on another disk: its conversations are not saved there. The log names them | name the folders in `claude-writable` |
+| What a hook saves in `CLAUDE_ENV_FILE` when a session starts, once TermOS sends a task back into the same conversation | let that hook run for `resume` too |
+| Plugins that write to their own folder (`plugins/data`), programs of Windows (WSL), `gh`, `aws`, `ssh`, Docker, D-Bus, the ssh-agent, a database's socket | `claude-box = "off"` |
+
+The log also names the MCP servers that did not start.
+
+**What it does not do:**
+
+- **The network is open.** Claude Code needs it, and TermOS cannot limit it to some
+  hosts yet. What a hook or a server can read, it can send anywhere: the project,
+  this account's sign-in, and most of your home folder, which stays readable
+  because your tools live there. Servers on this computer can be reached too.
+- **What is read-only in a folder that is writable is no wall.** Claude Code's own
+  sandbox needs a right (user namespaces) with which a hook or a server can move
+  such a file aside and put another in its place. Its commands cannot. After each
+  run TermOS looks: a worktree's `.git` file and the links of a second account are
+  put back, and other changes to what is read-only there, or to the MCP servers in
+  its `.claude.json`, are named in the log. With `worktrees = false` the project is
+  your own checkout: when the log says that its `.git` is another one, look at it
+  before you use git there.
+- **It can change what Claude Code remembers** in that account: its notes and your
+  earlier conversations, of other projects too.
+- **What is hidden is looked up when a run starts.** A single hidden file that
+  another program replaces later (`~/.npmrc`, or the default account's
+  `~/.claude.json` while a second account works) can be read from then on, and a
+  socket that is made later in a folder that is not hidden can be used, such as
+  `/run/docker.sock` when you start Docker.
+- **`"auto"` gives way** when the sandbox does not start, also when an earlier run
+  is to blame for that. Only `"required"` never does.
+- **On kernels before 6.12** some sockets without a file, such as an X server's, can
+  still be reached.
+- Codex has a sandbox of its own, and this one is not put around it.
 
 ## Settings
 
@@ -389,6 +494,8 @@ check-minutes = 15           # checks running longer are stopped
 claude-sandbox = "auto"      # Claude Code's sandbox for commands: auto, required or off
 claude-hosts = ["registry.npmjs.org"]    # hosts its commands may reach (default: none)
 claude-writable = ["~/.cache/sccache"]   # folders they may write to besides the project
+claude-box = "auto"          # TermOS's sandbox around Claude Code (Linux): auto, required or off
+claude-env = ["GITHUB_TOKEN"]            # variables with secrets it gets all the same (default: none)
 
 # The model behind each tier, per backend. These are examples from
 # docs/model-guide.md (November 2026); check what your plan and provider
@@ -425,6 +532,8 @@ search = { tier = "fast", backends = ["anthropic"] }
 - `claude-writable` takes whole paths (`/…` or `~/…`) of folders that exist;
   others are left out, and the task's log says so. Give it no folder that your
   shell or other programs load code from.
+- `claude-env` takes the names of variables, not their values. A test that an agent
+  wrote can read them.
 - A route's `backends` list replaces the order for that kind.
 - A task you gave a backend in the window goes only there.
 

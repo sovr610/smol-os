@@ -12,7 +12,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use termos_core::config::agents::ExternalAgentConfig;
+use termos_core::config::agents::{ExternalAgentConfig, SandboxMode};
+
+use crate::sandbox;
+use crate::sandbox::around::{self, Bind, Cli};
 
 /// A ready-to-run preset.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,16 +127,36 @@ pub fn presets(config: &BTreeMap<String, ExternalAgentConfig>) -> BTreeMap<Strin
     out
 }
 
-/// The command line for `preset` in `workspace`: the program itself, or
-/// the sandbox around it, which also hides `private`.
+/// The settings folders of the CLI `program` itself, as its preset has them.
+pub fn own_paths(program: &str) -> Vec<PathBuf> {
+    let it = BUILTIN.iter().find(|b| b.1 == program);
+    it.map(|b| b.3.iter().map(PathBuf::from).collect())
+        .unwrap_or_default()
+}
+
+/// Where an agent runs, and what the sandbox does there.
+#[derive(Debug, Clone, Copy)]
+pub struct Place<'a> {
+    pub workspace: &'a Path,
+    pub home: Option<&'a Path>,
+    /// Hidden besides the sign-ins and keys.
+    pub private: &'a [PathBuf],
+    /// Of what is hidden, what the account shares, read-only: how it really
+    /// is, and where.
+    pub shared: &'a [(PathBuf, PathBuf)],
+    /// The agent makes a sandbox of its own for its commands, so without
+    /// Landlock's rules for files ([`around`]).
+    pub nested: bool,
+}
+
+/// The command line for `preset` at `place`: the program itself, or the
+/// sandbox around it.
 pub fn command_line(
     preset: &Preset,
     extra_args: &[String],
-    workspace: &Path,
-    home: Option<&Path>,
-    caps: &crate::sandbox::Capabilities,
+    place: Place<'_>,
+    caps: &sandbox::Capabilities,
     helper: Option<&Path>,
-    private: &[PathBuf],
 ) -> Result<Vec<String>, String> {
     if preset.command.is_empty() {
         return Err(format!(
@@ -149,37 +172,47 @@ pub fn command_line(
     let writable: Vec<PathBuf> = preset
         .write_paths
         .iter()
-        .map(|p| crate::policy::expand_home(p, home))
+        .map(|p| crate::policy::expand_home(p, place.home))
         .collect();
-    let hidden: Vec<PathBuf> = crate::sandbox::credentials(home)
+    let hidden: Vec<PathBuf> = sandbox::credentials(place.home)
         .into_iter()
-        .chain(crate::sandbox::container_sockets_here())
-        .chain(private.iter().cloned())
+        .chain(sandbox::container_sockets_here())
+        .chain(place.private.iter().cloned())
         .filter(|h| {
             !writable
                 .iter()
                 .any(|w| w.starts_with(h) || h.starts_with(w))
         })
         .collect();
-    let spec = crate::sandbox::Spec {
-        workspace: workspace.to_owned(),
+    let spec = sandbox::Spec {
+        workspace: place.workspace.to_owned(),
         writable,
         readable: Vec::new(),
         hidden,
         // TermOS's own among them, for its MCP server.
         hide_sockets: false,
-        network: crate::sandbox::Network::full(preset.network),
-        cwd: workspace.to_owned(),
+        network: sandbox::Network::full(preset.network),
+        cwd: place.workspace.to_owned(),
         keep_env: true,
         git_writable: false,
     };
-    crate::sandbox::wrap(
-        &spec,
-        caps,
-        termos_core::config::agents::SandboxMode::Auto,
-        helper,
-        &argv,
-    )
+    let binds: Vec<Bind> = place
+        .shared
+        .iter()
+        .map(|(from, to)| Bind {
+            from: from.clone(),
+            to: to.clone(),
+            write: false,
+        })
+        .collect();
+    match helper.filter(|_| place.nested) {
+        Some(helper) => {
+            // It needs its terminal.
+            let cli = Cli { headless: false };
+            around::wrap_cli(&spec, &binds, caps, helper, cli, &argv)
+        }
+        None => sandbox::build(&spec, &binds, None, caps, SandboxMode::Auto, helper, &argv),
+    }
     .map_err(|e| e.to_string())
 }
 
@@ -216,17 +249,60 @@ mod tests {
         assert_eq!(p["mine"].command, ["my-agent", "--fast"]);
         assert_eq!(p["mine"].description, "mine");
 
-        let caps = crate::sandbox::Capabilities::none();
-        let line = command_line(
-            &p["codex"],
-            &["--help".into()],
-            Path::new("/w"),
-            None,
-            &caps,
-            None,
-            &[],
-        )
-        .expect("line");
+        let caps = sandbox::Capabilities::none();
+        let place = Place {
+            workspace: Path::new("/w"),
+            home: None,
+            private: &[],
+            shared: &[],
+            nested: false,
+        };
+        let line = command_line(&p["codex"], &["--help".into()], place, &caps, None).expect("line");
         assert_eq!(line, ["codex", "--help"]);
+    }
+
+    /// The default account's folder is as hidden as any other, but for what
+    /// this one shares with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_window_sees_what_its_account_shares_and_no_more() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = crate::policy::canonical(dir.path());
+        for d in [".claude/skills", "work", "proj"] {
+            std::fs::create_dir_all(home.join(d)).expect("mkdir");
+        }
+        let preset = Preset {
+            name: "claude".into(),
+            command: vec!["/usr/bin/claude".into()],
+            description: String::new(),
+            sandbox: true,
+            network: true,
+            write_paths: vec![home.join("work")],
+            install: None,
+        };
+        let caps = sandbox::Capabilities {
+            bwrap: Some("/usr/bin/bwrap".into()),
+            masks: true,
+            ..sandbox::Capabilities::none()
+        };
+        let skills = home.join(".claude/skills");
+        let shared = [(skills.clone(), skills.clone())];
+        for nested in [false, true] {
+            let place = Place {
+                workspace: &home.join("proj"),
+                home: Some(&home),
+                private: &[],
+                shared: &shared,
+                nested,
+            };
+            let helper = Some(Path::new("/usr/bin/termos"));
+            let line = command_line(&preset, &[], place, &caps, helper).expect("line");
+            let line = line.join(" ");
+            let hidden = line.find(&format!("--tmpfs {}/.claude ", home.display()));
+            let shown = line.find(&format!("--ro-bind {0} {0} ", skills.display()));
+            assert!(hidden.is_some() && hidden < shown, "{line}");
+            assert_eq!(line.contains("--scopes-only"), nested, "{line}");
+            assert!(!line.contains("--new-session"), "{line}");
+        }
     }
 }

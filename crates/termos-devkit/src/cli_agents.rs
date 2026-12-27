@@ -1188,6 +1188,16 @@ pub fn has_command_sandbox(version: &str) -> bool {
     at_least(version, CLAUDE_SANDBOX)
 }
 
+/// The first Claude Code that TermOS runs in a sandbox of its own (D-159):
+/// it saves its `.claude.json` in place where the file cannot be replaced,
+/// as one that is mounted.
+pub const CLAUDE_BOX: (u32, u32, u32) = (2, 1, 348);
+
+/// Whether Claude Code `version` works in TermOS's sandbox.
+pub fn fits_the_box(version: &str) -> bool {
+    at_least(version, CLAUDE_BOX)
+}
+
 /// The version in what a CLI's `--version` prints: `2.1.352 (Claude Code)`,
 /// `codex-cli 0.180.0`.
 pub fn version_said(text: &str) -> Option<&str> {

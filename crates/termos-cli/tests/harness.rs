@@ -83,7 +83,7 @@ printf '%s\n' '{msg}'
         "{status}"
     );
     assert!(
-        status.contains("Claude Code runs them without a sandbox: "),
+        status.contains("Claude Code runs them without its own sandbox: "),
         "{status}"
     );
 

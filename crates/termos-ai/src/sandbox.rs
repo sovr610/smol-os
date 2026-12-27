@@ -27,9 +27,13 @@
 //!
 //! Without any of these (macOS, old kernels), commands run as they are
 //! and every one asks, with a warning.
+//!
+//! An agent CLI as a whole, which makes sandboxes of its own, is wrapped by
+//! [`around`].
 
 #[cfg(any(windows, test))]
 mod appcontainer;
+pub mod around;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,7 +43,7 @@ use termos_core::config::agents::SandboxMode;
 use termos_core::programs;
 pub use termos_core::secret_env::{is_secret_env, secret_env_names};
 
-use crate::policy::Confinement;
+use crate::policy::{Confinement, canonical};
 
 /// What this system offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,7 +329,7 @@ fn protected(writable: &[PathBuf]) -> Vec<PathBuf> {
 pub(crate) fn git_folders(git: &Path) -> Vec<PathBuf> {
     // As the policy and the workspace spell paths: Windows' own canonical
     // form (`\\?\C:`) would match neither.
-    let real = |p: PathBuf| p.exists().then(|| crate::policy::canonical(&p));
+    let real = |p: PathBuf| p.exists().then(|| canonical(&p));
     let named = |file: &Path, prefix: &str| -> Option<PathBuf> {
         let text = std::fs::read_to_string(file).ok()?;
         let to = text.strip_prefix(prefix)?.trim();
@@ -353,6 +357,20 @@ pub struct SandboxError(pub String);
 /// the helper around `argv`, or less where less is available.
 pub fn wrap(
     spec: &Spec,
+    caps: &Capabilities,
+    mode: SandboxMode,
+    helper: Option<&Path>,
+    argv: &[String],
+) -> Result<Vec<String>, SandboxError> {
+    build(spec, &[], None, caps, mode, helper, argv)
+}
+
+/// [`wrap`], with `binds` in it. `cli`: `argv` is an agent CLI that makes
+/// sandboxes of its own ([`around::wrap_cli`]).
+pub(crate) fn build(
+    spec: &Spec,
+    binds: &[around::Bind],
+    cli: Option<around::Cli>,
     caps: &Capabilities,
     mode: SandboxMode,
     helper: Option<&Path>,
@@ -411,7 +429,12 @@ pub fn wrap(
     // command that needs it, else only read (they may be under `/tmp`,
     // which is private inside). The `.git` file names them, so only real
     // git folders, and never what is hidden.
-    let outside: Vec<PathBuf> = git_folders(&spec.workspace.join(".git"))
+    let mut repositories = git_folders(&spec.workspace.join(".git"));
+    if cli.is_some() && !spec.cwd.starts_with(&spec.workspace) {
+        // It only reads there.
+        repositories.extend(git_folders(&spec.cwd.join(".git")));
+    }
+    let outside: Vec<PathBuf> = repositories
         .into_iter()
         .filter(|p| p.join("HEAD").is_file())
         .filter(|p| {
@@ -426,6 +449,16 @@ pub fn wrap(
         writable.extend(outside.iter().cloned());
     }
     let inner: Vec<String> = match (helper, cfg!(target_os = "linux")) {
+        (Some(helper), true) if cli.is_some() => {
+            let mut v = vec![helper.display().to_string(), "sandbox-exec".into()];
+            v.push("--scopes-only".into());
+            if cli.is_some_and(|c| c.headless) {
+                v.push("--tell".into());
+            }
+            v.push("--".into());
+            v.extend(argv.iter().cloned());
+            v
+        }
         (Some(helper), true) => {
             let mut v = vec![helper.display().to_string(), "sandbox-exec".into()];
             for w in &writable {
@@ -464,6 +497,10 @@ pub fn wrap(
         "--die-with-parent".into(),
         "--unshare-all".into(),
     ];
+    if cli.is_some_and(|c| c.headless) {
+        // It could type into the terminal TermOS was started from.
+        v.push("--new-session".into());
+    }
     v.extend(NO_CAPABILITIES.map(str::to_owned));
     if spec.network == Network::Full {
         v.push("--share-net".into());
@@ -481,12 +518,9 @@ pub fn wrap(
     ] {
         v.push(a.into());
     }
-    let home = std::env::var_os("HOME").map(|h| crate::policy::canonical(Path::new(&h)));
+    let home = std::env::var_os("HOME").map(|h| canonical(Path::new(&h)));
     // Not through a link: inside, bubblewrap can make no folder below one.
-    let writable: Vec<PathBuf> = writable
-        .iter()
-        .map(|w| crate::policy::canonical(w))
-        .collect();
+    let writable: Vec<PathBuf> = writable.iter().map(|w| canonical(w)).collect();
     // In a folder without git [`programs`] cannot tell. (With all of the
     // system to write in, this is the least of it.)
     let theirs = |w: &&PathBuf| w.parent().is_some() && bwrap.starts_with(w);
@@ -498,7 +532,7 @@ pub fn wrap(
         )));
     }
     let sockets = if spec.hide_sockets && caps.masks {
-        let mut there = listening_sockets();
+        let mut there = listening_sockets(spec.network);
         // Not where they are out of sight already, or the command's own.
         there.retain(|s| {
             let covered = ["/tmp", "/dev", "/proc"].iter().any(|d| s.starts_with(d));
@@ -511,6 +545,7 @@ pub fn wrap(
     };
     let text = |p: &Path| p.display().to_string();
     let mut mounts: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let instead: Vec<PathBuf> = binds.iter().map(|b| around::target(&b.to)).collect();
     for h in spec.hidden.iter().chain(&sockets) {
         if !h.is_absolute() {
             continue;
@@ -524,7 +559,7 @@ pub fn wrap(
         // folder, which has the programs too.
         let around = writable.iter().any(|w| w.starts_with(&h));
         let everything = home.as_ref().is_some_and(|d| d.starts_with(&h));
-        if writable.contains(&h) || (around && everything) {
+        if writable.contains(&h) || (around && everything) || instead.contains(&h) {
             continue;
         }
         match std::fs::metadata(&h) {
@@ -540,12 +575,28 @@ pub fn wrap(
     for w in writable.iter().filter(|w| w.exists()) {
         mounts.push((w.clone(), vec!["--bind".into(), text(w), text(w)]));
     }
+    let hidden: Vec<PathBuf> = spec.hidden.iter().map(|h| canonical(h)).collect();
+    mounts.extend(around::mounts(binds, &hidden, &mounts)?);
+    // Where the command starts must exist inside, even under the private
+    // /tmp or a hidden folder: read-only unless it is writable anyway.
+    let real = cli.map(|_| canonical(&spec.cwd));
+    let cwd = real.as_ref().unwrap_or(&spec.cwd);
+    let elsewhere = !writable.iter().any(|w| cwd.starts_with(w)) && cwd.exists();
+    if cli.is_some() && elsewhere {
+        // Before what is hidden in it: a CLI starts in a project that it only
+        // reads, and that can be the user's `~/.config`.
+        mounts.push((cwd.clone(), vec!["--ro-bind".into(), text(cwd), text(cwd)]));
+    }
     // A mount covers what is mounted below it already: the outer ones first.
     // So `~/.ssh` stays hidden when the workspace is the home folder.
     mounts.sort_by_key(|(p, _)| p.components().count());
+    let started = match (cli, helper) {
+        (Some(_), Some(h)) => around::programs(&[h, Path::new(&argv[0])], &mounts),
+        _ => Vec::new(),
+    };
     // The helper starts inside: also when TermOS lies where nothing is to be
     // seen (started from `/tmp`, or from its own data folder).
-    let helper = helper.filter(|h| {
+    let helper = helper.filter(|_| cli.is_none()).filter(|h| {
         cfg!(target_os = "linux")
             && h.is_file()
             && (h.starts_with("/tmp") || mounts.iter().any(|(m, _)| h.starts_with(m)))
@@ -560,9 +611,8 @@ pub fn wrap(
     if let Some(h) = helper {
         v.extend(["--ro-bind".into(), text(h), text(h)]);
     }
-    // Where the command starts must exist inside, even under the private
-    // /tmp or a hidden folder: read-only unless it is writable anyway.
-    if !writable.iter().any(|w| spec.cwd.starts_with(w)) && spec.cwd.exists() {
+    v.extend(started);
+    if cli.is_none() && elsewhere {
         v.extend([
             "--ro-bind".into(),
             spec.cwd.display().to_string(),
@@ -607,6 +657,7 @@ pub fn hidden(
         ("NPM_CONFIG_USERCONFIG", ""),
         ("DOCKER_CONFIG", ""),
         ("CLAUDE_CONFIG_DIR", ""),
+        ("ANTHROPIC_CONFIG_DIR", ""),
         ("CODEX_HOME", ""),
         ("GEMINI_CLI_HOME", ".gemini"),
         ("XDG_CONFIG_HOME", "git/credentials"),
@@ -642,7 +693,8 @@ pub fn credentials(home: Option<&Path>) -> Vec<PathBuf> {
 /// The sockets of Docker, Podman and containerd, by name: whoever may use
 /// one can start a container that has all of this computer's files, and
 /// they can appear while an agent is at work. `runtime_dir` has those that
-/// run as the user.
+/// run as the user. And the folder of WSL's, which start programs on Windows
+/// and are made anew for each terminal.
 pub fn container_sockets(docker_host: Option<&str>, runtime_dir: Option<&Path>) -> Vec<PathBuf> {
     let named = docker_host.and_then(|h| h.strip_prefix("unix://"));
     let known = [
@@ -650,6 +702,7 @@ pub fn container_sockets(docker_host: Option<&str>, runtime_dir: Option<&Path>) 
         "/var/run/docker.sock",
         "/run/podman",
         "/run/containerd",
+        "/run/WSL",
     ];
     let own = ["docker.sock", "podman", "containerd"];
     named
@@ -672,8 +725,9 @@ fn runtime_dir() -> Option<PathBuf> {
 }
 
 /// The Unix sockets that programs on this computer listen on and the user
-/// may write to, so connect to.
-fn listening_sockets() -> Vec<PathBuf> {
+/// may write to, so connect to; but for those a program with `network` may
+/// ask for names ([`answers_names`]).
+pub fn listening_sockets(network: Network) -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -685,10 +739,26 @@ fn listening_sockets() -> Vec<PathBuf> {
             std::fs::symlink_metadata(p)
                 .is_ok_and(|m| me == 0 || m.uid() == me || m.mode() & 0o022 != 0)
         });
+        all.retain(|p| !answers_names(p, network));
         all
     }
     #[cfg(not(target_os = "linux"))]
-    Vec::new()
+    {
+        let _ = network;
+        Vec::new()
+    }
+}
+
+/// Whether a system service that tells names listens at `socket`. Without
+/// those that know the users, a user of a company's directory (SSSD) has no
+/// name and no home folder. Those that look up hosts are only for a program
+/// with the network: without it, a question for a name can carry data out.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn answers_names(socket: &Path, network: Network) -> bool {
+    let users = ["/var/lib/sss/pipes", "/run/systemd/userdb"];
+    let hosts = ["/run/nscd", "/var/run/nscd", "/run/systemd/resolve"];
+    let at = |all: &[&str]| all.iter().any(|d| socket.starts_with(d));
+    at(&users) || network == Network::Full && at(&hosts)
 }
 
 /// The paths of the listening sockets in the text of `/proc/net/unix`: `Num:
@@ -763,6 +833,10 @@ pub fn private_from_clis(
 /// restricts itself with Landlock, drops secret-looking variables and
 /// runs the program in its place. Returns only on failure, with the exit
 /// code to use (`--probe` returns 0 after printing what is enforced).
+///
+/// `--scopes-only` is for a program that makes sandboxes of its own
+/// ([`around`]): of Landlock only the scopes, and the environment as it is.
+/// `--tell`: say so on stderr just before it begins.
 pub fn helper_main(args: &[String]) -> i32 {
     let mut writable = Vec::new();
     let mut readable = Vec::new();
@@ -770,6 +844,7 @@ pub fn helper_main(args: &[String]) -> i32 {
     let mut net = false;
     let mut probe = false;
     let mut keep_env = false;
+    let (mut scopes_only, mut tell) = (false, false);
     let mut tmp: Option<PathBuf> = None;
     let mut rest: &[String] = &[];
     let mut i = 0;
@@ -778,6 +853,8 @@ pub fn helper_main(args: &[String]) -> i32 {
             "--probe" => probe = true,
             "--net" => net = true,
             "--keep-env" => keep_env = true,
+            "--scopes-only" => scopes_only = true,
+            "--tell" => tell = true,
             "--write" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
@@ -823,13 +900,16 @@ pub fn helper_main(args: &[String]) -> i32 {
     #[cfg(windows)]
     {
         // Windows has no /tmp to replace: the container has its own.
-        let _ = tmp;
+        let _ = (tmp, scopes_only, tell);
         windows_main(probe, &writable, &readable, &protect, net, keep_env, rest)
     }
     #[cfg(not(windows))]
     {
         // Everything not hidden is readable outside Windows.
         let _ = (readable, protect);
+        if scopes_only && !probe {
+            return scoped_main(tell, rest);
+        }
         unix_main(probe, &writable, net, keep_env, tmp.as_deref(), rest)
     }
 }
@@ -865,6 +945,19 @@ fn unix_main(
         .filter(|k| !keep_env && is_secret_env(k))
         .collect();
     exec(rest, &drop, tmp)
+}
+
+/// The helper in the sandbox around an agent CLI ([`around`]).
+#[cfg(not(windows))]
+fn scoped_main(tell: bool, rest: &[String]) -> i32 {
+    if let Err(e) = landlock::scopes() {
+        eprintln!("termos sandbox-exec: Landlock failed: {e}");
+        return 126;
+    }
+    if tell {
+        eprintln!("{}", around::STARTED);
+    }
+    exec(rest, &[], None)
 }
 
 /// The helper on Windows: the command in the AppContainer (D-108).
@@ -970,7 +1063,7 @@ fn command(argv: &[String], drop_env: &[String], tmp: Option<&Path>) -> Command 
 fn exec(argv: &[String], drop_env: &[String], tmp: Option<&Path>) -> i32 {
     use std::os::unix::process::CommandExt as _;
     let err = command(argv, drop_env, tmp).exec();
-    eprintln!("termos sandbox-exec: cannot run {}: {err}", argv[0]);
+    eprintln!("{}{}: {err}", around::CANNOT_RUN, argv[0]);
     if err.kind() == std::io::ErrorKind::NotFound {
         127
     } else {
@@ -1041,6 +1134,19 @@ mod landlock {
             RulesetStatus::NotEnforced => Enforced::None,
         })
     }
+
+    /// No signals to processes outside and no abstract sockets of theirs, as
+    /// far as the kernel knows these. Files and ports stay as they are:
+    /// bubblewrap holds the files, and can mount only without rules for them.
+    pub(super) fn scopes() -> Result<(), String> {
+        let s = |e: landlock::RulesetError| e.to_string();
+        Ruleset::default()
+            .scope(Scope::from_all(ABI::V6))
+            .and_then(|r| r.create())
+            .and_then(|r| r.restrict_self())
+            .map(|_| ())
+            .map_err(s)
+    }
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -1057,6 +1163,10 @@ mod landlock {
 
     pub(super) fn restrict(_writable: &[PathBuf], _net: bool) -> Result<Enforced, String> {
         Ok(Enforced::None)
+    }
+
+    pub(super) fn scopes() -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -1125,7 +1235,7 @@ mod tests {
     #[test]
     fn what_the_workspace_lives_in_is_hidden_around_it() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::policy::canonical(dir.path()).join("state");
+        let state = canonical(dir.path()).join("state");
         let own = state.join("plugins/clock");
         std::fs::create_dir_all(&own).expect("mkdir");
         let caps = Capabilities {
@@ -1174,7 +1284,7 @@ mod tests {
             };
             let argv = wrap(&spec, &caps, SandboxMode::Auto, None, &["true".into()]);
             let text = argv.expect("wrapped").join(" ");
-            let big = crate::policy::canonical(&big);
+            let big = canonical(&big);
             assert!(
                 text.contains(&format!("--tmpfs {}", big.display())),
                 "{text}"
@@ -1189,7 +1299,7 @@ mod tests {
     #[test]
     fn a_repositorys_git_folder_stays_read_only() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let d = crate::policy::canonical(dir.path());
+        let d = canonical(dir.path());
         for p in ["ws/.git", "main/.git/worktrees/wt", "wt", "cache", "link"] {
             std::fs::create_dir_all(d.join(p)).expect("dir");
         }
@@ -1395,7 +1505,7 @@ mod tests {
     #[test]
     fn a_sandbox_the_command_may_change_is_not_used() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let top = crate::policy::canonical(dir.path());
+        let top = canonical(dir.path());
         // Without git nobody can tell; but not one the command may change.
         let caps = Capabilities {
             bwrap: Some(top.join("ws/bin/bwrap")),
@@ -1459,6 +1569,7 @@ mod tests {
             "/h/.ssh",
             "/h/.claude",
             "/h/.claude.json",
+            "/h/.config/anthropic",
             "/h/.codex",
             "/h/.gemini",
             "/h/.cargo/credentials.toml",
@@ -1470,6 +1581,7 @@ mod tests {
             "/h/.gradle/gradle.properties",
             "/run/docker.sock",
             "/run/podman",
+            "/run/WSL",
             "/s",
             "/r",
             "/rec",

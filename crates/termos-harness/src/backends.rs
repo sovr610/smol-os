@@ -8,6 +8,8 @@
 //!   ([`crate::claude_sandbox`]); a read-only one has editing and shell
 //!   tools taken away. Headless, anything else it would ask for is refused
 //!   (and reported).
+//!   On Linux all of it, its hooks and servers too, runs in TermOS's own
+//!   sandbox ([`crate::claude_box`]).
 //! - **Codex CLI:** `codex exec --json`, the prompt on standard input, in
 //!   its own sandbox: `workspace-write` (no network) for tasks that change
 //!   files, `read-only` otherwise.
@@ -23,10 +25,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use termos_ai::agent::{SecretSlot, View};
+use termos_ai::sandbox::around::{CANNOT_RUN, STARTED};
 use termos_ai::tools::Headless;
 use termos_core::config::Config;
 use termos_core::config::agents::{AgentsConfig, SandboxMode};
@@ -37,6 +41,7 @@ use termos_core::rules::{ForAgents, MOST, Rules};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::watch;
 
+use crate::claude_box::{self, Around, Boxed};
 use crate::claude_sandbox::{self, How};
 use crate::events::{self, Event, Failure, Tokens};
 use crate::route::Choice;
@@ -62,6 +67,9 @@ pub struct Program {
     /// Claude Code: folders with other sign-ins, to be hidden from its
     /// commands ([`claude_sandbox::other_sign_ins`]).
     pub hide: Vec<PathBuf>,
+    /// Claude Code: what TermOS's sandbox around it needs to know. `None`:
+    /// there is none for it.
+    pub around: Option<Around>,
 }
 
 /// Where the CLIs are: the `termos` binary finds them through its shims'
@@ -141,6 +149,8 @@ pub struct Attempt {
     pub unsandboxed_commands: bool,
     /// Claude Code's sandbox, as the settings want it.
     pub claude_sandbox: claude_sandbox::Wanted,
+    /// TermOS's sandbox around all of Claude Code, as the settings want it.
+    pub claude_box: claude_box::Wanted,
     /// The project may run its own hooks and MCP servers (D-131). Claude
     /// Code runs them in `-p` without asking; Codex does not in a project
     /// it does not trust.
@@ -263,6 +273,10 @@ const CLAUDE_EDIT_TOOLS: &[&str] = &[
     "mcp__*",
 ];
 
+/// TermOS's own MCP server, which the user's settings can have allowed: with
+/// it a task could run commands in a window, outside of every sandbox.
+const TERMOS_SERVER: &str = "mcp__termos";
+
 /// Whether some backend is told by TermOS what the project has for agents
 /// (`found`), so that the user's answer about it matters: its own agent, and
 /// Claude Code of the rules where the project's settings are left out, and its
@@ -360,6 +374,7 @@ pub fn claude_args(
             a.push("--allowedTools".into());
             a.extend(rules);
         }
+        a.extend(["--disallowedTools".into(), TERMOS_SERVER.into()]);
     } else {
         a.extend(["--permission-mode".into(), "default".into()]);
         a.push("--disallowedTools".into());
@@ -422,10 +437,13 @@ pub fn sandboxed(a: &Attempt, programs: &dyn Programs, api: Option<&ApiContext>)
         return Sandboxed::Yes;
     }
     match (a.choice.backend.kind, api) {
-        (kind @ BackendKind::Claude, _) => match programs
-            .cli(kind, account(a))
-            .and_then(|p| claude_sandbox::how(a, &p))
-        {
+        (kind @ BackendKind::Claude, _) => match programs.cli(kind, account(a)).and_then(|p| {
+            let must = a.claude_box.mode == SandboxMode::Required;
+            match must.then(|| claude_box::why_not(&p, Some(&a.project))) {
+                Some(Some(why)) => Err(claude_box::required(&why)),
+                _ => claude_sandbox::how(a, &p),
+            }
+        }) {
             Ok(How { open: None, .. }) => Sandboxed::Yes,
             Ok(How {
                 open: Some(why), ..
@@ -539,9 +557,15 @@ fn sandbox_note(a: &Attempt) -> String {
     )
 }
 
+/// The same where only TermOS's sandbox is around it all: the commands have
+/// the network.
+const BOX_NOTE: &str = "\n\nYou run in a sandbox: nothing outside the project folder can be changed, and `.git` is read-only. \
+     Do not commit, leave the changes as they are.\n";
+
 /// The prompt of a session that begins. `rules`: what Claude Code is told
-/// where it may not read the project's settings.
-fn whole_prompt(a: &Attempt, rules: &str, sandbox: bool) -> String {
+/// where it may not read the project's settings. `sandbox`: its commands run
+/// in its own; `boxed`: it runs in TermOS's.
+fn whole_prompt(a: &Attempt, rules: &str, sandbox: bool, boxed: bool) -> String {
     let mut p = match &a.resume {
         Some(r) => r.instead.clone(),
         None => a.prompt.clone(),
@@ -550,9 +574,52 @@ fn whole_prompt(a: &Attempt, rules: &str, sandbox: bool) -> String {
         p.push_str(rules);
         if sandbox {
             p.push_str(&sandbox_note(a));
+        } else if boxed && a.writes {
+            p.push_str(BOX_NOTE);
         }
     }
     p
+}
+
+/// Whether TermOS's sandbox goes around the next run of Claude Code.
+enum InBox {
+    /// `again`: it did not start, and gets one more try.
+    Yes {
+        again: bool,
+    },
+    No,
+    /// Claude Code did not begin in it (why): the run without it tells
+    /// whether that was for the box.
+    Tell(String),
+}
+
+/// The box for the next run, `Ok(None)` for one without it, or why the run
+/// cannot be. `said`: the last thing the log was told about it.
+async fn boxed(
+    a: &Attempt,
+    p: &Program,
+    nested: bool,
+    said: &mut String,
+    note: &dyn Fn(String),
+) -> Result<Option<Boxed>, String> {
+    let (a2, p2) = (a.clone(), p.clone());
+    let made = aside(move || claude_box::make(&a2, &p2, nested)).await;
+    match made.and_then(|m| m) {
+        Ok(b) => {
+            if *said != b.note {
+                note(b.note.clone());
+                said.clone_from(&b.note);
+            }
+            Ok(Some(b))
+        }
+        Err(why) if a.claude_box.mode == SandboxMode::Required => Err(claude_box::required(&why)),
+        Err(why) => {
+            if claude_box::offered(p) {
+                note(claude_box::without(&why));
+            }
+            Ok(None)
+        }
+    }
 }
 
 /// Runs an attempt on Claude Code or Codex. Once more in a new session when
@@ -602,15 +669,39 @@ async fn with_cli(
         note(new_session(&format!("{:?} is no session's id", r.session)));
         resume = None;
     }
+    let mut in_box = if claude && a.claude_box.mode != SandboxMode::Off {
+        InBox::Yes { again: true }
+    } else {
+        InBox::No
+    };
+    let must_box = a.claude_box.mode == SandboxMode::Required;
+    // The box was left out so that Claude Code's own sandbox can start.
+    let mut without_box = false;
+    let mut said = String::new();
     let mut ran = loop {
         let id = resume.map(|r| r.session.as_str());
         let settings = how.as_ref().and_then(|h| h.settings.as_deref());
+        // For each run anew: what it hides can have changed.
+        let around = match in_box {
+            InBox::Yes { .. } => {
+                match boxed(a, program, settings.is_some(), &mut said, &note).await {
+                    Ok(b) => b,
+                    Err(why) => return failed(why),
+                }
+            }
+            _ => None,
+        };
+        let is_boxed = around.is_some();
+        if !is_boxed && matches!(in_box, InBox::Yes { .. }) {
+            // It was said why; once is enough.
+            in_box = InBox::No;
+        }
         let trusted = a.trusted && how.as_ref().is_none_or(|h| h.project_settings);
         let prompt = if resume.is_some() {
             a.prompt.clone()
         } else {
             let left_out = if trusted { "" } else { rules.as_str() };
-            whole_prompt(a, left_out, settings.is_some())
+            whole_prompt(a, left_out, settings.is_some(), is_boxed)
         };
         let args = if claude {
             let commands = how.as_ref().map_or(&[][..], |h| &h.commands);
@@ -618,10 +709,69 @@ async fn with_cli(
         } else {
             codex_args(model, a.writes, &a.project, id)
         };
-        let mut ran = run_cli(program, &args, a, prompt, id, progress, stop.clone()).await;
+        let box_ref = around.as_ref();
+        let mut ran = run_cli(
+            program,
+            &args,
+            a,
+            prompt,
+            id,
+            box_ref,
+            progress,
+            stop.clone(),
+        )
+        .await;
+        if let Some(b) = around {
+            let left = aside(move || b.after()).await.unwrap_or_default();
+            left.into_iter().for_each(note);
+        }
+        // Whether the run was in a box that did not come to Claude Code, or
+        // one that Claude Code did not begin in: nothing was done, and
+        // nothing went to a model.
+        if is_boxed && !ran.started && !ran.cut {
+            let why = claude_box::reason(&ran.errors).unwrap_or_else(|| ran.out.text.clone());
+            let why = format!("it did not start ({why})");
+            if matches!(in_box, InBox::Yes { again: true }) {
+                in_box = InBox::Yes { again: false };
+                continue;
+            }
+            if must_box {
+                ran.out.text = claude_box::required(&why);
+                break ran;
+            }
+            note(claude_box::without(&why));
+            in_box = InBox::No;
+            continue;
+        }
+        if is_boxed && ran.began_nothing() {
+            let why = format!(
+                "Claude Code did not start in it ({})",
+                events::one_line(&ran.out.text, 200)
+            );
+            if must_box {
+                ran.out.text = claude_box::required(&why);
+                break ran;
+            }
+            note(claude_box::without(&why));
+            in_box = InBox::Tell(why);
+            continue;
+        }
+        if ran.began
+            && let InBox::Tell(why) = &in_box
+        {
+            let (p2, why) = (program.clone(), why.clone());
+            let _ = aside(move || claude_box::give_up(&p2, &why)).await;
+            in_box = InBox::No;
+        }
         if settings.is_some()
             && let Some(why) = ran.no_sandbox.take()
         {
+            if is_boxed && ran.nothing_done() && !must_box {
+                note(claude_box::without(&claude_box::inner_kept(&why)));
+                in_box = InBox::No;
+                without_box = true;
+                continue;
+            }
             if a.claude_sandbox.mode == SandboxMode::Required {
                 ran.out.ok = false;
                 ran.out.limit = false;
@@ -633,6 +783,10 @@ async fn with_cli(
                 let h = claude_sandbox::without(a, &why);
                 note(h.note.clone());
                 how = Some(h);
+                if std::mem::take(&mut without_box) {
+                    // It was left out for the one that does not start at all.
+                    in_box = InBox::Yes { again: true };
+                }
                 continue;
             }
             // It worked on, and its commands were refused: none ran outside.
@@ -642,7 +796,7 @@ async fn with_cli(
         // anything, and not for a reason that a new session has too.
         let lost = ran.other_session
             || (ran.nothing_done()
-                && (!ran.found || ran.out.text.starts_with("No conversation found"))
+                && (!ran.found || ran.out.text.starts_with(NO_CONVERSATION))
                 && !ran.out.limit
                 && !ran.named
                 && ran.no_sandbox.is_none());
@@ -653,6 +807,10 @@ async fn with_cli(
                 &ran.out.text
             }));
             resume = None;
+            if matches!(in_box, InBox::Tell(_)) {
+                // It failed for the session, without the box as well.
+                in_box = InBox::Yes { again: true };
+            }
             continue;
         }
         break ran;
@@ -708,6 +866,12 @@ struct Ran {
     found: bool,
     /// Codex: it began another session than that, and was stopped.
     other_session: bool,
+    /// Its session began (`system/init`, `thread.started`).
+    began: bool,
+    /// The program was started: always but in a sandbox that was not.
+    started: bool,
+    /// What it wrote to stderr.
+    errors: Vec<String>,
 }
 
 impl Ran {
@@ -716,13 +880,28 @@ impl Ran {
         !self.out.ok && !self.worked && !self.cut
     }
 
+    /// It ended before its session began, and named no reason that another
+    /// run has as well.
+    fn began_nothing(&self) -> bool {
+        self.nothing_done()
+            && !self.began
+            && !self.named
+            && !self.out.limit
+            && self.no_sandbox.is_none()
+            && !self.out.text.contains(NO_CONVERSATION)
+    }
+
     fn failed(text: String) -> Self {
         Self {
             out: failed(text),
+            started: true,
             ..Self::default()
         }
     }
 }
+
+/// What Claude Code says when it does not find the session it is to go on in.
+const NO_CONVERSATION: &str = "No conversation found";
 
 /// The last lines a program wrote to stderr, for its error.
 fn tail(lines: &[String]) -> String {
@@ -730,13 +909,16 @@ fn tail(lines: &[String]) -> String {
     lines[start..].join(" / ")
 }
 
-/// Runs a CLI once. `resume`: the session it is to go on in.
+/// Runs a CLI once. `resume`: the session it is to go on in; `boxed`: the
+/// sandbox around it.
+#[allow(clippy::too_many_arguments)]
 async fn run_cli(
     program: &Program,
     args: &[String],
     a: &Attempt,
     prompt: String,
     resume: Option<&str>,
+    boxed: Option<&Boxed>,
     progress: &Show,
     stop: watch::Receiver<bool>,
 ) -> Ran {
@@ -746,9 +928,19 @@ async fn run_cli(
     } else {
         events::codex_line
     };
-    let mut cmd = tokio::process::Command::new(&program.path);
-    cmd.args(args)
-        .current_dir(&a.project)
+    let mut cmd = match boxed.map(|b| b.around(args)).as_deref() {
+        Some([first, rest @ ..]) => {
+            let mut cmd = tokio::process::Command::new(first);
+            cmd.args(rest);
+            cmd
+        }
+        _ => {
+            let mut cmd = tokio::process::Command::new(&program.path);
+            cmd.args(args);
+            cmd
+        }
+    };
+    cmd.current_dir(&a.project)
         .envs(program.env.iter().map(|(k, v)| (k, v)))
         .envs(program.secrets.exposed())
         .stdin(Stdio::piped())
@@ -760,9 +952,15 @@ async fn run_cli(
         .env_remove("TERMOS_PANE")
         // It opens Claude Code's sandbox.
         .env_remove(claude_sandbox::SCRUB);
+    if claude {
+        cmd.env(claude_sandbox::NO_UPDATES, "1")
+            // Its way to the windows of TermOS, which are in no sandbox.
+            .env_remove("TERMOS");
+    }
     for v in termos_core::outer_terminal::inherited()
         .iter()
         .chain(&program.unset)
+        .chain(boxed.iter().flat_map(|b| &b.unset))
     {
         cmd.env_remove(v);
     }
@@ -774,7 +972,12 @@ async fn run_cli(
     cmd.creation_flags(termos_core::job::CREATE_SUSPENDED);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Ran::failed(format!("cannot start {}: {e}", program.path.display())),
+        Err(e) => {
+            return Ran {
+                started: boxed.is_none(),
+                ..Ran::failed(format!("cannot start {}: {e}", program.path.display()))
+            };
+        }
     };
     #[cfg(windows)]
     let job = match child
@@ -798,11 +1001,21 @@ async fn run_cli(
         });
     }
     let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let started = Arc::new(AtomicBool::new(boxed.is_none()));
+    let mut reads_errors = None;
     if let Some(stderr) = child.stderr.take() {
-        let errors = Arc::clone(&errors);
-        tokio::spawn(async move {
+        let (errors, started) = (Arc::clone(&errors), Arc::clone(&started));
+        reads_errors = Some(tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(l)) = lines.next_line().await {
+                if l == STARTED {
+                    started.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                // The helper is still there: the program is not.
+                if l.starts_with(CANNOT_RUN) {
+                    started.store(false, Ordering::Relaxed);
+                }
                 if let Ok(mut e) = errors.lock() {
                     if e.len() >= 200 {
                         e.remove(0);
@@ -810,9 +1023,12 @@ async fn run_cli(
                     e.push(l);
                 }
             }
-        });
+        }));
     }
-    let mut ran = Ran::default();
+    let mut ran = Ran {
+        started: true,
+        ..Ran::default()
+    };
     let mut out = Outcome::default();
     let mut last_text = String::new();
     // Claude Code's results, one for each turn, and whether it failed.
@@ -820,6 +1036,8 @@ async fn run_cli(
     let mut completed = false;
     let mut problem: Option<Failure> = None;
     let mut failures: Vec<String> = Vec::new();
+    // Commands that Claude Code's sandbox did not start for.
+    let mut refused: Vec<String> = Vec::new();
     let cut = async {
         tokio::select! {
             () = stopped(stop) => "stopped",
@@ -834,9 +1052,14 @@ async fn run_cli(
             tokio::select! {
                 line = lines.next_line() => {
                     let Ok(Some(line)) = line else { break };
+                    // By anything of a turn, too: what began is not run again.
+                    if claude && !ran.began {
+                        ran.began = events::claude_began(&line);
+                    }
                     for e in parse(&line) {
                         match e {
                             Event::Started { session, .. } => {
+                                ran.began = true;
                                 // Codex begins a new session when it does
                                 // not find the one it is given. Claude Code
                                 // says that it did not.
@@ -870,6 +1093,13 @@ async fn run_cli(
                                 out.denied.extend(denied);
                                 results.push((text, error));
                             }
+                            Event::NoCommand(why) => refused.push(why),
+                            // Without the box it is not TermOS's to say.
+                            Event::NoServers(names) => {
+                                if let Some(text) = no_servers(&names).filter(|_| boxed.is_some()) {
+                                    progress(Progress::Note(text));
+                                }
+                            }
                             Event::Failed(m) => failures.push(m),
                             Event::Completed => completed = true,
                             Event::Problem(Failure::Sandbox) => {
@@ -897,7 +1127,7 @@ async fn run_cli(
     }
     if ran.other_session {
         // Its prompt is not the whole task: it would work on nothing.
-        stop_child(&mut child, &job).await;
+        stop_child(&mut child, &job, boxed.is_some()).await;
         return ran;
     }
     // It can close its output and go on.
@@ -908,6 +1138,16 @@ async fn run_cli(
             why = &mut cut => ended_early = Some(why),
         }
     }
+    if let Some(why) = refused.last() {
+        progress(Progress::Note(match refused.len() {
+            1 => {
+                format!("1 command was not run: Claude Code's sandbox did not start for it ({why})")
+            }
+            n => format!(
+                "{n} commands were not run: Claude Code's sandbox did not start for them ({why})"
+            ),
+        }));
+    }
     // How its last turn ended decides; what it said before counts too.
     let result = results.last().cloned();
     if result.as_ref().is_some_and(|(_, error)| !error) {
@@ -916,7 +1156,7 @@ async fn run_cli(
         out.answers.dedup();
     }
     if let Some(why) = ended_early {
-        stop_child(&mut child, &job).await;
+        stop_child(&mut child, &job, boxed.is_some()).await;
         ran.cut = true;
         // It answered, and only something it left running (a dev server)
         // kept it open.
@@ -941,6 +1181,15 @@ async fn run_cli(
         };
         ran.out = out;
         return ran;
+    }
+    if boxed.is_some()
+        && let Some(reads) = reads_errors
+    {
+        // Whether the program began is in there. All that could keep it open
+        // ended with the box.
+        let _ = tokio::time::timeout(Duration::from_secs(5), reads).await;
+        // The program can write these lines as well: not to be run again.
+        ran.started = ran.began || started.load(Ordering::Relaxed);
     }
     let errors = errors.lock().map(|e| e.clone()).unwrap_or_default();
     let exit_ok = matches!(&status, Some(Ok(s)) if s.success());
@@ -990,7 +1239,19 @@ async fn run_cli(
     }
     ran.named = problem.is_some_and(|p| p != Failure::Task);
     ran.out = out;
+    ran.errors = errors;
     ran
+}
+
+/// What is said of the MCP servers `names`, which did not start; TermOS's own
+/// is not meant to.
+fn no_servers(names: &[String]) -> Option<String> {
+    let names: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| *n != "termos")
+        .collect();
+    (!names.is_empty()).then(|| format!("these MCP servers did not start: {}", names.join(", ")))
 }
 
 /// Ends when the task is stopped.
@@ -1006,7 +1267,11 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
 /// Stops a CLI and everything it started: its process group on Unix, its
 /// job on Windows.
 #[cfg(windows)]
-async fn stop_child(child: &mut tokio::process::Child, job: &Option<termos_core::job::Job>) {
+async fn stop_child(
+    child: &mut tokio::process::Child,
+    job: &Option<termos_core::job::Job>,
+    _boxed: bool,
+) {
     if let Some(job) = job {
         job.terminate();
     }
@@ -1014,9 +1279,14 @@ async fn stop_child(child: &mut tokio::process::Child, job: &Option<termos_core:
 }
 
 /// Stops a CLI and everything it started: its process group on Unix, its
-/// job on Windows.
+/// job on Windows; all of a sandbox, when it is `boxed`.
 #[cfg(not(windows))]
-async fn stop_child(child: &mut tokio::process::Child, _job: &()) {
+async fn stop_child(child: &mut tokio::process::Child, _job: &(), boxed: bool) {
+    #[cfg(target_os = "linux")]
+    if boxed && stop_box(child).await {
+        return;
+    }
+    let _ = boxed;
     #[cfg(unix)]
     if let Some(pid) = child
         .id()
@@ -1031,10 +1301,7 @@ async fn stop_child(child: &mut tokio::process::Child, _job: &()) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        if tokio::time::timeout(Duration::from_secs(3), gone)
-            .await
-            .is_ok()
-        {
+        if tokio::time::timeout(GRACE, gone).await.is_ok() {
             return;
         }
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
@@ -1049,6 +1316,79 @@ fn tokens_of(u: termos_ai::provider::Usage) -> Tokens {
         cache_read: u.cache_read,
         cache_write: u.cache_write,
     }
+}
+
+/// How long a stopped CLI may take to end.
+#[cfg(unix)]
+const GRACE: Duration = Duration::from_secs(3);
+
+/// Stops what runs in a sandbox: asks the program in it, which then saves
+/// what it has (a sign-in it is renewing), and ends all of it after a while.
+/// `false` when there is nothing in it yet. To ask bubblewrap itself would
+/// kill the program at once.
+#[cfg(target_os = "linux")]
+async fn stop_box(child: &mut tokio::process::Child) -> bool {
+    use rustix::process::{Signal, kill_process};
+    let first = |of: i32| children(of).first().copied();
+    let Some(init) = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(first)
+    else {
+        return false;
+    };
+    let pid = |id: i32| rustix::process::Pid::from_raw(id);
+    // The first process of the sandbox: the others end with it, and the
+    // kernel waits for them.
+    let Some(all) = pid(init) else { return false };
+    let Some(program) = first(init).and_then(pid) else {
+        return false;
+    };
+    let _ = kill_process(program, Signal::TERM);
+    if tokio::time::timeout(GRACE, child.wait()).await.is_err() {
+        let _ = kill_process(all, Signal::KILL);
+        let _ = child.wait().await;
+    }
+    // bubblewrap ends with the program; what else is in there is killed then,
+    // and must not write any more when this returns.
+    let gone = async {
+        while state_and_parent(init).is_some_and(|(state, _)| !matches!(state, 'Z' | 'X')) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let _ = tokio::time::timeout(GRACE, gone).await;
+    true
+}
+
+/// The processes that `of` started and that are still there.
+#[cfg(target_os = "linux")]
+fn children(of: i32) -> Vec<i32> {
+    match std::fs::read_to_string(format!("/proc/{of}/task/{of}/children")) {
+        Ok(all) => all.split_whitespace().flat_map(str::parse).collect(),
+        // Not every kernel has this list.
+        Err(_) => children_of_all(of),
+    }
+}
+
+/// [`children`], by a look at every process.
+#[cfg(target_os = "linux")]
+fn children_of_all(of: i32) -> Vec<i32> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|id| state_and_parent(*id).is_some_and(|(_, p)| p == of))
+        .collect()
+}
+
+/// What a process is doing (`Z`: it has ended), and who started it.
+#[cfg(target_os = "linux")]
+fn state_and_parent(id: i32) -> Option<(char, i32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+    // After the name, which can have anything in it.
+    let mut rest = stat.rsplit_once(')')?.1.split_whitespace();
+    Some((rest.next()?.chars().next()?, rest.next()?.parse().ok()?))
 }
 
 /// The profile that API tasks use.
@@ -1276,7 +1616,9 @@ mod tests {
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
-                "Bash(cargo test:*)"
+                "Bash(cargo test:*)",
+                "--disallowedTools",
+                "mcp__termos"
             ]
         );
         let r = claude_args(None, false, &["cargo test*".into()], false, None, None);
@@ -1343,6 +1685,25 @@ mod tests {
                 "-"
             ]
         );
+    }
+
+    /// To stop what is in a sandbox, also on a kernel without the list.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_processes_of_a_program_are_found() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("sleep");
+        let id = i32::try_from(child.id()).expect("an id");
+        let me = i32::try_from(std::process::id()).expect("an id");
+        let found = children_of_all(me).contains(&id);
+        let parent = state_and_parent(id).map(|(_, p)| p);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(found);
+        assert_eq!(parent, Some(me));
+        assert_eq!(state_and_parent(id), None);
     }
 
     #[test]

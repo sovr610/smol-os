@@ -78,6 +78,11 @@ pub enum Event {
     Completed,
     /// Claude Code said what kind of problem it ran into.
     Problem(Failure),
+    /// A command was not run: Claude Code's sandbox did not start for it, and
+    /// this is what it said. The run goes on.
+    NoCommand(String),
+    /// MCP servers that did not start (Claude Code).
+    NoServers(Vec<String>),
 }
 
 /// Why an attempt failed, as far as the CLI says.
@@ -139,6 +144,43 @@ fn no_sandbox(text: &str) -> Vec<Event> {
     })
 }
 
+/// How the programs that make Claude Code's sandbox begin a line when they
+/// fail: in place of a command's output.
+const NO_COMMAND: &[&str] = &["bwrap: ", "apply-seccomp: "];
+
+/// What the sandbox of a command said when it did not start, in the command's
+/// result: its first line, after the one with the exit code. Only a command
+/// that failed, and only there: it can print anything later on.
+fn no_command(result: &Value) -> Option<Event> {
+    if result.get("is_error").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let text = result_text(result);
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let mut first = lines.next()?;
+    let code = first.strip_prefix("Exit code ");
+    if code.is_some_and(|n| n.parse::<i32>().is_ok()) {
+        first = lines.next()?;
+    }
+    NO_COMMAND
+        .iter()
+        .any(|w| first.starts_with(w))
+        .then(|| Event::NoCommand(one_line(first, 200)))
+}
+
+/// The servers of `system/init` that did not start.
+fn no_servers(init: &Value) -> Option<Event> {
+    let all = init.get("mcp_servers").and_then(Value::as_array)?;
+    let failed = |s: &&Value| s.get("status").and_then(Value::as_str) == Some("failed");
+    let names: Vec<String> = all
+        .iter()
+        .filter(failed)
+        .filter_map(|s| text(s, "name"))
+        .map(|n| one_line(&n, 60))
+        .collect();
+    (!names.is_empty()).then_some(Event::NoServers(names))
+}
+
 /// The text of a tool's result: a string, or blocks of text.
 fn result_text(block: &Value) -> String {
     match block.get("content") {
@@ -191,6 +233,18 @@ pub fn one_line(s: &str, max: usize) -> String {
     out
 }
 
+/// Whether a line of Claude Code's shows that its session began: what it says
+/// then, or something of a turn. What a hook did before it does not.
+pub fn claude_began(line: &str) -> bool {
+    let v: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+    let is = |key: &str, all: &[&str]| {
+        let said = v.get(key).and_then(Value::as_str);
+        said.is_some_and(|s| all.contains(&s))
+    };
+    is("type", &["assistant", "user", "stream_event"])
+        || is("type", &["system"]) && is("subtype", &["init"])
+}
+
 /// One line of `claude -p --output-format stream-json`.
 pub fn claude_line(line: &str) -> Vec<Event> {
     let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
@@ -198,10 +252,11 @@ pub fn claude_line(line: &str) -> Vec<Event> {
     };
     match v.get("type").and_then(Value::as_str) {
         Some("system") if v.get("subtype").and_then(Value::as_str) == Some("init") => {
-            vec![Event::Started {
+            let started = Event::Started {
                 session: text(&v, "session_id"),
                 model: text(&v, "model"),
-            }]
+            };
+            std::iter::once(started).chain(no_servers(&v)).collect()
         }
         // A notice: one can say that the sandbox does not start.
         Some("system") => v
@@ -212,15 +267,20 @@ pub fn claude_line(line: &str) -> Vec<Event> {
             .map(no_sandbox)
             .find(|e| !e.is_empty())
             .unwrap_or_default(),
-        Some("user") => v
-            .pointer("/message/content")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
-            .map(|b| no_sandbox(&result_text(b)))
-            .find(|e| !e.is_empty())
-            .unwrap_or_default(),
+        Some("user") => {
+            let results: Vec<&Value> = v
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                .collect();
+            results
+                .iter()
+                .map(|b| no_sandbox(&result_text(b)))
+                .find(|e| !e.is_empty())
+                .unwrap_or_else(|| results.iter().filter_map(|b| no_command(b)).collect())
+        }
         Some("rate_limit_event") => {
             let rejected =
                 v.pointer("/rate_limit_info/status").and_then(Value::as_str) == Some("rejected");
@@ -442,6 +502,62 @@ pub fn is_limit(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Claude Code starts, and each command fails before it begins.
+    #[test]
+    fn a_failed_sandbox_in_a_command_is_seen() {
+        let line = |error: bool, content: Value| {
+            let result =
+                serde_json::json!({"type": "tool_result", "is_error": error, "content": content});
+            let v = serde_json::json!({"type": "user", "message": {"content": [result]}});
+            claude_line(&v.to_string())
+        };
+        let seen = |text: &str| Event::NoCommand(text.into());
+        let bwrap = "bwrap: setting up uid map: Permission denied";
+        assert_eq!(
+            line(true, format!("Exit code 1\n{bwrap}").into()),
+            [seen(bwrap)]
+        );
+        let helper = "apply-seccomp: unshare(CLONE_NEWUSER): Operation not permitted";
+        let blocks = serde_json::json!([{"type": "text", "text": helper}]);
+        assert_eq!(line(true, blocks), [seen(helper)]);
+        // What a command prints is its own.
+        for (error, text) in [
+            (false, bwrap.to_owned()),
+            (true, format!("Exit code 1\nrunning 3 tests\n{bwrap}")),
+            (true, "Exit code 1".into()),
+            (true, "bwrap is not there".into()),
+            (true, String::new()),
+        ] {
+            assert_eq!(line(error, text.clone().into()), [], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_session_began_when_it_says_so_or_has_a_turn() {
+        for (line, began) in [
+            (r#"{"type": "system", "subtype": "init"}"#, true),
+            (r#"{"type": "assistant", "message": {"content": []}}"#, true),
+            (r#"{"type": "user"}"#, true),
+            (r#"{"type": "system", "subtype": "hook_started"}"#, false),
+            (
+                r#"{"type": "result", "subtype": "error_during_execution"}"#,
+                false,
+            ),
+            ("warning: x", false),
+        ] {
+            assert_eq!(claude_began(line), began, "{line}");
+        }
+    }
+
+    #[test]
+    fn servers_that_did_not_start_are_named() {
+        let init = serde_json::json!({"type": "system", "subtype": "init", "session_id": "s",
+            "mcp_servers": [{"name": "a", "status": "failed"}, {"name": "b", "status": "connected"},
+                {"name": "c", "status": "failed"}, {"status": "failed"}]});
+        let said = claude_line(&init.to_string());
+        assert_eq!(said[1..], [Event::NoServers(vec!["a".into(), "c".into()])]);
+    }
 
     #[test]
     fn what_kind_of_failure_it_was() {

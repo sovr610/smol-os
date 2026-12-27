@@ -1393,6 +1393,7 @@ fn attempt(
         project_commands: Vec::new(),
         unsandboxed_commands: false,
         claude_sandbox: Default::default(),
+        claude_box: termos_harness::claude_box::Wanted::default(),
         trusted: false,
         rules: None,
         resume: None,

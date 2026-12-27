@@ -262,6 +262,15 @@ pub struct HarnessConfig {
     /// caches). They have to exist.
     #[serde(deserialize_with = "de_folders")]
     pub claude_writable: Vec<PathBuf>,
+    /// TermOS's sandbox around all of Claude Code, its hooks, servers and
+    /// file tools (D-159, Linux). `auto`: where it works; `required`: Claude
+    /// Code gets no task without it.
+    pub claude_box: SandboxMode,
+    /// Variables that look like secrets and that Claude Code and its commands
+    /// get all the same. The others do not reach its commands, nor in the
+    /// box anything it starts.
+    #[serde(deserialize_with = "de_variables")]
+    pub claude_env: Vec<String>,
     pub backends: BTreeMap<String, BackendConfig>,
     pub routes: BTreeMap<TaskKind, RouteConfig>,
 }
@@ -287,6 +296,8 @@ impl Default for HarnessConfig {
             claude_sandbox: SandboxMode::Auto,
             claude_hosts: Vec::new(),
             claude_writable: Vec::new(),
+            claude_box: SandboxMode::Auto,
+            claude_env: Vec::new(),
             backends: BTreeMap::new(),
             routes: BTreeMap::new(),
         }
@@ -340,6 +351,24 @@ fn is_host(h: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
     })
+}
+
+/// Names only: who writes `NAME=value` here has put a secret into the file.
+fn de_variables<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let names = Vec::<String>::deserialize(d)?;
+    match names.iter().position(|n| !is_variable(n)) {
+        // Not what it is: it can be a secret.
+        Some(i) => Err(serde::de::Error::custom(format!(
+            "entry {} is not the name of a variable (`GITHUB_TOKEN`, without its value)",
+            i + 1
+        ))),
+        None => Ok(names),
+    }
+}
+
+fn is_variable(n: &str) -> bool {
+    n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn de_folders<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
@@ -407,6 +436,8 @@ review = { tier = "frontier", backends = ["codex"] }
         assert_eq!((h.check_rounds, h.check_minutes), (3, 15));
         assert_eq!(h.claude_sandbox, SandboxMode::Auto);
         assert!(h.claude_hosts.is_empty() && h.claude_writable.is_empty());
+        assert_eq!(h.claude_box, SandboxMode::Auto);
+        assert!(h.claude_env.is_empty());
 
         let h = parse(
             r#"checks = false
@@ -414,10 +445,14 @@ check-rounds = 1
 check-minutes = 5
 claude-sandbox = "required"
 claude-hosts = ["registry.example.com", "*.example.org", "127.0.0.1"]
-claude-writable = ["~/.cache/fixture"]"#,
+claude-writable = ["~/.cache/fixture"]
+claude-box = "off"
+claude-env = ["GITHUB_TOKEN", "_x1"]"#,
         )
         .expect("parses")
         .harness;
+        assert_eq!(h.claude_box, SandboxMode::Off);
+        assert_eq!(h.claude_env, ["GITHUB_TOKEN", "_x1"]);
         assert!(!h.checks);
         assert_eq!((h.check_rounds, h.check_minutes), (1, 5));
         assert_eq!(h.claude_sandbox, SandboxMode::Required);
@@ -437,10 +472,16 @@ claude-writable = ["~/.cache/fixture"]"#,
             ("claude-hosts = [\"example.com/x\"]", "not a host"),
             ("claude-hosts = [\"\"]", "not a host"),
             ("claude-writable = [\"target\"]", "not a whole path"),
+            ("claude-box = \"on\"", "unknown variant"),
+            ("claude-env = [\"A\", \"1X\"]", "entry 2 is not the name"),
+            ("claude-env = [\"\"]", "not the name"),
         ] {
             let said = refused(body).unwrap_or_else(|| panic!("{body} was taken"));
             assert!(said.contains(why), "{body}: {said}");
         }
+        // Who wrote the value does not find it in the message.
+        let said = refused("claude-env = [\"GITHUB_TOKEN=fixture-value\"]").expect("refused");
+        assert!(!said.contains("fixture-value"), "{said}");
     }
 
     #[test]

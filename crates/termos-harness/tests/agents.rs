@@ -227,6 +227,7 @@ fn attempt(name: &str, config: &Config, project: &Path) -> Attempt {
         project_commands: vec!["cargo test".into(), "cargo test *".into()],
         unsandboxed_commands: false,
         claude_sandbox: Wanted::of(&config.harness),
+        claude_box: termos_harness::claude_box::Wanted::of(&config.harness),
         trusted: false,
         rules: None,
         resume: None,
@@ -580,6 +581,62 @@ fn claude_codes_commands_run_in_its_sandbox() {
     assert!(notes.is_empty() && !bin.args(2).contains(&"--settings".to_owned()));
 }
 
+/// Through TermOS's MCP server a task could run commands in a window, which is
+/// in no sandbox; and it is not the time for an update.
+#[test]
+fn a_task_of_claude_code_has_no_way_into_termos() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut bin = Bin::new(dir.path());
+    for (name, value) in [("TERMOS", "/a/socket"), ("DISABLE_AUTOUPDATER", "0")] {
+        bin.program.env.push((name.into(), value.into()));
+    }
+    let mut a = claude(dir.path());
+    for (n, writes) in [(1, true), (2, false)] {
+        a.writes = writes;
+        bin.write(&format!("answer-{n}"), &done("ok", 0.0));
+        assert!(bin.run(&a).0.ok);
+        let env = bin.read(&format!("env-{n}"));
+        assert!(!env.lines().any(|l| l.starts_with("TERMOS=")), "{env}");
+        assert!(env.lines().any(|l| l == "DISABLE_AUTOUPDATER=1"), "{env}");
+        let args = bin.args(n);
+        let at = args.iter().position(|a| a == "--disallowedTools");
+        let denied = &args[at.expect("a list")..];
+        let server = if writes { "mcp__termos" } else { "mcp__*" };
+        assert!(denied.contains(&server.to_owned()), "{args:?}");
+    }
+}
+
+/// Claude Code goes on without them, so the log has to say it.
+#[test]
+fn commands_whose_sandbox_did_not_start_are_counted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = Bin::new(dir.path());
+    let result = |text: &str| {
+        let block = json!({"type": "tool_result", "is_error": true, "content": text});
+        format!(
+            "{}\n",
+            json!({"type": "user", "message": {"content": [block]}})
+        )
+    };
+    let failed = result("Exit code 1\nbwrap: No permissions to create new namespace");
+    bin.write(
+        "answer-1",
+        &format!(
+            "{failed}{}{failed}{}",
+            result("Exit code 1\nmake"),
+            done("ok", 0.0)
+        ),
+    );
+    let (out, notes) = bin.run(&claude(dir.path()));
+    // No reason to fail, nor to begin again: it went to the model.
+    assert!(out.ok, "{out:?}");
+    assert_eq!(bin.starts(), 1);
+    assert!(
+        notes.contains("2 commands were not run: Claude Code's sandbox did not start for them (bwrap: No permissions"),
+        "{notes}"
+    );
+}
+
 /// The project's tests run what the agent wrote: without a sandbox only
 /// when the user said yes. What the user allows by name stays.
 #[test]
@@ -599,7 +656,7 @@ fn without_a_sandbox_the_projects_commands_need_a_yes() {
             runs,
             "{args:?}"
         );
-        assert!(notes.contains("without a sandbox"), "{notes}");
+        assert!(notes.contains("without its own sandbox"), "{notes}");
         notes
     };
     let notes = check(&a, 1, false);
@@ -830,7 +887,7 @@ fn commands_the_account_keeps_out_of_the_sandbox_need_a_yes() {
     let p = bin.cli(BackendKind::Claude, None).expect("there");
     let said = |mode| claude_sandbox::describe(mode, &p);
     assert!(said(SandboxMode::Auto).contains("not all of them: its account's settings"));
-    assert!(said(SandboxMode::Off).starts_with("without a sandbox"));
+    assert!(said(SandboxMode::Off).starts_with("without its own sandbox"));
     std::fs::write(
         bin.program
             .config_dir

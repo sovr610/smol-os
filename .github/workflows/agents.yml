@@ -23,7 +23,9 @@ name: Agent CLIs
 # asked whether somebody is signed in, and lists TermOS's server. In a git
 # repository (M12a,
 # D-113) the harness gives the plan a branch and each edit a worktree of
-# its own: the CLIs work there.
+# its own: the CLIs work there. On Linux Claude Code then runs in TermOS's
+# sandbox with its own inside (M14g, D-159; claude-box.sh): a command, and a
+# hook of the user's, try to write and read elsewhere.
 # No account and no API key: nothing here signs in. Runs when the
 # installer, the MCP server or the skills change, nightly (the vendors
 # release often) and on demand.
@@ -51,6 +53,10 @@ on:
       - ".github/scripts/skills-listed.py"
       - ".github/scripts/claude-skills.sh"
       - ".github/scripts/codex-window.py"
+      - ".github/scripts/claude-box.sh"
+      - ".github/scripts/claude-box.py"
+      - "crates/termos-ai/src/sandbox.rs"
+      - "crates/termos-ai/src/sandbox/**"
       - "crates/termos-harness/**"
       - "crates/termos-cli/src/harness_cmd.rs"
       - "crates/termos-devkit/src/worktrees.rs"
@@ -283,6 +289,10 @@ jobs:
           # Claude Code was given each task.
           grep -q "This is task t1 (coding)" "$RUNNER_TEMP/harness-requests.jsonl"
           grep -q "This is task t2 (review)" "$RUNNER_TEMP/harness-requests.jsonl"
+          # Without bubblewrap it runs as before, and the log says why.
+          if [ "$RUNNER_OS" = Linux ] && ! command -v bwrap; then
+            grep -q "runs without TermOS's sandbox around it: bubblewrap is not installed" harness.txt
+          fi
           # Every hand-off is in a log that verifies.
           id=$(sed -n 's/^Hand-offs: `termos audit show \(.*\)`$/\1/p' harness.txt)
           $termos audit show "$id" | tee handoffs.txt
@@ -323,6 +333,11 @@ jobs:
           $termos worktree status "$plan"
           $termos worktree discard "$plan" --yes
           $termos worktree forget "$plan"
+      - name: Claude Code in TermOS's sandbox, with its own inside
+        if: runner.os == 'Linux'
+        env:
+          DISABLE_AUTOUPDATER: "1"
+        run: bash .github/scripts/claude-box.sh
       - name: Update and remove
         run: |
           termos=target/debug/termos

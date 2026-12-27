@@ -395,6 +395,80 @@ impl Account {
             None => crate::cli_agents::claude_settings(get, home),
         }
     }
+
+    /// What this account shares with the CLI's own folder, for a sandbox
+    /// that hides that one: each file or folder as it really is, and the
+    /// place that the account's link leads to. Only the links TermOS makes
+    /// by itself: an agent can write others into the account's folder. With
+    /// Claude Code's settings also what these can name there, by that path.
+    pub fn shared(
+        &self,
+        get: &dyn Fn(&str) -> Option<String>,
+        home: Option<&Path>,
+    ) -> Vec<(PathBuf, PathBuf)> {
+        let Some(own) = self.dir.as_ref().and_then(|_| self.home(get, home)) else {
+            return Vec::new();
+        };
+        // Also where it is without the variable, which can be new.
+        let from: Vec<PathBuf> = [
+            default_home(self.tool, get, home),
+            default_home(self.tool, &|_| None, home),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut out = Vec::new();
+        for name in shares(self.tool).0 {
+            let leads = std::fs::read_link(own.join(name)).ok();
+            let Some(dir) = from.iter().find(|f| Some(f.join(name)) == leads) else {
+                continue;
+            };
+            out.push(dir.join(name));
+            if self.tool == Tool::Claude && *name == "settings.json" {
+                out.extend(claude_named(dir));
+            }
+        }
+        out.into_iter()
+            .filter_map(|at| Some((std::fs::canonicalize(&at).ok()?, at)))
+            .collect()
+    }
+}
+
+/// What the settings and the `CLAUDE.md` of the Claude Code folder `dir` can
+/// name there, as far as it is there: the folders for that, and the scripts
+/// and texts beside them (the one for a status line).
+pub fn claude_named(dir: &Path) -> Vec<PathBuf> {
+    let known = ["hooks", "bin", "scripts", "rules"].map(|n| dir.join(n));
+    let beside = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let beside = beside
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        // Another name cannot be on a command line of ours.
+        .filter(|f| f.to_str().is_some() && is_named(f));
+    let mut out: Vec<PathBuf> = known.into_iter().filter(|d| d.is_dir()).collect();
+    out.extend(beside);
+    out.sort();
+    out
+}
+
+fn is_named(f: &Path) -> bool {
+    const KINDS: &[&str] = &[
+        "sh", "bash", "zsh", "fish", "py", "js", "mjs", "cjs", "ts", "rb", "pl", "ps1", "md",
+    ];
+    match f.extension().and_then(|x| x.to_str()) {
+        Some(x) => KINDS.contains(&x),
+        // Of others the mode says nothing: on some disks each file may be run,
+        // and the sign-in's has to be written.
+        #[cfg(unix)]
+        None if !f
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with('.')) =>
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::metadata(f).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+        }
+        None => false,
+    }
 }
 
 /// The CLI's own folder (the `default` account's).
@@ -701,14 +775,19 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Shares `tool`'s settings from `from` (the default folder) into `to`.
-fn share(tool: Tool, from: &Path, to: &Path) -> io::Result<()> {
-    let (linked, copied): (&[&str], &[&str]) = match tool {
+/// What a new account of `tool` gets from the default one: linked, copied.
+fn shares(tool: Tool) -> (&'static [&'static str], &'static [&'static str]) {
+    match tool {
         Tool::Claude => (CLAUDE_SHARED, &[]),
         Tool::Codex => (CODEX_SHARED, CODEX_COPIED),
         Tool::Gemini => (GEMINI_SHARED, GEMINI_COPIED),
         Tool::Antigravity => (&[], &[]),
-    };
+    }
+}
+
+/// Shares `tool`'s settings from `from` (the default folder) into `to`.
+fn share(tool: Tool, from: &Path, to: &Path) -> io::Result<()> {
+    let (linked, copied) = shares(tool);
     for name in linked {
         let src = from.join(name);
         if src.exists() && !to.join(name).exists() {
@@ -984,6 +1063,68 @@ mod tests {
         );
         // Whether it is signed in says its own command, and only when asked.
         assert_eq!(one.signed_in(&get, Some(dir.path())), "");
+    }
+
+    /// For a sandbox: only links that TermOS made and that still lead to the
+    /// default folder, with what they really are.
+    #[cfg(unix)]
+    #[test]
+    fn what_an_account_shares_is_told_by_its_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let top = dir.path().canonicalize().expect("path");
+        let (home, data) = (top.join("home"), top.join("data"));
+        let theirs = home.join(".claude");
+        std::fs::create_dir_all(theirs.join("skills")).expect("mkdir");
+        std::fs::create_dir_all(theirs.join("agents")).expect("mkdir");
+        std::fs::create_dir_all(home.join(".ssh")).expect("mkdir");
+        // Kept elsewhere, as with dotfiles in git.
+        std::fs::write(home.join("dot.json"), "{}").expect("write");
+        std::os::unix::fs::symlink(home.join("dot.json"), theirs.join("settings.json"))
+            .expect("link");
+        let mut all = Accounts::load(&data).expect("load");
+        let work = all
+            .add(Tool::Claude, "work", None, Some(&theirs))
+            .expect("add");
+        let own = work.dir.clone().expect("a folder");
+        let shared = || work.shared(&no_env, Some(&home));
+        let settings = (home.join("dot.json"), theirs.join("settings.json"));
+        assert_eq!(
+            shared(),
+            [
+                settings.clone(),
+                (theirs.join("agents"), theirs.join("agents")),
+                (theirs.join("skills"), theirs.join("skills")),
+            ]
+        );
+        // One that leads elsewhere now, and one that was not TermOS's.
+        std::fs::remove_file(own.join("skills")).expect("rm");
+        std::os::unix::fs::symlink(home.join(".ssh"), own.join("skills")).expect("link");
+        std::os::unix::fs::symlink(theirs.join("projects"), own.join("projects")).expect("link");
+        std::fs::remove_dir(theirs.join("agents")).expect("rm");
+        assert_eq!(shared(), [settings]);
+        // What the settings can name, but nothing else that is there.
+        for f in [
+            "hooks/x.sh",
+            "line.py",
+            "MORE.md",
+            "history.jsonl",
+            ".credentials.json",
+        ] {
+            let f = theirs.join(f);
+            std::fs::create_dir_all(f.parent().expect("a folder")).expect("mkdir");
+            std::fs::write(f, "x").expect("write");
+        }
+        let named = ["MORE.md", "hooks", "line.py"].map(|n| (theirs.join(n), theirs.join(n)));
+        assert_eq!(shared()[1..], named);
+        let default = all.get(Tool::Claude, DEFAULT).expect("there");
+        assert!(default.shared(&no_env, Some(&home)).is_empty());
+        // The default folder is where a variable says.
+        let get = |k: &str| (k == "CLAUDE_CONFIG_DIR").then(|| top.join("x").display().to_string());
+        std::fs::create_dir_all(top.join("x/commands")).expect("mkdir");
+        std::os::unix::fs::symlink(top.join("x/commands"), own.join("commands")).expect("link");
+        let commands = (top.join("x/commands"), top.join("x/commands"));
+        assert!(work.shared(&get, Some(&home)).contains(&commands));
+        assert!(!shared().contains(&commands));
     }
 
     #[test]

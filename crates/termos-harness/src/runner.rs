@@ -49,10 +49,10 @@ use tokio::sync::{mpsc, watch};
 
 use crate::backends::{self, ApiContext, Attempt, Outcome, Programs, Progress, Resume};
 use crate::checks::{Cache, Policy};
-use crate::claude_sandbox;
 use crate::events::{self, Tokens};
 use crate::plan::{self, Plan, Task};
 use crate::route::{self, Availability, Backend, Choice, Route};
+use crate::{claude_box, claude_sandbox};
 
 mod asking;
 pub mod best;
@@ -770,10 +770,16 @@ impl Availability for Live<'_> {
                     Ok(p) => p,
                     Err(e) => return Some(e),
                 };
-                let required = self.writes
-                    && b.kind == BackendKind::Claude
-                    && self.ctx.config.harness.claude_sandbox == SandboxMode::Required;
-                required
+                if b.kind != BackendKind::Claude {
+                    return None;
+                }
+                let h = &self.ctx.config.harness;
+                if h.claude_box == SandboxMode::Required
+                    && let Some(why) = claude_box::why_not(&program, Some(&self.ctx.project))
+                {
+                    return Some(claude_box::required(&why));
+                }
+                (self.writes && h.claude_sandbox == SandboxMode::Required)
                     .then(|| claude_sandbox::available(&program).err())
                     .flatten()
                     .map(|why| claude_sandbox::required(&why))
@@ -1123,6 +1129,7 @@ fn attempt_for(
         )
         .allowed(),
         claude_sandbox: claude_sandbox::Wanted::of(h),
+        claude_box: claude_box::Wanted::of(h),
         trusted,
         rules: rules_answer(ctx),
         resume: None,

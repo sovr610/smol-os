@@ -10,7 +10,11 @@ answers with a small plan (D-100). With a second argument, every request
 is appended to that file as a JSON line (method, path, body), so CI can
 check what a CLI sent: the skills it lists, for one (D-098).
 
-Usage: refusing-model.py PORT [REQUESTS.jsonl]
+With a third argument, the answer to a task of the harness ("This is task
+t1") is a call of Claude Code's Bash tool with that command, until its
+result has come: so CI sees what a command can do there (D-159).
+
+Usage: refusing-model.py PORT [REQUESTS.jsonl [COMMAND]]
 """
 
 import http.server
@@ -18,6 +22,7 @@ import json
 import sys
 
 LOG = sys.argv[2] if len(sys.argv) > 2 else None
+COMMAND = sys.argv[3] if len(sys.argv) > 3 else None
 
 ANSWER = "Hello from the stand-in."
 
@@ -46,6 +51,32 @@ def sse(text):
                            "usage": {"output_tokens": 5}}),
         ("message_stop", {"type": "message_stop"}),
     ]
+
+
+def call(command):
+    """The events of an answer that is one call of Bash."""
+    events = sse("")
+    events[1] = ("content_block_start", {
+        "type": "content_block_start", "index": 0,
+        "content_block": {"type": "tool_use", "id": "toolu_fixture", "name": "Bash", "input": {}}})
+    events[2] = ("content_block_delta", {
+        "type": "content_block_delta", "index": 0,
+        "delta": {"type": "input_json_delta",
+                  "partial_json": json.dumps({"command": command, "description": "Look around"})}})
+    events[4][1]["delta"]["stop_reason"] = "tool_use"
+    return events
+
+
+def wants_a_call(req):
+    """A task that has not seen what the command printed. Claude Code also
+    asks small things beside it, without its tools."""
+    messages = req.get("messages") or []
+    if not COMMAND or "This is task t1" not in json.dumps(messages):
+        return False
+    blocks = [b for m in messages if isinstance(m.get("content"), list) for b in m["content"]]
+    if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+        return False
+    return any(t.get("name") == "Bash" for t in req.get("tools") or [])
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -94,7 +125,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            for event, data in sse(text):
+            for event, data in call(COMMAND) if wants_a_call(req) else sse(text):
                 self.wfile.write(f"event: {event}\ndata: {json.dumps(data)}\n\n".encode())
                 self.wfile.flush()
             self.close_connection = True

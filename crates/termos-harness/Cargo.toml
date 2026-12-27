@@ -19,6 +19,7 @@ tls = ["termos-ai/tls"]
 [dependencies]
 jiff.workspace = true
 ratatui-core.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
