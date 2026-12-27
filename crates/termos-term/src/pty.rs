@@ -412,7 +412,7 @@ impl PtyPane {
     /// processes: not while drawing.)
     pub fn programs_in_front(&self, ends: impl Fn(&str) -> bool) -> Vec<String> {
         let leader = self.foreground_pid();
-        leader.map_or_else(Vec::new, |l| in_front(&processes(), l, &ends))
+        leader.map_or_else(Vec::new, |l| in_front(&processes(l), l, &ends))
     }
 
     /// Working directory of the foreground program, now: the user may have
@@ -557,7 +557,7 @@ fn in_front(all: &[Process], leader: u32, ends: &dyn Fn(&str) -> bool) -> Vec<St
 }
 
 #[cfg(target_os = "linux")]
-fn processes() -> Vec<Process> {
+fn processes(_with: u32) -> Vec<Process> {
     let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
     all.filter(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok())
         .filter_map(|e| std::fs::read(e.path().join("stat")).ok())
@@ -584,7 +584,7 @@ fn parse_stat(stat: &str) -> Option<Process> {
 use os::processes;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn processes() -> Vec<Process> {
+fn processes(_with: u32) -> Vec<Process> {
     Vec::new()
 }
 
@@ -661,6 +661,8 @@ mod os {
             .with_cwd(UpdateKind::Always)
     }
 
+    const A_MOMENT: Duration = Duration::from_millis(30);
+
     /// Its name, without `.exe`.
     fn name(p: &Process) -> String {
         let name = p.name().to_string_lossy();
@@ -672,13 +674,16 @@ mod os {
         }
     }
 
-    /// Every process of this computer, as it was a quarter of a second ago at
-    /// most: a look takes time here, and what is sent into a pane needs a few.
-    pub(super) fn processes() -> Arc<[super::Process]> {
+    /// Every process of this computer, `with` among them if it is still there.
+    /// As it was a moment ago at most: a look takes time here, and what is sent
+    /// into a pane needs a few, but a program that has just started counts.
+    pub(super) fn processes(with: u32) -> Arc<[super::Process]> {
         static LAST: Mutex<Option<(Instant, Arc<[super::Process]>)>> = Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
         match &*last {
-            Some((at, all)) if at.elapsed() < Duration::from_millis(250) => Arc::clone(all),
+            Some((at, all)) if at.elapsed() < A_MOMENT && all.iter().any(|p| p.pid == with) => {
+                Arc::clone(all)
+            }
             _ => {
                 let all: Arc<[super::Process]> = look().into();
                 *last = Some((Instant::now(), Arc::clone(&all)));
@@ -869,7 +874,7 @@ mod tests {
             assert_eq!(parse_stat(bad), None, "{bad}");
         }
         let me = std::process::id();
-        assert!(processes().iter().any(|p| p.pid == me));
+        assert!(processes(me).iter().any(|p| p.pid == me));
     }
 
     #[cfg(unix)]
