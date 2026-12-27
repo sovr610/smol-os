@@ -155,7 +155,7 @@ impl Harness {
         };
         std::fs::create_dir_all(&paths.config_dir).expect("mkdir");
         let text = format!(
-            "{}[tutorial]\nshow-on-first-run = false\n[status]\nclock = false\n[ui]\nanimations = false\nstart = \"terminal\"\nsplash = false\n[session]\nrestore-programs = [\"agy\"]\n[[snippets]]\nname = \"say\"\ncommand = \"say it\"\nrun = true\n",
+            "{}[tutorial]\nshow-on-first-run = false\n[status]\nclock = false\n[ui]\nanimations = false\nstart = \"terminal\"\nsplash = false\n[session]\nrestore-programs = [\"agy\"]\n[[snippets]]\nname = \"say\"\ncommand = \"no-such-program it\"\nrun = true\n",
             common::shell_config()
         );
         std::fs::write(paths.config_file(), &text).expect("write config");
@@ -645,7 +645,10 @@ async fn what_the_user_asks_is_pasted_and_not_sent() {
     let screen = h.screen();
     assert!(screen.contains("press Enter yourself"), "{screen}");
     let got = h.got_until(agy, "3").await;
-    assert!(got.ends_with("2\x1b[200~say it\x1b[201~3"), "{got:?}");
+    assert!(
+        got.ends_with("2\x1b[200~no-such-program it\x1b[201~3"),
+        "{got:?}"
+    );
     // It does in the shell.
     h.desktop.focus_pane(Some(shell)).expect("the shell");
     h.run("snippet.run say");
