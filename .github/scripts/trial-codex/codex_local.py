@@ -117,7 +117,7 @@ def on_a_terminal(args, answer, limit, env):
         text = re.sub(rb"\x1b(\[[0-9;?<=>:]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|.)", b"", data)
         return re.sub(r"\s+", "", text.decode("utf-8", "replace"))
 
-    seen, asked = b"", 0
+    seen, typed, sent = b"", None, False
     quiet = acted = time.monotonic()
     # The questions at the first start, and the key that says yes to each.
     questions = {"Trustthisfolder": b"\r", "Hooksneedreview": b"2"}
@@ -144,18 +144,29 @@ def on_a_terminal(args, answer, limit, env):
                 continue
             text = plain(seen)
             if re.sub(r"\s+", "", answer) in text:
+                if "warning" in text:
+                    # What it warns of, for the log (F2).
+                    before = len(seen)
+                    os.write(fd, b"\x1bOQ")
+                    while select.select([fd], [], [], 2)[0]:
+                        seen += os.read(fd, 65536)
+                    say(f"   it warns: {short(plain(seen[before:]), 1000)}")
                 return True, text
             # One thing at a time.
             quiet = acted = now
             waits = next((q for q in questions if q in text), None)
             if waits:
                 os.write(fd, questions.pop(waits))
-            elif "OpenAICodex" in text and asked == 0:
-                os.write(fd, b"Say hello.")
-                asked = 1
-            elif asked == 1:
+            elif "OpenAICodex" not in text or sent:
+                continue
+            elif typed is not None and "Sayhello." in plain(seen[typed:]):
                 os.write(fd, b"\r")
-                asked = 2
+                sent = True
+            else:
+                # Once more when it has not taken it: it was not ready. What is
+                # there of it goes first.
+                typed = len(seen)
+                os.write(fd, b"\x15Say hello.")
         return False, plain(seen)
     finally:
         try:
