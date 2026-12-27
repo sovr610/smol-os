@@ -86,21 +86,41 @@ pub(crate) struct Scan {
     pub(crate) violations: Vec<Violation>,
 }
 
-/// Scans every non-Markdown text file in `files` (relative to `root`).
+/// Scans every text file in `files` (relative to `root`): Markdown only for
+/// merges that nobody finished.
 pub(crate) fn scan_files(root: &Path, files: &[PathBuf]) -> Result<Scan> {
     let mut scan = Scan::default();
-    for rel in files.iter().filter(|p| is_scanned(p)) {
+    for rel in files {
         let bytes = std::fs::read(root.join(rel))
             .map_err(|e| format!("cannot read {}: {e}", rel.display()))?;
         // Binary files cannot contain comments we care about.
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
-        scan_text(&rel.to_string_lossy(), &text, &mut scan);
+        let path = rel.to_string_lossy();
+        find_conflicts(&path, &text, &mut scan);
+        if is_scanned(rel) {
+            scan_text(&path, &text, &mut scan);
+        }
     }
     scan.markers
         .sort_by(|a, b| (a.milestone, &a.path, a.line).cmp(&(b.milestone, &b.path, b.line)));
     Ok(scan)
+}
+
+/// What git leaves in a file where a merge has to be decided. No compiler sees
+/// it in a workflow or a document.
+fn find_conflicts(path: &str, text: &str, scan: &mut Scan) {
+    const MARKS: [&str; 3] = ["<<<<<<< ", "||||||| ", ">>>>>>> "];
+    for (idx, line) in text.lines().enumerate() {
+        if MARKS.iter().any(|m| line.starts_with(m)) {
+            scan.violations.push(Violation {
+                path: path.to_owned(),
+                line: idx + 1,
+                message: "a merge conflict is not resolved here".into(),
+            });
+        }
+    }
 }
 
 fn is_scanned(path: &Path) -> bool {
@@ -307,6 +327,35 @@ mod tests {
         let s = scan(&format!("// {BANNED} later"));
         assert_eq!(s.violations.len(), 1);
         assert!(s.violations[0].to_string().starts_with("f.rs:1: "));
+    }
+
+    #[test]
+    fn an_unfinished_merge_is_a_violation_in_any_file() {
+        let dir = std::env::temp_dir().join(format!("xtask-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let text = "a\n<<<<<<< HEAD\nb\n||||||| base\nc\n=======\nd\n>>>>>>> 1234567 (x)\n";
+        std::fs::write(dir.join("a.yml"), text).expect("write");
+        std::fs::write(dir.join("b.md"), text).expect("write");
+        std::fs::write(dir.join("c.md"), "a << b\n=======\n  <<<<<<< in a text\n").expect("write");
+        let files = ["a.yml", "b.md", "c.md"].map(PathBuf::from);
+        let scan = scan_files(&dir, &files).expect("scan");
+        std::fs::remove_dir_all(&dir).expect("rm");
+        let at: Vec<_> = scan
+            .violations
+            .iter()
+            .map(|v| (v.path.as_str(), v.line))
+            .collect();
+        assert_eq!(
+            at,
+            [
+                ("a.yml", 2),
+                ("a.yml", 4),
+                ("a.yml", 8),
+                ("b.md", 2),
+                ("b.md", 4),
+                ("b.md", 8)
+            ]
+        );
     }
 
     #[test]

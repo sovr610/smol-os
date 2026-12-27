@@ -33,3 +33,8 @@ enabled = false
 
 [tui]
 auto_recap = false
+
+# A picture that moves for as long as Codex waits for an answer to its first
+# question. The rest stays: without it the time of a long answer stands still.
+[tui.effects]
+welcome = false

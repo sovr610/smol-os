@@ -312,7 +312,6 @@ jobs:
       - name: Run fuzz targets
         working-directory: fuzz
         run: |
-<<<<<<< HEAD
           export target=x86_64-unknown-linux-gnu
           cargo +nightly fuzz build --target "$target"
           # Each uses one processor: as many side by side as there are.
@@ -326,18 +325,9 @@ jobs:
             fi
           }
           export -f one
-          for name in vt_advance config_parse keyspec_parse input_decode proto_decode caps_reply sixel_decode apc_dcs_intercept osc_signals program_status markdown_layout sse_parse provider_errors responses_events codex_responses gguf_parse ppm_parse mcp_message plan_parse cli_events link_detect layout_parse ssh_config uevent_parse gallery_index wpctl_parse command_line repo_text skill_file task_files talks git_changes snapshots check_failures forge_replies; do
+          for name in vt_advance config_parse keyspec_parse input_decode proto_decode caps_reply sixel_decode apc_dcs_intercept osc_signals program_status markdown_layout sse_parse provider_errors responses_events codex_responses gguf_parse ppm_parse mcp_message plan_parse cli_events link_detect layout_parse ssh_config uevent_parse gallery_index wpctl_parse command_line repo_text skill_file task_files talks git_changes snapshots check_failures forge_replies oauth_replies; do
             echo "$name"
           done | xargs -P "$(nproc)" -I{} bash -c 'one {}'
-||||||| parent of 85c2127 (wip m)
-          for target in vt_advance config_parse keyspec_parse input_decode proto_decode caps_reply sixel_decode apc_dcs_intercept osc_signals program_status markdown_layout sse_parse provider_errors responses_events gguf_parse ppm_parse mcp_message plan_parse cli_events link_detect layout_parse ssh_config uevent_parse gallery_index wpctl_parse command_line repo_text skill_file task_files talks git_changes snapshots check_failures forge_replies; do
-            cargo +nightly fuzz run "$target" --target x86_64-unknown-linux-gnu -- -max_total_time=60
-          done
-=======
-          for target in vt_advance config_parse keyspec_parse input_decode proto_decode caps_reply sixel_decode apc_dcs_intercept osc_signals program_status markdown_layout sse_parse provider_errors responses_events gguf_parse ppm_parse mcp_message plan_parse cli_events link_detect layout_parse ssh_config uevent_parse gallery_index wpctl_parse command_line repo_text skill_file task_files talks git_changes snapshots check_failures forge_replies oauth_replies; do
-            cargo +nightly fuzz run "$target" --target x86_64-unknown-linux-gnu -- -max_total_time=60
-          done
->>>>>>> 85c2127 (wip m)
 
   perf:
     name: Performance budgets (release)

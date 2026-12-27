@@ -117,7 +117,8 @@ def on_a_terminal(args, answer, limit, env):
         text = re.sub(rb"\x1b(\[[0-9;?<=>:]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|.)", b"", data)
         return re.sub(r"\s+", "", text.decode("utf-8", "replace"))
 
-    seen, quiet, asked = b"", time.monotonic(), 0
+    seen, asked = b"", 0
+    quiet = acted = time.monotonic()
     # The questions at the first start, and the key that says yes to each.
     questions = {"Trustthisfolder": b"\r", "Hooksneedreview": b"2"}
     end = time.monotonic() + limit
@@ -137,14 +138,15 @@ def on_a_terminal(args, answer, limit, env):
                                         (b"\x1b]11;?", b"\x1b]11;rgb:0000/0000/0000\x1b\\")):
                     if question in data:
                         os.write(fd, reply)
+            # It has drawn all it wants to, or draws a picture that moves for ever.
+            now = time.monotonic()
+            if now - quiet < 1 and now - acted < 5:
                 continue
             text = plain(seen)
             if re.sub(r"\s+", "", answer) in text:
                 return True, text
-            if time.monotonic() - quiet < 1:
-                continue
-            # It has drawn all it wants to. One thing at a time.
-            quiet = time.monotonic()
+            # One thing at a time.
+            quiet = acted = now
             waits = next((q for q in questions if q in text), None)
             if waits:
                 os.write(fd, questions.pop(waits))
