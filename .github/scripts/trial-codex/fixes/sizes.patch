@@ -1,0 +1,19 @@
+diff --git a/sizes.py b/sizes.py
+index c700176..09987dc 100644
+--- a/sizes.py
++++ b/sizes.py
+@@ -1,3 +1,5 @@
++import re
++
+ UNITS = {"B": 1, "K": 1024, "M": 1024**2, "G": 1024**3}
+ 
+ 
+@@ -14,4 +16,7 @@ def parse_size(text):
+     "2 mb", "3GB". Upper and lower case mean the same, "KB" is "K", and there
+     may be spaces before, after and in front of the unit. The result is an int.
+     Anything else, a negative number too, is a ValueError."""
+-    raise NotImplementedError
++    found = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMG]?)B?\s*", text, re.IGNORECASE)
++    if not found:
++        raise ValueError(f"no size: {text!r}")
++    return int(float(found[1]) * UNITS[found[2].upper() or "B"])

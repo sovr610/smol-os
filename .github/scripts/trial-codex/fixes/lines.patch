@@ -1,0 +1,28 @@
+diff --git a/lines.py b/lines.py
+index f0e34c1..39266b3 100644
+--- a/lines.py
++++ b/lines.py
+@@ -2,16 +2,22 @@
+ 
+ import argparse
+ import sys
++from collections import Counter
+ 
+ 
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--reverse", action="store_true", help="the last line first")
++    parser.add_argument("--unique", action="store_true", help="equal lines once")
++    parser.add_argument("--count", action="store_true", help="the same, with how many there are")
+     args = parser.parse_args()
+     lines = sys.stdin.read().splitlines()
++    found = Counter(lines)
++    if args.unique or args.count:
++        lines = list(found)
+     lines.sort(reverse=args.reverse)
+     for line in lines:
+-        print(line)
++        print(f"{found[line]} {line}" if args.count else line)
+ 
+ 
+ if __name__ == "__main__":

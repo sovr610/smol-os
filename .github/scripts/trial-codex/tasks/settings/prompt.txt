@@ -1,0 +1,1 @@
+After one user's settings are loaded, the next user gets some of them, too. The test shows it. Find the cause in the folder app and repair it there.

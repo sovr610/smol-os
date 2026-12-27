@@ -1,0 +1,51 @@
+diff --git a/cli.py b/cli.py
+index 79240ed..5bff73a 100644
+--- a/cli.py
++++ b/cli.py
+@@ -1,14 +1,14 @@
+ import sys
+ 
+ from report import line
+-from store import get, total
++from store import find_order, total
+ 
+ 
+ def main(args):
+     numbers = [int(a) for a in args]
+     for n in numbers:
+         print(line(n))
+-    if all(get(n) for n in numbers):
++    if all(find_order(n) for n in numbers):
+         print("total", total(numbers))
+ 
+ 
+diff --git a/report.py b/report.py
+index f8e07eb..b55c947 100644
+--- a/report.py
++++ b/report.py
+@@ -2,7 +2,7 @@ import store
+ 
+ 
+ def line(number):
+-    order = store.get(number)
++    order = store.find_order(number)
+     if order is None:
+         return f"{number}: no such order"
+     return f"{number}: {order['item']}, {order['price']}"
+diff --git a/store.py b/store.py
+index 6deeb2b..a9e4bb5 100644
+--- a/store.py
++++ b/store.py
+@@ -4,10 +4,10 @@ ORDERS = {
+ }
+ 
+ 
+-def get(number):
++def find_order(number):
+     """The order with this number, or None."""
+     return ORDERS.get(number)
+ 
+ 
+ def total(numbers):
+-    return sum(get(n)["price"] for n in numbers if get(n))
++    return sum(find_order(n)["price"] for n in numbers if find_order(n))

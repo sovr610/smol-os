@@ -1,0 +1,25 @@
+name: A runner for the trial of Codex on a local model
+description: >-
+  What each job of `.github/workflows/trial-codex-local.yml` begins with: the
+  `termos` binary its first job built, Codex and llama.cpp installed by it, and
+  the sandbox both agents use.
+inputs:
+  codex:
+    description: "Codex's version (empty: the newest)"
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: termos-for-the-trial
+        path: ${{ runner.temp }}/termos
+    - shell: bash
+      env:
+        # GitHub's API is limited for a runner's address without a token. Only
+        # this step has it: no agent runs in it.
+        GITHUB_TOKEN: ${{ github.token }}
+        CODEX_VERSION: ${{ inputs.codex }}
+      run: |
+        .github/scripts/trial-codex/setup.sh "$RUNNER_TEMP/termos/termos" \
+          "$RUNNER_TEMP/trial" "$CODEX_VERSION"

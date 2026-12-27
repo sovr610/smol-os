@@ -1,0 +1,1 @@
+Add two options to lines.py: `--unique` prints equal lines once, and `--count` does the same with the number of equal lines and a space in front of each. Both work together with `--reverse`, which stays as it is. The test shows what is expected.

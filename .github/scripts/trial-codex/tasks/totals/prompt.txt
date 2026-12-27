@@ -1,0 +1,1 @@
+The shell script total.sh does not do what the comment at its top says, and the test fails. Repair total.sh. It has to run with a plain `sh`.

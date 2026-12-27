@@ -1,0 +1,19 @@
+diff --git a/total.sh b/total.sh
+index 9121ac7..b6ac5b6 100644
+--- a/total.sh
++++ b/total.sh
+@@ -2,7 +2,12 @@
+ # Adds up the third column of a file with commas (name,date,amount). The first
+ # line is a heading, empty lines do not count. Prints the sum, a whole number.
+ sum=0
+-while IFS=, read -r name date amount; do
+-  sum=$((sum + amount))
++first=1
++while IFS=, read -r name date amount || [ -n "$name" ]; do
++  if [ $first = 1 ]; then
++    first=0
++  elif [ -n "$name" ]; then
++    sum=$((sum + amount))
++  fi
+ done < "$1"
+ echo "$sum"

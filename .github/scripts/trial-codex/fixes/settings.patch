@@ -1,0 +1,16 @@
+diff --git a/app/merge.py b/app/merge.py
+index 951fdb2..3f135b8 100644
+--- a/app/merge.py
++++ b/app/merge.py
+@@ -1,7 +1,10 @@
++from copy import deepcopy
++
++
+ def merge(base, over):
+     """`base` with the values of `over` on top. Tables (dicts) in both are
+     merged in the same way."""
+-    out = base
++    out = deepcopy(base)
+     for key, value in over.items():
+         if isinstance(value, dict) and isinstance(out.get(key), dict):
+             out[key] = merge(out[key], value)
