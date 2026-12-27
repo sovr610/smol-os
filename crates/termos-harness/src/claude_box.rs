@@ -170,13 +170,14 @@ pub fn make(a: &Attempt, p: &Program, nested: bool) -> Result<Boxed, String> {
 }
 
 /// Why the Claude Code at `p` gets no box, whatever the task; `None` when it
-/// can have one. `project`: where it is to work.
-pub fn why_not(p: &Program, project: Option<&Path>) -> Option<String> {
+/// can have one. `project`: where it is to work, and whether it is trusted:
+/// then its settings count.
+pub fn why_not(p: &Program, project: Option<&Path>, trusted: bool) -> Option<String> {
     let Some(around) = p.around.as_ref() else {
         return Some(NOT_HERE.into());
     };
     let project = project.map(canonical);
-    ready(p, around, project.as_deref(), false)
+    ready(p, around, project.as_deref(), trusted)
         .err()
         .or_else(|| not_starting(p))
 }
@@ -1578,7 +1579,7 @@ mod tests {
         let mut p = program(&home);
         let around = p.around.as_mut().expect("there");
         around.helper = home.join("termos (deleted)");
-        let why = why_not(&p, None).expect("no box");
+        let why = why_not(&p, None, false).expect("no box");
         assert!(why.contains("start it again"), "{why}");
     }
 

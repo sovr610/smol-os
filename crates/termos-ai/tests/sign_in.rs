@@ -940,5 +940,5 @@ fn a_server_on_this_computer_is_not_asked_through_a_proxy() {
             });
         },
     );
-    assert_eq!(asked, Vec::<String>::new());
+    assert_eq!(asked.unwrap_or_default(), Vec::<String>::new());
 }

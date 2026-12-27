@@ -4596,13 +4596,13 @@ impl Desktop {
                         VtEvent::Notify(n) => notices.push(n),
                         VtEvent::Finished(f) => finished.push(f),
                         VtEvent::Status(m) => {
-                            pane.reported.takes(m);
+                            pane.reported.takes(m, || pty.foreground_group());
                             spoke = true;
                         }
                         VtEvent::AsksStatus { bel } => {
                             pty.write(program_status::answer(bel).into_bytes());
                         }
-                        VtEvent::Prompt => pane.reported.ended(),
+                        VtEvent::Prompt => pane.reported.ended(pty.foreground_group()),
                         VtEvent::Reset => pane.reported.reset(),
                         VtEvent::Title(t) => pane.title = t,
                         VtEvent::ResetTitle => pane.title.clear(),
@@ -4645,7 +4645,7 @@ impl Desktop {
                 if left
                     || (!spoke && !pane.own_program && pane.reported.can_end() && shell_is_back())
                 {
-                    pane.reported.ended();
+                    pane.reported.ended(pty.foreground_group());
                 }
                 for n in notices {
                     self.program_notice(id, &n.title, &n.body);

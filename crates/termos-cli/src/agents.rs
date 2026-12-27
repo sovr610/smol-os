@@ -596,22 +596,47 @@ pub(crate) fn load_config(path: &Path) -> anyhow::Result<Config> {
 
 /// Reads a line without echoing it, from the terminal.
 pub(crate) fn read_hidden(prompt: &str) -> anyhow::Result<SecretString> {
-    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
-    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-    if !std::io::stdin().is_terminal() && !std::io::stderr().is_terminal() {
-        bail!("{prompt}: run this in a terminal (the answer is not read from a pipe)");
+    Hidden::begins(prompt)?.line(prompt)
+}
+
+/// Lines that the user types and nobody sees, one after the other: between
+/// them nothing they type is lost, and nobody else types.
+struct Hidden(#[allow(dead_code)] crate::pane::Waits);
+
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
     }
-    // First, so that what is typed at once does not show either.
-    enable_raw_mode().context("cannot read from the terminal")?;
-    eprint!("{prompt}: ");
-    let _waits = crate::pane::Waits::begins(termos_term::program_status::Kind::Auth);
+}
+
+impl Hidden {
+    fn begins(prompt: &str) -> anyhow::Result<Self> {
+        if !std::io::stdin().is_terminal() && !std::io::stderr().is_terminal() {
+            bail!("{prompt}: run this in a terminal (the answer is not read from a pipe)");
+        }
+        // First, so that what is typed at once does not show either.
+        crossterm::terminal::enable_raw_mode().context("cannot read from the terminal")?;
+        let kind = termos_term::program_status::Kind::Auth;
+        Ok(Self(crate::pane::Waits::begins(kind)))
+    }
+
+    fn line(&self, prompt: &str) -> anyhow::Result<SecretString> {
+        eprint!("{prompt}: ");
+        let line = typed_line();
+        eprint!("\r\n");
+        line
+    }
+}
+
+fn typed_line() -> anyhow::Result<SecretString> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
     let mut text = String::new();
-    let result = loop {
-        match read() {
-            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match k.code {
-                KeyCode::Enter => break Ok(()),
+    loop {
+        match read()? {
+            Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
+                KeyCode::Enter => return Ok(SecretString::from(text)),
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    break Err(anyhow::anyhow!("cancelled"));
+                    bail!("cancelled");
                 }
                 KeyCode::Backspace => {
                     text.pop();
@@ -619,14 +644,10 @@ pub(crate) fn read_hidden(prompt: &str) -> anyhow::Result<SecretString> {
                 KeyCode::Char(c) => text.push(c),
                 _ => {}
             },
-            Ok(Event::Paste(p)) => text.push_str(&p),
-            Ok(_) => {}
-            Err(e) => break Err(e.into()),
+            Event::Paste(p) => text.push_str(&p),
+            _ => {}
         }
-    };
-    let _ = disable_raw_mode();
-    eprintln!();
-    result.map(|()| SecretString::from(text))
+    }
 }
 
 /// What the secret store is opened for: whether that needs the secrets file,
@@ -644,17 +665,18 @@ pub(crate) enum For<'a> {
 
 /// A new passphrase, typed twice. Who types a short one or two is asked again.
 fn new_passphrase() -> anyhow::Result<SecretString> {
+    let asks = Hidden::begins("New passphrase")?;
     loop {
-        let a = read_hidden("New passphrase")?;
+        let a = asks.line("New passphrase")?;
         if a.expose_secret().chars().count() < 8 {
-            eprintln!("Use at least 8 characters.");
+            eprint!("Use at least 8 characters.\r\n");
             continue;
         }
-        let b = read_hidden("The same again")?;
+        let b = asks.line("The same again")?;
         if a.expose_secret() == b.expose_secret() {
             return Ok(a);
         }
-        eprintln!("The two are not the same: once more.");
+        eprint!("The two are not the same: once more.\r\n");
     }
 }
 

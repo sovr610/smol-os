@@ -891,6 +891,18 @@ impl FromStr for Command {
             }
             return Ok(Command::AgentWith(rest.trim().to_owned()));
         }
+        // Nobody can sign in to a server with a space in its name. The window
+        // says so, and why.
+        if let Some(rest) = s.trim_start().strip_prefix("mcp.login")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            if rest.trim().is_empty() {
+                return Err(CommandError(
+                    "`mcp.login` needs the server's name in [agents.mcp]".into(),
+                ));
+            }
+            return Ok(Command::McpLogin(rest.trim().to_owned()));
+        }
         // Named after a file, a model on this computer can have spaces (D-160).
         if let Some(command) = crate::desktop::codex_local::on_a_model(s) {
             return Ok(command);
@@ -1039,12 +1051,6 @@ impl FromStr for Command {
                 )),
             },
             "agent.update" => no_arg(Command::AgentUpdate),
-            "mcp.login" => match arg {
-                Some(a) => Ok(Command::McpLogin(a.to_owned())),
-                None => Err(CommandError(
-                    "`mcp.login` needs the server's name in [agents.mcp]".into(),
-                )),
-            },
             "agent.days" => no_arg(Command::AgentDays),
             "usage.open" => no_arg(Command::UsageOpen),
             "agent.swap" => match arg {
@@ -1415,6 +1421,10 @@ mod tests {
             ("worktree.review fix", Command::WorktreeReview("fix".into())),
             ("agent.days", Command::AgentDays),
             ("mcp.login linear", Command::McpLogin("linear".into())),
+            (
+                "mcp.login my tracker",
+                Command::McpLogin("my tracker".into()),
+            ),
             (
                 "worktree.at merge /a b/c",
                 Command::WorktreeAt("merge /a b/c".into()),

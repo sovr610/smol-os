@@ -62,6 +62,13 @@ fn is_name(s: &str) -> bool {
 }
 
 impl Id {
+    /// Of a question that a `termos` command asks. It has a name of its own: a
+    /// program without one, a build in the background perhaps, speaks for the
+    /// whole pane, and would take the question back.
+    pub fn of_a_question() -> Self {
+        Self("termos-asks".to_owned())
+    }
+
     /// `None`: it is none. Such a report must not count for the program
     /// itself: `state=clear:id=a@b` would take back everything.
     pub fn parse(s: &str) -> Option<Self> {
@@ -334,6 +341,13 @@ impl Records {
                 self.0.push(Kept { id, record, shown });
             }
         }
+    }
+
+    /// Whether something is asked under another id than `id`.
+    pub fn asks_besides(&self, id: &Id) -> bool {
+        self.0
+            .iter()
+            .any(|k| k.record.state == State::Blocked && k.id.as_ref() != Some(id))
     }
 
     /// The program that said it is no longer there: a shell shows its prompt.

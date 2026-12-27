@@ -47,6 +47,15 @@ pub fn is_safe(dir: &Path, home: Option<&Path>) -> bool {
     !in_git(dir) && !in_git(&real(dir))
 }
 
+/// The files that the program `name` can be. Windows adds the ending; one that
+/// is named with it is that file.
+fn files(name: &str, windows: bool) -> Vec<String> {
+    match windows && !name.ends_with(".exe") {
+        true => vec![format!("{name}.exe"), format!("{name}.cmd")],
+        false => vec![name.to_owned()],
+    }
+}
+
 /// The first `name` in the folders of `path` that no agent's work is in
 /// ([`is_safe`]), and that is not below `here` either, the folder TermOS
 /// works in: a project need not be in git.
@@ -56,11 +65,7 @@ pub fn find_in(name: &str, path: &OsStr, here: Option<&Path>) -> Option<PathBuf>
     let here = here
         .map(real)
         .filter(|d| d.parent().is_some() && !home.as_ref().is_some_and(|h| h.starts_with(d)));
-    let files: &[String] = &if cfg!(windows) {
-        vec![format!("{name}.exe"), format!("{name}.cmd")]
-    } else {
-        vec![name.to_owned()]
-    };
+    let files = files(name, cfg!(windows));
     std::env::split_paths(path).find_map(|dir| {
         let file = files.iter().map(|f| dir.join(f)).find(|f| f.is_file())?;
         // What was looked at, wherever a link leads by then.
@@ -95,6 +100,13 @@ pub fn git() -> &'static OsStr {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_adds_an_ending_only_where_there_is_none() {
+        assert_eq!(files("gh", true), ["gh.exe", "gh.cmd"]);
+        assert_eq!(files("explorer.exe", true), ["explorer.exe"]);
+        assert_eq!(files("gh", false), ["gh"]);
+    }
 
     #[test]
     fn a_program_is_not_taken_from_a_project() {

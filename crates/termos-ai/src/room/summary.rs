@@ -11,7 +11,8 @@
 //! Only the agent's own turns are in its own words then, and are called that:
 //! a page it has read can have told it anything.
 
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -20,8 +21,8 @@ use termos_core::config::agents::ProviderKind;
 use termos_core::for_models::less_of_others;
 
 use super::{
-    MESSAGE, NEVER, REFUSED, Talk, WHOLE, is_of_a_server, one_line, run_of, says_something, size,
-    what_it_did,
+    MESSAGE, NEVER, REFUSED, Talk, WHOLE, in_short, is_of_a_server, one_line, run_of,
+    says_something, size, what_it_did,
 };
 use crate::history::{Length, Summary};
 use crate::provider::anthropic::Clearing;
@@ -268,19 +269,21 @@ impl Talk {
                 );
                 let arg = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default();
                 if whole == REFUSED {
-                    refused.push((what_it_did(tool, input), String::new()));
+                    refused.push(Done::new(what_it_did(tool, input), String::new()));
                 } else if matches!(tool, "write_file" | "edit_file") && !failed {
-                    files.push((one_line(arg("path")), String::new()));
+                    files.push(Done::new(one_line(arg("path")), String::new()));
                 } else if is_of_a_server(tool) {
                     // An issue that it made, a message that it sent: without
                     // this it would do so again.
                     let how = if failed { "failed" } else { "done" };
-                    let said = whole.lines().map(one_line).find(|l| !l.is_empty());
-                    let said = said.map(|l| format!(", it said {l:?}"));
-                    calls.push((
-                        what_it_did(tool, input),
-                        format!(": {how}{}", said.unwrap_or_default()),
-                    ));
+                    let said = what_it_said(whole).map(|l| format!(", it said {l:?}"));
+                    calls.push(Done {
+                        what: what_it_did(tool, input),
+                        how: format!(": {how}{}", said.unwrap_or_default()),
+                        // Two issues can begin alike.
+                        key: format!("{tool} {input}"),
+                        tool: tool.to_owned(),
+                    });
                 } else if tool == "run_command"
                     && let Some(how) = how_it_ended(whole)
                 {
@@ -288,7 +291,10 @@ impl Talk {
                     let run = sent.and_then(run_of).or_else(|| run_of(whole));
                     let run = run.map(|r| format!(" ({WHOLE}{r:?})"));
                     let command = format!("`{}`", one_line(arg("command")));
-                    commands.push((command, format!(": {how}{}", run.unwrap_or_default())));
+                    commands.push(Done::new(
+                        command,
+                        format!(": {how}{}", run.unwrap_or_default()),
+                    ));
                 }
             }
         }
@@ -299,7 +305,7 @@ impl Talk {
             ("Commands you ran, newest last:", commands, 1),
         ];
         let lists = lists.into_iter().filter_map(|(title, all, part)| {
-            let list = newest(title, all, room / part)?;
+            let list = newest(title, &all, room / part)?;
             room = room.saturating_sub(list.len());
             Some(list)
         });
@@ -459,34 +465,84 @@ fn how_it_ended(result: &str) -> Option<String> {
     ran.then(|| first.chars().take(60).collect())
 }
 
+/// The line of a server's result that says the most: with a letter in it, and
+/// not the bracket with which many of them begin.
+fn what_it_said(result: &str) -> Option<String> {
+    if let Ok(Value::Object(all)) = serde_json::from_str(result) {
+        return (!all.is_empty()).then(|| in_short(&all));
+    }
+    let mut lines = result.lines();
+    let line = lines.find(|l| l.chars().any(char::is_alphanumeric));
+    line.map(one_line)
+}
+
+/// Something that the agent did.
+struct Done {
+    what: String,
+    how: String,
+    /// What is the same is listed once.
+    key: String,
+    /// The tool of a server. Empty: only one tool does this.
+    tool: String,
+}
+
+impl Done {
+    fn new(what: String, how: String) -> Self {
+        Self {
+            key: what.clone(),
+            what,
+            how,
+            tool: String::new(),
+        }
+    }
+}
+
 /// A list of `all` in at most `most` bytes: what each was, once, and how it
-/// went last. The oldest go first.
-fn newest(title: &str, all: Vec<(String, String)>, most: usize) -> Option<String> {
-    let mut seen = BTreeSet::new();
-    let (mut lines, mut older) = (Vec::new(), 0);
+/// went last. Without room for all, the oldest are left out, of the tool that
+/// was called most: after many reads, the one issue that was made is still
+/// there.
+fn newest(title: &str, all: &[Done], most: usize) -> Option<String> {
+    let (mut times, mut of_tool) = (BTreeMap::new(), BTreeMap::new());
+    let mut last = Vec::new();
+    for (at, done) in all.iter().enumerate().rev() {
+        let times = times.entry(done.key.as_str()).or_insert(0);
+        *times += 1;
+        if *times == 1 {
+            let newer = of_tool.entry(done.tool.as_str()).or_insert(0);
+            last.push((*newer, Reverse(at)));
+            *newer += 1;
+        }
+    }
+    last.sort_unstable();
     // With the line that counts them.
     let mut room = most.saturating_sub(title.len() + 40);
-    for (what, how) in all.into_iter().rev() {
-        let line = format!("- {what}{how}\n");
-        if !seen.insert(what) {
-            continue;
-        }
-        if older > 0 || line.len() > room && !lines.is_empty() {
-            older += 1;
-            continue;
+    let mut lines = Vec::new();
+    for (_, Reverse(at)) in &last {
+        let done = &all[*at];
+        let times = match times.get(done.key.as_str()) {
+            // Of a file or a command only the last time matters.
+            Some(n) if *n > 1 && !done.tool.is_empty() => format!(" ({n} times)"),
+            _ => String::new(),
+        };
+        let line = format!("- {}{times}{}\n", done.what, done.how);
+        if line.len() > room && !lines.is_empty() {
+            break;
         }
         room = room.saturating_sub(line.len());
-        lines.push(line);
+        lines.push((*at, line));
     }
+    let gone = last.len() - lines.len();
     if lines.is_empty() {
         return None;
     }
-    lines.reverse();
-    let older = match older {
-        0 => String::new(),
-        n => format!("({n} older not listed)\n"),
+    lines.sort_unstable();
+    let gone = match (gone, of_tool.len()) {
+        (0, _) => String::new(),
+        (n, 1) => format!("({n} older not listed)\n"),
+        (n, _) => format!("({n} more not listed)\n"),
     };
-    Some(format!("{title}\n{older}{}", lines.concat()))
+    let lines = lines.into_iter().map(|(_, l)| l);
+    Some(format!("{title}\n{gone}{}", lines.collect::<String>()))
 }
 
 fn is_text(b: &Block) -> bool {

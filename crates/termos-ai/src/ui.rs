@@ -751,6 +751,29 @@ impl AgentWindow {
         }
     }
 
+    /// Whether a key can be the answer to `question`: the user has read it.
+    fn may_answer(&self, question: QuestionId, calm: bool) -> bool {
+        calm && !self.covered && self.asked == Some(question)
+    }
+
+    /// A key at a question that does not answer it: of a message that the user
+    /// began before it came up. The rest of a word does not answer either.
+    fn types_on(&mut self, k: KeyEvent, calm: bool) -> AppEffect {
+        self.hasty = !calm || self.covered;
+        self.calm = Calm::starts(Instant::now());
+        self.input.key(k);
+        AppEffect::Redraw
+    }
+
+    /// The question has its answer, a letter. Pressed too soon, it went to the
+    /// message line, and is not the beginning of a message.
+    fn has_answered(&mut self) {
+        self.hasty = false;
+        if self.input.text.chars().all(|c| "yna".contains(c)) {
+            self.input.clear();
+        }
+    }
+
     /// What the user said last, on the line again and out of the conversation:
     /// it was too long to be answered.
     fn take_back(&mut self) -> Option<AppEffect> {
@@ -958,21 +981,24 @@ impl App for AgentWindow {
             Phase::Question(shown) => self.key_question(&shown, k, calm, cancel),
             Phase::Confirm(p) => match k.code {
                 KeyCode::Char(c @ ('y' | 'a' | 'n'))
-                    if k.mods.is_empty() && (c != 'a' || p.remember) =>
+                    if k.mods.is_empty()
+                        && (c != 'a' || p.remember)
+                        && self.may_answer(p.question.id(), calm) =>
                 {
                     let question = p.question.id();
-                    self.hasty = !calm || self.covered;
-                    if calm && self.asked == Some(question) {
-                        self.confirm_scroll = 0;
-                        self.send(match c {
-                            'n' => Input::Deny { question },
-                            _ => Input::Approve {
-                                question,
-                                remember: c == 'a',
-                            },
-                        });
-                    }
+                    self.has_answered();
+                    self.confirm_scroll = 0;
+                    self.send(match c {
+                        'n' => Input::Deny { question },
+                        _ => Input::Approve {
+                            question,
+                            remember: c == 'a',
+                        },
+                    });
                     AppEffect::Redraw
+                }
+                KeyCode::Char('j' | 'k') if !self.may_answer(p.question.id(), calm) => {
+                    self.types_on(k, calm)
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.confirm_scroll = self.confirm_scroll.saturating_add(1);
@@ -994,7 +1020,7 @@ impl App for AgentWindow {
                     self.send(Input::Cancel);
                     AppEffect::Redraw
                 }
-                _ => AppEffect::None,
+                _ => self.types_on(k, calm),
             },
             Phase::Busy => {
                 if cancel {
@@ -1034,25 +1060,22 @@ impl App for AgentWindow {
                 }
             },
             Phase::UseRules { question, .. } => match k.code {
-                KeyCode::Char(c @ ('y' | 'n')) if k.mods.is_empty() => {
-                    self.hasty = !calm || self.covered;
-                    if calm && self.asked == Some(question) {
-                        let yes = c == 'y';
-                        self.send(Input::UseRules { question, yes });
-                    }
+                KeyCode::Char(c @ ('y' | 'n'))
+                    if k.mods.is_empty() && self.may_answer(question, calm) =>
+                {
+                    self.has_answered();
+                    let yes = c == 'y';
+                    self.send(Input::UseRules { question, yes });
                     AppEffect::Redraw
                 }
                 _ if cancel => AppEffect::Close,
-                _ => AppEffect::None,
+                _ => self.types_on(k, calm),
             },
             Phase::Summarise { question, .. } => match k.code {
                 KeyCode::Char(c @ ('y' | 'n'))
-                    if k.mods.is_empty()
-                        && calm
-                        && !self.covered
-                        && self.asked == Some(question) =>
+                    if k.mods.is_empty() && self.may_answer(question, calm) =>
                 {
-                    self.hasty = false;
+                    self.has_answered();
                     let yes = c == 'y';
                     self.send(Input::Summarise { question, yes });
                     AppEffect::Redraw
@@ -1061,14 +1084,7 @@ impl App for AgentWindow {
                     self.send(Input::Cancel);
                     AppEffect::Redraw
                 }
-                // Typed before it came up: a message, as it began. The rest of
-                // a word does not answer either.
-                _ => {
-                    self.hasty = !calm || self.covered;
-                    self.calm = Calm::starts(Instant::now());
-                    self.input.key(k);
-                    AppEffect::Redraw
-                }
+                _ => self.types_on(k, calm),
             },
             Phase::PickProvider { names } => match k.code {
                 KeyCode::Up => {

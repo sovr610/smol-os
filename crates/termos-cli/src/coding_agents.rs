@@ -934,11 +934,10 @@ pub(crate) fn resolve_external(
             Tool::Antigravity => "",
         };
         if !from.is_empty() {
-            print!(
+            let answer = crate::pane::answer(&format!(
                 "{} is not installed. Install it now (the official program from {from}, checked against its SHA-256)? [Y/n] ",
                 tool.title(),
-            );
-            let answer = crate::pane::answer()?;
+            ))?;
             if answer.trim().to_ascii_lowercase().starts_with('n') {
                 return Ok(Resolved::NotHere);
             }

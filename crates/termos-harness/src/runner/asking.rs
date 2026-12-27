@@ -25,16 +25,18 @@ pub struct Question {
     pub commands: Vec<String>,
     /// The project's checks are among them.
     pub checks: bool,
-    /// Each of them runs in the sandbox that TermOS puts around Claude Code,
-    /// only without one of its own.
+    /// Now, each of them would run in the sandbox that TermOS puts around
+    /// Claude Code, only without one of its own.
     pub around: bool,
 }
 
 impl Question {
-    /// What a yes means, for both who ask.
+    /// What a yes means, for both who ask. There is one answer for a project,
+    /// and it is kept: it holds as well where nothing is around them, in
+    /// another plan or for `termos check`.
     pub fn means(&self) -> &'static str {
         if self.around {
-            "They run this project's code, also what an agent has just written, in TermOS's sandbox around Claude Code: they can change this project and Claude Code's folder, and do not see your keys, but they have the network and Claude Code's sign-in."
+            "They run this project's code, also what an agent has just written. Now they are in TermOS's sandbox around Claude Code, and do not see your keys. A yes also holds where that sandbox is not (claude-box = \"off\", `termos check`): there they run as you, with your files, keys and network."
         } else {
             "They run this project's code, also what an agent has just written, as you: with your files, keys and network."
         }

@@ -288,8 +288,7 @@ fn save(check: &Check, paths: &Paths, trusted: bool) -> anyhow::Result<()> {
 }
 
 pub(crate) fn ask(question: &str) -> anyhow::Result<bool> {
-    print!("{question} [y/N] ");
-    let line = crate::pane::answer()?;
+    let line = crate::pane::answer(&format!("{question} [y/N] "))?;
     if line.is_empty() {
         // The end of the input is no answer: nothing is kept.
         println!();

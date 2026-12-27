@@ -50,10 +50,11 @@ pub(crate) fn login(args: &LoginArgs, config: &Config, paths: &Paths) -> anyhow:
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let mut keys = Keyboard::start()?;
+    let raw = Raw::begins()?;
     // An agent could else paste an address that ends at somebody else's
-    // account.
+    // account. Before the first key is read: it can have done so already.
     let waits = crate::pane::Waits::begins(Kind::Auth);
+    let mut keys = Keyboard::start(raw)?;
     let result = rt.block_on(prepared.sign_in(args, &mut keys));
     drop(waits);
     match (&result, args.wait) {
@@ -277,6 +278,13 @@ struct Keyboard {
 
 struct Raw;
 
+impl Raw {
+    fn begins() -> anyhow::Result<Self> {
+        crossterm::terminal::enable_raw_mode().context("cannot read from the terminal")?;
+        Ok(Self)
+    }
+}
+
 impl Drop for Raw {
     fn drop(&mut self) {
         let _ = crossterm::terminal::disable_raw_mode();
@@ -284,9 +292,7 @@ impl Drop for Raw {
 }
 
 impl Keyboard {
-    fn start() -> anyhow::Result<Self> {
-        crossterm::terminal::enable_raw_mode().context("cannot read from the terminal")?;
-        let raw = Raw;
+    fn start(raw: Raw) -> anyhow::Result<Self> {
         let (line, lines) = mpsc::channel(8);
         let (stop, stops) = mpsc::channel(1);
         // It ends with the program.
@@ -382,7 +388,9 @@ pub(crate) fn logout(name: &str, config: &Config, paths: &Paths) -> anyhow::Resu
         println!("You are not signed in to {name}.");
         return Ok(ExitCode::SUCCESS);
     }
-    let store = open_store(config, paths, For::Removing).with_context(|| {
+    // A locked file from another time does not matter where the keyring has it.
+    let kept_as = tokens::secret_name(name);
+    let store = open_store(config, paths, For::Reading(&kept_as)).with_context(|| {
         format!(
             "your sign-in to {name} is in the locked secrets file, and stays there without its passphrase. Esc in the agent's window goes on without {name}; without {name} in `mcp-servers` it is not asked for"
         )

@@ -654,6 +654,8 @@ mod tests {
         let all = SignIns::new(dir.path(), Arc::clone(&store)).in_pieces();
         all.keep("tracker", &entry("a", 3000)).expect("kept");
         assert!(store.get("mcp.tracker.a2").is_ok());
+        // Nobody who signs out is asked for the passphrase of that file.
+        assert!(!store.needs_passphrase(&secret_name("tracker")));
         assert!(all.forget("tracker").expect("forgotten"));
         for gone in ["mcp.tracker", "mcp.tracker.a1", "mcp.tracker.a2"] {
             assert!(

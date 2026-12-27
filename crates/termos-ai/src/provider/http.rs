@@ -34,17 +34,36 @@ pub(crate) fn tls_available() -> bool {
     cfg!(feature = "tls")
 }
 
+/// The name in `url`, or the address.
+fn host(url: &reqwest::Url) -> Option<Result<std::net::IpAddr, &str>> {
+    let host = url.host_str()?;
+    let ip = host.trim_start_matches('[').trim_end_matches(']').parse();
+    // `::ffff:127.0.0.1` is `127.0.0.1`.
+    Some(ip.map_or(Err(host), |ip: std::net::IpAddr| Ok(ip.to_canonical())))
+}
+
 /// Whether `url` is on this computer: `localhost`, `127.0.0.1`, `[::1]` and
-/// the like.
+/// the like. Nobody on the way can read what goes there.
 pub(crate) fn is_loopback(url: &reqwest::Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    host(url).is_some_and(|h| match h {
+        Ok(ip) => ip.is_loopback(),
+        Err(name) => name.eq_ignore_ascii_case("localhost"),
+    })
+}
+
+/// The same for who asks whether a proxy could know the way there. Some servers
+/// print `0.0.0.0` as their address, and it is this computer for who connects
+/// to it. Names below `localhost` are this computer's too, but a name server
+/// can say otherwise: a sign-in does not rest on them.
+fn is_here(url: &reqwest::Url) -> bool {
+    is_loopback(url)
+        || host(url).is_some_and(|h| match h {
+            Ok(ip) => ip.is_unspecified(),
+            Err(name) => {
+                let name = name.strip_suffix('.').unwrap_or(name);
+                name == "localhost" || name.ends_with(".localhost")
+            }
+        })
 }
 
 /// One client for other computers, and one like it for this one. A proxy that
@@ -69,7 +88,7 @@ impl Clients {
 
     /// The one for `url`.
     pub(crate) fn of(&'static self, url: &str) -> Result<&'static reqwest::Client, ProviderError> {
-        let is_here = reqwest::Url::parse(url).is_ok_and(|u| is_loopback(&u));
+        let is_here = reqwest::Url::parse(url).is_ok_and(|u| is_here(&u));
         let made = if is_here { &self.here } else { &self.there };
         made.get_or_init(|| self.build(is_here))
             .as_ref()
@@ -204,4 +223,45 @@ pub(crate) async fn for_each_event(
     // Nothing, comments, or an event that broke off: whoever reads the events
     // knows that the end is missing.
     errors::web_page(&plain).map_or(Ok(()), protocol)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proxy_does_not_know_this_computers_addresses() {
+        let is = |f: fn(&reqwest::Url) -> bool, url: &str| {
+            f(&reqwest::Url::parse(url).expect("an address"))
+        };
+        for url in [
+            "http://localhost:8000/v1",
+            "http://127.0.0.1:8000",
+            "http://[::1]:8000",
+            "http://[::ffff:127.0.0.1]:8000",
+        ] {
+            assert!(is(is_here, url) && is(is_loopback, url), "{url}");
+        }
+        for url in [
+            "http://0.0.0.0:8000/v1",
+            "http://[::]:8000",
+            "http://LOCALHOST.:8000",
+            "http://ai.localhost:8000",
+        ] {
+            assert!(is(is_here, url) && !is(is_loopback, url), "{url}");
+            // By the client that has no proxy.
+            if tls_available() {
+                let of = |url: &str| client(url).expect("a client");
+                assert!(std::ptr::eq(of(url), of("http://127.0.0.1")), "{url}");
+                assert!(!std::ptr::eq(of(url), of("http://example.com")), "{url}");
+            }
+        }
+        for url in [
+            "http://192.168.0.7:8000",
+            "http://notlocalhost:8000",
+            "https://localhost.example.com",
+        ] {
+            assert!(!is(is_here, url), "{url}");
+        }
+    }
 }

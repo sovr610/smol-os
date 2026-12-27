@@ -1429,6 +1429,10 @@ impl Session {
         }
         session.take_new_secrets();
         session.tell_signed_out();
+        // An ask from a script hears it when it is refused.
+        if let Some(why) = session.no_room_beside_tools().filter(|_| !session.headless) {
+            shared.error(why);
+        }
         Ok(session)
     }
 

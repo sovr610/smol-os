@@ -283,7 +283,7 @@ of its own in place of its older turns:
 - **What the model gets then:** the project's rules and loaded skills, everything
   you wrote, word for word, a list by TermOS of the files the agent changed, the
   commands it ran and how they ended, the tools of MCP servers it called, each with
-  the first line of what came back, and what you refused; then the agent's own
+  a line of what came back, and what you refused; then the agent's own
   notes: what the work is for, what was decided and why, what did not work, what is
   done, what comes next. The latest steps follow as they were.
 - **What others wrote** in a message that TermOS put together for you, such as the log
@@ -525,10 +525,15 @@ This lifts the rule for every program, until the computer starts again:
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 ```
 
-To keep it, and to take it back:
+To keep it after that:
 
 ```sh
 echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/60-userns.conf
+```
+
+To have the rule again:
+
+```sh
 sudo rm /etc/sysctl.d/60-userns.conf && sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
 ```
 
@@ -552,7 +557,10 @@ sandbox:
   included, is out of reach;
 - they write only the workspace and `write-paths`, and not its `.git`;
 - there is no network unless the call asked for it and you agreed;
-- `termos sandbox run --read DIR` gives another folder, read-only.
+- `termos sandbox run --read DIR` gives another folder, read-only;
+- the windows of agent CLIs with `sandbox = true` run in the same container. What
+  such a window needs, its account's folder and the settings that the account shares
+  with `~/.claude`, the commands of TermOS's own agent can read from then on, too.
 
 Windows grants a folder by rewriting the permissions of every file in it, so
 the first command in a big workspace or toolchain takes a while. TermOS keeps
@@ -955,7 +963,9 @@ so they can work with your desktop:
 - **Your answers stay yours:** while an agent waits for your answer, or a `termos`
   command asks you something (`[y/N]`, a passphrase), nothing
   can be typed into its window through TermOS's control socket: not by
-  another agent's tools, and not by a script with `tos` or `termos msg`. And
+  another agent's tools, and not by a script with `tos` or `termos msg`. What was
+  typed before a `termos` command asks is no answer to it: TermOS throws it away,
+  also when it was you. And
   only your own key or click answers one in the
   [command center](center.md#the-list-of-agents). Into
   [Antigravity CLI](#antigravity-cli) nothing is typed that way at any time.

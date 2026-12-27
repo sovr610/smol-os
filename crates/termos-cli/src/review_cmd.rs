@@ -527,16 +527,16 @@ fn ask(all: usize, staged: usize, all_staged: bool) -> anyhow::Result<Option<Wha
         bail!("say what to commit: --all or --staged");
     }
     let both = staged > 0 && !all_staged;
-    if both {
-        print!(
+    let question = if both {
+        format!(
             "Commit [s]taged ({}), [a]ll ({}) or [n]othing? ",
             files(staged),
             files(all)
-        );
+        )
     } else {
-        print!("Commit {}? [y/N] ", files(all));
-    }
-    let line = crate::pane::answer()?;
+        format!("Commit {}? [y/N] ", files(all))
+    };
+    let line = crate::pane::answer(&question)?;
     Ok(answer(&line, both, all_staged))
 }
 

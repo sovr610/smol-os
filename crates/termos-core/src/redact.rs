@@ -93,20 +93,41 @@ static ONLY_OPTION: LazyLock<Regex> =
 
 /// A password in a place of its own: in an address
 /// (`postgres://user:PASSWORD@host`, up to the last `@` of it), in a header
-/// with name and password, in the address of a sign-in. The part before it
-/// stays.
+/// with name and password. The part before it stays.
 static IN_PLACE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r#"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@"'`<>,;(){}\[\]?#\\]{0,64}:)([^\s/"<>`\\]{3,})(@)"#,
         r#"(?i)\b(authorization["']?\s*[:=]\s*["']?basic\s+)([a-z0-9+/=]{8,})()"#,
-        // What an open sign-in in the browser goes on with: whoever has it can
-        // end it with an account of their own.
-        r"([?&](?:state|code)=)([A-Za-z0-9._~%+/\-]{16,})()",
     ]
     .iter()
     .map(|p| Regex::new(p).expect("a valid built-in pattern"))
     .collect()
 });
+
+/// What stands after an address: `?state=open&page=2`.
+static QUERY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"[?&][^\s"'<>`\\]+"#).expect("a valid built-in pattern"));
+
+static SIGN_IN_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([?&](?:state|code)=)([A-Za-z0-9._~%+/\-]{16,})")
+        .expect("a valid built-in pattern")
+});
+
+/// Whether `query` is of a sign-in in the browser: of the page, or of the way
+/// back from it. `state` and `code` alone are words of many addresses.
+fn is_of_a_sign_in(query: &str) -> bool {
+    let has = |name: &str| {
+        let mut all = query.split(['?', '&']);
+        all.any(|p| p.split_once('=').is_some_and(|(k, _)| k == name))
+    };
+    let of_the_page = [
+        "client_id",
+        "response_type",
+        "redirect_uri",
+        "code_challenge",
+    ];
+    has("state") && has("code") || of_the_page.iter().any(|n| has(n))
+}
 
 /// `3000,bob` in `http://localhost:3000,bob@example.org`: a port, and what
 /// comes after the address.
@@ -314,6 +335,22 @@ impl Redactor {
                     .into_owned();
             }
         }
+        // What an open sign-in goes on with: whoever has it can end it with an
+        // account of their own.
+        if SIGN_IN_VALUE.is_match(&out) {
+            out = QUERY
+                .replace_all(&out, |c: &regex::Captures<'_>| {
+                    match is_of_a_sign_in(&c[0]) {
+                        true => SIGN_IN_VALUE
+                            .replace_all(&c[0], |v: &regex::Captures<'_>| {
+                                format!("{}{MARK}", &v[1])
+                            })
+                            .into_owned(),
+                        false => c[0].to_owned(),
+                    }
+                })
+                .into_owned();
+        }
         // `token-refresh: finished`, `api-token-svc: https://…`,
         // `auth_token::expiry`
         let said = |c: &regex::Captures<'_>| {
@@ -483,6 +520,10 @@ mod tests {
                 "https://x.example/authorize?state=[redacted]&client_id=termos&code=[redacted]",
             ),
             (
+                "back at http://localhost:7171/callback?code=0123456789abcdef&state=aB3dE5gH7jK9mN1pQ2.",
+                "back at http://localhost:7171/callback?code=[redacted]&state=[redacted]",
+            ),
+            (
                 "curl -s -u bob:hunter22x https://x",
                 "curl -s -u bob:[redacted] https://x",
             ),
@@ -537,6 +578,9 @@ mod tests {
             "http://localhost:3000,bob@example.org,active",
             "http://localhost:3000?next=me@example.org",
             "https://github.com/o/r/issues?state=open&code=de",
+            // Else the difference between the two is gone.
+            "Expected: \"/orders?state=awaiting_confirmation\", received: \"/orders?state=waiting-for-customer\"",
+            "goto('/login?code=invalid_credentials_error&page=2')",
             "<a href=\"http://localhost:3000\">me@example.org</a>",
             "http://localhost:3000/@fs/x",
             "http://[::1]:3000/x@y",

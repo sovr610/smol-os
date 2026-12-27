@@ -38,6 +38,10 @@ pub struct Length {
     /// What the provider left out of them by itself, and did not count.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cleared: u64,
+    /// The bytes of the instructions and the tools that were sent with them:
+    /// others count for more or for less. 0: it was not kept.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fixed: usize,
 }
 
 /// What is sent in place of the older part of a conversation (D-158). That part
@@ -242,6 +246,7 @@ mod tests {
                 messages: 4,
                 tokens: 260,
                 cleared: 90,
+                fixed: 7000,
             }),
             ..old
         };

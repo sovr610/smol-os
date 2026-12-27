@@ -314,8 +314,7 @@ fn as_root(args: &[&str]) -> anyhow::Result<()> {
 }
 
 fn ask(question: &str) -> bool {
-    print!("{question} [y/N] ");
-    let answer = crate::pane::answer().unwrap_or_default();
+    let answer = crate::pane::answer(&format!("{question} [y/N] ")).unwrap_or_default();
     matches!(answer.trim(), "y" | "Y" | "yes")
 }
 

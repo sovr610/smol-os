@@ -289,6 +289,8 @@ fn the_question_is_about_what_is_committed() {
         env!("CARGO_BIN_EXE_termos")
     );
     let asks = "or [n]othing?";
+    // What is typed before the question is there is no answer to it.
+    let then_asks = |s: &str, after| s.rsplit_once(after).is_some_and(|(_, s)| s.contains(asks));
     t.send(format!("{command} -m mine\r").as_bytes());
     t.wait_for("the question", T, |s| s.contains(asks));
     assert!(
@@ -300,14 +302,14 @@ fn the_question_is_about_what_is_committed() {
     write(&root, "agent.py", "x\n");
     t.send(b"a\r");
     t.wait_for("asked again", T, |s| {
-        s.contains("not as it was shown any more") && s.contains("? agent.py  +1 -0")
+        s.contains("not as it was shown any more") && then_asks(s, "? agent.py  +1 -0")
     });
     // A file somebody writes to all the time is told once.
     write(&root, "notes.md", "new\nand more\n");
     t.send(b"a\r");
     t.wait_for("told", T, |s| {
-        s.replace('\n', "")
-            .contains("notes.md  +2 -0  still changing")
+        let s = s.replace('\n', "");
+        s.contains("notes.md  +2 -0  still changing") && then_asks(&s, "still changing")
     });
     write(&root, "notes.md", "new\nand more\nand more\n");
     // It commits on its own meanwhile.
@@ -316,7 +318,7 @@ fn the_question_is_about_what_is_committed() {
         &["commit", "-q", "-m", "agent", "--", "src/login.rs"],
     );
     t.send(b"a\r");
-    t.wait_for("and again", T, |s| s.matches("not as it was").count() == 3);
+    t.wait_for("and again", T, |s| then_asks(s, "notes.md  +3 -0"));
     write(&root, "notes.md", "as it is then\n");
     t.send(b"a\r");
     t.wait_for("the commit", T, |s| s.contains("termos: committed "));

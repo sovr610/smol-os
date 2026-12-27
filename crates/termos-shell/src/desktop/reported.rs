@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use termos_core::agents::{Asks, Note, Question, State as Doing};
 use termos_core::ids::PaneId;
 use termos_core::proto::ServerMsg;
-use termos_term::program_status::{Kind, Message, Record, Records, State};
+use termos_term::program_status::{Id, Kind, Message, Record, Records, State};
 
 use super::attend::JUST_NOW;
 use super::listing::Turn;
@@ -44,6 +44,11 @@ pub(super) struct Reported {
     went_on: bool,
     /// The mark the pane has because of it.
     marked: Option<Need>,
+    /// The programs that had the terminal when a `termos` command among them
+    /// asked something: it does so for as long as they have it, whatever else
+    /// is said here. It can be killed without an answer, or stopped and go on
+    /// later. Windows does not say who has it: there the records count alone.
+    waits: Option<u32>,
     /// When the user was last told, and when the next time is due.
     told: Option<Instant>,
     due: Option<Instant>,
@@ -64,19 +69,38 @@ pub(super) struct Said {
 }
 
 impl Reported {
-    pub(super) fn takes(&mut self, message: Message) {
+    /// `front`: the programs that have the terminal.
+    pub(super) fn takes(&mut self, message: Message, front: impl FnOnce() -> Option<u32>) {
+        let own = Id::of_a_question();
+        match &message {
+            Message::Set(Some(id), _) if *id == own => self.waits = front(),
+            Message::Clear(Some(id)) if *id == own => self.waits = None,
+            _ => {}
+        }
         self.change(|r| r.apply(message));
         self.over = false;
     }
 
-    /// A prompt: the program that spoke is gone.
-    pub(super) fn ended(&mut self) {
+    /// A prompt: the program that spoke is gone, or stopped. `front` as in
+    /// [`Reported::takes`]: the shell. What it ran in its own place cannot go
+    /// on behind it.
+    pub(super) fn ended(&mut self, front: Option<u32>) {
         self.change(Records::ended);
         self.over = true;
+        self.waits.take_if(|then| Some(*then) == front);
     }
 
     pub(super) fn reset(&mut self) {
         self.change(Records::clear);
+    }
+
+    /// Whether the user is asked something here. `front` as in
+    /// [`Reported::takes`].
+    pub(super) fn asks(&self, front: impl FnOnce() -> Option<u32>) -> bool {
+        match self.waits {
+            Some(then) => front() == Some(then) || self.records.asks_besides(&Id::of_a_question()),
+            None => self.is_blocked(),
+        }
     }
 
     fn change(&mut self, how: impl FnOnce(&mut Records)) {
@@ -356,6 +380,7 @@ impl Desktop {
             if p.reported.over {
                 p.reported = Reported {
                     told: p.reported.told,
+                    waits: p.reported.waits,
                     ..Reported::default()
                 };
             } else if said.state == State::Error && p.reported.records.failures_seen() {

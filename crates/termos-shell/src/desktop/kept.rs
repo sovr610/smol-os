@@ -271,7 +271,7 @@ impl Desktop {
         }
         // Nobody is there any more to hear an answer.
         p.attention.take_if(|a| a.need == Need::You);
-        p.reported.ended();
+        p.reported.ended(pty.foreground_group());
         self.program_said(id);
         self.agent_left(id);
         self.sync.remove(&id);

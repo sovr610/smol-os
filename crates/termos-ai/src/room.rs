@@ -201,6 +201,11 @@ impl Talk {
             before: None,
         };
         talk.open();
+        // There can be another server than when it was counted.
+        if let Some(then) = talk.length.map(|l| l.fixed).filter(|f| *f > 0) {
+            talk.fixed = then;
+            talk.has_other_tools(fixed);
+        }
         talk
     }
 
@@ -237,7 +242,10 @@ impl Talk {
             shortened: self.shortened.clone(),
             summaries: self.summaries.clone(),
             thinking_from: self.thinking_from,
-            length: self.length,
+            length: self.length.map(|l| Length {
+                fixed: self.fixed,
+                ..l
+            }),
         }
     }
 
@@ -311,6 +319,7 @@ impl Talk {
                 messages: self.messages.len(),
                 tokens: read + wrote,
                 cleared: reply.cleared.map_or(0, |c| c.tokens),
+                ..Length::default()
             });
             self.counted = true;
         }
@@ -755,10 +764,33 @@ pub(crate) fn about(tool: &str, input: &Value) -> String {
 fn what_it_did(tool: &str, input: &Value) -> String {
     match input.as_object() {
         Some(args) if is_of_a_server(tool) && !args.is_empty() => {
-            format!("{tool} {}", one_line(&input.to_string()))
+            format!("{tool} {}", in_short(args))
         }
         _ => about(tool, input),
     }
+}
+
+/// `args` in one line that is not too long, each of them made shorter by
+/// itself: the title of an issue comes after its text, which can be long.
+fn in_short(args: &serde_json::Map<String, Value>) -> String {
+    const MOST: usize = 120;
+    let all = Value::from(args.clone()).to_string();
+    if all.chars().count() <= MOST {
+        return all;
+    }
+    let each = (MOST / args.len().max(1)).max(20);
+    let short = args.iter().map(|(name, value)| {
+        let text = match value {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        match text.chars().count() > each {
+            true => (name.clone(), Value::from(line_of(&text, each))),
+            false => (name.clone(), value.clone()),
+        }
+    });
+    // There can be many of them.
+    line_of(&Value::from_iter(short).to_string(), MOST * 2)
 }
 
 /// Whether `tool` is one of an MCP server.
@@ -768,9 +800,12 @@ fn is_of_a_server(tool: &str) -> bool {
 
 /// `text` in one line that is not too long.
 fn one_line(text: &str) -> String {
-    const MOST: usize = 120;
+    line_of(text, 120)
+}
+
+fn line_of(text: &str, most: usize) -> String {
     let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((end, _)) = line.char_indices().nth(MOST) {
+    if let Some((end, _)) = line.char_indices().nth(most) {
         line.truncate(end);
         line.push('…');
     }

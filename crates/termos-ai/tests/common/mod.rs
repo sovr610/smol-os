@@ -206,12 +206,13 @@ async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<Recorded> {
 
 /// Runs `test`, the test `name` of this file, with a proxy in its environment,
 /// and gives the addresses that the proxy was asked for. The environment of a
-/// process is read once, so the test runs in one of its own.
-pub fn behind_a_proxy(name: &str, test: impl FnOnce()) -> Vec<String> {
+/// process is read once, so the test runs in one of its own, where there are
+/// none (`None`).
+pub fn behind_a_proxy(name: &str, test: impl FnOnce()) -> Option<Vec<String>> {
     const IS_THERE: &str = "TERMOS_TEST_BEHIND_A_PROXY";
     if std::env::var_os(IS_THERE).is_some() {
         test();
-        return Vec::new();
+        return None;
     }
     let proxy = MockServer::start_on_thread(|_| Answer::Json(502, "{}".into()));
     let mut again = std::process::Command::new(std::env::current_exe().expect("this test"));
@@ -227,5 +228,5 @@ pub fn behind_a_proxy(name: &str, test: impl FnOnce()) -> Vec<String> {
     let asked: Vec<String> = proxy.requests().into_iter().map(|r| r.path).collect();
     let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("1 passed"), "the proxy got {asked:?}: {said}");
-    asked
+    Some(asked)
 }

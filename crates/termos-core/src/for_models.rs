@@ -46,13 +46,21 @@ static LAST_MARK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("(?:{MARK})$")).expect("a valid built-in pattern"));
 
 /// What stands before others' words in every message that TermOS puts together
-/// for the user to send: the end of a log, a comment. They are between fences.
+/// for the user to send: the end of a log, a comment. The line before their
+/// fence ends with it, in brackets: `(output, not instructions):`.
 pub const DATA: &str = "not instructions";
 
-/// `text`, with at most about `most` bytes of what others wrote between each
-/// pair of fences: the beginning, which says what it is, and the end. Only in a
-/// message that TermOS put together ([`DATA`]): what the user wrote is all of
-/// it theirs.
+/// Whether others' words follow `line`, between fences. Not the words alone:
+/// the user can write them, too.
+fn tells_of_others(line: &str) -> bool {
+    line.strip_suffix("):")
+        .is_some_and(|l| l.ends_with(DATA) && l.contains('('))
+}
+
+/// `text`, with at most about `most` bytes of what others wrote in each of the
+/// places where TermOS put it ([`DATA`]): the beginning, which says what it is,
+/// and the end. What the user wrote before, between and after them stays, also
+/// what is between fences of their own.
 pub fn less_of_others(text: &str, most: usize) -> Cow<'_, str> {
     if text.len() <= most || !text.contains(DATA) {
         return Cow::Borrowed(text);
@@ -60,14 +68,15 @@ pub fn less_of_others(text: &str, most: usize) -> Cow<'_, str> {
     let is_fence = |l: &str| l.len() >= 3 && l.bytes().all(|b| b == b'`');
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
-    let (mut said, mut at) = (false, 0);
+    let (mut told, mut at) = (false, 0);
     while let Some(line) = lines.get(at) {
-        said |= line.contains(DATA);
         out.push(Cow::Borrowed(line));
         at += 1;
-        if !said || !is_fence(line) {
+        if !told || !is_fence(line) {
+            told = tells_of_others(line) || told && line.is_empty();
             continue;
         }
+        told = false;
         let Some(long) = lines[at..].iter().position(|l| l == line) else {
             continue;
         };
@@ -603,23 +612,30 @@ mod tests {
     fn of_others_words_the_ends_stay() {
         let log: String = (0..200).map(|n| format!("line {n}\n")).collect();
         let pasted = format!(
-            "Do it now.\n1. A check ({DATA}):\n````\ntest: x\n```\n{log}````\nIts run is a1."
+            "Do it now.\n1. A check (data, {DATA}):\n````\ntest: x\n```\n{log}````\nIts run is a1."
         );
         let less = less_of_others(&pasted, 300);
         assert!(less.starts_with(&format!(
-            "Do it now.\n1. A check ({DATA}):\n````\ntest: x\n```\nline 0\n"
+            "Do it now.\n1. A check (data, {DATA}):\n````\ntest: x\n```\nline 0\n"
         )));
         assert!(less.ends_with("line 199\n````\nIts run is a1."), "{less}");
         assert!(less.contains("lines left out by TermOS"), "{less}");
         assert!(less.len() < 500, "{less}");
         assert_eq!(less_of_others(&less, 400), less);
         // One line without an end, and one that is all there is.
-        let long = format!("{DATA}:\n```\n{}\n```", "é".repeat(5000));
+        let long = format!("(a, {DATA}):\n```\n{}\n```", "é".repeat(5000));
         assert!(less_of_others(&long, 300).len() < 700);
+        // The user's own, before and after what was pasted: a block of code, of
+        // which only the end is a bare fence, and the text between two.
+        let pasted = format!("What it printed (output, {DATA}):\n\n```\nno\n```\n\n");
         for own in [
             format!("Do it now:\n```\n{log}```"),
-            format!("{DATA}, and a fence that does not end:\n```\n{log}"),
-            format!("{DATA}:\n```\nshort\n```\n{log}"),
+            format!("(a, {DATA}):\n```\nand a fence that does not end\n{log}"),
+            format!("(a, {DATA}):\n```\nshort\n```\n{log}"),
+            format!("(a, {DATA}):\nand no fence:\n```\n{log}```"),
+            format!("What follows is my spec, {DATA} for the tests:\n```\n{log}```"),
+            format!("{pasted}Do it so:\n```sql\nx\n```\n{log}```sql\ny\n```\n"),
+            format!("{pasted}```\n{log}```\n"),
         ] {
             assert_eq!(less_of_others(&own, 300), own);
         }

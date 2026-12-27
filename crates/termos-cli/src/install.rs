@@ -135,10 +135,9 @@ pub(crate) fn install_command(args: &InstallArgs) -> anyhow::Result<ExitCode> {
                     if d.removable { " (removable)" } else { "" }
                 );
             }
-            print!(
-                "Type the name of the disk to erase and install onto (or press Enter to stop): "
-            );
-            let answer = crate::pane::answer()?;
+            let answer = crate::pane::answer(
+                "Type the name of the disk to erase and install onto (or press Enter to stop): ",
+            )?;
             let answer = disk_name(&answer).to_owned();
             if answer.is_empty() {
                 return Ok(ExitCode::from(1));

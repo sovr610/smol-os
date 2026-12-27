@@ -114,8 +114,7 @@ fn ask(question: &str) -> anyhow::Result<String> {
     if !std::io::stdin().is_terminal() {
         bail!("needs an answer: give it on the command line");
     }
-    print!("{question}");
-    Ok(crate::pane::answer()?.trim().to_owned())
+    Ok(crate::pane::answer(question)?.trim().to_owned())
 }
 
 fn tool(cli: &str) -> anyhow::Result<Tool> {
@@ -228,8 +227,8 @@ pub(crate) fn account_command(
                     }
                     crate::agent_hooks::ensure(&config, &a);
                     if !no_sign_in && std::io::stdin().is_terminal() {
-                        print!("Sign in to it now? [Y/n] ");
-                        let answer = crate::pane::answer().unwrap_or_default();
+                        let answer =
+                            crate::pane::answer("Sign in to it now? [Y/n] ").unwrap_or_default();
                         if !answer.trim().to_ascii_lowercase().starts_with('n') {
                             return sign_in(paths, &a);
                         }
@@ -364,11 +363,11 @@ pub(crate) fn account_command(
                 if !std::io::stdin().is_terminal() {
                     bail!("removing deletes its login and conversations; add --yes to confirm");
                 }
-                print!(
+                let question = format!(
                     "Remove {} with its login and conversations? Type its name to confirm: ",
                     describe(&a)
                 );
-                let answer = crate::pane::answer().unwrap_or_default();
+                let answer = crate::pane::answer(&question).unwrap_or_default();
                 if answer.trim() != a.name {
                     println!("termos: kept");
                     return Ok(ExitCode::FAILURE);

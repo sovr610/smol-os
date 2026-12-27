@@ -397,19 +397,23 @@ fn the_window_of_another_agent_sees_none_of_it() {
 }
 
 /// Without `socat` Claude Code's commands have no sandbox of their own, and run
-/// in the one around it all the same. A user who reads "with your keys" says
-/// no, and the agent works without the project's tests.
+/// in the one around it all the same. A user who reads only "with your keys"
+/// says no, and the agent works without the project's tests. But a yes is kept
+/// for later, when nothing may be around them.
 #[test]
 fn the_question_does_not_promise_less_than_there_is() {
     if !usable() {
         return;
     }
-    for (mode, means) in [
-        ("auto", "in TermOS's sandbox around Claude Code"),
-        ("off", "as you: with your files, keys and network"),
+    for (mode, settings, is_around) in [
+        ("auto", "{}", true),
+        // With a program for the key there is none in this run.
+        ("auto", r#"{"apiKeyHelper": "cat ~/key"}"#, false),
+        ("off", "{}", false),
     ] {
         let mut f = Fixture::new(&with(&format!("claude-box = \"{mode}\"")), "");
         f.write(&f.project.join("Makefile"), "test:\n\ttrue\n");
+        f.write(&f.project.join(".claude/settings.json"), settings);
         f.git(&["add", "-A"]);
         f.git(&["commit", "-qm", "tests"]);
         // All of the system's programs but that one.
@@ -424,9 +428,13 @@ fn the_question_does_not_promise_less_than_there_is() {
         }
         let path = format!("{}:{}", f.top.join("bin").display(), bin.display());
         f.env.push(("PATH".into(), path));
+        let trust = f.command(TERMOS).args(["trust", "--yes"]).status();
+        assert!(trust.expect("termos").success());
         let (_, said) = f.run(&["coding"]);
         assert!(said.contains("what Claude Code runs"), "{said}");
-        assert!(said.contains(means), "{mode}: {said}");
+        let now = said.contains("Now they are in TermOS's sandbox around Claude Code");
+        assert_eq!(now, is_around, "{mode} {settings}: {said}");
+        assert!(said.contains("with your files, keys and network"), "{said}");
     }
 }
 

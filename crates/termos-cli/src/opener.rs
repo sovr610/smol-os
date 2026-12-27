@@ -110,6 +110,13 @@ mod tests {
         assert!(!may_open("https://x/\u{1b}"));
     }
 
+    /// Else every link would only be copied there.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn the_system_has_its_opener() {
+        assert!(is_there());
+    }
+
     /// Through `cmd /C start` the rest of this would be a command.
     #[test]
     fn an_address_is_one_argument_and_no_shell_sees_it() {

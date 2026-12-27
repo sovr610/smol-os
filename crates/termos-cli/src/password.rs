@@ -188,28 +188,42 @@ pub(crate) fn set_password(shadow: &Path) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Reads a password from the terminal without echoing it.
+/// While it is there, the terminal does not show what is typed.
 #[cfg(unix)]
-fn read_hidden(prompt: &str) -> anyhow::Result<SecretString> {
-    use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
-    let stdin = std::io::stdin();
-    let saved = tcgetattr(&stdin).ok();
-    if let Some(t) = &saved {
-        let mut quiet = t.clone();
-        quiet.local_modes.remove(LocalModes::ECHO);
-        let _ = tcsetattr(&stdin, OptionalActions::Now, &quiet);
+struct Quiet(Option<rustix::termios::Termios>);
+
+#[cfg(unix)]
+impl Quiet {
+    fn begins() -> Self {
+        use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+        let stdin = std::io::stdin();
+        let saved = tcgetattr(&stdin).ok();
+        if let Some(t) = &saved {
+            let mut quiet = t.clone();
+            quiet.local_modes.remove(LocalModes::ECHO);
+            let _ = tcsetattr(&stdin, OptionalActions::Now, &quiet);
+        }
+        Self(saved)
     }
-    // Only now, so that what is typed at once does not show either.
-    print!("{prompt}");
-    let shown = std::io::stdout().flush();
-    let result = shown
-        .map_err(anyhow::Error::from)
-        .and_then(|()| read_secret_line());
-    if let Some(t) = &saved {
-        let _ = tcsetattr(&stdin, OptionalActions::Now, t);
+
+    /// Reads a password.
+    fn line(&self, prompt: &str) -> anyhow::Result<SecretString> {
+        print!("{prompt}");
+        std::io::stdout().flush()?;
+        let result = read_secret_line();
+        println!();
+        result
     }
-    println!();
-    result
+}
+
+#[cfg(unix)]
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        use rustix::termios::{OptionalActions, tcsetattr};
+        if let Some(t) = &self.0 {
+            let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, t);
+        }
+    }
 }
 
 /// `termos password`: sets the lock screen's password on a TermOS image
@@ -225,8 +239,12 @@ pub(crate) fn password_command(remove: bool) -> anyhow::Result<ExitCode> {
     let new = if remove {
         SecretString::from(String::new())
     } else {
-        let a = read_hidden("New password: ")?;
-        let b = read_hidden("Again: ")?;
+        // First, so that what is typed at once does not show either.
+        let quiet = Quiet::begins();
+        let waits = crate::pane::Waits::begins(termos_term::program_status::Kind::Auth);
+        let a = quiet.line("New password: ")?;
+        let b = quiet.line("Again: ")?;
+        drop((waits, quiet));
         if a.expose_secret() != b.expose_secret() {
             bail!("the two passwords differ; nothing changed");
         }

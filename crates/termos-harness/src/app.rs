@@ -1786,13 +1786,14 @@ mod tests {
             flat(&screen).contains("with your files, keys and network"),
             "{screen}"
         );
-        // Claude Code itself is in TermOS's sandbox: a yes means less.
+        // Claude Code itself is in TermOS's sandbox now, and a yes is kept.
         if let Some(q) = &mut a.view.question {
             q.around = true;
         }
         let screen = render(&mut a);
-        assert!(!flat(&screen).contains("as you:"), "{screen}");
-        assert!(flat(&screen).contains("do not see your keys"), "{screen}");
+        for part in ["do not see your keys", "with your files, keys and network"] {
+            assert!(flat(&screen).contains(part), "{part} in {screen}");
+        }
         assert!(screen.contains("no sandbox of their own"), "{screen}");
         ask(&mut a);
         // Only the answer's keys do anything.

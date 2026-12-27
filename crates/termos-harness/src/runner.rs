@@ -775,7 +775,7 @@ impl Availability for Live<'_> {
                 }
                 let h = &self.ctx.config.harness;
                 if h.claude_box == SandboxMode::Required
-                    && let Some(why) = claude_box::why_not(&program, Some(&self.ctx.project))
+                    && let Some(why) = claude_box::why_not(&program, Some(&self.ctx.project), false)
                 {
                     return Some(claude_box::required(&why));
                 }

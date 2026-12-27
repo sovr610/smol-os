@@ -233,7 +233,10 @@ tool, it counts as neither: the task is merged and the log says why.
 **Where there is no sandbox,** the run asks before the first task that changes
 files, once for each project: checks, and the project's commands that agents
 run, would run as you, with code an agent has just written. It asks only for
-what has no sandbox and would run in this plan. Without your yes:
+what has no sandbox and would run in this plan. Where they would run in
+[TermOS's sandbox around Claude Code](#termoss-sandbox-around-claude-code) for now, it
+says that too. But there is one answer for a project: a yes also holds when that sandbox
+is not there any more, and for `termos check`. Without your yes:
 
 - the project's checks do not run, and the work is merged unchecked;
 - the project's commands are left out for an agent that has no sandbox of its

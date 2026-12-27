@@ -41,7 +41,11 @@ pub(crate) enum PrCmd {
     /// that could not be told.
     Follow(FollowArgs),
     /// How it stands now: its checks, the end of the logs of those that
-    /// failed, and the open comments. Exits as `follow` does.
+    /// failed, and the open comments.
+    ///
+    /// Exits with 0 when the checks passed, 1 when one failed, and 3 when
+    /// that cannot be told, also when they passed for another commit than the
+    /// one here.
     Status(StatusArgs),
 }
 
@@ -104,7 +108,9 @@ pub(crate) fn pr_command(
                 let folder = args.folder.as_deref().and_then(Path::file_name);
                 let what = folder.map_or("it".into(), |f| f.display().to_string());
                 let short = match e.downcast_ref::<NoPull>() {
-                    Some(_) => "no pull request yet: p opens one. ",
+                    // Only for a worktree does TermOS open one.
+                    Some(NoPull { worktree: true, .. }) => "no PR yet: p in its review opens one. ",
+                    Some(_) => "no pull request yet. ",
                     None => "",
                 };
                 notify(
@@ -130,11 +136,14 @@ fn now() -> i64 {
 
 /// There is none to follow yet.
 #[derive(Debug)]
-struct NoPull(String);
+struct NoPull {
+    why: String,
+    worktree: bool,
+}
 
 impl std::fmt::Display for NoPull {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.why)
     }
 }
 
@@ -217,10 +226,13 @@ impl At {
         }
         match found.or(known) {
             Some(p) => Ok((p, tool)),
-            None => Err(anyhow::Error::new(NoPull(format!(
-                "no open pull request of {} in {}, nor where that was forked from",
-                to.branch, place.repo
-            )))),
+            None => Err(anyhow::Error::new(NoPull {
+                why: format!(
+                    "no open pull request of {} in {}, nor where that was forked from",
+                    to.branch, place.repo
+                ),
+                worktree: self.worktree.is_some(),
+            })),
         }
     }
 }

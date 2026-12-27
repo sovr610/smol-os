@@ -251,9 +251,9 @@ fn context(
 /// Asks a question that a line answers; `None` when the user stopped the
 /// command instead: then nobody waits for a line any more.
 fn ask_line(question: &str) -> Option<String> {
+    let _waits = crate::pane::Waits::begins(termos_term::program_status::Kind::Question);
     eprint!("{question} ");
     let _ = std::io::stderr().flush();
-    let _waits = crate::pane::Waits::begins(termos_term::program_status::Kind::Question);
     let (tx, rx) = std::sync::mpsc::channel();
     if let Ok(mut asking) = ASKING.lock() {
         *asking = Some(tx.clone());
@@ -300,10 +300,7 @@ fn ask_unsandboxed(q: &Question) -> Answer {
         return Answer::NotNow;
     }
     eprintln!("Without a yes {}.", q.without());
-    let own = if q.around { " of their own" } else { "" };
-    match ask_line(&format!(
-        "Run them without a sandbox{own}, here and from now on? [y/N]"
-    )) {
+    match ask_line("Run them without a sandbox, here and from now on? [y/N]") {
         None => Answer::Cancel,
         // The terminal is gone.
         Some(line) if line.is_empty() => Answer::NotNow,

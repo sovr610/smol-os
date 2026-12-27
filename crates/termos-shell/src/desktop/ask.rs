@@ -341,7 +341,9 @@ impl Desktop {
     /// [`Desktop::asks`]: its hooks say so, its window, or a program itself.
     pub(super) fn awaits(p: &Pane) -> bool {
         match &p.kind {
-            PaneKind::Term { .. } => p.heard.is_open() || p.reported.is_blocked(),
+            PaneKind::Term { pty, .. } => {
+                p.heard.is_open() || p.reported.asks(|| pty.foreground_group())
+            }
             PaneKind::App(app) => matches!(app.attention(), Some(AppAttention::NeedsYou(_))),
         }
     }

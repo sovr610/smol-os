@@ -545,8 +545,9 @@ fn remove(data: &Path, yes: bool) -> anyhow::Result<ExitCode> {
         if !std::io::stdin().is_terminal() {
             bail!("`termos devroot remove --yes` deletes it without asking");
         }
-        print!("Delete the dev rootfs and everything installed in it? [y/N] ");
-        let line = crate::pane::answer().unwrap_or_default();
+        let line =
+            crate::pane::answer("Delete the dev rootfs and everything installed in it? [y/N] ")
+                .unwrap_or_default();
         if !matches!(line.trim(), "y" | "Y" | "yes") {
             println!("Kept.");
             return Ok(ExitCode::SUCCESS);

@@ -400,8 +400,7 @@ pub(crate) fn model_command(
                 }
             }
             if !yes && std::io::stdin().is_terminal() {
-                eprint!("Download? [Y/n] ");
-                let answer = crate::pane::answer()?;
+                let answer = crate::pane::answer("Download? [Y/n] ")?;
                 if answer.trim().eq_ignore_ascii_case("n") {
                     return Ok(ExitCode::FAILURE);
                 }

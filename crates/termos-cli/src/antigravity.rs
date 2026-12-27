@@ -118,15 +118,11 @@ pub(crate) fn agreed(yes: bool) -> anyhow::Result<bool> {
     let pages = pages(&notice, usize::from(rows).saturating_sub(2));
     for (n, page) in pages.iter().enumerate() {
         println!("{page}");
-        if n + 1 < pages.len() {
-            print!("{MORE}");
-            if crate::pane::answer()?.is_empty() {
-                return Ok(false);
-            }
+        if n + 1 < pages.len() && crate::pane::answer(MORE)?.is_empty() {
+            return Ok(false);
         }
     }
-    print!("{QUESTION}");
-    Ok(is_yes(&crate::pane::answer()?))
+    Ok(is_yes(&crate::pane::answer(QUESTION)?))
 }
 
 /// Only a yes is one: an Enter that was meant for something else is not.

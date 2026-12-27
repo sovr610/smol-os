@@ -473,10 +473,9 @@ fn a_model_on_this_computer_is_not_asked_through_a_proxy() {
             rt.block_on(p.list_models()).expect_err("the proxy's 502");
         },
     );
-    assert!(
-        asked
-            .iter()
-            .all(|a| a.starts_with("http://models.example/")),
-        "{asked:?}"
-    );
+    let Some(asked) = asked else { return };
+    // Perhaps more than once, and nothing else.
+    let there = "http://models.example/v1/models";
+    assert!(!asked.is_empty(), "nothing goes through the proxy");
+    assert!(asked.iter().all(|a| a.starts_with(there)), "{asked:?}");
 }

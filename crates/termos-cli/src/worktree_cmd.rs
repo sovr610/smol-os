@@ -893,8 +893,7 @@ pub(crate) fn confirm(question: &str) -> anyhow::Result<bool> {
     if !std::io::stdin().is_terminal() {
         bail!("{question} Pass --yes to answer from a script.");
     }
-    print!("{question} [y/N] ");
-    let line = crate::pane::answer()?;
+    let line = crate::pane::answer(&format!("{question} [y/N] "))?;
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))
 }
 
@@ -903,8 +902,9 @@ fn ask_task() -> anyhow::Result<Option<String>> {
     if !std::io::stdin().is_terminal() {
         return Ok(None);
     }
-    print!("What is the task? It names the worktree, and its agent starts with it: ");
-    let line = crate::pane::answer()?;
+    let line = crate::pane::answer(
+        "What is the task? It names the worktree, and its agent starts with it: ",
+    )?;
     Ok(Some(line.trim().to_owned()).filter(|t| !t.is_empty()))
 }
 

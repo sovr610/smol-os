@@ -153,6 +153,14 @@ pub(crate) fn covered(granted: &[Grant], want: &Grant) -> bool {
     })
 }
 
+/// Whether `want`, which is [`covered`], is granted all the same: a file that
+/// was granted by itself. Many programs save a file by putting a new one in its
+/// place, and the grant went with the old one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_granted_anew(granted: &[Grant], want: &Grant) -> bool {
+    want.access == Access::Read && granted.contains(want) && want.path.is_file()
+}
+
 #[cfg(windows)]
 pub(crate) use sys::{probe, reset, run};
 
@@ -205,7 +213,10 @@ mod sys {
         UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
-    use super::{Access, Grant, command_line, container_name, covered, grant_line, parse_grants};
+    use super::{
+        Access, Grant, command_line, container_name, covered, grant_line, is_granted_anew,
+        parse_grants,
+    };
 
     /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`.
     const ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
@@ -502,7 +513,8 @@ mod sys {
         let mut granted = parse_grants(&std::fs::read_to_string(&file).unwrap_or_default());
         let before = granted.clone();
         for g in wanted {
-            if covered(&granted, g) || !g.path.exists() {
+            let known = covered(&granted, g);
+            if known && !is_granted_anew(&granted, g) || !g.path.exists() {
                 continue;
             }
             // A folder an earlier TermOS granted has the right to delete
@@ -518,6 +530,7 @@ mod sys {
                 set_access(&old.path, sid, Access::Write, false)?;
             }
             match set_access(&g.path, sid, g.access, false) {
+                Ok(()) if known => {}
                 Ok(()) => {
                     if let Some(dir) = file.parent() {
                         std::fs::create_dir_all(dir)?;
@@ -939,5 +952,23 @@ mod tests {
         let granted = parse_grants(&line);
         assert!(covered(&granted, &git));
         assert!(!covered(&granted, &want(Read, "C:\\ws\\.git")));
+    }
+
+    /// `~/.claude/settings.json` is saved as a new file that takes its place.
+    #[test]
+    fn a_file_is_granted_at_each_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (file, folder) = (dir.path().join("settings.json"), dir.path().join("skills"));
+        std::fs::write(&file, "{}").expect("write");
+        std::fs::create_dir(&folder).expect("mkdir");
+        let read = |path: &Path| Grant {
+            access: Access::Read,
+            path: path.to_owned(),
+        };
+        let granted = [read(&file), read(&folder)];
+        assert!(is_granted_anew(&granted, &read(&file)));
+        // What is put into a folder gets the grant from it.
+        assert!(!is_granted_anew(&granted, &read(&folder)));
+        assert!(!is_granted_anew(&[read(dir.path())], &read(&file)));
     }
 }

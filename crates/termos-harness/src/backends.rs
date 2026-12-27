@@ -444,7 +444,7 @@ pub fn sandboxed(a: &Attempt, programs: &dyn Programs, api: Option<&ApiContext>)
             let mode = a.claude_box.mode;
             let not = match mode {
                 SandboxMode::Off => Some(String::new()),
-                _ => claude_box::why_not(&p, Some(&a.project)),
+                _ => claude_box::why_not(&p, Some(&a.project), a.trusted),
             };
             match not {
                 Some(why) if mode == SandboxMode::Required => Err(claude_box::required(&why)),
