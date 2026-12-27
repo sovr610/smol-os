@@ -1297,6 +1297,10 @@ pub(crate) fn sandbox_command(
                 "{}",
                 caps.describe(termos_core::config::agents::SandboxMode::Auto)
             );
+            let hint = || sandbox::hint(&|f| std::fs::read_to_string(f).ok());
+            if let Some(h) = caps.refused.as_ref().and_then(|_| hint()) {
+                println!("{h}");
+            }
             Ok(ExitCode::SUCCESS)
         }
         SandboxCmd::Run {

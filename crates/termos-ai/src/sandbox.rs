@@ -139,12 +139,26 @@ impl Capabilities {
             return None;
         }
         Some(match &self.refused {
-            Some(why) => format!("bubblewrap is installed, but does not start here: {why}"),
+            Some(why) => {
+                let hint = hint(&|f| std::fs::read_to_string(f).ok());
+                let hint = hint.map(|h| format!(" ({h})")).unwrap_or_default();
+                format!("bubblewrap is installed, but does not start here: {why}{hint}")
+            }
             None if cfg!(target_os = "linux") => "bubblewrap is not installed".into(),
             None if cfg!(windows) => "Windows does not let TermOS make its AppContainer".into(),
             None => "TermOS has none for this system".into(),
         })
     }
+}
+
+/// What keeps bubblewrap from starting on this system, and how to allow it.
+pub fn hint(read: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
+    let is = read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")?;
+    (is.trim() == "1").then_some(
+        "Ubuntu's AppArmor forbids it: `sudo sysctl -w \
+         kernel.apparmor_restrict_unprivileged_userns=0` allows it to every program until the \
+         next start",
+    )
 }
 
 /// Probes once per process: is there a bubblewrap that can make
@@ -1190,6 +1204,13 @@ mod tests {
             keep_env: false,
             git_writable: false,
         }
+    }
+
+    #[test]
+    fn apparmor_is_named_where_it_forbids_sandboxes() {
+        let with = |v: Option<&'static str>| hint(&move |_| v.map(str::to_owned));
+        assert!(with(Some("1\n")).is_some_and(|h| h.contains("sudo sysctl -w kernel.apparmor")));
+        assert_eq!((with(Some("0\n")), with(None)), (None, None));
     }
 
     /// What TermOS keeps about the user (D-135).
