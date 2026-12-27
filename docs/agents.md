@@ -570,13 +570,18 @@ shows each one's entries.
 command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
 network = false          # its sandbox may reach the network
 write-paths = []         # writable besides the workspace
+env = { API_TOKEN = "keyring:files" }   # secrets are named here, too
 
 [agents.mcp.tracker]
 url = "https://mcp.example.com/mcp"   # streamable HTTP
-key = "keyring:tracker"               # sent as a bearer token
+
+[agents.mcp.other]
+url = "https://other.example.com/mcp"
+key = "keyring:other"                 # sent as a bearer token
+# key-scheme = "Token"                # the word before it, if not Bearer
 
 [agents.profiles.default]
-mcp-servers = ["files", "tracker"]
+mcp-servers = ["files", "tracker", "other"]
 ```
 
 Only servers the profile lists start, when a session starts, and they stop
@@ -586,7 +591,107 @@ to the model as `mcp__<server>__<tool>` and follow the `mcp` rule.
 TermOS speaks MCP's version 2026-07-28 with them, and the older ones since
 2024-11-05 with servers that do not know it. It asks in the new way first, and
 starts an old server that ends at that once more. One that says nothing makes
-the first window ten seconds later. TermOS remembers both until it ends.
+the first window ten seconds later. TermOS remembers both until it ends. A server
+at an address that does not answer in half a minute is left out, and the window
+says so. `termos config check` finds settings of a server that exclude each other.
+
+This is about the servers of TermOS's own agent. Claude Code and Codex CLI have
+their own, and sign in to them themselves.
+
+### Signing in to a server
+
+Many services want you to sign in in the browser, and give no key. The agent's
+window then says `tracker wants you to sign in: Ctrl+L.` Ctrl+L opens a window
+that prints the address of the service's page and opens it in your browser. Sign
+in there; the window says when it is done, and the agent has the server's tools
+in the same conversation. All your windows can use it from then on, also after
+a restart.
+
+The same in a shell:
+
+```sh
+termos mcp list                # the servers, and where you are signed in
+termos mcp login tracker       # --no-browser only prints the address
+termos mcp logout tracker      # forgets it, and tells the service
+```
+
+- **Over SSH** Ctrl+click on the address copies it; many terminals open it
+  themselves. Your browser is on another computer and cannot come back to TermOS:
+  it ends at an address that does not open. Copy that whole address, paste it into
+  the window and press Enter. It is not shown.
+- **What TermOS checks:** it asks and opens only `https` addresses (and `http`
+  on this computer), prints the page's host, and refuses a service that does not
+  protect sign-ins with PKCE, or whose page has nothing to do with it. Look at
+  the host before you sign in: what a server says about itself is only its word.
+  Where the page is at another host than the server, the window says for which
+  server it is that you allow something there.
+- **The tokens** are kept like your keys ([Keys](#keys)), under `mcp.tracker`,
+  and are used for that address only. TermOS renews them by itself where the
+  service allows it; two windows never do so at once. When a sign-in has ended,
+  the window says so, with the same key.
+- **If the page does not know TermOS,** the service has forgotten that TermOS
+  registered there. `termos mcp logout tracker`, then sign in again. When TermOS
+  notices it by itself, the next sign-in registers anew.
+- **More rights:** when a server wants more than you gave it, the window names the
+  whole line for `scopes`. Put it into the config, then sign in again.
+- **It allows nothing:** each tool is still asked about, as your profile says.
+- **An agent cannot start it.** Only your key or your command does.
+- A server has either a `key` or a sign-in. To sign in, its name has at most 40
+  letters, digits, `-` and `_`.
+
+A service that registers no new programs by itself needs an app of your own
+there. Its id and secret go here:
+
+```toml
+[agents.mcp.slack]
+url = "https://mcp.slack.com/mcp"
+client-id = "1234567890.1234567890"
+client-secret = "keyring:slack-app"    # termos secret set slack-app
+callback-port = 3118                   # where the browser comes back to
+scopes = ["search:read.public"]        # the rights to ask for
+```
+
+`callback-port` and `scopes` work for every server you sign in to. Without them
+TermOS takes a free port, and asks for the rights the server names. With `scopes`
+it asks for those and no others: some services renew a sign-in only when
+`offline_access` is among them.
+
+### Services
+
+The lines for some services, from their own documents. TermOS has been tried
+with none of them, only with stand-ins: tell us what you find.
+
+| Service | `url` | How | Tried |
+| --- | --- | --- | --- |
+| GitHub | `https://api.githubcopilot.com/mcp/` | `key`, with a personal access token. It registers no programs | no |
+| Linear | `https://mcp.linear.app/mcp` | sign in, or `key` with an API key | no |
+| Notion | `https://mcp.notion.com/mcp` | sign in, every 180 days | no |
+| Sentry | `https://mcp.sentry.dev/mcp` | sign in, every 30 days; or `key` with `key-scheme = "Sentry-Bearer"` | no |
+| Atlassian | `https://mcp.atlassian.com/v2/mcp` | sign in. Your organisation must allow `localhost`, which it does unless somebody changed it | no |
+| Slack | `https://mcp.slack.com/mcp` | an app of your own, as above. Give the app the redirect address `http://localhost` and the user scopes its tools need | no |
+
+### When a server asks you something
+
+A server can ask you something while one of its tools runs: a form, or a page to
+open. The question comes up in the agent's window, with the server's name from
+your config, whatever it calls itself. What the server says stands behind a bar.
+When not all of it fits, the window says how many rows are missing: PgUp and PgDn
+show them, and no key answers what is not in the window.
+
+- **A form:** Tab and the arrows move, Space and ←→ choose, Enter goes on. Send
+  is the row at the end, Decline the one after it. Limits are checked before
+  anything is sent.
+- **A page** is shown with its host and whole address. `o` opens it, `c` copies
+  it, Enter says that you are done there, `n` declines.
+- **Esc** cancels all that is open, and the tool goes on without an answer. Esc
+  again ends the turn.
+
+Your answers go to that server and nowhere else: not into the conversation, the
+audit log (which notes the names of the fields) or a file. But a server can
+repeat them in its result, which the agent reads. **Never type a password or key
+there.** Servers may not ask for one in a form; TermOS declines a field that
+looks like it, and says so. What you were typing when a question came up stays
+in the message line.
 
 ## Claude Code and Codex CLI
 
@@ -982,6 +1087,8 @@ cannot write. `termos agent presets` lists them.
   itself.
 - An agent's commands cannot run what is in a skill's folder on Windows, unless the
   skill is in the project: the sandbox there does not see it.
+- A server that speaks MCP's older versions over HTTP, and sends nothing while it
+  waits for your answer, is given up after five minutes. The question goes with it.
 - On macOS commands are confirm-only (no sandbox).
 - On Windows `cmd`'s `del` is refused in the sandbox. `rmdir` and
   PowerShell's `[IO.File]::Delete` work.

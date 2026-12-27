@@ -139,7 +139,10 @@ shlex = "2.0.1"
 regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 landlock = "0.4.7"
 # MCP client over stdio and streamable HTTP.
-rmcp = { version = "3.9.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
+rmcp = { version = "3.17.0", default-features = false, features = ["client", "auth", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
+# Types in what rmcp has other clients do.
+http = "1.5.0"
+sse-stream = "0.2.6"
 
 # Local models (M7, D-065 to D-068): the router's HTTP server, candle for
 # embedding models (pure Rust), tokenizers without its C parts.

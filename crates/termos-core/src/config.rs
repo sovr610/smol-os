@@ -1222,6 +1222,9 @@ summaries = "auto"            # auto | ask | off: a full conversation goes on wi
 # MCP servers, started in the sandbox (command) or reached over HTTP (url).
 # [agents.mcp.files]
 # command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+# env = { API_TOKEN = "keyring:files" }   # secrets are named here, too
+# [agents.mcp.tracker]        # `termos mcp login tracker` signs in (docs/agents.md)
+# url = "https://mcp.example.com/mcp"
 # External CLI agents in terminal windows (built in: claude, codex, gemini,
 # antigravity, aider, opencode). sandbox = true confines them to the workspace.
 # [agents.external.claude]
@@ -1233,7 +1236,7 @@ summaries = "auto"            # auto | ask | off: a full conversation goes on wi
 # [agents.termos-mcp]
 # register = true
 # deny = []                   # e.g. ["read_pane", "send_to_pane"]
-# deny-commands = ["session.quit", "client.detach", "workspace.kill", "pane.kill", "system.*", "session.lock", "clock.zone", "workspace.sync", "pane.sync", "pane.record", "paste", "layout.open", "snippet.run", "review.commit", "review.send", "review.follow", "worktree.at", "worktree.run"]
+# deny-commands = ["session.quit", "client.detach", "workspace.kill", "pane.kill", "system.*", "session.lock", "clock.zone", "workspace.sync", "pane.sync", "pane.record", "paste", "layout.open", "snippet.run", "review.commit", "review.send", "review.follow", "worktree.at", "worktree.run", "mcp.login"]
 # Their hooks, which mark an agent that needs you or finished (docs/attention.md).
 # [agents.hooks]
 # register = true

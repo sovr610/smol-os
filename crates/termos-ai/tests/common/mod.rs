@@ -7,6 +7,8 @@
 
 pub mod long;
 pub mod responses;
+pub mod service;
+pub mod window;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,6 +45,8 @@ pub enum Answer {
     Refused(u16, Vec<(&'static str, String)>, String),
     /// An event stream, written in these pieces.
     Stream(Vec<String>),
+    /// The same, as somebody writes them.
+    Live(tokio::sync::mpsc::UnboundedReceiver<String>),
 }
 
 impl Answer {
@@ -101,6 +105,15 @@ impl MockServer {
                             );
                             let _ = sock.write_all(head.as_bytes()).await;
                             let _ = sock.write_all(body.as_bytes()).await;
+                        }
+                        Answer::Live(mut pieces) => {
+                            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                            let _ = sock.write_all(head.as_bytes()).await;
+                            while let Some(p) = pieces.recv().await {
+                                if sock.write_all(p.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                            }
                         }
                         Answer::Stream(pieces) => {
                             let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";

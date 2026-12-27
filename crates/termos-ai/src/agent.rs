@@ -12,7 +12,10 @@
 //! [`View`]; the loop changes it and wakes the window.
 
 mod project;
+mod servers;
 mod summary;
+
+pub use servers::Shown;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -95,6 +98,9 @@ pub struct View {
     /// The last turn ended without an answer, and nothing was asked since: the
     /// first line of why.
     pub failed: Option<String>,
+    /// The MCP server where the user has to sign in first, before the agent
+    /// can use it.
+    pub sign_in: Option<String>,
     /// The user has looked since it last came to where it is.
     pub seen: bool,
     /// The window's pane.
@@ -123,6 +129,7 @@ impl View {
             session_id: String::new(),
             finished: None,
             failed: None,
+            sign_in: None,
             seen: false,
             place: None,
             generation: 0,
@@ -139,6 +146,7 @@ impl View {
             Phase::PickModel { .. } => you("asks which model to use"),
             Phase::UseRules { .. } => you("asks whether to use the project's rules for agents"),
             Phase::Summarise { .. } => you("asks whether to summarise"),
+            Phase::Question(q) => you(&format!("the MCP server {} asks something", q.server)),
             Phase::Failed(why) => you(why.lines().next().unwrap_or_default()),
             Phase::Ready => match &self.failed {
                 Some(why) => Some(AppAttention::Failed(why.clone())),
@@ -156,7 +164,8 @@ impl View {
             | Phase::PickProvider { .. }
             | Phase::PickModel { .. }
             | Phase::UseRules { .. }
-            | Phase::Summarise { .. } => State::Asks,
+            | Phase::Summarise { .. }
+            | Phase::Question(_) => State::Asks,
             Phase::Failed(_) if !self.seen => State::Failed,
             Phase::Ready if self.failed.is_some() && !self.seen => State::Failed,
             Phase::Ready if self.finished.is_some() => State::Finished { seen: self.seen },
@@ -270,6 +279,8 @@ pub enum Phase {
     Busy,
     /// A tool call waits for the user.
     Confirm(Box<Pending>),
+    /// A tool runs, and its MCP server asks the user something.
+    Question(Box<Shown>),
     /// The session cannot go on.
     Failed(String),
 }
@@ -359,6 +370,14 @@ pub enum Input {
         question: QuestionId,
         yes: bool,
     },
+    /// The answer to [`Phase::Question`]. That nobody decides counts for all
+    /// that wait.
+    Answer {
+        question: QuestionId,
+        answer: mcp::questions::Answer,
+    },
+    /// The user has looked: they may have signed in ([`View::sign_in`]).
+    Look,
     /// Takes back what the user said last, when it has no answer
     /// ([`View::takes_back`]).
     TakeBack,
@@ -583,7 +602,10 @@ impl Listed {
             tokens: v.usage.total(),
             cost: v.cost,
         });
-        row.can_stop = matches!(v.phase, Phase::Starting | Phase::Busy | Phase::Confirm(_));
+        row.can_stop = matches!(
+            v.phase,
+            Phase::Starting | Phase::Busy | Phase::Confirm(_) | Phase::Question(_)
+        );
         drop(v);
         self.seat.set(vec![row.clone()]);
     }
@@ -867,6 +889,11 @@ async fn run(launch: Launch, shared: Shared, mut rx: mpsc::UnboundedReceiver<Inp
                 }
             }
             Input::TakeBack => session.take_back(),
+            Input::Look => {
+                if session.look_at_servers(false, &mut rx).await.is_err() {
+                    break;
+                }
+            }
             Input::Close => break,
             _ => {}
         }
@@ -899,6 +926,7 @@ struct Session {
     /// What it would be now, until the next message.
     new_system: Option<String>,
     tools: Toolbox,
+    servers: servers::Servers,
     tools_hash: String,
     /// Until the next message.
     project: Option<project::FromProject>,
@@ -1082,19 +1110,7 @@ impl Session {
             }
             None => None,
         };
-        let mut mcp_keys = BTreeMap::new();
-        for name in &profile.mcp_servers {
-            if let Some(r) = agents.mcp.get(name).and_then(|m| m.key.as_ref()) {
-                match read_secret(&store, r.name(), launch.headless.is_on(), shared, rx).await {
-                    Ok(k) => {
-                        redactor.add(&k);
-                        mcp_keys.insert(name.clone(), k);
-                    }
-                    Err(None) => return Err(None),
-                    Err(Some(e)) => shared.error(format!("MCP server {name}: {e}")),
-                }
-            }
-        }
+        let before = servers::prepare(launch, &profile, &mut redactor, shared, rx).await?;
         // A `local` provider without an address uses the model router.
         let provider_cfg = pcfg.clone();
         let mut pcfg = pcfg;
@@ -1210,13 +1226,15 @@ impl Session {
             mcp::Hub::start(
                 &profile.mcp_servers,
                 &agents.mcp,
-                &mcp_keys,
+                &before.keys,
                 &mcp::Launch {
                     caps: &caps,
                     mode: profile.sandbox,
                     helper: launch.helper.as_deref(),
                     workspace: &policy.workspace,
                     hidden: &setup.hidden,
+                    asks: before.asks.clone(),
+                    sign_ins: before.sign_ins(),
                 },
             )
             .await
@@ -1373,6 +1391,7 @@ impl Session {
             system,
             new_system,
             tools,
+            servers: before.servers,
             tools_hash,
             project: Some(from_project),
             rules_told,
@@ -1400,6 +1419,8 @@ impl Session {
         if ask_for_list {
             session.look_up();
         }
+        session.take_new_secrets();
+        session.tell_signed_out();
         Ok(session)
     }
 
@@ -1690,6 +1711,7 @@ impl Session {
         // Servers leave out the thinking of the turns before.
         self.last_read = None;
         self.save();
+        self.look_at_servers(true, rx).await?;
         for _ in 0..MAX_ROUNDS {
             let reply = self.ask_model(rx).await?;
             let calls: Vec<(String, String, serde_json::Value)> = reply
@@ -2193,14 +2215,25 @@ impl Session {
                 }
             });
         };
-        let out = tokio::select! {
-            out = self.tools.run(&call, room, &mut on_output) => out,
-            i = next_interrupt(rx) => {
-                self.finish_call(&call, decision, &reason, Some(&Output { text: "cancelled by the user".into(), is_error: true }));
+        let out = match self.run_and_ask(&call, room, &mut on_output, rx).await {
+            Ok(out) => out,
+            Err(i) => {
+                self.finish_call(
+                    &call,
+                    decision,
+                    &reason,
+                    Some(&Output {
+                        text: "cancelled by the user".into(),
+                        is_error: true,
+                    }),
+                );
                 self.set_tool_state(id, ToolState::Cancelled);
                 return Err(i);
             }
         };
+        if call.is_of_a_server() {
+            self.tell_signed_out();
+        }
         let out = Output {
             text: self.tools.redactor.text(&out.text),
             is_error: out.is_error,

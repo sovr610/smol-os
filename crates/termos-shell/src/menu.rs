@@ -163,6 +163,7 @@ fn command_icon(c: &Command) -> Option<Icon> {
         | Command::AgentResume(_)
         | Command::AgentExternal(_)
         | Command::AgentInstall(_)
+        | Command::McpLogin(_)
         | Command::AgentUpdate
         | Command::AccountUse(_)
         | Command::AccountTask(_)

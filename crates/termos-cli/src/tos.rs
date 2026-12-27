@@ -338,26 +338,8 @@ fn is_url(s: &str) -> bool {
 
 /// Opens a web address with the system's opener.
 fn open_url(url: &str) -> anyhow::Result<()> {
-    let mut cmd = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        // `start` treats the first quoted argument as a title.
-        c.args(["/C", "start", "", url]);
-        c
-    } else if cfg!(target_os = "macos") {
-        let mut c = std::process::Command::new("open");
-        c.arg(url);
-        c
-    } else {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
-    let status = cmd
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .status()
-        .context("no web browser to open it with here")?;
-    if !status.success() {
+    let opened = crate::opener::open_and_wait(url);
+    if !opened.context("no web browser to open it with here")? {
         bail!("the browser did not open {url}");
     }
     Ok(())

@@ -1,0 +1,12 @@
+---
+source: crates/termos-ai/tests/questions.rs
+expression: panel(desk.rows())
+---
+ ──────────────────────────────────────────────────────────────────────────
+ The MCP server tracker wants you to open a page at xn--gthub-n4a.example:
+ The host is written in letters of another script, which can look like a
+ name you know. This is how it is spelled for computers.
+ ▎ Give this app access to the repository.
+ https://xn--gthub-n4a.example/login/oauth/authorize?client_id=abc&scope=re
+ po&state=0123456789abcdef
+ o open · c copy · Enter when you are done there · n decline · Esc cancels

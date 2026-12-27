@@ -116,6 +116,9 @@ pub enum Command {
     AgentExternal(String),
     /// Install Claude Code or Codex CLI (`termos agent install`, D-094).
     AgentInstall(String),
+    /// Sign in to an MCP server of TermOS's own agent (`termos mcp login`,
+    /// D-161).
+    McpLogin(String),
     /// Update the CLI agents TermOS installed.
     AgentUpdate,
     /// Make an account the one a CLI uses: "claude work" (D-097).
@@ -459,6 +462,11 @@ pub const COMMANDS: &[CommandInfo] = &[
         "agent.update",
         "Update the coding CLIs that TermOS installed",
     ),
+    CommandInfo {
+        name: "mcp.login",
+        description: "Sign in to an MCP server for TermOS's agent, in the browser",
+        arg: Some("linear"),
+    },
     CommandInfo {
         name: "account.use",
         description: "Use another Claude Code or Codex account",
@@ -1031,6 +1039,12 @@ impl FromStr for Command {
                 )),
             },
             "agent.update" => no_arg(Command::AgentUpdate),
+            "mcp.login" => match arg {
+                Some(a) => Ok(Command::McpLogin(a.to_owned())),
+                None => Err(CommandError(
+                    "`mcp.login` needs the server's name in [agents.mcp]".into(),
+                )),
+            },
             "agent.days" => no_arg(Command::AgentDays),
             "usage.open" => no_arg(Command::UsageOpen),
             "agent.swap" => match arg {
@@ -1231,6 +1245,7 @@ impl fmt::Display for Command {
             c if *c == crate::desktop::codex_local::any() => f.write_str("agent.codex-local"),
             Command::AgentExternal(n) => write!(f, "agent.external {n}"),
             Command::AgentInstall(n) => write!(f, "agent.install {n}"),
+            Command::McpLogin(n) => write!(f, "mcp.login {n}"),
             Command::AgentUpdate => f.write_str("agent.update"),
             Command::AccountUse(a) => write!(f, "account.use {a}"),
             Command::AccountTask(t) => write!(f, "account.{t}"),
@@ -1398,6 +1413,7 @@ mod tests {
             ("worktree.start fix", Command::WorktreeStart("fix".into())),
             ("worktree.review fix", Command::WorktreeReview("fix".into())),
             ("agent.days", Command::AgentDays),
+            ("mcp.login linear", Command::McpLogin("linear".into())),
             (
                 "worktree.at merge /a b/c",
                 Command::WorktreeAt("merge /a b/c".into()),
@@ -1437,6 +1453,7 @@ mod tests {
             );
         }
         assert!("worktree.run".parse::<Command>().is_err());
+        assert!("mcp.login".parse::<Command>().is_err());
         assert!("worktree.at forget /a".parse::<Command>().is_err());
         assert!("worktree.at merge ".parse::<Command>().is_err());
         assert_eq!(

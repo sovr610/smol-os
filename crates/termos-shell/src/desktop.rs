@@ -3743,6 +3743,14 @@ impl Desktop {
                     area,
                 );
             }
+            Command::McpLogin(name) => {
+                let mut args = vec!["mcp", "login", &name, "--wait"];
+                // It runs where the server does.
+                if self.no_browser().is_some() {
+                    args.push("--no-browser");
+                }
+                self.open_termos_window(&args, &format!("sign in to {name}"), area);
+            }
             Command::AccountUse(arg) => self.use_account(&arg),
             Command::UsageOpen => self.launch(termos_core::app::LaunchKind::Usage, ""),
             Command::AgentDays => self.launch(termos_core::app::LaunchKind::AgentDays, ""),

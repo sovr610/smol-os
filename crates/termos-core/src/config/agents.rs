@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer};
@@ -193,6 +193,8 @@ pub const DENIED_COMMANDS: &[&str] = &[
     // asks nothing. `worktree.open` stays.
     "worktree.at",
     "worktree.run",
+    // Which service sees the user's account is theirs to say (D-161).
+    "mcp.login",
 ];
 
 impl Default for TermosMcpConfig {
@@ -513,19 +515,72 @@ pub struct ProfileConfig {
 
 /// `[agents.mcp.<name>]`: a server started with `command` (stdio) or
 /// reached at `url` (streamable HTTP).
+///
+/// One with a `url` and no `key` may want the user to sign in in a browser
+/// (`termos mcp login`, D-161).
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct McpServerConfig {
     pub command: Vec<String>,
     pub url: Option<String>,
-    /// A bearer token for `url`, as `keyring:<name>`.
+    /// A token for `url`, as `keyring:<name>`.
     pub key: Option<SecretRef>,
+    /// The word before `key` in its header, where that is not `Bearer`.
+    pub key_scheme: Option<String>,
+    /// For a sign-in at a service where programs are registered by hand: the
+    /// app's id and secret there.
+    pub client_id: Option<String>,
+    pub client_secret: Option<SecretRef>,
+    /// The port on this computer to which the browser comes back, where the
+    /// service wants to know it before (default: any free one).
+    pub callback_port: Option<NonZeroU16>,
+    /// The rights to ask for (default: those the server names).
+    pub scopes: Vec<String>,
     /// Extra environment for `command`.
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, EnvValue>,
     /// A local server's sandbox may reach the network.
     pub network: bool,
     /// Folders a local server may write besides the workspace.
     pub write_paths: Vec<PathBuf>,
+}
+
+impl McpServerConfig {
+    /// Every secret it names.
+    pub fn secrets(&self) -> impl Iterator<Item = &SecretRef> {
+        let of_env = self.env.values().filter_map(|v| match v {
+            EnvValue::Secret(r) => Some(r),
+            EnvValue::Plain(_) => None,
+        });
+        self.key.iter().chain(&self.client_secret).chain(of_env)
+    }
+}
+
+/// A variable for a local MCP server: as it is, or a secret's name.
+#[derive(Clone, PartialEq, Eq)]
+pub enum EnvValue {
+    Plain(String),
+    Secret(SecretRef),
+}
+
+impl fmt::Debug for EnvValue {
+    // Many have a token in it: `keyring:` came later.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(_) => f.write_str("(a value)"),
+            Self::Secret(r) => r.fmt(f),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EnvValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s.starts_with("keyring:") {
+            let named = SecretRef::parse(&s).map_err(serde::de::Error::custom)?;
+            return Ok(Self::Secret(named));
+        }
+        Ok(Self::Plain(s))
+    }
 }
 
 /// `[agents.external.<name>]`: a CLI agent opened in a terminal window.
@@ -581,6 +636,29 @@ mod tests {
         assert!(!err.contains("abcdefghijklmnop"), "{err}");
         assert!(SecretRef::parse("keyring:").is_err());
         assert!(SecretRef::parse("keyring:a/b").is_err());
+    }
+
+    #[test]
+    fn a_servers_secrets_are_named_and_its_variables_not_shown() {
+        let c: McpServerConfig = toml::from_str(
+            "command = [\"srv\"]\nclient-secret = \"keyring:app\"\ncallback-port = 3118\n\
+             scopes = [\"read\"]\n\
+             env = { TOKEN = \"keyring:tok\", OLD = \"plain-canary\", URL = \"http://x\" }\n",
+        )
+        .expect("parses");
+        assert_eq!(c.env["OLD"], EnvValue::Plain("plain-canary".into()));
+        let named: Vec<&str> = c.secrets().map(SecretRef::name).collect();
+        assert_eq!(named, ["app", "tok"]);
+        let shown = format!("{c:?}");
+        assert!(shown.contains("keyring:tok"), "{shown}");
+        assert!(!shown.contains("plain-canary"), "{shown}");
+        for bad in [
+            "env = { TOKEN = \"keyring:a/b\" }",
+            "client-secret = \"abcdefghijkl\"",
+            "callback-port = 0",
+        ] {
+            assert!(toml::from_str::<McpServerConfig>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -666,7 +744,7 @@ mod tests {
     /// What an agent could push, merge or throw away with, and whose words it
     /// would have read to it, are the user's to start (D-157).
     #[test]
-    fn agents_cannot_follow_merge_or_push_by_a_command() {
+    fn agents_cannot_follow_merge_push_or_sign_in_by_a_command() {
         let d = TermosMcpConfig::default();
         for command in [
             "review.follow",
@@ -676,6 +754,8 @@ mod tests {
             "worktree.at commit /p",
             "worktree.run pr fix --yes",
             "worktree.run discard fix --yes",
+            "mcp.login",
+            "mcp.login tracker",
         ] {
             assert!(!d.command_allowed(command), "{command}");
         }

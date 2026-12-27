@@ -201,16 +201,7 @@ impl Desktop {
             return;
         }
         let shown = crate::attention::short(url, QUOTE);
-        let why = if self.current.is_none() {
-            Some("no terminal is attached")
-        } else if self.ui.caps.term == CONSOLE_TERM {
-            Some("there is no browser on the console")
-        } else if self.ui.caps.remote {
-            Some("your terminal is over SSH: open it from there")
-        } else {
-            None
-        };
-        match why {
+        match self.no_browser() {
             Some(why) => {
                 self.copy_text(url.to_owned(), ClipSource::Selection);
                 self.notify(Level::Info, format!("copied {shown} ({why})"));
@@ -224,6 +215,19 @@ impl Desktop {
                 ));
                 self.notify(Level::Info, format!("opening {shown}"));
             }
+        }
+    }
+
+    /// Why no page can be opened where the user is.
+    pub(super) fn no_browser(&self) -> Option<&'static str> {
+        if self.current.is_none() {
+            Some("no terminal is attached")
+        } else if self.ui.caps.term == CONSOLE_TERM {
+            Some("there is no browser on the console")
+        } else if self.ui.caps.remote {
+            Some("your terminal is over SSH: open it from there")
+        } else {
+            None
         }
     }
 

@@ -1,0 +1,12 @@
+---
+source: crates/termos-ai/tests/questions.rs
+expression: "panel(desk.rows_of(60, 13))"
+---
+ ──────────────────────────────────────────────────────────
+ The MCP server tracker asks: (1 more after this)
+   Level: (nothing)
+ › Labels: [ ] bug  [x] docs  [ ] ui
+   [ Send ]
+ ↑ 5 more rows: PgUp   ↓ 1 more row: PgDn
+ Tab, ↑↓ move · Space, ←→ choose · Enter on Send sends it
+ · Esc cancels. Never type a password or key here.

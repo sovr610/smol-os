@@ -178,13 +178,21 @@ pub(crate) enum AgentCmd {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum McpCmd {
-    /// TermOS's MCP server on stdin and stdout (what Claude Code and Codex
+    /// TermOS's own MCP server on stdin and stdout (what Claude Code and Codex
     /// CLI start).
     Serve,
-    /// Register it with Claude Code and Codex CLI (or the one named).
+    /// Register TermOS's own with Claude Code and Codex CLI (or the one named).
     Register { name: Option<String> },
     /// Take it out of their settings.
     Unregister { name: Option<String> },
+    /// Sign in to an MCP server of TermOS's own agent ([agents.mcp]), in your
+    /// browser.
+    Login(crate::mcp_login::LoginArgs),
+    /// Forget the sign-in to such a server, and tell the service.
+    Logout { name: String },
+    /// The MCP servers of TermOS's own agent, and where you are signed in.
+    #[command(alias = "ls")]
+    List,
 }
 
 pub(crate) fn mcp_command(
@@ -193,6 +201,17 @@ pub(crate) fn mcp_command(
     config_path: &Path,
 ) -> anyhow::Result<ExitCode> {
     match action {
+        McpCmd::Login(args) => {
+            let config = load_config(config_path);
+            match config {
+                Ok(config) => crate::mcp_login::login(args, &config, paths),
+                Err(e) => pause(args.wait, Err(e)),
+            }
+        }
+        McpCmd::Logout { name } => {
+            crate::mcp_login::logout(name, &load_config(config_path)?, paths)
+        }
+        McpCmd::List => Ok(crate::mcp_login::list(&load_config(config_path)?, paths)),
         McpCmd::Serve => crate::coding_agents::serve(paths, config_path),
         McpCmd::Register { name } => crate::coding_agents::register(paths, name.as_deref()),
         McpCmd::Unregister { name } => crate::coding_agents::unregister(paths, name.as_deref()),
@@ -660,7 +679,7 @@ pub(crate) fn open_store(
 }
 
 /// Every secret name the config refers to, with what uses it.
-fn referenced(config: &Config) -> Vec<(String, String)> {
+pub(crate) fn referenced(config: &Config) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (name, p) in &config.agents.providers {
         if let Some(k) = &p.key {
@@ -668,7 +687,7 @@ fn referenced(config: &Config) -> Vec<(String, String)> {
         }
     }
     for (name, m) in &config.agents.mcp {
-        if let Some(k) = &m.key {
+        for k in m.secrets() {
             out.push((k.name().to_owned(), format!("MCP server {name}")));
         }
     }
@@ -742,7 +761,11 @@ pub(crate) fn secret_command(
                 let used: Vec<String> = referenced(&config).into_iter().map(|(n, _)| n).collect();
                 let state = if both { "file" } else { "set" };
                 for n in names.iter().filter(|n| !used.contains(n)) {
-                    println!("  {n:<20} {state:<8} (not used by the config)");
+                    let used_by = match crate::mcp_login::sign_in_of(n, paths) {
+                        Some(server) => format!("the sign-in to MCP server {server}"),
+                        None => "not used by the config".into(),
+                    };
+                    println!("  {n:<20} {state:<8} ({used_by})");
                 }
             }
         }

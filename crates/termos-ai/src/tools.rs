@@ -132,6 +132,13 @@ pub struct Call {
     kind: Kind,
 }
 
+impl Call {
+    /// Whether an MCP server does it.
+    pub(crate) fn is_of_a_server(&self) -> bool {
+        matches!(self.kind, Kind::Mcp { .. })
+    }
+}
+
 /// What the confirmation shows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Preview {

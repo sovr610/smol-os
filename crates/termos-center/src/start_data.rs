@@ -11,7 +11,9 @@ use std::sync::Arc;
 use secrecy::SecretString;
 use termos_ai::provider::default_base_url;
 use termos_core::config::Config;
-use termos_core::config::agents::{ProviderConfig, ProviderKind, valid_secret_name};
+use termos_core::config::agents::{
+    McpServerConfig, ProviderConfig, ProviderKind, valid_secret_name,
+};
 use termos_core::config::models::AGENT_CONTEXT;
 use termos_core::config_edit::{edit, set, table};
 use termos_models::catalog::Plan;
@@ -374,7 +376,7 @@ fn numbered(name: &str, free: impl Fn(&str) -> bool) -> String {
 fn names_a_key(config: &Config, name: &str) -> bool {
     let agents = &config.agents;
     let of_providers = agents.providers.values().filter_map(|p| p.key.as_ref());
-    let of_servers = agents.mcp.values().filter_map(|m| m.key.as_ref());
+    let of_servers = agents.mcp.values().flat_map(McpServerConfig::secrets);
     of_providers
         .chain(of_servers)
         .chain(config.models.token.as_ref())

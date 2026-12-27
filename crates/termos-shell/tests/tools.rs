@@ -589,3 +589,41 @@ async fn a_recording_is_asciinema_and_holds_the_output() {
         .collect();
     assert!(text.contains("rec-ok"), "{text:?}");
 }
+
+/// An agent's window asks for it by name (D-161). Where the user has no
+/// browser beside TermOS, the program is told so.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_sign_in_to_an_mcp_server_opens_in_a_window() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut h = Harness::with("", |dir| {
+        let exe = dir.join("termos");
+        std::fs::write(&exe, "#!/bin/sh\necho \"asked: $*.\"; sleep 60\n").expect("write");
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        (None, Some(exe))
+    });
+    h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
+    h.run("mcp.login tracker");
+    h.wait_for("the program", |s, _| {
+        s.contains("asked: mcp login tracker --wait.")
+    })
+    .await;
+    // The same from a terminal over SSH.
+    const FAR: ClientId = ClientId(2);
+    let hello = ClientMsg::Hello {
+        version: termos_core::proto::PROTOCOL_VERSION,
+        caps: Caps {
+            remote: true,
+            ..Caps::default()
+        },
+        cols: COLS,
+        rows: ROWS,
+    };
+    h.desktop.handle_client(FAR, hello);
+    let command = "mcp.login tracker".parse().expect("a command");
+    h.desktop.run_as(Some(FAR), command);
+    h.wait_for("the program", |s, _| {
+        s.contains("asked: mcp login tracker --wait --no-browser.")
+    })
+    .await;
+}

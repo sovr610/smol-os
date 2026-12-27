@@ -30,6 +30,7 @@ mod launcher;
 mod layout_cmd;
 mod local_provider;
 mod machine;
+mod mcp_login;
 mod models;
 mod opener;
 mod password;
@@ -276,7 +277,9 @@ enum Cmd {
     /// commands and tasks when agents work there, and whether TermOS's agent
     /// works by its rules.
     Trust(trust_cmd::TrustArgs),
-    /// TermOS's MCP server, for Claude Code and Codex CLI.
+    /// MCP servers: TermOS's own for Claude Code and Codex CLI (serve,
+    /// register, unregister), and those of TermOS's agent (login, logout,
+    /// list).
     Mcp {
         #[command(subcommand)]
         action: agents::McpCmd,
@@ -1809,6 +1812,11 @@ fn config_command(action: &ConfigCmd, active: &Path) -> anyhow::Result<ExitCode>
                 }
                 Ok(config) => {
                     let (_, errors) = KeyTables::from_config(&config);
+                    let mut errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                    for (name, server) in &config.agents.mcp {
+                        let why = termos_ai::mcp::oauth::problem(server);
+                        errors.extend(why.map(|w| format!("MCP server {name}: {w}")));
+                    }
                     if errors.is_empty() {
                         println!("{}: ok", path.display());
                         Ok(ExitCode::SUCCESS)

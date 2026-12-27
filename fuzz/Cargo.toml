@@ -271,3 +271,10 @@ path = "fuzz_targets/forge_replies.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "oauth_replies"
+path = "fuzz_targets/oauth_replies.rs"
+test = false
+doc = false
+bench = false

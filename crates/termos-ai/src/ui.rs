@@ -2,6 +2,8 @@
 //! The agent window and the audit log viewer: in-process [`App`]s the
 //! desktop opens through the [`AgentLauncher`] (ARCHITECTURE.md §9, §11).
 
+mod question;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -503,6 +505,10 @@ pub struct AgentWindow {
     hasty: bool,
     /// Something lies over a part of the window, of the question perhaps.
     covered: bool,
+    /// What an MCP server asks, as far as it is answered.
+    answer: Option<question::Draft>,
+    /// The line takes the passphrase now, and nothing else.
+    unlocks: bool,
     waker: Option<AppWaker>,
     place: Option<Place>,
     /// The transcript's height at the last draw (for paging).
@@ -554,6 +560,8 @@ impl AgentWindow {
             calm: Calm::starts(Instant::now()),
             hasty: false,
             covered: false,
+            answer: None,
+            unlocks: false,
             waker: None,
             place: None,
             page: 10,
@@ -683,6 +691,66 @@ impl AgentWindow {
         Some(effect)
     }
 
+    /// The MCP server that wants the user to sign in.
+    fn sign_in(&self) -> Option<String> {
+        self.handle.as_ref()?.view.lock().ok()?.sign_in.clone()
+    }
+
+    /// The passphrase can be wanted in the middle of a conversation, after a
+    /// sign-in to an MCP server. What was on the line is no part of it, and
+    /// comes back afterwards.
+    fn clear_for_passphrase(&mut self) {
+        let unlocks = matches!(self.phase(), Some(Phase::NeedPassphrase { .. }));
+        if unlocks != self.unlocks {
+            self.unlocks = unlocks;
+            let typed = self.input.take();
+            if unlocks && !typed.is_empty() {
+                self.first.get_or_insert_default().push_str(&typed);
+            }
+        }
+        self.catch_up();
+    }
+
+    /// `false`: there is none, or all of it is in the window.
+    fn scroll_question(&mut self, rows: isize) -> bool {
+        self.answer.as_mut().is_some_and(|a| a.scroll(rows))
+    }
+
+    fn key_question(
+        &mut self,
+        shown: &agent::Shown,
+        k: KeyEvent,
+        calm: bool,
+        cancel: bool,
+    ) -> AppEffect {
+        let answer = |answer| Input::Answer {
+            question: shown.id,
+            answer,
+        };
+        if cancel {
+            self.answer = None;
+            self.send(answer(crate::mcp::questions::Answer::Cancel));
+            return AppEffect::Redraw;
+        }
+        let here = calm && !self.covered && self.asked == Some(shown.id);
+        let Some(draft) = self.answer.as_mut().filter(|_| here) else {
+            // Typed before it came up: a message, as it began.
+            self.hasty = true;
+            self.input.key(k);
+            return AppEffect::Redraw;
+        };
+        self.hasty = false;
+        match draft.key(&shown.ask, k) {
+            question::Act::Nothing => AppEffect::None,
+            question::Act::Redraw => AppEffect::Redraw,
+            question::Act::Do(effect) => effect,
+            question::Act::Answer(a) => {
+                self.send(answer(a));
+                AppEffect::Redraw
+            }
+        }
+    }
+
     /// What the user said last, on the line again and out of the conversation:
     /// it was too long to be answered.
     fn take_back(&mut self) -> Option<AppEffect> {
@@ -694,6 +762,17 @@ impl AgentWindow {
         self.input.insert(&last);
         Some(AppEffect::Redraw)
     }
+}
+
+/// What Ctrl+L does, before what the window says there otherwise.
+fn sign_in_hint(view: &View) -> String {
+    let server = view.sign_in.as_deref().unwrap_or_default();
+    let more = if matches!(view.phase, Phase::Busy) {
+        "Esc cancels"
+    } else {
+        "Enter sends"
+    };
+    format!("Ctrl+L signs in to {server} · {more}")
 }
 
 fn last_said(v: &View) -> Option<String> {
@@ -730,6 +809,10 @@ impl App for AgentWindow {
 
     fn focused(&mut self) {
         self.calm = Calm::starts(Instant::now());
+        // Perhaps they come from the window where they signed in.
+        if self.sign_in().is_some() {
+            self.send(Input::Look);
+        }
     }
 
     fn covered(&mut self, covered: bool) {
@@ -771,10 +854,21 @@ impl App for AgentWindow {
     }
 
     fn handle_paste(&mut self, text: &str) -> AppEffect {
-        if matches!(self.phase(), Some(Phase::Starting | Phase::UseRules { .. })) {
+        self.clear_for_passphrase();
+        let phase = self.phase();
+        if matches!(phase, Some(Phase::Starting | Phase::UseRules { .. })) {
             // What the line will be for is not known yet.
             self.first_message(text);
-        } else {
+            return AppEffect::Redraw;
+        }
+        let calm = self.calm.is_calm(Instant::now()) && !self.covered;
+        let pasted = match (phase, &mut self.answer) {
+            (Some(Phase::Question(q)), Some(a)) if calm && self.asked == Some(q.id) => {
+                a.paste(text)
+            }
+            _ => false,
+        };
+        if !pasted {
             self.input.insert(text);
         }
         AppEffect::Redraw
@@ -811,11 +905,15 @@ impl App for AgentWindow {
                 self.start_page()
             }
             MouseKind::ScrollUp => {
-                self.scroll = self.scroll.saturating_add(3);
+                if !self.scroll_question(-3) {
+                    self.scroll = self.scroll.saturating_add(3);
+                }
                 AppEffect::Redraw
             }
             MouseKind::ScrollDown => {
-                self.scroll = self.scroll.saturating_sub(3);
+                if !self.scroll_question(3) {
+                    self.scroll = self.scroll.saturating_sub(3);
+                }
                 AppEffect::Redraw
             }
             _ => AppEffect::None,
@@ -826,27 +924,38 @@ impl App for AgentWindow {
         if self.handle.is_none() {
             return self.key_picker_saved(k);
         }
+        self.clear_for_passphrase();
         let Some(phase) = self.phase() else {
             return AppEffect::None;
         };
         // What is typed when a question comes up was not meant for it.
         let calm = self.calm.key(Instant::now());
-        // Scrolling works in every phase but confirmation.
+        // Scrolling works in every phase but confirmation. A question that
+        // does not fit goes first.
         if !matches!(phase, Phase::Confirm(_)) {
+            let rows = self.answer.as_ref().map_or(1, question::Draft::page);
             match k.code {
-                KeyCode::PageUp => {
+                KeyCode::PageUp if !self.scroll_question(-rows) => {
                     self.scroll = self.scroll.saturating_add(self.page.max(2) - 1);
-                    return AppEffect::Redraw;
                 }
-                KeyCode::PageDown => {
+                KeyCode::PageDown if !self.scroll_question(rows) => {
                     self.scroll = self.scroll.saturating_sub(self.page.max(2) - 1);
-                    return AppEffect::Redraw;
                 }
                 _ => {}
             }
+            if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) {
+                return AppEffect::Redraw;
+            }
         }
         let cancel = k == KeyEvent::plain(KeyCode::Esc) || k == KeyEvent::ctrl('c');
+        if k == KeyEvent::ctrl('l')
+            && matches!(phase, Phase::Ready | Phase::Busy)
+            && let Some(server) = self.sign_in()
+        {
+            return AppEffect::Command(format!("mcp.login {server}"));
+        }
         match phase {
+            Phase::Question(shown) => self.key_question(&shown, k, calm, cancel),
             Phase::Confirm(p) => match k.code {
                 KeyCode::Char(c @ ('y' | 'a' | 'n'))
                     if k.mods.is_empty() && (c != 'a' || p.remember) =>
@@ -1039,6 +1148,10 @@ impl App for AgentWindow {
     fn render(&mut self, area: TuiRect, buf: &mut Buffer, theme: &Theme) {
         let before = self.asked.take();
         self.way_out = TuiRect::default();
+        self.clear_for_passphrase();
+        if !matches!(self.phase(), Some(Phase::Question(_))) {
+            self.answer = None;
+        }
         if area.width < 10 || area.height < 4 {
             return;
         }
@@ -1094,14 +1207,19 @@ impl App for AgentWindow {
         let input_y = inner.height - 1;
         let status_y = inner.height - 2;
         let busy = matches!(view.phase, Phase::Busy | Phase::Starting);
+        let sign_in;
         let hint = match &view.phase {
             Phase::Ready if view.takes_back => {
                 "n and Enter: a new conversation · u and Enter: take it back"
             }
             Phase::Ready if view.full => "n and Enter: a new conversation · Esc closes",
+            Phase::Ready | Phase::Busy if view.sign_in.is_some() => {
+                sign_in = sign_in_hint(&view);
+                &sign_in
+            }
             Phase::Ready => "Enter sends · Alt+Enter new line · PgUp/PgDn scroll · Esc closes",
             Phase::Busy => "Esc cancels",
-            Phase::Confirm(_) | Phase::Summarise { .. } => "",
+            Phase::Confirm(_) | Phase::Summarise { .. } | Phase::Question(_) => "",
             Phase::NeedPassphrase { .. } => "Enter unlocks · Esc closes",
             Phase::PickModel { error: Some(_), .. } => {
                 "type a model id · Enter · Ctrl+O: other ways to an AI agent"
@@ -1131,7 +1249,11 @@ impl App for AgentWindow {
         let mut left = inner;
         let in_a_talk = matches!(
             view.phase,
-            Phase::Ready | Phase::Busy | Phase::Confirm(_) | Phase::Summarise { .. }
+            Phase::Ready
+                | Phase::Busy
+                | Phase::Confirm(_)
+                | Phase::Summarise { .. }
+                | Phase::Question(_)
         );
         if in_a_talk && let (Some(used), Some(window)) = (view.used, view.window) {
             let label = if inner.width < 60 { "" } else { "context " };
@@ -1206,6 +1328,25 @@ impl App for AgentWindow {
                 draw_bottom(buf, top, &lines, self.scroll);
                 let panel = TuiRect::new(mid.x, mid.y + above, mid.width, height);
                 draw_lines(buf, panel, &question, 0);
+            }
+            Phase::Question(shown) => {
+                self.asked = (!self.covered).then_some(shown.id);
+                if self.asked != before {
+                    self.calm = Calm::starts(Instant::now());
+                    self.hasty = false;
+                }
+                let mut draft = question::Draft::of(self.answer.take(), shown);
+                // Something of the conversation stays above it.
+                let most = (mid.height * 4 / 5).max(8).min(mid.height);
+                let room = TuiRect::new(mid.x, mid.y + mid.height - most, mid.width, most);
+                let took = question::draw(buf, room, shown, &mut draft, self.hasty, theme);
+                self.answer = Some(draft);
+                let above = mid.height - took;
+                let top = TuiRect::new(mid.x, mid.y, mid.width, above);
+                let lines = transcript(&view, theme, mid.width);
+                let max = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+                self.scroll = self.scroll.min(max.saturating_sub(above));
+                draw_bottom(buf, top, &lines, self.scroll);
             }
             Phase::PickProvider { names } => {
                 let mut lines = vec![Line::from(Span::styled(

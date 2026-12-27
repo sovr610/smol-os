@@ -1,0 +1,18 @@
+---
+source: crates/termos-ai/tests/questions.rs
+expression: panel(desk.rows())
+---
+ ──────────────────────────────────────────────────────────────────────────
+ The MCP server tracker asks: (1 more after this)
+ ▎ The repository has no issue template.
+ ▎ How should the new issue be filed?
+ › Title (required): Crash at start
+     One line · 3 to 80 characters
+   Copies:
+   Urgent: no
+   Level: (nothing)
+   Labels: [ ] bug  [x] docs  [ ] ui
+   [ Send ]
+   [ Decline ]
+ Tab, ↑↓ move · Space, ←→ choose · Enter on Send sends it · Esc cancels.
+ Never type a password or key here.
