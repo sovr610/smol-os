@@ -312,9 +312,22 @@ jobs:
       - name: Run fuzz targets
         working-directory: fuzz
         run: |
-          for target in vt_advance config_parse keyspec_parse input_decode proto_decode caps_reply sixel_decode apc_dcs_intercept osc_signals program_status markdown_layout sse_parse provider_errors responses_events gguf_parse ppm_parse mcp_message plan_parse cli_events link_detect layout_parse ssh_config uevent_parse gallery_index wpctl_parse command_line repo_text skill_file task_files talks git_changes snapshots check_failures forge_replies; do
-            cargo +nightly fuzz run "$target" --target x86_64-unknown-linux-gnu -- -max_total_time=60
-          done
+          export target=x86_64-unknown-linux-gnu
+          cargo +nightly fuzz build --target "$target"
+          # Each uses one processor: as many side by side as there are.
+          one() {
+            if cargo +nightly fuzz run "$1" --target "$target" -- -max_total_time=60 > "$1.log" 2>&1; then
+              echo "$1: $(grep '^Done ' "$1.log")"
+            else
+              echo "::group::$1"; cat "$1.log"; echo "::endgroup::"
+              echo "::error::the fuzz target $1 failed"
+              return 1
+            fi
+          }
+          export -f one
+          for name in vt_advance config_parse keyspec_parse input_decode proto_decode caps_reply sixel_decode apc_dcs_intercept osc_signals program_status markdown_layout sse_parse provider_errors responses_events gguf_parse ppm_parse mcp_message plan_parse cli_events link_detect layout_parse ssh_config uevent_parse gallery_index wpctl_parse command_line repo_text skill_file task_files talks git_changes snapshots check_failures forge_replies; do
+            echo "$name"
+          done | xargs -P "$(nproc)" -I{} bash -c 'one {}'
 
   perf:
     name: Performance budgets (release)
