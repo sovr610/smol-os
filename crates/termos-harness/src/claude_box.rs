@@ -1199,6 +1199,7 @@ mod tests {
     }
 
     /// The file can have a key in it, and is there for one run.
+    #[cfg(target_os = "linux")]
     #[test]
     fn each_run_has_a_copy_of_the_state_file() {
         let (_dir, home) = home();
@@ -1216,27 +1217,23 @@ mod tests {
         let first = copy_state(&around, &account).expect("a copy");
         assert_eq!((&first.at, first.in_reach), (&real, false));
         assert_eq!(std::fs::read_to_string(&real).expect("made"), "{}\n");
-        // Only Linux has a list of processes, and only there is a box.
-        if cfg!(target_os = "linux") {
-            assert!(!left.exists());
-            assert!(other.exists());
-        }
+        assert!(!left.exists() && other.exists());
         std::fs::write(&real, "{\"a\": 1}").expect("write");
         let second = copy_state(&around, &account).expect("a copy").dir;
         let copy = second.path().join(STATE);
         assert_ne!(first.dir.path(), second.path());
         assert_eq!(std::fs::read_to_string(&copy).expect("read"), "{\"a\": 1}");
-        #[cfg(unix)]
-        {
+        let mode = |p: &Path| {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = |p: &Path| p.metadata().expect("there").permissions().mode() & 0o777;
-            assert_eq!((mode(&copy), mode(second.path())), (0o600, 0o700));
-        }
+            p.metadata().expect("there").permissions().mode() & 0o777
+        };
+        assert_eq!((mode(&copy), mode(second.path())), (0o600, 0o700));
         drop(second);
         assert!(!copy.exists() && real.exists());
     }
 
     /// An account's own lies in its folder, where a run can put another one.
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_accounts_state_file_is_put_back_and_never_followed() {
         let (_dir, home) = home();
