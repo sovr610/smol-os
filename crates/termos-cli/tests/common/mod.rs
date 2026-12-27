@@ -43,7 +43,8 @@ pub const ROWS: u16 = 24;
 /// The screen as text, one line per row. (`Screen::contents` joins rows
 /// that wrapped, and ConPTY repaints full-width rows that way.)
 fn text(screen: &vt100::Screen) -> String {
-    screen.rows(0, COLS).collect::<Vec<_>>().join("\n")
+    let (_, cols) = screen.size();
+    screen.rows(0, cols.get()).collect::<Vec<_>>().join("\n")
 }
 
 struct Shared {

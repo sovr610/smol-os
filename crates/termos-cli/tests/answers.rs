@@ -27,7 +27,8 @@ fn desktop() -> (Arc<Env>, Termos, PathBuf) {
         assert!(done.expect("git").success());
     };
     git(&["init", "-q"]);
-    let t = Termos::spawn_sized(Arc::clone(&env), &[], (100, 24));
+    // macOS has long names for its temporary folders.
+    let t = Termos::spawn_sized(Arc::clone(&env), &[], (160, 24));
     t.wait_ready();
     t.send(format!("cd '{}'\r", project.display()).as_bytes());
     (env, t, project)

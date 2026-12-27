@@ -411,6 +411,9 @@ fn stands_in_for_agy() {
             .expect("the other one")
     });
     if below.is_some() {
+        // TermOS may know the programs as they were 30 ms ago, and this one
+        // was a copy of the shell before.
+        std::thread::sleep(Duration::from_millis(50));
         println!("it is ready");
     }
     let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());

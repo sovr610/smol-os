@@ -676,7 +676,9 @@ mod os {
 
     /// Every process of this computer, `with` among them if it is still there.
     /// As it was a moment ago at most: a look takes time here, and what is sent
-    /// into a pane needs a few, but a program that has just started counts.
+    /// into a pane needs a few, but a program that has just started counts. The
+    /// moment begins with the look: on a busy computer it takes longer, and has
+    /// a program that started meanwhile as the copy of the shell it was.
     pub(super) fn processes(with: u32) -> Arc<[super::Process]> {
         static LAST: Mutex<Option<(Instant, Arc<[super::Process]>)>> = Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
@@ -685,8 +687,15 @@ mod os {
                 Arc::clone(all)
             }
             _ => {
-                let all: Arc<[super::Process]> = look().into();
-                *last = Some((Instant::now(), Arc::clone(&all)));
+                let began = Instant::now();
+                let mut all = look();
+                // `sysinfo` gives nothing at all when many have started while
+                // it counted them.
+                if all.is_empty() {
+                    all = look();
+                }
+                let all: Arc<[super::Process]> = all.into();
+                *last = Some((began, Arc::clone(&all)));
                 all
             }
         }

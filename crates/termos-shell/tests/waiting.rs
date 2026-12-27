@@ -329,7 +329,9 @@ async fn a_text_is_waited_for() {
 
     // In a shell: not the line that was typed, and nothing older.
     let pane = marking(&srv).await;
-    srv.type_line(pane, "echo ready-1").await;
+    // Not what is typed: the next line has to come after this command.
+    srv.type_line(pane, &common::echo_split("r", "eady-1"))
+        .await;
     srv.until_shows(pane, "ready-1").await;
     let block = srv.type_line(pane, "read -r x; echo ready-$((40+2))").await;
     let of = |pattern: &str| {
