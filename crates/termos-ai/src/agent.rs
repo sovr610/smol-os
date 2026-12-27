@@ -248,6 +248,9 @@ pub enum Phase {
     Starting,
     /// The secrets file must be unlocked.
     NeedPassphrase {
+        /// Only for this MCP server: it goes on without it, too
+        /// ([`Input::WithoutServer`]).
+        server: Option<String>,
         error: Option<String>,
     },
     /// Several providers and no profile naming one.
@@ -358,6 +361,8 @@ pub enum Input {
     },
     Cancel,
     Passphrase(SecretString),
+    /// No passphrase now, where it is only for an MCP server.
+    WithoutServer,
     Provider(String),
     Model(String),
     /// The answer to [`Phase::UseRules`].
@@ -1104,7 +1109,8 @@ impl Session {
         let mut redactor = Redactor::new();
         let key = match &pcfg.key {
             Some(r) => {
-                let k = read_secret(&store, r.name(), launch.headless.is_on(), shared, rx).await?;
+                let headless = launch.headless.is_on();
+                let k = read_secret(&store, r.name(), headless, None, shared, rx).await?;
                 redactor.add(&k);
                 Some(k)
             }
@@ -1223,8 +1229,10 @@ impl Session {
             mcp::Hub::default()
         } else {
             shared.phase(Phase::Starting, "starting MCP servers…");
+            let mut names = profile.mcp_servers.clone();
+            names.retain(|n| !before.left_out.contains(n));
             mcp::Hub::start(
-                &profile.mcp_servers,
+                &names,
                 &agents.mcp,
                 &before.keys,
                 &mcp::Launch {
@@ -1500,6 +1508,10 @@ impl Session {
                     "The model should take {w}: start the server with that much, or set `context` \
                      in [agents.providers.{name}] to what the server was started with."
                 ),
+                Some(_) if let Some(why) = self.no_room_beside_tools() => {
+                    self.told.full = true;
+                    why
+                }
                 Some(_) => {
                     self.told.full = true;
                     let how = if self.headless { "" } else { "send `n` to " };
@@ -2008,7 +2020,12 @@ impl Session {
                         (v.full, v.takes_back) = (full, takes_back);
                     });
                     let (name, cfg) = (&self.provider_name, &self.provider_cfg);
-                    self.shared.error(if too_long && streamed {
+                    let crowded = self.no_room_beside_tools().filter(|_| full);
+                    self.shared.error(if let Some(why) = crowded {
+                        let back = "`u` takes your last message back.";
+                        let back = if takes_back { back } else { "" };
+                        format!("{why} {back}").trim_end().to_owned()
+                    } else if too_long && streamed {
                         // The next one is made shorter first.
                         format!("The answer broke off: the conversation got too long ({e}).")
                     } else if self.headless {
@@ -2319,25 +2336,27 @@ async fn next_interrupt(rx: &mut mpsc::UnboundedReceiver<Input>) -> Interrupt {
 }
 
 /// Reads a secret, asking for the secrets file's passphrase while it is
-/// locked (`headless`: saying so instead).
+/// locked (`headless`: saying so instead). `server`: the MCP server it is for,
+/// and nothing else.
 async fn read_secret(
     slot: &Arc<SecretSlot>,
     name: &str,
     headless: bool,
+    server: Option<&str>,
     shared: &Shared,
     rx: &mut mpsc::UnboundedReceiver<Input>,
-) -> Result<SecretString, Option<String>> {
+) -> Result<SecretString, Unread> {
     let mut error = None;
     loop {
         let (slot2, name2) = (Arc::clone(slot), name.to_owned());
         // Keyring calls may block on D-Bus.
         let got = tokio::task::spawn_blocking(move || slot2.get().get(&name2))
             .await
-            .map_err(|e| Some(e.to_string()))?;
+            .map_err(|e| Unread::Why(e.to_string()))?;
         match got {
             Ok(k) => return Ok(k),
             Err(SecretError::Locked) if headless => {
-                return Err(Some(
+                return Err(Unread::Why(
                     "the secrets file is locked, and a headless ask cannot ask for its passphrase: \
                      use a profile whose provider needs no key (a local model), or keep the key \
                      in the OS keyring ([secrets] store = \"keyring\")"
@@ -2347,26 +2366,48 @@ async fn read_secret(
             Err(SecretError::Locked) => {
                 shared.phase(
                     Phase::NeedPassphrase {
+                        server: server.map(str::to_owned),
                         error: error.take(),
                     },
                     "the secrets file is locked",
                 );
                 let pass = wait_for(rx, |i| match i {
-                    Input::Passphrase(p) => Some(p),
+                    Input::Passphrase(p) => Some(Some(p)),
+                    Input::WithoutServer if server.is_some() => Some(None),
                     _ => None,
                 })
                 .await
-                .ok_or(None)?;
+                .ok_or(Unread::Closed)?
+                .ok_or(Unread::LeftOut)?;
                 shared.phase(Phase::Starting, "unlocking…");
                 let slot2 = Arc::clone(slot);
                 let unlocked = tokio::task::spawn_blocking(move || slot2.get().unlock(pass))
                     .await
-                    .map_err(|e| Some(e.to_string()))?;
+                    .map_err(|e| Unread::Why(e.to_string()))?;
                 if let Err(e) = unlocked {
                     error = Some(e.to_string());
                 }
             }
-            Err(e) => return Err(Some(e.to_string())),
+            Err(e) => return Err(Unread::Why(e.to_string())),
+        }
+    }
+}
+
+/// Why a secret was not read.
+enum Unread {
+    /// The window was closed.
+    Closed,
+    /// The user goes on without the server it is for.
+    LeftOut,
+    Why(String),
+}
+
+impl From<Unread> for Option<String> {
+    fn from(e: Unread) -> Self {
+        match e {
+            Unread::Closed => None,
+            Unread::LeftOut => Some("the secrets file is locked".into()),
+            Unread::Why(why) => Some(why),
         }
     }
 }

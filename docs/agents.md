@@ -282,9 +282,12 @@ of its own in place of its older turns:
 
 - **What the model gets then:** the project's rules and loaded skills, everything
   you wrote, word for word, a list by TermOS of the files the agent changed, the
-  commands it ran and how they ended, and what you refused; then the agent's own
+  commands it ran and how they ended, the tools of MCP servers it called, each with
+  the first line of what came back, and what you refused; then the agent's own
   notes: what the work is for, what was decided and why, what did not work, what is
   done, what comes next. The latest steps follow as they were.
+- **What others wrote** in a message that TermOS put together for you, such as the log
+  of a failed check, is not your words: of a long one the beginning and the end stay.
 - **In the window** the notes stand in full where they were made, and everything
   before them stays readable. Read them: if something is wrong or missing, say so in
   your next message, which is always kept word for word.
@@ -506,15 +509,31 @@ in a git checkout, below the folder TermOS was started in, or in a folder that i
 on your `PATH` without its full path, is not used: an agent could have put it
 there.
 
+### On Ubuntu
+
 **Ubuntu 24.04** does not let bubblewrap start, also when its package is
-installed: AppArmor keeps programs from making user namespaces. Later releases
-come with a profile for it. `termos sandbox status` shows what bubblewrap says
-(`setting up uid map: Permission denied`, for example). To allow it, add an
-AppArmor profile for `bwrap`, or lift the rule for every program:
+installed: AppArmor keeps programs from making user namespaces. `termos sandbox
+status` shows what bubblewrap says (`setting up uid map: Permission denied`, for
+example). **Later releases** come with an AppArmor profile that lets bubblewrap
+start, but no second one inside it. That is enough for TermOS's agent, and not for
+the [harness](harness.md#claude-codes-sandbox) nor for Claude Code's own sandbox.
+(That much is from the profile's text: we have not tried those releases.)
+
+This lifts the rule for every program, until the computer starts again:
 
 ```sh
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 ```
+
+To keep it, and to take it back:
+
+```sh
+echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/60-userns.conf
+sudo rm /etc/sysctl.d/60-userns.conf && sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+```
+
+The rule makes some attacks on the system's kernel harder. Without it every program
+of yours can make user namespaces, as on most other distributions.
 
 Without bubblewrap, Landlock alone still confines writes and blocks TCP, but
 reads are not hidden and UDP is not blocked, so every command asks. Without
@@ -588,6 +607,14 @@ Only servers the profile lists start, when a session starts, and they stop
 with it. Local servers run in the sandbox, like commands. Their tools appear
 to the model as `mcp__<server>__<tool>` and follow the `mcp` rule.
 
+The tools go to the model with every request. A server with many of them can take a
+small model's whole context. The window then says which server's tools take how much,
+and that a new conversation does not help: give the model a larger context, or take
+the server out of `mcp-servers`.
+
+A proxy that the environment names (`HTTP_PROXY`) is not asked for servers and models
+on this computer.
+
 TermOS speaks MCP's version 2026-07-28 with them, and the older ones since
 2024-11-05 with servers that do not know it. It asks in the new way first, and
 starts an old server that ends at that once more. One that says nothing makes
@@ -606,6 +633,11 @@ that prints the address of the service's page and opens it in your browser. Sign
 in there; the window says when it is done, and the agent has the server's tools
 in the same conversation. All your windows can use it from then on, also after
 a restart.
+
+Where there is no keyring (a server, the console, TermOS's own images), TermOS first
+asks for the passphrase of its [secrets file](#keys), or has you choose one. That is
+not the service's password. The agent's window asks for it once more after each start
+of TermOS. Esc there goes on without that server.
 
 The same in a shell:
 
@@ -635,7 +667,10 @@ termos mcp logout tracker      # forgets it, and tells the service
 - **More rights:** when a server wants more than you gave it, the window names the
   whole line for `scopes`. Put it into the config, then sign in again.
 - **It allows nothing:** each tool is still asked about, as your profile says.
-- **An agent cannot start it.** Only your key or your command does.
+- **An agent cannot do it for you.** `mcp.login` is among the commands it may not
+  run, and while the window waits for you nothing can be typed there through
+  TermOS's tools. One that you let run commands in a window can type `termos mcp
+  login` there: the page then opens in front of you. Sign in only where you began it.
 - A server has either a `key` or a sign-in. To sign in, its name has at most 40
   letters, digits, `-` and `_`.
 
@@ -658,8 +693,9 @@ it asks for those and no others: some services renew a sign-in only when
 
 ### Services
 
-The lines for some services, from their own documents. TermOS has been tried
-with none of them, only with stand-ins: tell us what you find.
+The lines for some services, from what their pages say. For Linear, Notion,
+Atlassian and Slack we saw these pages only as search engines quote them. TermOS has
+been tried with none of the services, only with stand-ins: tell us what you find.
 
 | Service | `url` | How | Tried |
 | --- | --- | --- | --- |
@@ -681,8 +717,9 @@ show them, and no key answers what is not in the window.
 - **A form:** Tab and the arrows move, Space and ←→ choose, Enter goes on. Send
   is the row at the end, Decline the one after it. Limits are checked before
   anything is sent.
-- **A page** is shown with its host and whole address. `o` opens it, `c` copies
-  it, Enter says that you are done there, `n` declines.
+- **A page** is shown with its host and whole address. `o` opens it (where there is
+  no browser, it copies the address and says so), `c` copies it, Enter says that you
+  are done there, `n` declines.
 - **Esc** cancels all that is open, and the tool goes on without an answer. Esc
   again ends the turn.
 
@@ -818,6 +855,10 @@ Only `y` installs it. For scripts there is `--yes`.
   `termos account status antigravity` asks `agy login --status` (both need
   version 1.5.28 or newer). TermOS never reads the sign-in. With an API key
   instead of an account Google's command says that you are not signed in.
+- **Signing out and removing it.** `/logout` in it, or `agy logout`. `termos mcp
+  unregister antigravity` takes TermOS's server out of its settings; do that before
+  `termos agent remove antigravity`, which deletes the program and nothing else. The
+  [skills](skills.md) stay until you remove them.
 - **One account.** Google's program keeps one sign-in for each user of the
   computer, together with Antigravity's editor and app. So there are no
   [accounts](accounts.md) to add or to switch, and no key.
@@ -911,7 +952,8 @@ so they can work with your desktop:
     With `claude -p`, where nobody can answer, they are then refused.
   - What runs in a window runs with your rights, outside the sandbox the CLI
     has for its own commands.
-- **Your answers stay yours:** while an agent waits for your answer, nothing
+- **Your answers stay yours:** while an agent waits for your answer, or a `termos`
+  command asks you something (`[y/N]`, a passphrase), nothing
   can be typed into its window through TermOS's control socket: not by
   another agent's tools, and not by a script with `tos` or `termos msg`. And
   only your own key or click answers one in the
@@ -929,13 +971,15 @@ so they can work with your desktop:
     "workspace.sync", "pane.sync", "pane.record", "paste",
     "layout.open", "snippet.run",
     "review.commit", "review.send", "review.follow",
-    "worktree.at", "worktree.run",
+    "worktree.at", "worktree.run", "mcp.login",
   ]
   ```
 
   `worktree.at` and `worktree.run` can push, merge and discard; an agent can
   still open a worktree's workspace. If you have a list of your own, add these
-  two and `review.follow` to it.
+  two, `review.follow` and `mcp.login` to it. The list is about TermOS's commands:
+  an agent that you let run programs in a window can type `termos worktree` or
+  `termos pr follow` there, as in any shell of its own.
 
   A denied tool is not offered at all; `deny-commands` takes names, and
   `name.*` covers a group. Your list replaces the default one. Denying
@@ -1032,8 +1076,9 @@ window: the last lines it printed, with keys masked.
 
 ## External agents
 
-`agent.external NAME` (palette, or `termos msg agent.external claude`) opens a
-command-line agent in a floating terminal window, in the focused pane's folder:
+`agent.external NAME` in the palette opens a command-line agent in a floating
+terminal window, in the focused pane's folder. From a shell: `termos msg command.run
+'{"command": "agent.external claude"}'`.
 
 | Name | Program |
 | --- | --- |
@@ -1058,7 +1103,10 @@ description = "My agent"
 
 In the sandbox they keep their environment (their own keys) but see the system
 read-only, can write only the workspace and their own settings folders, and do not
-see your other credentials and accounts. TermOS's own tools only read there (list,
+see your other credentials and accounts, nor what TermOS keeps of your other work:
+conversations, recordings, saved sessions, its log, followed pull requests and where
+you are signed in. So `termos pr status` cannot tell them anything there: `gh`'s
+sign-in is hidden, too. TermOS's own tools only read there (list,
 read and wait for panes): what they do is written to an audit log, which the sandbox
 cannot write. `termos agent presets` lists them.
 
@@ -1077,8 +1125,8 @@ cannot write. `termos agent presets` lists them.
   turns. How good that is depends on the model: small local ones forget more. It was
   tested with stand-ins for models, not with real ones. The list of files has those
   the agent wrote with its own tools, not what its commands changed.
-- What you wrote is never shortened. When it alone fills the model's context, start a
-  new conversation.
+- What you wrote yourself is never shortened. When it alone fills the model's context,
+  start a new conversation.
 - The agent sees text, not images.
 - Where a file has a key, the agent reads `[redacted]`. It can change what is around
   it, but not replace the whole file with that in the key's place: TermOS refuses.

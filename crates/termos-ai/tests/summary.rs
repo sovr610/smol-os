@@ -698,7 +698,7 @@ fn opening(body: &Value) -> String {
 }
 
 /// Every message of the user is there word for word each time, whatever is in
-/// it, and what stands for the older part does not grow without end: the notes
+/// it, but for a space in what would pass for a part of it; and what stands for the older part does not grow without end: the notes
 /// are made into new ones now and then.
 #[test]
 fn five_summaries_in_a_row() {
@@ -736,8 +736,10 @@ fn five_summaries_in_a_row() {
         let mut rest = words.as_str();
         let mut n = 0;
         while let Some((_, after)) = rest.split_once(&format!("\n\n{}.\n", n + 1)) {
-            assert!(after.starts_with(&texts[n]), "{n}: {after}");
-            rest = &after[texts[n].len()..];
+            let kept = texts[n].replace("</user-messages>", "< /user-messages>");
+            let kept = kept.replace("<your-notes>", "< your-notes>");
+            assert!(after.starts_with(&kept), "{n}: {after}");
+            rest = &after[kept.len()..];
             n += 1;
         }
         // Those after it are messages of their own.
@@ -871,6 +873,8 @@ fn another_provider_goes_on() {
         assert!(saved.summaries.len() >= n, "{kind:?}");
         // Each thing the user said, once and in order.
         let last = said(asked(&server).last().expect("one"));
+        // In what stands for the older part it cannot end theirs.
+        let last = last.replace("< /user-messages>", "</user-messages>");
         let mut rest = last.as_str();
         for n in 0..=n {
             let words = Value::from(wish(n)).to_string();

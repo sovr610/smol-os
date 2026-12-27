@@ -8,58 +8,15 @@ mod common;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use common::long::wait_until;
-use common::service::{Service, Ways, get, sign_in_at};
-use common::window::Desk;
-use secrecy::SecretString;
+use common::long::{notices, wait_until};
+use common::service::{Service, Ways};
+use common::window::{Desk, sign_in};
 use serde_json::Value;
 use termos_ai::agent::{self, Item, Phase};
-use termos_ai::mcp::oauth;
-use termos_ai::mcp::tokens::SignIns;
-use termos_ai::secrets::{Backend, SecretStore};
 use termos_core::app::{App as _, AppEffect};
-use termos_core::config::agents::McpServerConfig;
 use termos_core::input::{KeyCode, KeyEvent};
-use tokio::sync::mpsc;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt as _;
-
-/// What `termos mcp login` does, in another process, with a browser at hand.
-/// Its page, and the code in it, are given back.
-fn sign_in(desk: &Desk, url: &str) -> String {
-    let paths = &desk.launch.paths;
-    let file = termos_ai::secrets::file_path(&paths.data_dir);
-    let store = SecretStore::with_backend(Backend::File, file).with_work_factor(2);
-    store
-        .unlock(SecretString::from("pass".to_owned()))
-        .expect("unlock");
-    let sign_ins = SignIns::new(&paths.state_dir, Arc::new(store));
-    let cfg = McpServerConfig {
-        url: Some(url.to_owned()),
-        ..McpServerConfig::default()
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    let earlier = sign_ins.load_any("tracker").expect("read");
-    let (entry, back) = rt.block_on(async {
-        let waiting = oauth::begin("tracker", &cfg, None, earlier).await;
-        let waiting = waiting.expect("a page");
-        let page = waiting.page().url.clone();
-        let (_keep, mut pasted) = mpsc::channel(1);
-        let browser = async {
-            let back = sign_in_at(&page).await;
-            get(&back).await;
-            back
-        };
-        tokio::join!(waiting.finish(&mut pasted, |_| {}), browser)
-    });
-    sign_ins
-        .keep("tracker", &entry.expect("signed in"))
-        .expect("kept");
-    back
-}
 
 /// The tools of the last request to the model.
 fn offered(desk: &Desk) -> Vec<String> {
@@ -301,7 +258,7 @@ fn a_passphrase_is_asked_for_beside_what_was_typed() {
     assert_eq!(desk.window.input(), "wrong");
     desk.key(KeyCode::Enter);
     desk.wait("another try", |v| {
-        matches!(v.phase, Phase::NeedPassphrase { error: Some(_) })
+        matches!(v.phase, Phase::NeedPassphrase { error: Some(_), .. })
     });
     desk.type_in("pass");
     desk.key(KeyCode::Enter);
@@ -310,6 +267,56 @@ fn a_passphrase_is_asked_for_beside_what_was_typed() {
     });
     desk.type_in(" bug");
     assert_eq!(desk.window.input(), "fix the bug");
+}
+
+/// Only the server needs the passphrase: who does not have it at hand goes on
+/// without that one, in this conversation and when an agent is opened.
+#[test]
+fn without_the_passphrase_it_goes_on_without_the_server() {
+    let s = Service::start(Ways::default());
+    let mut desk = Desk::new(&s.url());
+    desk.type_in("fix the bug");
+    sign_in(&desk, &s.url());
+    desk.launch.secrets.get().relock();
+    let locked = |v: &agent::View| matches!(v.phase, Phase::NeedPassphrase { .. });
+    desk.window.focused();
+    desk.wait("the passphrase", locked);
+    let rows = desk.rows().join("\n");
+    assert!(rows.contains("the MCP server tracker needs"), "{rows}");
+    assert!(rows.contains("Esc goes on without tracker"), "{rows}");
+    desk.type_in("wro");
+    let effect = desk.key(KeyCode::Esc);
+    assert_eq!(effect, AppEffect::Redraw);
+    desk.wait("the prompt", |v| v.phase == Phase::Ready);
+    desk.rows();
+    assert_eq!(desk.window.input(), "fix the bug");
+    let said = "tracker is left out: the secrets file is locked.";
+    assert_eq!(
+        desk.notices()
+            .iter()
+            .filter(|n| n.starts_with(said))
+            .count(),
+        1
+    );
+    // It is not asked again with each look and each message.
+    desk.window.focused();
+    desk.key(KeyCode::Enter);
+    desk.wait("the answer", |v| {
+        v.phase == Phase::Ready && v.used.is_some()
+    });
+    assert_eq!(offered(&desk), Vec::<String>::new());
+
+    // The next agent begins with the question, and without it, too.
+    let mut launch = desk.launch.clone();
+    // A model that needs no key.
+    launch.agents.providers.get_mut("lab").expect("lab").key = None;
+    let handle = agent::start(launch).expect("a session");
+    wait_until(&handle, "the passphrase", locked);
+    handle.send(agent::Input::WithoutServer);
+    wait_until(&handle, "a prompt", |v| v.phase == Phase::Ready);
+    assert!(notices(&handle).iter().any(|n| n.starts_with(said)));
+    assert!(s.calls("tools/list").is_empty());
+    handle.send(agent::Input::Close);
 }
 
 /// Where a sign-in cannot be, it says why, and offers no key for it.

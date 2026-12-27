@@ -6,10 +6,10 @@
 //! window), and ends by itself. It only asks and tells: nothing is sent,
 //! pushed, answered or merged by it.
 
-use std::io::{IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use clap::Subcommand;
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use termos_core::paths::Paths;
 use termos_core::runs::RunLogs;
 use termos_devkit::checkout::{Checkout, Own};
-use termos_devkit::follow::{Following, Follows, Pulled, Record, Tell, Whole};
+use termos_devkit::follow::{Following, Follows, Record, Tell, Whole};
 use termos_devkit::follow_words as words;
 use termos_devkit::forge::look::{Kind as RemarkKind, Look, State};
 use termos_devkit::forge::tool::{Tool, mask_for};
@@ -25,6 +25,8 @@ use termos_devkit::forge::{self, Pull, Reader};
 use termos_devkit::turns_app::when;
 use termos_devkit::worktrees::{self, Store, Worktree};
 use termos_term::program_status::{MAX_MSG, Message, Record as Status, State as Doing, plain};
+
+use crate::pane::put;
 
 /// It could not be told how the checks ended, as for `termos check`.
 const NOTHING: u8 = 3;
@@ -97,10 +99,19 @@ pub(crate) fn pr_command(
         PrCmd::Follow(args) => {
             let done = follow(args, paths, config_path);
             if let (true, Err(e)) = (args.window, &done) {
-                // Its window is put aside, and goes when this ends.
+                // Its window is put aside, and goes when this ends. The status
+                // line has room for the beginning: why comes first.
                 let folder = args.folder.as_deref().and_then(Path::file_name);
                 let what = folder.map_or("it".into(), |f| f.display().to_string());
-                notify("warn", &format!("cannot follow {what}: {e:#}"), false);
+                let short = match e.downcast_ref::<NoPull>() {
+                    Some(_) => "no pull request yet: p opens one. ",
+                    None => "",
+                };
+                notify(
+                    "warn",
+                    &format!("{short}{e:#} ({what} is not followed)"),
+                    false,
+                );
             }
             done
         }
@@ -116,6 +127,18 @@ pub(crate) fn pr_command(
 fn now() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
+
+/// There is none to follow yet.
+#[derive(Debug)]
+struct NoPull(String);
+
+impl std::fmt::Display for NoPull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoPull {}
 
 /// The checkout that is asked about.
 struct At {
@@ -164,7 +187,7 @@ impl At {
         let to = forge::pushed(self.checkout.as_ref(), branch, &place)?;
         let Some(place) = to.place else {
             bail!(
-                "`{}` is on no forge TermOS knows: it asks GitHub through `gh` and GitLab through `glab`, also a server of your own where one of them is signed in",
+                "`{}` is on no server TermOS knows: it asks GitHub through `gh` and GitLab through `glab`, also a server of your own where one of them is signed in",
                 to.remote
             );
         };
@@ -194,11 +217,10 @@ impl At {
         }
         match found.or(known) {
             Some(p) => Ok((p, tool)),
-            None => bail!(
+            None => Err(anyhow::Error::new(NoPull(format!(
                 "no open pull request of {} in {}, nor where that was forked from",
-                to.branch,
-                place.repo
-            ),
+                to.branch, place.repo
+            )))),
         }
     }
 }
@@ -258,16 +280,11 @@ impl Says {
         s.progress = progress;
         s.msg = msg.map(|m| plain(m, MAX_MSG));
         if self.last.as_ref() != Some(&s) {
+            // Nobody may be reading any more.
             let _ = put(&Message::Set(None, s.clone()).sequence());
             self.last = Some(s);
         }
     }
-}
-
-/// Nobody may be reading any more.
-fn put(text: &str) -> std::io::Result<()> {
-    let mut out = std::io::stdout();
-    out.write_all(text.as_bytes()).and_then(|()| out.flush())
 }
 
 fn exit_of(whole: Option<Whole>) -> u8 {
@@ -394,10 +411,9 @@ fn follow(args: &FollowArgs, paths: &Paths, config_path: &Path) -> anyhow::Resul
         {
             say("○", why);
         }
-        let Some(wait) = f.wait(now()) else {
+        if !rest(&f, &at) {
             break;
-        };
-        std::thread::sleep(wait);
+        }
         if !at.checkout.path().is_dir() {
             over("info", "its folder is gone");
             break;
@@ -409,11 +425,31 @@ fn follow(args: &FollowArgs, paths: &Paths, config_path: &Path) -> anyhow::Resul
     Ok(exit_of(f.record.whole(now())))
 }
 
+/// Waits until it is time to look again. `false`: it is over. Whoever follows
+/// it is not told of a push: once a minute it looks for another commit here.
+fn rest(f: &Following, at: &At) -> bool {
+    let (began, asked) = (Instant::now(), now());
+    loop {
+        let ahead = f.is_of_other_code(at.head().as_deref());
+        let Some(wait) = f.wait(asked, ahead) else {
+            return false;
+        };
+        let left = wait.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(f.minute()));
+    }
+}
+
 fn status(args: &StatusArgs, paths: &Paths, config_path: &Path) -> anyhow::Result<u8> {
     let at = At::find(args.folder.as_deref(), paths, config_path)?;
-    // While somebody follows it, what they know is new enough.
+    let head = at.head();
+    let is_here = |l: &Look| head.as_deref().is_none_or(|h| h == l.head);
+    // While somebody follows it, what they know is new enough, but for a
+    // commit that they do not know yet.
     let known = at.follows.running().and_then(|_| at.follows.get());
-    let record = match known.filter(|r| r.look.is_some()) {
+    let record = match known.filter(|r| r.look.as_ref().is_some_and(is_here)) {
         Some(r) => r,
         None => {
             let (pull, tool) = at.pull()?;
@@ -439,18 +475,17 @@ fn status(args: &StatusArgs, paths: &Paths, config_path: &Path) -> anyhow::Resul
         bail!("nobody has looked at it yet");
     };
     let whole = record.whole(now()).unwrap_or(Whole::None);
-    let here = Pulled {
-        head: at.head(),
-        record: Some(record.clone()),
-        ..Pulled::default()
-    }
-    .is_here();
+    let here = is_here(look);
     if args.json {
         println!("{:#}", as_json(&record, look, whole, here));
     } else {
-        put(&words::report(&record.pull, look, whole, here)).context("cannot print it")?;
+        let runs = at.state_dir.join("runs");
+        let report = words::report(&record.pull, look, whole, here, &runs);
+        put(&report).context("cannot print it")?;
     }
-    Ok(exit_of(Some(whole)))
+    // That other code passed says nothing of what is here.
+    let passed_elsewhere = whole == Whole::Passed && !here;
+    Ok(exit_of((!passed_elsewhere).then_some(whole)))
 }
 
 fn as_json(record: &Record, look: &Look, whole: Whole, here: bool) -> Value {

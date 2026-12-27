@@ -142,6 +142,7 @@ impl Harness {
         let (tx, pty_rx) = mpsc::channel(1024);
         let clipboard = termos_core::clipboard::ClipboardHistory::shared(50);
         let opts = DesktopOptions {
+            browser: true,
             agents: termos_core::agents::Agents::default(),
             clipboard: std::sync::Arc::clone(&clipboard),
             termos_exe,
@@ -941,6 +942,22 @@ async fn palette_runs_commands() {
     assert!(!h.desktop.palette_open(C));
 }
 
+/// The example behind a command is no server of the user's.
+#[tokio::test]
+async fn the_palette_signs_in_to_the_servers_there_are() {
+    let mut h = Harness::new(
+        "[agents.mcp.tracker]\nurl = \"https://mcp.example.com/mcp\"\n\
+         [agents.mcp.keyed]\nurl = \"https://k.example.com/mcp\"\nkey = \"keyring:k\"\n\
+         [agents.mcp.files]\ncommand = [\"srv\"]\n",
+    );
+    h.key("C-Space");
+    h.type_text("mcp.login");
+    let screen = h.screen();
+    let label = "Sign in to tracker for TermOS's agent, in the browser";
+    assert!(screen.contains(label), "{screen}");
+    assert_eq!(screen.matches("Sign in to").count(), 1, "{screen}");
+}
+
 #[tokio::test]
 async fn which_key_appears_after_a_pause() {
     let mut h = Harness::new("");
@@ -1401,6 +1418,7 @@ async fn snapshots_keep_layout_and_scrollback() {
     // shell, new pane ids.
     let (tx, _rx) = mpsc::channel(1024);
     let opts = DesktopOptions {
+        browser: true,
         clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
         agents: termos_core::agents::Agents::default(),
         termos_exe: None,
@@ -1484,6 +1502,7 @@ async fn app_windows_come_back_with_the_session() {
 
     let (tx, _rx) = mpsc::channel(1024);
     let opts = DesktopOptions {
+        browser: true,
         clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
         agents: termos_core::agents::Agents::default(),
         termos_exe: None,

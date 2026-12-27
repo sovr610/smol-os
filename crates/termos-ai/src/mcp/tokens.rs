@@ -391,8 +391,11 @@ impl SignIns {
     fn remove_pieces(&self, secret: &str, head: Option<Head>) {
         let Some(head) = head else { return };
         for n in 1..=head.pieces {
-            if let Err(e) = self.store.remove(&format!("{secret}.{}{n}", head.place)) {
-                tracing::warn!("a piece of an old sign-in stays: {e}");
+            match self.store.remove(&format!("{secret}.{}{n}", head.place)) {
+                Ok(_) => {}
+                // It is gone from the keyring, where its head was.
+                Err(SecretError::Locked) if self.store.backend() == Backend::Keyring => {}
+                Err(e) => tracing::warn!("a piece of an old sign-in stays: {e}"),
             }
         }
     }
@@ -401,7 +404,13 @@ impl SignIns {
     fn remove(&self, name: &str, _held: &Held) -> Result<bool, SecretError> {
         let secret = secret_name(name);
         let head = self.head(&secret)?;
-        let there = self.store.remove(&secret)?;
+        // The keyring is asked first. A file from another time, which is
+        // locked, does not keep it from being forgotten there.
+        let in_keyring = matches!(self.store.find(&secret), Ok((_, Backend::Keyring)));
+        let there = match self.store.remove(&secret) {
+            Err(SecretError::Locked) if in_keyring => true,
+            there => there?,
+        };
         self.remove_pieces(&secret, head);
         Ok(there)
     }
@@ -506,7 +515,7 @@ impl SignIns {
     }
 }
 
-fn folder(state_dir: &Path) -> PathBuf {
+pub(crate) fn folder(state_dir: &Path) -> PathBuf {
     state_dir.join("mcp")
 }
 
@@ -630,6 +639,31 @@ mod tests {
         }
         assert!(all.forget("tracker").expect("forgotten"));
         assert_eq!(names(), Vec::<String>::new());
+    }
+
+    /// A secrets file of another time, which nobody has unlocked, does not keep
+    /// what is in the keyring from being forgotten there: all of it.
+    #[test]
+    fn a_locked_file_does_not_stop_the_keyring_from_forgetting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        drop(store(dir.path()));
+        let path = dir.path().join("secrets.age");
+        let store = Arc::new(crate::secrets::tests::with_a_keyring(path));
+        assert!(store.is_locked());
+        assert_eq!(store.backend(), Backend::Keyring);
+        let all = SignIns::new(dir.path(), Arc::clone(&store)).in_pieces();
+        all.keep("tracker", &entry("a", 3000)).expect("kept");
+        assert!(store.get("mcp.tracker.a2").is_ok());
+        assert!(all.forget("tracker").expect("forgotten"));
+        for gone in ["mcp.tracker", "mcp.tracker.a1", "mcp.tracker.a2"] {
+            assert!(
+                matches!(store.get(gone), Err(SecretError::Locked)),
+                "{gone}"
+            );
+        }
+        assert_eq!(all.mark("tracker"), None);
+        // What is not in the keyring can be in the file: that is said.
+        assert!(matches!(all.forget("tracker"), Err(SecretError::Locked)));
     }
 
     /// Who reads while another writes sees the old sign-in or the new one.

@@ -103,6 +103,11 @@ impl Keeper {
         std::mem::take(&mut lock(&self.used))
     }
 
+    /// The same for `secrets`, and they are still new afterwards.
+    pub(super) fn adds_new_secrets(&self, secrets: &mut crate::redact::Redactor) {
+        lock(&self.used).iter().for_each(|s| secrets.add(s));
+    }
+
     /// Waits for a renewal that is on its way: its tokens would be lost, and
     /// the old ones are used up.
     pub(super) async fn settle(&self) {

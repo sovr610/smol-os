@@ -46,7 +46,7 @@ impl OpenAi {
         method: reqwest::Method,
         path: &str,
     ) -> Result<reqwest::RequestBuilder, ProviderError> {
-        let mut req = client()?.request(method, format!("{}{path}", self.base));
+        let mut req = client(&self.base)?.request(method, format!("{}{path}", self.base));
         if let Some(key) = &self.key {
             let mut value =
                 reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key.expose_secret()))

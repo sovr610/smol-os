@@ -834,6 +834,9 @@ impl Toolbox {
             Kind::Fetch { url } => fetch(url).await,
             Kind::Mcp { server, tool } => {
                 let (text, is_error) = self.mcp.call(server, tool, &call.args).await;
+                // Before a long one is kept whole: nobody else knows a token
+                // that was renewed for this call.
+                let text = self.mcp.without_new_secrets(&text);
                 Output { text, is_error }
             }
         }
@@ -1345,27 +1348,18 @@ pub fn url_host(url: &str) -> Option<String> {
 
 async fn fetch(url: &str) -> Output {
     use futures_util::StreamExt as _;
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
-        std::sync::OnceLock::new();
+    // It does not follow redirects, so each new host goes through the
+    // permissions.
+    static CLIENTS: crate::provider::http::Clients = crate::provider::http::Clients::new(|all| {
+        all.redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(60))
+    });
     if url.starts_with("https://") && !crate::provider::http::tls_available() {
         return Output::err("this build of TermOS has no TLS");
     }
-    // The shared client installs the TLS provider; this one does not
-    // follow redirects, so each new host goes through the permissions.
-    if let Err(e) = crate::provider::http::client() {
-        return Output::err(e.message);
-    }
-    let client = match CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(concat!("termos/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(0)
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| e.to_string())
-    }) {
+    let client = match CLIENTS.of(url) {
         Ok(c) => c,
-        Err(e) => return Output::err(e.clone()),
+        Err(e) => return Output::err(e.message),
     };
     let resp = match client.get(url).send().await {
         Ok(r) => r,

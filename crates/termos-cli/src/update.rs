@@ -315,9 +315,7 @@ fn as_root(args: &[&str]) -> anyhow::Result<()> {
 
 fn ask(question: &str) -> bool {
     print!("{question} [y/N] ");
-    let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
+    let answer = crate::pane::answer().unwrap_or_default();
     matches!(answer.trim(), "y" | "Y" | "yes")
 }
 

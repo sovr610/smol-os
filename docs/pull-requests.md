@@ -21,14 +21,15 @@ termos pr follow --for 6h     # 90m, 6h, at most 1d
 
 - **Which one:** the pull request TermOS opened for this
   [worktree](worktrees.md#finishing), else the open one of the branch you are
-  on, as the forge knows it. TermOS never takes an address that an agent
+  on, as GitHub or GitLab knows it. TermOS never takes an address that an agent
   mentions.
 - **Its window is put aside** at once, as an item in the status line (`PR
   fix-login`). `w` again shows it: what was found, and when. Closing it ends
   the following.
-- **How often:** once a minute while checks run, then every five minutes; less
-  often when the forge does not answer or the hour's requests run low. They
-  are shared with your other tools.
+- **How often:** once a minute while checks run, and while the last commit here is
+  another than the one it knows; else every five minutes. Less often when GitHub or
+  GitLab does not answer or the hour's requests run low. They are shared with your
+  other tools.
 - **It ends** when the time is up, the pull request is merged or closed, you
   are signed out, or you close it. It never goes on by itself after a restart.
 - **One at a time** for each checkout.
@@ -60,7 +61,8 @@ The review window has a line for it:
 ```
 
 The last one means that you have commits that are not pushed, or the other way
-round. `g` shows everything in place of the diff:
+round. `looked at 16:32` in place of the last times means that nobody follows it, and
+that `termos pr status` looked then. `g` shows everything in place of the diff:
 
 ```
  [x] failed: test (CI)
@@ -78,8 +80,9 @@ round. `g` shows everything in place of the diff:
 ```
 
 - **Of a job that failed** you see the end of the failed step, not the clean-up
-  after it, and the names of the failed tests. The whole log is kept as a run,
-  which your agent can search ([agents.md](agents.md)). A check of another
+  after it, and the names of the failed tests. The whole log is kept as a file,
+  whose path stands below it (`…/termos/runs/k7w2p9ab.log`); your agent can search it
+  as the run of that name ([agents.md](agents.md)). A check of another
   service has its title and its page. The logs of eight jobs are read for each
   commit.
 - **Threads that are resolved** are only counted.
@@ -120,16 +123,18 @@ termos pr status              # how it stands now
 termos pr status --json       # for scripts
 ```
 
-While somebody follows it, this prints what they know; otherwise it asks the
-forge once. Agents may run it too: what others wrote stands between fences
-there as well.
+While somebody follows it, this prints what they know; when nobody does, or you have
+another commit here than they know, it asks GitHub or GitLab once. Agents may run it
+too: what others wrote stands between fences there as well.
 
 Both commands exit with 0 when the checks passed, 1 when one failed, and 3 when
-that could not be told: they still run, there are none, or the forge did not
-answer.
+that could not be told: they still run, there are none, nobody answered, or for
+`status` they passed for another commit than the one that is here.
 
-Agents cannot start a follower through TermOS's tools, nor `worktree.at` and
-`worktree.run`, which can push, merge and discard ([agents.md](agents.md)).
+TermOS's own command for agents, `run_command`, starts no follower, nor
+`worktree.at` and `worktree.run`, which can push, merge and discard
+([agents.md](agents.md#termoss-mcp-server)). An agent that you let run programs in a
+window can type `termos pr follow` there, as you can. It only asks and tells.
 
 ## Forks
 
@@ -156,6 +161,9 @@ from that shell. `termos pr follow` in a shell sees it.
 
 ## Limits
 
+- **Tried with stand-ins only,** not with GitHub or GitLab themselves: what TermOS asks
+  fits their published schemas, and how `gh` and `glab` behave is from their sources.
+  Tell us what you find.
 - **Checks that are not required** count like those that are.
 - **What an agent posts under your account** looks like yours, and is shown as
   yours.

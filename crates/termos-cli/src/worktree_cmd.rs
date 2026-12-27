@@ -711,7 +711,7 @@ fn pull_request(
     };
     if !repo.branch_exists(&wt.base) {
         bail!(
-            "{} started from a commit, not a branch; push it and choose a base on the forge",
+            "{} started from a commit, not a branch; push it and choose a base on its page",
             wt.name
         );
     }
@@ -752,7 +752,7 @@ fn pull_request(
     let Some(route) = &route else {
         failed();
         println!(
-            "termos: pushed {}; open a pull request on your forge",
+            "termos: pushed {}; open a pull request on your server's page",
             wt.branch
         );
         return Ok(());
@@ -890,27 +890,21 @@ fn open_pull(wt: &Worktree, new: &NewPull<'_>, route: &Route) -> anyhow::Result<
 }
 
 pub(crate) fn confirm(question: &str) -> anyhow::Result<bool> {
-    use std::io::{BufRead as _, Write as _};
     if !std::io::stdin().is_terminal() {
         bail!("{question} Pass --yes to answer from a script.");
     }
     print!("{question} [y/N] ");
-    std::io::stdout().flush().ok();
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
+    let line = crate::pane::answer()?;
     Ok(matches!(line.trim(), "y" | "Y" | "yes"))
 }
 
 /// What a new worktree is for, asked on a terminal; Enter alone: nothing.
 fn ask_task() -> anyhow::Result<Option<String>> {
-    use std::io::{BufRead as _, Write as _};
     if !std::io::stdin().is_terminal() {
         return Ok(None);
     }
     print!("What is the task? It names the worktree, and its agent starts with it: ");
-    std::io::stdout().flush().ok();
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
+    let line = crate::pane::answer()?;
     Ok(Some(line.trim().to_owned()).filter(|t| !t.is_empty()))
 }
 

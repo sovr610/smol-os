@@ -599,12 +599,13 @@ fn copy_state(around: &Around, account: &Path) -> Result<State, String> {
     let file = around.state_file.as_deref();
     let file = file.ok_or("its account's .claude.json is not known")?;
     let bad = |e: std::io::Error| format!("no copy of {}: {e}", file.display());
-    let all = &around.paths.runtime_dir;
-    termos_core::paths::ensure_private_dir(all).map_err(bad)?;
-    sweep(all);
+    // One folder for all of them, which the sandboxes of other agents hide.
+    let all = sandbox::state_copies(&around.paths);
+    termos_core::paths::ensure_private_dir(&all).map_err(bad)?;
+    sweep(&all);
     let dir = tempfile::Builder::new()
-        .prefix(&format!("{COPIES}{}-", std::process::id()))
-        .tempdir_in(all)
+        .prefix(&format!("{}-", std::process::id()))
+        .tempdir_in(&all)
         .map_err(bad)?;
     termos_core::paths::ensure_private_dir(dir.path()).map_err(bad)?;
     let at = state_at(file, account).map_err(bad)?;
@@ -685,11 +686,8 @@ fn private_file(file: &Path, text: &[u8]) -> std::io::Result<()> {
     how.open(file)?.write_all(text)
 }
 
-/// How the folders with copies begin; the id of the process that made one
-/// follows.
-const COPIES: &str = "claude-box-";
-
-/// Removes the copies of a TermOS that was killed.
+/// Removes the copies of a TermOS that was killed: the name of each begins with
+/// the id of the process that made it.
 fn sweep(dir: &Path) {
     if !cfg!(target_os = "linux") {
         // Nobody could tell which one that is; and there are none.
@@ -698,8 +696,8 @@ fn sweep(dir: &Path) {
     let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
     for e in all {
         let name = e.file_name();
-        let of = name.to_str().and_then(|n| n.strip_prefix(COPIES));
-        let of = of.and_then(|n| n.split('-').next()?.parse::<u32>().ok());
+        let of = name.to_str().and_then(|n| n.split('-').next());
+        let of = of.and_then(|n| n.parse::<u32>().ok());
         if of.is_some_and(|id| !Path::new("/proc").join(id.to_string()).exists()) {
             let _ = std::fs::remove_dir_all(e.path());
         }
@@ -1206,10 +1204,9 @@ mod tests {
         let around = around(&home);
         let real = home.join(".claude.json");
         // One that a TermOS left which is gone, and one of a running one.
-        let left = home.join("r").join(format!("{COPIES}999999999-x"));
-        let other = home
-            .join("r")
-            .join(format!("{COPIES}{}-x", std::process::id()));
+        let copies = sandbox::state_copies(&around.paths);
+        let left = copies.join("999999999-x");
+        let other = copies.join(format!("{}-x", std::process::id()));
         for d in [&left, &other] {
             std::fs::create_dir_all(d).expect("mkdir");
         }
@@ -1222,6 +1219,8 @@ mod tests {
         let second = copy_state(&around, &account).expect("a copy").dir;
         let copy = second.path().join(STATE);
         assert_ne!(first.dir.path(), second.path());
+        // Where other agents' sandboxes hide it.
+        assert!(copy.starts_with(&copies), "{}", copy.display());
         assert_eq!(std::fs::read_to_string(&copy).expect("read"), "{\"a\": 1}");
         let mode = |p: &Path| {
             use std::os::unix::fs::PermissionsExt as _;

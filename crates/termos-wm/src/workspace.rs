@@ -330,6 +330,13 @@ impl Workspace {
         self.set_focus(new);
     }
 
+    /// The cells a program gets in the next floating window. It asks as soon as
+    /// it starts, and may lay out what it says only once.
+    pub fn float_cells(&self, area: Rect) -> (u16, u16) {
+        let r = self.default_float_rect(area);
+        (r.w.saturating_sub(2).max(1), r.h.saturating_sub(2).max(1))
+    }
+
     fn default_float_rect(&self, area: Rect) -> Rect {
         let w = (area.w * 7 / 10).max(MIN_FLOAT_W).min(area.w);
         let h = (area.h * 7 / 10).max(MIN_FLOAT_H).min(area.h);

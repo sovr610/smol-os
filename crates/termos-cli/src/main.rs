@@ -33,6 +33,7 @@ mod machine;
 mod mcp_login;
 mod models;
 mod opener;
+mod pane;
 mod password;
 mod permission;
 mod pkg_cmd;
@@ -1702,6 +1703,7 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
     let mut opts = ServerOptions::new(&t.name, paths.clone(), config_path.to_owned());
     opts.socket_path.clone_from(&t.socket);
     opts.handle_signals = true;
+    opts.browser = opener::is_there();
     opts.pane_env.extend(pane_path(paths));
     shim::ensure(paths);
     skills_cmd::ensure(paths, &config);

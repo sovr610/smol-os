@@ -667,8 +667,14 @@ pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A store with a keyring that is in memory, and the file at `path`.
+    pub(crate) fn with_a_keyring(path: PathBuf) -> SecretStore {
+        let ring = std::sync::Arc::new(FakeRing::default());
+        SecretStore::with(Some(Box::new(ring)), true, path)
+    }
 
     fn store(dir: &Path) -> SecretStore {
         SecretStore::with_backend(Backend::File, dir.join("secrets.age")).with_work_factor(2)

@@ -11,7 +11,7 @@
 //! asked again.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -536,9 +536,7 @@ fn ask(all: usize, staged: usize, all_staged: bool) -> anyhow::Result<Option<Wha
     } else {
         print!("Commit {}? [y/N] ", files(all));
     }
-    std::io::stdout().flush().ok();
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
+    let line = crate::pane::answer()?;
     Ok(answer(&line, both, all_staged))
 }
 

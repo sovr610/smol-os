@@ -54,6 +54,7 @@ impl Harness {
         let (tx, pty_rx) = mpsc::channel(1024);
         let agents = Agents::default();
         let opts = DesktopOptions {
+            browser: true,
             clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
             agents: agents.clone(),
             termos_exe: None,

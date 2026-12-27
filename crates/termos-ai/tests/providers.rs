@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Answer, MockServer};
+use common::{Answer, MockServer, behind_a_proxy};
 use secrecy::SecretString;
 use termos_ai::provider::{
     self, Block, ChatRequest, Delta, ErrorKind, Message, StopReason, ToolSpec,
@@ -430,4 +430,53 @@ async fn a_server_that_says_nothing_is_not_waited_for_long() {
     assert_eq!(e.kind, ErrorKind::Network);
     assert!(e.message.contains("timed out"), "{e}");
     assert!(start.elapsed().as_secs() <= 60, "{:?}", start.elapsed());
+}
+
+/// What the user writes to a model on this computer, and the key for it, would
+/// else be read on the way: a proxy that the environment names is another
+/// machine as a rule, and looks for the model on its own.
+#[test]
+fn a_model_on_this_computer_is_not_asked_through_a_proxy() {
+    let asked = behind_a_proxy(
+        "a_model_on_this_computer_is_not_asked_through_a_proxy",
+        || {
+            let server = MockServer::start_on_thread(|req| {
+                if req.path.ends_with("/models") || req.path.contains("/models?") {
+                    let page = r#"{"data":[{"id":"fixture-a"}],"has_more":false}"#;
+                    Answer::Json(200, page.into())
+                } else {
+                    Answer::Json(400, r#"{"error":{"message":"reached"}}"#.into())
+                }
+            });
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let by_name = server.base.replace("127.0.0.1", "localhost");
+            for base in [&server.base, &by_name] {
+                for kind in [
+                    ProviderKind::Local,
+                    ProviderKind::OpenaiCompatible,
+                    ProviderKind::Anthropic,
+                ] {
+                    let p = provider::build("x", &config(kind, base), key()).expect("a provider");
+                    let models = rt.block_on(p.list_models()).expect("models");
+                    assert_eq!(models[0].id, "fixture-a", "{kind:?}");
+                    let e = rt.block_on(p.chat(&request("fixture-a"), &mut |_| {}));
+                    let e = e.expect_err("a refusal");
+                    assert!(e.message.contains("reached"), "{kind:?}: {e}");
+                }
+            }
+            // One that is elsewhere is still asked through it.
+            let there = config(ProviderKind::OpenaiCompatible, "http://models.example/v1");
+            let p = provider::build("x", &there, key()).expect("a provider");
+            rt.block_on(p.list_models()).expect_err("the proxy's 502");
+        },
+    );
+    assert!(
+        asked
+            .iter()
+            .all(|a| a.starts_with("http://models.example/")),
+        "{asked:?}"
+    );
 }

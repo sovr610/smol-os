@@ -1364,6 +1364,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 - [x] Antigravity CLI (trial 2): in windows only, with one account, typed into by the user alone (D-156).
 - [x] Trial 1: Codex on a local model. It works, no better than TermOS's own agent and slower; built at the owner's wish (D-160).
 - [x] Trial 3: sign-in and questions of MCP servers in TermOS's own agent; kept, tried with stand-ins only (D-161).
+- [x] All parts reviewed together; Codex's short instructions measured against its own (D-162).
 
 ---
 

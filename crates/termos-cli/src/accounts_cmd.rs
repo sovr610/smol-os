@@ -2,7 +2,7 @@
 //! `termos account`: several accounts of Claude Code and Codex CLI, each
 //! a profile in its own folder (M11a, D-096, D-097).
 
-use std::io::{IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::process::ExitCode;
 
 use anyhow::bail;
@@ -115,10 +115,7 @@ fn ask(question: &str) -> anyhow::Result<String> {
         bail!("needs an answer: give it on the command line");
     }
     print!("{question}");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(line.trim().to_owned())
+    Ok(crate::pane::answer()?.trim().to_owned())
 }
 
 fn tool(cli: &str) -> anyhow::Result<Tool> {
@@ -232,9 +229,7 @@ pub(crate) fn account_command(
                     crate::agent_hooks::ensure(&config, &a);
                     if !no_sign_in && std::io::stdin().is_terminal() {
                         print!("Sign in to it now? [Y/n] ");
-                        let _ = std::io::stdout().flush();
-                        let mut answer = String::new();
-                        let _ = std::io::stdin().read_line(&mut answer);
+                        let answer = crate::pane::answer().unwrap_or_default();
                         if !answer.trim().to_ascii_lowercase().starts_with('n') {
                             return sign_in(paths, &a);
                         }
@@ -373,9 +368,7 @@ pub(crate) fn account_command(
                     "Remove {} with its login and conversations? Type its name to confirm: ",
                     describe(&a)
                 );
-                let _ = std::io::stdout().flush();
-                let mut answer = String::new();
-                let _ = std::io::stdin().read_line(&mut answer);
+                let answer = crate::pane::answer().unwrap_or_default();
                 if answer.trim() != a.name {
                     println!("termos: kept");
                     return Ok(ExitCode::FAILURE);

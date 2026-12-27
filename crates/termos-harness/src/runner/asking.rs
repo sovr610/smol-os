@@ -25,11 +25,29 @@ pub struct Question {
     pub commands: Vec<String>,
     /// The project's checks are among them.
     pub checks: bool,
+    /// Each of them runs in the sandbox that TermOS puts around Claude Code,
+    /// only without one of its own.
+    pub around: bool,
 }
 
 impl Question {
     /// What a yes means, for both who ask.
-    pub const MEANS: &str = "They run this project's code, also what an agent has just written, as you: with your files, keys and network.";
+    pub fn means(&self) -> &'static str {
+        if self.around {
+            "They run this project's code, also what an agent has just written, in TermOS's sandbox around Claude Code: they can change this project and Claude Code's folder, and do not see your keys, but they have the network and Claude Code's sign-in."
+        } else {
+            "They run this project's code, also what an agent has just written, as you: with your files, keys and network."
+        }
+    }
+
+    /// The question in one line.
+    pub fn title(&self) -> &'static str {
+        if self.around {
+            "Some commands have no sandbox of their own here. May they run without one?"
+        } else {
+            "There is no sandbox here for some commands. May they run without one?"
+        }
+    }
 
     /// What goes on without a yes.
     pub fn without(&self) -> &'static str {
@@ -66,6 +84,7 @@ fn question(ctx: &Context, choices: &[(TaskKind, Choice)], checked: bool) -> Opt
         missing: Vec::new(),
         commands: Vec::new(),
         checks: false,
+        around: true,
     };
     if checked {
         let steps = match termos_core::project::repository(dir) {
@@ -80,6 +99,7 @@ fn question(ctx: &Context, choices: &[(TaskKind, Choice)], checked: bool) -> Opt
             q.missing.push(format!("the project's checks ({why})"));
             q.commands.extend(steps.all().map(|s| s.command.clone()));
             q.checks = true;
+            q.around = false;
         }
     }
     let own: Vec<String> = project_commands(&ctx.config, dir, trusted)
@@ -94,9 +114,9 @@ fn question(ctx: &Context, choices: &[(TaskKind, Choice)], checked: bool) -> Opt
             }
             seen.push(&c.backend.name);
             let attempt = attempt_for(ctx, dir, c, *kind, trusted);
-            if let Sandboxed::No(why) =
-                backends::sandboxed(&attempt, ctx.programs.as_ref(), ctx.api.as_ref())
-            {
+            let how = backends::sandboxed(&attempt, ctx.programs.as_ref(), ctx.api.as_ref());
+            q.around &= !matches!(how, Sandboxed::No(_));
+            if let Sandboxed::No(why) | Sandboxed::Around(why) = how {
                 q.missing
                     .push(format!("what {} runs ({why})", c.backend.title()));
                 q.commands.extend(own.iter().cloned());

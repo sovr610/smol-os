@@ -4,7 +4,7 @@
 //! `termos_devkit::devroot`).
 
 use std::ffi::OsStr;
-use std::io::{IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -546,9 +546,7 @@ fn remove(data: &Path, yes: bool) -> anyhow::Result<ExitCode> {
             bail!("`termos devroot remove --yes` deletes it without asking");
         }
         print!("Delete the dev rootfs and everything installed in it? [y/N] ");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
+        let line = crate::pane::answer().unwrap_or_default();
         if !matches!(line.trim(), "y" | "Y" | "yes") {
             println!("Kept.");
             return Ok(ExitCode::SUCCESS);

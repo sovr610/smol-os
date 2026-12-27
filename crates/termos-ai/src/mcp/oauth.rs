@@ -606,7 +606,7 @@ pub async fn revoke(entry: &Entry) -> Result<bool, String> {
     if !Http::new(&server, None).may_ask(&url) {
         return Err("its address for that is no https address".into());
     }
-    let client = super::http::client()?;
+    let client = super::http::client(&url)?;
     // The renewal token first: with it many services end the others, too.
     let refresh = entry.tokens.refresh.as_ref().map(|t| (t, "refresh_token"));
     let access = (&entry.tokens.access, "access_token");

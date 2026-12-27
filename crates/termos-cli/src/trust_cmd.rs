@@ -4,7 +4,7 @@
 //! `termos worktree new` and `termos harness` let one. And whether agents
 //! are told a project's rules (D-154).
 
-use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -289,9 +289,8 @@ fn save(check: &Check, paths: &Paths, trusted: bool) -> anyhow::Result<()> {
 
 pub(crate) fn ask(question: &str) -> anyhow::Result<bool> {
     print!("{question} [y/N] ");
-    std::io::stdout().flush().ok();
-    let mut line = String::new();
-    if std::io::stdin().lock().read_line(&mut line)? == 0 {
+    let line = crate::pane::answer()?;
+    if line.is_empty() {
         // The end of the input is no answer: nothing is kept.
         println!();
         anyhow::bail!("not answered");

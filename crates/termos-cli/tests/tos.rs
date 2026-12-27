@@ -223,6 +223,8 @@ fn a_projects_layout_asks_in_a_window_and_then_opens() {
         screen.contains("layout dev, when you open it: echo"),
         "{screen}"
     );
+    // A key that was meant for what was there before is no answer.
+    std::thread::sleep(termos_core::agents::Calm::TIME * 2);
     t.send(b"y\r");
     let screen = t.wait_for("the layout", T, |s| s.contains("layout-ran"));
     assert!(screen.contains("theirs"), "{screen}");

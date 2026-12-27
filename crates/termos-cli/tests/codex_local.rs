@@ -169,6 +169,21 @@ fn codex_opens_on_the_one_model() {
     assert_eq!(call["catalog"]["models"].as_array().map(Vec::len), Some(2));
 }
 
+/// Without a network its sandbox has none to this computer either: Codex would
+/// ask a model that it cannot reach for ever.
+#[test]
+fn a_sandbox_without_a_network_is_said_before_it_starts() {
+    let config = "[agents.external.codex]\nsandbox = true\nnetwork = false\n";
+    let w = World::new(config, &["org/m"]);
+    let (well, said) = w.external(&["codex", "--local", "exec", "hello"]);
+    assert!(!well, "{said}");
+    assert!(
+        said.contains("has `network = false`: take that line out"),
+        "{said}"
+    );
+    assert!(w.calls().is_empty(), "{:?}", w.calls());
+}
+
 /// `codex exec --json` is for programs: they read what Codex prints, all of it.
 #[test]
 fn what_codex_prints_is_all_there_is() {

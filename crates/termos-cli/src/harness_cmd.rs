@@ -253,6 +253,7 @@ fn context(
 fn ask_line(question: &str) -> Option<String> {
     eprint!("{question} ");
     let _ = std::io::stderr().flush();
+    let _waits = crate::pane::Waits::begins(termos_term::program_status::Kind::Question);
     let (tx, rx) = std::sync::mpsc::channel();
     if let Ok(mut asking) = ASKING.lock() {
         *asking = Some(tx.clone());
@@ -277,7 +278,10 @@ fn ask_line(question: &str) -> Option<String> {
 /// Whether code of the project may run without a sandbox: asked in a
 /// terminal; elsewhere it does not, and TermOS asks the next time.
 fn ask_unsandboxed(q: &Question) -> Answer {
-    eprintln!("There is no sandbox here for:");
+    match q.around {
+        true => eprintln!("There is no sandbox of its own here for:"),
+        false => eprintln!("There is no sandbox here for:"),
+    }
     for m in &q.missing {
         eprintln!("  {}", visible(m));
     }
@@ -287,7 +291,7 @@ fn ask_unsandboxed(q: &Question) -> Answer {
         .map(|c| format!("`{}`", visible(c)))
         .collect();
     eprintln!("It is about {}.", commands.join(", "));
-    eprintln!("{}", Question::MEANS);
+    eprintln!("{}", q.means());
     if !std::io::stdin().is_terminal() {
         eprintln!(
             "termos: nobody can answer here (in a terminal, TermOS asks): {}",
@@ -296,7 +300,10 @@ fn ask_unsandboxed(q: &Question) -> Answer {
         return Answer::NotNow;
     }
     eprintln!("Without a yes {}.", q.without());
-    match ask_line("Run them without a sandbox, here and from now on? [y/N]") {
+    let own = if q.around { " of their own" } else { "" };
+    match ask_line(&format!(
+        "Run them without a sandbox{own}, here and from now on? [y/N]"
+    )) {
         None => Answer::Cancel,
         // The terminal is gone.
         Some(line) if line.is_empty() => Answer::NotNow,

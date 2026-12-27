@@ -138,9 +138,7 @@ pub(crate) fn install_command(args: &InstallArgs) -> anyhow::Result<ExitCode> {
             print!(
                 "Type the name of the disk to erase and install onto (or press Enter to stop): "
             );
-            std::io::stdout().flush()?;
-            let mut answer = String::new();
-            std::io::stdin().read_line(&mut answer)?;
+            let answer = crate::pane::answer()?;
             let answer = disk_name(&answer).to_owned();
             if answer.is_empty() {
                 return Ok(ExitCode::from(1));

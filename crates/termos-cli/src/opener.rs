@@ -24,6 +24,11 @@ fn opener() -> &'static str {
     }
 }
 
+/// Whether this computer has that program.
+pub(crate) fn is_there() -> bool {
+    termos_core::programs::find(opener()).is_some()
+}
+
 /// Whether the client may open `url`.
 pub(crate) fn may_open(url: &str) -> bool {
     termos_render::link::allowed(url)

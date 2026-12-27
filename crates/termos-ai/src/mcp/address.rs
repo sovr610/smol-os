@@ -4,17 +4,7 @@
 
 use reqwest::Url;
 
-/// `localhost`, `127.0.0.1`, `[::1]` and the like.
-pub(super) fn is_loopback(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
+pub(super) use crate::provider::http::is_loopback;
 
 /// Whether nobody on the way can read what goes to `url`: https, or http on
 /// this computer.

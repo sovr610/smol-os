@@ -31,6 +31,10 @@ struct Harness {
 
 impl Harness {
     fn new(shell: Option<&str>, extra: &str, caps: Caps) -> Self {
+        Self::with_browser(shell, extra, caps, true)
+    }
+
+    fn with_browser(shell: Option<&str>, extra: &str, caps: Caps, browser: bool) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = Paths {
             config_dir: dir.path().join("config"),
@@ -58,6 +62,7 @@ impl Harness {
             home.join(".config").display().to_string(),
         ));
         let opts = DesktopOptions {
+            browser,
             clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
             agents: termos_core::agents::Agents::default(),
             termos_exe: None,
@@ -211,18 +216,18 @@ async fn ctrl_click_and_hints_open_and_copy_links() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn on_the_console_and_over_ssh_addresses_are_copied() {
-    for caps in [
-        Caps {
-            term: "termos-kms".into(),
-            ..Caps::default()
-        },
-        Caps {
-            remote: true,
-            ..Caps::default()
-        },
-    ] {
-        let mut h = Harness::new(None, "", caps);
+async fn where_there_is_no_browser_addresses_are_copied() {
+    let console = Caps {
+        term: "termos-kms".into(),
+        ..Caps::default()
+    };
+    let ssh = Caps {
+        remote: true,
+        ..Caps::default()
+    };
+    // A server without a desktop has no program for it either.
+    for (caps, browser) in [(console, true), (ssh, true), (Caps::default(), false)] {
+        let mut h = Harness::with_browser(None, "", caps, browser);
         h.wait_for("a prompt", |s, _| common::has_prompt(s)).await;
         h.type_text(&format!("{}\n", common::echo_split("https://x.org/", "y")));
         h.wait_for("the address", |s, _| {

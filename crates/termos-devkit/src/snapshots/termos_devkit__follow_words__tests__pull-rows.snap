@@ -15,7 +15,7 @@ failed tests (1):
 login
 Run cargo test
 test login ... FAILED
-(its whole log: run a1b2c3)
+(its whole log: /s/runs/a1b2c3.log)
 
 [x] src/login.rs line 12
 alice (may write here), THEN:

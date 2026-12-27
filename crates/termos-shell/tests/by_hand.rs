@@ -169,6 +169,7 @@ impl Harness {
         #[cfg(windows)]
         let exe = PathBuf::from("hostname");
         let opts = DesktopOptions {
+            browser: true,
             clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
             agents: agents.clone(),
             termos_exe: Some(exe),

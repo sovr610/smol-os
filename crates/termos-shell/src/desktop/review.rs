@@ -512,8 +512,9 @@ impl Desktop {
         }
         // What others wrote is sent by the user's own Enter.
         let sure = !c.paste && self.takes_messages(to);
-        let pasted =
-            format!("read it in {who}'s prompt, then press Enter (it is on the clipboard too)");
+        let pasted = format!(
+            "press Enter in {who}'s prompt to send it: read it first (it is on the clipboard too)"
+        );
         let mut says = format!("sent the review to {who}");
         match self.panes.get_mut(&to).map(|p| &mut p.kind) {
             Some(PaneKind::App(app)) => {

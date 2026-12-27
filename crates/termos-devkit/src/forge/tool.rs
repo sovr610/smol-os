@@ -476,10 +476,11 @@ impl Tool {
             Trouble::Offline(line(&why, 200))
         };
         termos_core::paths::ensure_private_dir(&self.dir).map_err(offline)?;
-        let mut child = command.spawn().map_err(|e| match e.kind() {
+        let mut started = Started::new(&mut command).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Trouble::Missing,
             _ => offline(e),
         })?;
+        let child = &mut started.child;
         if let Some(mut stdin) = child.stdin.take() {
             // On a thread: it may not read all of it before it writes.
             std::thread::spawn(move || {
@@ -532,7 +533,7 @@ impl Tool {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 _ => {
-                    stop(&mut child);
+                    started.stop();
                     return Err(Trouble::Offline(format!(
                         "{} took more than {} seconds",
                         self.kind.program(),
@@ -557,25 +558,61 @@ impl Tool {
     }
 }
 
-/// Stops a program that takes too long, with what it started.
-fn stop(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        use rustix::process::{Pid, Signal, kill_process_group};
-        let group = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
-        if let Some(group) = group {
-            let _ = kill_process_group(group, Signal::TERM);
-            for _ in 0..40 {
-                if !matches!(child.try_wait(), Ok(None)) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
+/// A program that can be stopped with what it started: `gh` can be a script,
+/// or wait for one that keeps its sign-in. On Windows they are in a job.
+struct Started {
+    child: std::process::Child,
+    #[cfg(windows)]
+    job: Option<termos_core::job::Job>,
+}
+
+impl Started {
+    #[cfg(not(windows))]
+    fn new(c: &mut Command) -> std::io::Result<Self> {
+        Ok(Self { child: c.spawn()? })
+    }
+
+    #[cfg(windows)]
+    fn new(c: &mut Command) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle as _;
+        use std::os::windows::process::CommandExt as _;
+        let mut child = c
+            .creation_flags(termos_core::job::CREATE_SUSPENDED)
+            .spawn()?;
+        match termos_core::job::Job::start(child.as_raw_handle(), child.id()) {
+            Ok(job) => Ok(Self { child, job }),
+            Err(e) => {
+                let _ = child.kill();
+                Err(e)
             }
-            let _ = kill_process_group(group, Signal::KILL);
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+
+    /// Stops it when it takes too long.
+    fn stop(&mut self) {
+        let child = &mut self.child;
+        #[cfg(unix)]
+        {
+            use rustix::process::{Pid, Signal, kill_process_group};
+            let group = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
+            if let Some(group) = group {
+                let _ = kill_process_group(group, Signal::TERM);
+                for _ in 0..40 {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let _ = kill_process_group(group, Signal::KILL);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 impl Ask for Tool {

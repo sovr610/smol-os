@@ -90,6 +90,7 @@ impl Harness {
         let config = Config::load(&paths.config_file()).expect("valid test config");
         let (tx, pty_rx) = mpsc::channel(1024);
         let opts = DesktopOptions {
+            browser: true,
             clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
             agents: termos_core::agents::Agents::default(),
             termos_exe,

@@ -211,10 +211,8 @@ impl Fixture {
 
     /// The copies of `.claude.json` that are there.
     fn copies(&self) -> usize {
-        let all = std::fs::read_dir(self.top.join("run/termos"));
-        let all = all.into_iter().flatten().flatten();
-        all.filter(|e| e.file_name().to_string_lossy().starts_with("claude-box-"))
-            .count()
+        let all = std::fs::read_dir(self.top.join("run/termos/claude-box"));
+        all.into_iter().flatten().flatten().count()
     }
 
     /// A `NAME` first on the `PATH`.
@@ -348,6 +346,87 @@ git -C "$PWD" checkout -q -- . 2> /dev/null
         // A session of its own: no terminal to type into.
         assert_eq!(f.report("session"), "yes");
         assert_eq!(f.copies(), 0);
+    }
+}
+
+/// Beside a plan's task, the window of another agent in its own sandbox: the
+/// copy of `.claude.json` has the keys of the user's MCP servers, and what is
+/// known of other projects' pull requests is none of its business. Both can
+/// come while it is open.
+#[test]
+fn the_window_of_another_agent_sees_none_of_it() {
+    if !usable() {
+        return;
+    }
+    let f = Fixture::new("", "");
+    let other = f.top.join("bin/other");
+    let config = format!(
+        "[agents.external.other]\ncommand = [{:?}]\nsandbox = true\n",
+        other.display().to_string()
+    );
+    f.write(&f.home.join(".config/termos/config.toml"), &config);
+    let (run, state) = (f.top.join("run/termos"), f.home.join(".local/state/termos"));
+    let (go, seen) = (f.top.join("go"), f.project.join("seen"));
+    f.tool(
+        "other",
+        &format!(
+            "echo x > begun\nwhile [ ! -e '{go}' ]; do sleep 0.05; done\n\
+             cat '{run}'/claude-box/*/state.json '{state}'/follows/a.json '{state}'/mcp/a.json \
+             '{state}'/runs/old.log > seen 2> /dev/null\necho end >> seen\n",
+            go = go.display(),
+            run = run.display(),
+            state = state.display(),
+        ),
+    );
+    let mut window = f.command(TERMOS);
+    let window = window.args(["agent", "external", "other"]).spawn();
+    let mut window = window.expect("termos");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !f.project.join("begun").exists() {
+        assert!(std::time::Instant::now() < end, "it does not start");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    f.write(&run.join("claude-box/1-x/state.json"), "KEY-CANARY\n");
+    for file in ["follows/a.json", "mcp/a.json"] {
+        f.write(&state.join(file), "OTHERS\n");
+    }
+    f.write(&go, "");
+    assert!(window.wait().expect("its end").success());
+    let seen = std::fs::read_to_string(&seen).expect("what it saw");
+    assert_eq!(seen, "OUTPUTend\n", "only the runs, for TermOS's tools");
+}
+
+/// Without `socat` Claude Code's commands have no sandbox of their own, and run
+/// in the one around it all the same. A user who reads "with your keys" says
+/// no, and the agent works without the project's tests.
+#[test]
+fn the_question_does_not_promise_less_than_there_is() {
+    if !usable() {
+        return;
+    }
+    for (mode, means) in [
+        ("auto", "in TermOS's sandbox around Claude Code"),
+        ("off", "as you: with your files, keys and network"),
+    ] {
+        let mut f = Fixture::new(&with(&format!("claude-box = \"{mode}\"")), "");
+        f.write(&f.project.join("Makefile"), "test:\n\ttrue\n");
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-qm", "tests"]);
+        // All of the system's programs but that one.
+        let bin = f.top.join("system");
+        std::fs::create_dir(&bin).expect("mkdir");
+        for dir in ["/usr/bin", "/usr/sbin"] {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_name() != "socat" {
+                    let _ = std::os::unix::fs::symlink(e.path(), bin.join(e.file_name()));
+                }
+            }
+        }
+        let path = format!("{}:{}", f.top.join("bin").display(), bin.display());
+        f.env.push(("PATH".into(), path));
+        let (_, said) = f.run(&["coding"]);
+        assert!(said.contains("what Claude Code runs"), "{said}");
+        assert!(said.contains(means), "{mode}: {said}");
     }
 }
 

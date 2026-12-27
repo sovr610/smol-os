@@ -16,6 +16,7 @@ use termos_ai::secrets::SecretStore;
 use termos_core::config::Config;
 use termos_core::config::agents::McpServerConfig;
 use termos_core::paths::Paths;
+use termos_term::program_status::Kind;
 use tokio::sync::mpsc;
 
 use crate::agents::{For, open_store, pause, read_hidden, referenced};
@@ -50,7 +51,11 @@ pub(crate) fn login(args: &LoginArgs, config: &Config, paths: &Paths) -> anyhow:
         .enable_all()
         .build()?;
     let mut keys = Keyboard::start()?;
+    // An agent could else paste an address that ends at somebody else's
+    // account.
+    let waits = crate::pane::Waits::begins(Kind::Auth);
     let result = rt.block_on(prepared.sign_in(args, &mut keys));
+    drop(waits);
     match (&result, args.wait) {
         (Ok(true), _) => used_by(&args.name, config),
         // The window closes when this ends: it is said first.
@@ -112,7 +117,7 @@ impl Prepared {
         if let Some((_, by)) = referenced(config).into_iter().find(|(n, _)| *n == kept_as) {
             bail!("the config uses the secret `{kept_as}` for {by}: give that one another name");
         }
-        let store = open_store(config, paths, For::Storing)?;
+        let store = open_store(config, paths, For::SignIn(name))?;
         let secret = match &cfg.client_secret {
             Some(r) => {
                 unlock_for(&store, r.name())?;
@@ -224,7 +229,7 @@ fn used_by(name: &str, config: &Config) {
 /// An address as a link in all of its rows: a small window shows only the
 /// last of them, and over SSH the user's own terminal can open it.
 fn link(url: &str) -> String {
-    if termos_render::link::allowed(url) {
+    if crate::pane::reads_sequences() && termos_render::link::allowed(url) {
         format!("\x1b]8;;{url}\x1b\\{url}\x1b]8;;\x1b\\")
     } else {
         url.to_owned()
@@ -377,7 +382,11 @@ pub(crate) fn logout(name: &str, config: &Config, paths: &Paths) -> anyhow::Resu
         println!("You are not signed in to {name}.");
         return Ok(ExitCode::SUCCESS);
     }
-    let store = open_store(config, paths, For::Removing)?;
+    let store = open_store(config, paths, For::Removing).with_context(|| {
+        format!(
+            "your sign-in to {name} is in the locked secrets file, and stays there without its passphrase. Esc in the agent's window goes on without {name}; without {name} in `mcp-servers` it is not asked for"
+        )
+    })?;
     let sign_ins = SignIns::new(&paths.state_dir, Arc::new(store));
     let entry = sign_ins.load_any(name)?;
     let told = match &entry {

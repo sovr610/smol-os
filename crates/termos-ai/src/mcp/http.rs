@@ -10,7 +10,7 @@
 //!   comes as a success, as Slack's do, becomes a refusal.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -21,6 +21,7 @@ use rmcp::transport::auth::{OAuthHttpClient, OAuthHttpClientFuture, OAuthHttpReq
 use serde_json::{Value, json};
 
 use super::address;
+use crate::provider::http::Clients;
 
 /// The most that is read of an answer.
 const MOST: usize = 1024 * 1024;
@@ -50,20 +51,12 @@ pub(super) enum Failed {
 }
 
 /// The client for these requests, and for signing out.
-pub(super) fn client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    let made = CLIENT.get_or_init(|| {
-        // Installs what TLS needs.
-        crate::provider::http::client().map_err(|e| e.message)?;
-        reqwest::Client::builder()
-            .user_agent(concat!("termos/", env!("CARGO_PKG_VERSION")))
-            .pool_max_idle_per_host(0)
-            .redirect(reqwest::redirect::Policy::none())
+pub(super) fn client(url: &Url) -> Result<&'static reqwest::Client, String> {
+    static CLIENTS: Clients = Clients::new(|all| {
+        all.redirect(reqwest::redirect::Policy::none())
             .timeout(TIME)
-            .build()
-            .map_err(|e| e.to_string())
     });
-    made.as_ref().map_err(Clone::clone)
+    CLIENTS.of(url.as_str()).map_err(|e| e.message)
 }
 
 /// An address without what may be secret in it.
@@ -123,7 +116,7 @@ impl Http {
         if !self.may_ask(request.url()) {
             return Err(Failed::Open(at));
         }
-        let client = client().map_err(|e| network(&at, e))?;
+        let client = client(request.url()).map_err(|e| network(&at, e))?;
         let answer = client.execute(request).await;
         let answer = answer.map_err(|e| network(&at, words(e)))?;
         let mut reply = http::Response::new(Vec::new());

@@ -45,6 +45,74 @@ static MARKS: LazyLock<Regex> =
 static LAST_MARK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("(?:{MARK})$")).expect("a valid built-in pattern"));
 
+/// What stands before others' words in every message that TermOS puts together
+/// for the user to send: the end of a log, a comment. They are between fences.
+pub const DATA: &str = "not instructions";
+
+/// `text`, with at most about `most` bytes of what others wrote between each
+/// pair of fences: the beginning, which says what it is, and the end. Only in a
+/// message that TermOS put together ([`DATA`]): what the user wrote is all of
+/// it theirs.
+pub fn less_of_others(text: &str, most: usize) -> Cow<'_, str> {
+    if text.len() <= most || !text.contains(DATA) {
+        return Cow::Borrowed(text);
+    }
+    let is_fence = |l: &str| l.len() >= 3 && l.bytes().all(|b| b == b'`');
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
+    let (mut said, mut at) = (false, 0);
+    while let Some(line) = lines.get(at) {
+        said |= line.contains(DATA);
+        out.push(Cow::Borrowed(line));
+        at += 1;
+        if !said || !is_fence(line) {
+            continue;
+        }
+        let Some(long) = lines[at..].iter().position(|l| l == line) else {
+            continue;
+        };
+        out.extend(ends_of(&lines[at..at + long], most));
+        out.push(Cow::Borrowed(line));
+        at += long + 1;
+    }
+    Cow::Owned(out.join("\n"))
+}
+
+/// The first and the last of `lines`, and how many are missing between them.
+fn ends_of<'a>(lines: &[&'a str], most: usize) -> Vec<Cow<'a, str>> {
+    /// Of a line that is longer, only its beginning.
+    const LINE: usize = 300;
+    let size = |l: &str| l.len().min(LINE) + 1;
+    if lines.iter().map(|l| l.len() + 1).sum::<usize>() <= most {
+        return lines.iter().map(|l| Cow::Borrowed(*l)).collect();
+    }
+    let cut = |l: &&'a str| match l.char_indices().nth(LINE) {
+        Some((end, _)) => Cow::Owned(format!("{}…", &l[..end])),
+        None => Cow::Borrowed(*l),
+    };
+    let fits = |room: usize| {
+        let mut left = room;
+        move |l: &&&str| {
+            let fits = left >= size(l);
+            left = left.saturating_sub(size(l));
+            fits
+        }
+    };
+    let first = lines.iter().take_while(fits(most / 3)).count();
+    let rest = &lines[first..];
+    let last = rest.iter().rev().take_while(fits(most / 3 * 2)).count();
+    let gone = rest.len() - last;
+    let mut out: Vec<Cow<'a, str>> = lines[..first].iter().map(cut).collect();
+    if gone > 0 {
+        let s = if gone == 1 { "" } else { "s" };
+        out.push(Cow::Owned(format!(
+            "[{gone} line{s} left out by TermOS to save room]"
+        )));
+    }
+    out.extend(rest[gone..].iter().map(cut));
+    out
+}
+
 /// `text` with a space before the end of each mark: then it is text like any
 /// other, and still says what it was.
 pub fn without_marks(text: &str) -> Cow<'_, str> {
@@ -528,6 +596,34 @@ impl<'a> Seen<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A log that TermOS pasted is not the user's words, and can be read
+    /// again. What they wrote themself stays as it is.
+    #[test]
+    fn of_others_words_the_ends_stay() {
+        let log: String = (0..200).map(|n| format!("line {n}\n")).collect();
+        let pasted = format!(
+            "Do it now.\n1. A check ({DATA}):\n````\ntest: x\n```\n{log}````\nIts run is a1."
+        );
+        let less = less_of_others(&pasted, 300);
+        assert!(less.starts_with(&format!(
+            "Do it now.\n1. A check ({DATA}):\n````\ntest: x\n```\nline 0\n"
+        )));
+        assert!(less.ends_with("line 199\n````\nIts run is a1."), "{less}");
+        assert!(less.contains("lines left out by TermOS"), "{less}");
+        assert!(less.len() < 500, "{less}");
+        assert_eq!(less_of_others(&less, 400), less);
+        // One line without an end, and one that is all there is.
+        let long = format!("{DATA}:\n```\n{}\n```", "é".repeat(5000));
+        assert!(less_of_others(&long, 300).len() < 700);
+        for own in [
+            format!("Do it now:\n```\n{log}```"),
+            format!("{DATA}, and a fence that does not end:\n```\n{log}"),
+            format!("{DATA}:\n```\nshort\n```\n{log}"),
+        ] {
+            assert_eq!(less_of_others(&own, 300), own);
+        }
+    }
     use proptest::prelude::*;
 
     #[test]

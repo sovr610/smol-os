@@ -1342,6 +1342,7 @@ impl Command {
             Command::LayoutOpen(n) => format!("{base}: {n}"),
             Command::SnippetRun(n) => format!("snippet: {n}"),
             Command::SshOpen(h) => format!("ssh {h}"),
+            Command::McpLogin(n) => format!("Sign in to {n} for TermOS's agent, in the browser"),
             _ => base.to_owned(),
         }
     }

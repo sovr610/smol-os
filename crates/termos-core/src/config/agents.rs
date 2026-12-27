@@ -624,6 +624,24 @@ pub struct SecretsConfig {
 mod tests {
     use super::*;
 
+    /// The guide prints the default for people who make a list of their own.
+    /// What is missing there is open to every agent of theirs.
+    #[test]
+    fn the_guide_has_the_whole_list_of_denied_commands() {
+        const GUIDE: &str = include_str!("../../../../docs/agents.md");
+        let (_, list) = GUIDE
+            .split_once("deny-commands = [      # the default")
+            .expect("the list");
+        let (list, _) = list.split_once(']').expect("its end");
+        let lines = list.lines().map(|l| l.split('#').next().unwrap_or(""));
+        let names: Vec<String> = lines
+            .flat_map(|l| l.split(','))
+            .map(|n| n.trim().trim_matches('"').to_owned())
+            .filter(|n| !n.is_empty())
+            .collect();
+        assert_eq!(names, DENIED_COMMANDS);
+    }
+
     #[test]
     fn secret_refs_are_names_only() {
         assert_eq!(

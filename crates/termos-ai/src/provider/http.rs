@@ -34,31 +34,74 @@ pub(crate) fn tls_available() -> bool {
     cfg!(feature = "tls")
 }
 
-/// The shared client.
-pub(crate) fn client() -> Result<&'static reqwest::Client, ProviderError> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            if !cfg!(feature = "tls") {
-                return Err("this build of TermOS has no TLS support (the `tls` feature)".into());
-            }
-            #[cfg(feature = "tls")]
-            {
-                // Fails only if another provider is already installed,
-                // which is just as good.
-                let _ = rustls::crypto::ring::default_provider().install_default();
-            }
-            reqwest::Client::builder()
-                .user_agent(concat!("termos/", env!("CARGO_PKG_VERSION")))
-                .pool_max_idle_per_host(0)
-                .connect_timeout(Duration::from_secs(20))
-                // Providers send keep-alive pings while a model thinks.
-                .read_timeout(Duration::from_secs(300))
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(|e| ProviderError::new(ErrorKind::Config, format!("cannot set up HTTP: {e}")))
+/// Whether `url` is on this computer: `localhost`, `127.0.0.1`, `[::1]` and
+/// the like.
+pub(crate) fn is_loopback(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// One client for other computers, and one like it for this one. A proxy that
+/// the environment names is asked only by the first: it would read what never
+/// has to leave this computer, keys and tokens with it, and look for the
+/// server on its own machine.
+pub(crate) struct Clients {
+    with: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    there: OnceLock<Result<reqwest::Client, String>>,
+    here: OnceLock<Result<reqwest::Client, String>>,
+}
+
+impl Clients {
+    /// `with` adds what these have of their own.
+    pub(crate) const fn new(with: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Self {
+        Self {
+            with,
+            there: OnceLock::new(),
+            here: OnceLock::new(),
+        }
+    }
+
+    /// The one for `url`.
+    pub(crate) fn of(&'static self, url: &str) -> Result<&'static reqwest::Client, ProviderError> {
+        let is_here = reqwest::Url::parse(url).is_ok_and(|u| is_loopback(&u));
+        let made = if is_here { &self.here } else { &self.there };
+        made.get_or_init(|| self.build(is_here))
+            .as_ref()
+            .map_err(|e| ProviderError::new(ErrorKind::Config, format!("cannot set up HTTP: {e}")))
+    }
+
+    fn build(&self, is_here: bool) -> Result<reqwest::Client, String> {
+        if !cfg!(feature = "tls") {
+            return Err("this build of TermOS has no TLS support (the `tls` feature)".into());
+        }
+        #[cfg(feature = "tls")]
+        {
+            // Fails only if another provider is already installed,
+            // which is just as good.
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+        let all = reqwest::Client::builder()
+            .user_agent(concat!("termos/", env!("CARGO_PKG_VERSION")))
+            .pool_max_idle_per_host(0);
+        let all = if is_here { all.no_proxy() } else { all };
+        (self.with)(all).build().map_err(|e| e.to_string())
+    }
+}
+
+/// The shared client for `url`.
+pub(crate) fn client(url: &str) -> Result<&'static reqwest::Client, ProviderError> {
+    static CLIENTS: Clients = Clients::new(|all| {
+        all.connect_timeout(Duration::from_secs(20))
+            // Providers send keep-alive pings while a model thinks.
+            .read_timeout(Duration::from_secs(300))
+    });
+    CLIENTS.of(url)
 }
 
 /// Maps a transport error.

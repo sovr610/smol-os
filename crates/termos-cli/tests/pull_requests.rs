@@ -440,10 +440,16 @@ fn status_looks_once() {
     let list = text_of(&env.run_in(&root, &["worktree", "list"]));
     assert!(list.contains(&url), "found, so it is on record: {list}");
 
-    // Work that is not pushed: it is about other code.
+    // Work that is not pushed: it is about other code, also when that passed.
     commit(&wt, "more\n");
-    let (_, said) = status(&[]);
+    let (code, said) = status(&[]);
+    assert_eq!(code, Some(1), "{said}");
     assert!(said.contains("which is not the code here"), "{said}");
+    let fine = [check("test", "COMPLETED", Some("SUCCESS"), 9)];
+    forge.answers("pull", &pull(&head, "OPEN", &fine, &[]));
+    let (code, said) = status(&[]);
+    assert!(said.contains("its check passed"), "{said}");
+    assert_eq!(code, Some(3), "nobody knows of the code here: {said}");
     // Outside of a checkout.
     let out = env.run(&["pr", "status"]);
     assert_eq!(out.status.code(), Some(3));
@@ -527,7 +533,7 @@ cat "$D/$file"
     let (code, said) = status();
     assert_eq!(code, Some(3), "{said}");
     assert!(
-        said.contains("`origin` is on no forge TermOS knows"),
+        said.contains("`origin` is on no server TermOS knows"),
         "{said}"
     );
     std::fs::write(there.join("signed-in"), "").expect("write");
@@ -705,6 +711,93 @@ fn follow_ends_with_a_pass_or_with_its_program() {
     assert_eq!(t.wait_exit(T).exit_code(), 0);
 }
 
+/// A repair is pushed after the checks have ended. Who follows it knows of the
+/// next ones soon, and who asks meanwhile does not get the old result.
+#[test]
+fn a_push_after_the_checks_is_noticed() {
+    let forge = Forge::new();
+    let env = forge.env("");
+    let (_, wt, _) = project(&env);
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    let url = format!("{HUB}/pull/7");
+    forge.answers("find", &found(Some(&url), "termos/fix"));
+    let test = |how| [check("test", "COMPLETED", Some(how), 9)];
+    forge.answers("pull", &pull(&head, "OPEN", &test("SUCCESS"), &[]));
+    // Five of these minutes would be far too long for this test.
+    let folder = wt.display().to_string();
+    let args = ["pr", "follow", &folder, "--minute", "1000"];
+    let t = common::Termos::spawn(Arc::clone(&env), &args);
+    t.wait_for("the pass", T, |s| s.contains("✓ passed: its check"));
+    let status = || {
+        let out = env.run_in(&wt, &["pr", "status"]);
+        (out.status.code(), text_of(&out))
+    };
+    let asked = forge.asked("pull");
+    assert_eq!(status().0, Some(0));
+    assert_eq!(forge.asked("pull"), asked, "who follows it has just looked");
+
+    commit(&wt, "better\n");
+    let new = git(&wt, &["rev-parse", "HEAD"]);
+    forge.answers("log", LOG);
+    forge.answers("pull", &pull(&new, "OPEN", &test("FAILURE"), &[]));
+    let began = Instant::now();
+    let (code, said) = status();
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("1 of 1 check failed"), "{said}");
+    t.wait_for("the failure", T, |s| s.contains("✗ failed: 1 of 1 check"));
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(4), "{took:?} of 5 s");
+}
+
+/// Opening one in somebody else's repository rests on the user's yes, and so
+/// do the project's own commands and what is locked with their passphrase: an
+/// agent has none of the answers.
+#[test]
+fn an_agent_does_not_answer_what_termos_asks() {
+    let forge = Forge::new();
+    let env = forge.env("[secrets]\nstore = \"file\"\n");
+    let (root, _, bare) = project(&env);
+    let upstream = "git@github.com:up/stream.git";
+    git(&root, &["remote", "add", "upstream", upstream]);
+    forge.answers("find", &found(None, "termos/fix"));
+    std::fs::write(root.join("termos.toml"), "[tasks]\nbuild = \"make\"\n").expect("write");
+    let t = common::Termos::spawn_sized(Arc::clone(&env), &[], (100, 24));
+    t.wait_ready();
+    let termos = env!("CARGO_BIN_EXE_termos");
+    t.send(format!("cd '{}'\r", root.display()).as_bytes());
+    for (args, asks) in [
+        (
+            "worktree pr fix",
+            "Open it in up/stream, from owner/repo? [y/N]",
+        ),
+        ("trust", "[y/N]"),
+        ("commit", "Commit 1 file? [y/N]"),
+        ("secret set k", "Value for k:"),
+    ] {
+        t.send(format!("clear; '{termos}' {args}\r").as_bytes());
+        t.wait_for(asks, T, |s| s.contains(asks));
+        // The question is on the screen a moment before the desktop knows.
+        std::thread::sleep(Duration::from_millis(300));
+        let out = t.run(&["msg", "pane.send-text", r#"{"text":"y\r"}"#]);
+        let why = text_of(&out);
+        assert!(!out.status.success(), "{args}: {why}");
+        assert!(why.contains("only the user answers"), "{args}: {why}");
+        t.send(b"\x03");
+        // It has ended, and scripts type into the shell again.
+        let end = Instant::now() + T;
+        while !t
+            .run(&["msg", "pane.send-text", r#"{"text":" "}"#])
+            .status
+            .success()
+        {
+            assert!(Instant::now() < end, "{args}: {}", t.screen());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    assert_eq!(git(&bare, &["branch", "--list", "termos/fix"]), "");
+    assert_eq!(forge.file("creates"), "");
+}
+
 /// `termos worktree pr` opened another one: who follows the old one ends.
 #[test]
 fn a_new_pull_request_ends_the_old_ones_follower() {
@@ -797,7 +890,7 @@ fn a_pull_request_is_followed_from_the_review() {
     let before = windows();
     t.send(b"w");
     t.wait_for("why not", T, |s| {
-        s.contains("cannot follow fix: no open pull") && s.contains("Review: fix")
+        s.contains("no pull request yet: p opens one") && s.contains("Review: fix")
     });
     // Until then another `w` would show that one.
     let end = Instant::now() + T;

@@ -344,6 +344,9 @@ pub struct PaneStatus {
 #[derive(Debug, Clone)]
 pub struct DesktopOptions {
     pub session_name: String,
+    /// Whether this computer has a program that opens web pages. Without one
+    /// their addresses are copied.
+    pub browser: bool,
     pub config_path: PathBuf,
     pub paths: Paths,
     /// `$SHELL` from the environment.
@@ -2198,11 +2201,8 @@ impl Desktop {
         };
         let program = exe.display().to_string();
         let args = args.iter().map(|a| (*a).to_owned()).collect();
-        match self.spawn_pane(
-            cwd,
-            (area.w * 9 / 10, area.h * 9 / 10),
-            Some((program, args)),
-        ) {
+        let size = self.session.active_mut().float_cells(area);
+        match self.spawn_pane(cwd, size, Some((program, args))) {
             Ok(id) => {
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.title = title.to_owned();
@@ -3972,6 +3972,7 @@ impl Desktop {
                 | Command::ReviewSince(_)
                 | Command::ReviewSend(..)
                 | Command::HarnessBest(_)
+                | Command::McpLogin(_)
                 | Command::PkgRun(_) => continue,
                 Command::WorktreeNew(ref t)
                 | Command::WorktreeOpen(ref t)
@@ -4013,9 +4014,17 @@ impl Desktop {
             };
             (Command::SnippetRun(s.name), from)
         });
+        // Those of the config, by name: who is signed in can do so again.
+        let servers = self.config.agents.mcp.iter();
+        let servers = servers.filter(|(_, s)| s.url.is_some() && s.key.is_none());
+        let servers = servers.map(|(name, _)| (Command::McpLogin(name.clone()), String::new()));
         let hosts = self.ssh_hosts().into_iter();
         let hosts = hosts.map(|h| (Command::SshOpen(h), String::new()));
-        let named: Vec<(Command, String)> = layouts.chain(snippets).chain(hosts).collect();
+        let named: Vec<(Command, String)> = layouts
+            .chain(snippets)
+            .chain(hosts)
+            .chain(servers)
+            .collect();
         for (cmd, from) in named {
             items.push(PaletteItem {
                 label: format!("{}{from}", cmd.description()),

@@ -22,7 +22,7 @@
 //!   to say for a while (a model loads, or reads a long prompt), it gets
 //!   comment lines, so that no client gives up.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -366,10 +366,21 @@ pub fn token() -> Result<SecretString, String> {
     ))
 }
 
+/// A port that is free now, and that nobody here was given before: whoever got
+/// it may not listen there yet, and would be taken for the next one's server.
 fn free_port() -> std::io::Result<u16> {
-    Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?
-        .local_addr()?
-        .port())
+    static GIVEN: std::sync::Mutex<BTreeSet<u16>> = std::sync::Mutex::new(BTreeSet::new());
+    let find = || std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr();
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in 0..100 {
+        let port = find()?.port();
+        if given.insert(port) {
+            return Ok(port);
+        }
+    }
+    // Nearly all were: the first of them long ago.
+    given.clear();
+    Ok(find()?.port())
 }
 
 impl Router {
@@ -1633,6 +1644,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The system gives one again as soon as nobody listens there.
+    #[test]
+    fn no_port_is_given_out_twice() {
+        let mut all = BTreeSet::new();
+        for n in 0..2000 {
+            let port = free_port().expect("a port");
+            assert!(all.insert(port), "{port} again after {n}");
+        }
+    }
 
     #[test]
     fn tokens_and_comparison() {

@@ -2,7 +2,7 @@
 //! MCP servers in a session (D-161): their keys, a sign-in that is wanted,
 //! the way back after it, and what they ask while one of their tools runs.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use termos_core::config::agents::{EnvValue, McpServerConfig};
 
@@ -11,6 +11,7 @@ use crate::mcp::oauth;
 use crate::mcp::questions::{Answer as Given, Ask, Asked, Heard};
 use crate::mcp::tokens::{SignIns, can_keep, secret_name};
 use crate::mcp::{SignedOut, Why};
+use crate::ui::human as human_tokens;
 
 /// A question of a server, in the window.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +35,8 @@ pub(super) struct Servers {
     told: BTreeMap<String, SignedOut>,
     /// Those that did not connect after a sign-in, by its id.
     failed: BTreeMap<String, String>,
+    /// Those whose sign-in the user did not unlock, by its id.
+    locked: BTreeMap<String, String>,
 }
 
 /// What is there before the servers start.
@@ -42,6 +45,9 @@ pub(super) struct Before {
     /// By the names of the secrets.
     pub keys: BTreeMap<String, SecretString>,
     pub asks: Option<mpsc::UnboundedSender<Heard>>,
+    /// The user goes on without them: what they need is in the locked secrets
+    /// file.
+    pub left_out: BTreeSet<String>,
 }
 
 impl Before {
@@ -68,9 +74,11 @@ pub(super) async fn prepare(
             sign_ins: None,
             told: BTreeMap::new(),
             failed: BTreeMap::new(),
+            locked: BTreeMap::new(),
         },
         keys: BTreeMap::new(),
         asks: Some(tx),
+        left_out: BTreeSet::new(),
     };
     // Nobody could answer, and none is started.
     if launch.headless.is_on() {
@@ -87,13 +95,18 @@ pub(super) async fn prepare(
         });
         // The secret of a `client-id` is kept with the sign-in.
         for r in cfg.key.iter().chain(of_env) {
-            match read_secret(&launch.secrets, r.name(), false, shared, rx).await {
+            let slot = &launch.secrets;
+            match for_server(slot, r.name(), name, &before.left_out, shared, rx).await {
                 Ok(k) => {
                     redactor.add(&k);
                     before.keys.insert(r.name().to_owned(), k);
                 }
-                Err(None) => return Err(None),
-                Err(Some(e)) => shared.error(format!("MCP server {name}: {e}")),
+                Err(Unread::Closed) => return Err(None),
+                Err(Unread::LeftOut) => {
+                    left_out(name, &mut before.left_out, shared);
+                    break;
+                }
+                Err(Unread::Why(e)) => shared.error(format!("MCP server {name}: {e}")),
             }
         }
     }
@@ -110,26 +123,62 @@ pub(super) async fn prepare(
     let sign_ins = Arc::new(SignIns::new(&launch.paths.state_dir, store));
     for (name, cfg) in configs.iter().filter(|c| may_sign_in(*c)) {
         let mark = sign_ins.mark(name).filter(|m| !m.is_over());
-        if mark.is_some_and(|m| Some(&m.url) == cfg.url.as_ref()) {
-            unlock(&launch.secrets, name, shared, rx).await?;
+        if mark.is_some_and(|m| Some(&m.url) == cfg.url.as_ref())
+            && !unlock(&launch.secrets, name, &before.left_out, shared, rx).await?
+        {
+            left_out(name, &mut before.left_out, shared);
         }
     }
     before.servers.sign_ins = Some(sign_ins);
     Ok(before)
 }
 
+/// Reads `secret` for the server `name`. Who goes on without one of the
+/// servers is not asked for the same passphrase for the next.
+async fn for_server(
+    slot: &Arc<SecretSlot>,
+    secret: &str,
+    name: &str,
+    left_out: &BTreeSet<String>,
+    shared: &Shared,
+    rx: &mut mpsc::UnboundedReceiver<Input>,
+) -> Result<SecretString, Unread> {
+    if !left_out.is_empty() {
+        let (slot, secret) = (Arc::clone(slot), secret.to_owned());
+        let locked = tokio::task::spawn_blocking(move || slot.get().needs_passphrase(&secret));
+        if locked.await.unwrap_or(true) {
+            return Err(Unread::LeftOut);
+        }
+    }
+    read_secret(slot, secret, false, Some(name), shared, rx).await
+}
+
+fn left_out(name: &str, all: &mut BTreeSet<String>, shared: &Shared) {
+    all.insert(name.to_owned());
+    shared.notice(without(name));
+}
+
+fn without(name: &str) -> String {
+    format!(
+        "{name} is left out: the secrets file is locked. To use it, open the agent anew and enter \
+         the passphrase."
+    )
+}
+
 /// Asks for the passphrase of the secrets file when the sign-in to `name`
-/// cannot be read without.
+/// cannot be read without. `false`: the user goes on without the server.
 async fn unlock(
     slot: &Arc<SecretSlot>,
     name: &str,
+    left_out: &BTreeSet<String>,
     shared: &Shared,
     rx: &mut mpsc::UnboundedReceiver<Input>,
-) -> Result<(), Option<String>> {
-    match read_secret(slot, &secret_name(name), false, shared, rx).await {
-        Err(None) => Err(None),
+) -> Result<bool, Option<String>> {
+    match for_server(slot, &secret_name(name), name, left_out, shared, rx).await {
+        Err(Unread::Closed) => Err(None),
+        Err(Unread::LeftOut) => Ok(false),
         // What is wrong shows when the server is asked.
-        Ok(_) | Err(Some(_)) => Ok(()),
+        Ok(_) | Err(Unread::Why(_)) => Ok(true),
     }
 }
 
@@ -224,21 +273,31 @@ impl Session {
             };
             let known = server.sign_in.as_ref() == Some(&mark.id);
             let failed = !in_a_turn && self.servers.failed.get(name) == Some(&mark.id);
-            if known || failed || mark.is_over() || Some(&mark.url) != cfg.url.as_ref() {
+            let locked = self.servers.locked.get(name) == Some(&mark.id);
+            if known || failed || locked || mark.is_over() || Some(&mark.url) != cfg.url.as_ref() {
                 continue;
             }
             // Where the conversation is, it is again afterwards.
             let was = self.shared.view.lock().ok();
             let was = was.map(|v| (v.phase.clone(), v.seen, v.status.clone()));
-            let unlocked = unlock(&self.servers.secrets, name, &self.shared, rx).await;
+            let none = BTreeSet::new();
+            let unlocked = unlock(&self.servers.secrets, name, &none, &self.shared, rx).await;
             self.shared.update(|v| {
                 if let Some((phase, seen, _)) = &was {
                     (v.phase, v.seen) = (phase.clone(), *seen);
                 }
                 v.status = format!("connecting to {name}…");
             });
-            if let Err(None) = unlocked {
-                return Err(Interrupt::Closed);
+            match unlocked {
+                Ok(true) | Err(Some(_)) => {}
+                Ok(false) => {
+                    let status = was.map(|w| w.2).unwrap_or_default();
+                    self.shared.update(|v| v.status = status);
+                    self.servers.locked.insert(name.clone(), mark.id);
+                    self.shared.notice(without(name));
+                    continue;
+                }
+                Err(None) => return Err(Interrupt::Closed),
             }
             let connected = tokio::select! {
                 connected = self.tools.mcp.connect_again(name, &cfg) => connected,
@@ -253,6 +312,9 @@ impl Session {
                     self.shared
                         .notice(format!("{name} is connected: {tools} tool{s}."));
                     self.tools_changed();
+                    if let Some(why) = self.no_room_beside_tools() {
+                        self.shared.error(why);
+                    }
                 }
                 Err(Some(e)) => {
                     self.servers.failed.insert(name.clone(), mark.id);
@@ -277,8 +339,40 @@ impl Session {
             return;
         }
         self.tools_hash = hash;
-        self.talk.set_fixed(fixed_size(&self.system, &specs));
+        self.talk.has_other_tools(fixed_size(&self.system, &specs));
         self.talk.thinking_is_stale();
+        let long = self.talk.length();
+        self.shared.update(|v| v.used = v.used.map(|_| long));
+    }
+
+    /// Whose tools leave no room for a conversation, and what helps: a shorter
+    /// message or a new conversation does not. `None`: there is room, or the
+    /// tools of servers are not why there is none.
+    pub(super) fn no_room_beside_tools(&self) -> Option<String> {
+        let window = self.at_most()?;
+        let all = self.talk.instructions_and_tools();
+        if all + self.reserve(window) <= window {
+            return None;
+        }
+        let sizes = self.tools.mcp.sizes();
+        let of_servers: usize = sizes.iter().map(|s| s.1).sum();
+        if room::tokens(of_servers) < all / 2 {
+            return None;
+        }
+        let each = sizes
+            .iter()
+            .take(3)
+            .map(|(name, bytes)| format!("{name} about {}", human_tokens(room::tokens(*bytes))));
+        let (most, _) = sizes.first()?;
+        Some(format!(
+            "The tools of the MCP servers leave no room for a conversation: this model takes {} \
+             tokens, and of these the tools take {} in every request. A new conversation or a \
+             shorter message does not help. Give the model a larger context, or take {most} out of \
+             `mcp-servers` in [agents.profiles.{}], and open the agent anew.",
+            human_tokens(window),
+            each.collect::<Vec<_>>().join(", "),
+            self.profile,
+        ))
     }
 
     /// A server can repeat the token it was sent.

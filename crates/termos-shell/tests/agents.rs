@@ -132,6 +132,7 @@ impl Harness {
         // What the windows of TermOS's own programs run: nothing, here.
         let nothing = if cfg!(windows) { "hostname" } else { "true" };
         let opts = DesktopOptions {
+            browser: true,
             clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
             agents: agents.clone(),
             termos_exe: Some(nothing.into()),

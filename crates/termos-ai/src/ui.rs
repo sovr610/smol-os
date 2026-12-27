@@ -377,7 +377,7 @@ fn term_lines(term: &termos_term::AlacrittyVt, width: u16, indent: u16) -> Vec<L
     lines.into_iter().map(|(_, l)| l).collect()
 }
 
-fn human(n: u64) -> String {
+pub(crate) fn human(n: u64) -> String {
     match n {
         0..=999 => n.to_string(),
         1_000..=99_949 => format!("{:.1}k", n as f64 / 1e3),
@@ -1013,10 +1013,15 @@ impl App for AgentWindow {
             {
                 AppEffect::Close
             }
-            Phase::NeedPassphrase { .. } => match k.code {
+            Phase::NeedPassphrase { server, .. } => match k.code {
                 KeyCode::Enter if !self.input.text.is_empty() => {
                     let p = SecretString::from(self.input.take());
                     self.send(Input::Passphrase(p));
+                    AppEffect::Redraw
+                }
+                _ if cancel && server.is_some() => {
+                    self.input.clear();
+                    self.send(Input::WithoutServer);
                     AppEffect::Redraw
                 }
                 _ if cancel => AppEffect::Close,
@@ -1041,19 +1046,29 @@ impl App for AgentWindow {
                 _ => AppEffect::None,
             },
             Phase::Summarise { question, .. } => match k.code {
-                KeyCode::Char(c @ ('y' | 'n')) if k.mods.is_empty() => {
-                    self.hasty = !calm || self.covered;
-                    if calm && self.asked == Some(question) {
-                        let yes = c == 'y';
-                        self.send(Input::Summarise { question, yes });
-                    }
+                KeyCode::Char(c @ ('y' | 'n'))
+                    if k.mods.is_empty()
+                        && calm
+                        && !self.covered
+                        && self.asked == Some(question) =>
+                {
+                    self.hasty = false;
+                    let yes = c == 'y';
+                    self.send(Input::Summarise { question, yes });
                     AppEffect::Redraw
                 }
                 _ if cancel => {
                     self.send(Input::Cancel);
                     AppEffect::Redraw
                 }
-                _ => AppEffect::None,
+                // Typed before it came up: a message, as it began. The rest of
+                // a word does not answer either.
+                _ => {
+                    self.hasty = !calm || self.covered;
+                    self.calm = Calm::starts(Instant::now());
+                    self.input.key(k);
+                    AppEffect::Redraw
+                }
             },
             Phase::PickProvider { names } => match k.code {
                 KeyCode::Up => {
@@ -1207,7 +1222,7 @@ impl App for AgentWindow {
         let input_y = inner.height - 1;
         let status_y = inner.height - 2;
         let busy = matches!(view.phase, Phase::Busy | Phase::Starting);
-        let sign_in;
+        let (sign_in, without);
         let hint = match &view.phase {
             Phase::Ready if view.takes_back => {
                 "n and Enter: a new conversation · u and Enter: take it back"
@@ -1220,6 +1235,12 @@ impl App for AgentWindow {
             Phase::Ready => "Enter sends · Alt+Enter new line · PgUp/PgDn scroll · Esc closes",
             Phase::Busy => "Esc cancels",
             Phase::Confirm(_) | Phase::Summarise { .. } | Phase::Question(_) => "",
+            Phase::NeedPassphrase {
+                server: Some(s), ..
+            } => {
+                without = format!("Enter unlocks · Esc goes on without {s}");
+                &without
+            }
             Phase::NeedPassphrase { .. } => "Enter unlocks · Esc closes",
             Phase::PickModel { error: Some(_), .. } => {
                 "type a model id · Enter · Ctrl+O: other ways to an AI agent"
@@ -1409,9 +1430,18 @@ impl App for AgentWindow {
                 }
                 draw_lines(buf, mid, &lines, 0);
             }
-            Phase::NeedPassphrase { error } => {
+            Phase::NeedPassphrase { server, error } => {
+                let why = match server {
+                    None => {
+                        "TermOS keeps API keys in its secrets file, locked with your passphrase."
+                            .into()
+                    }
+                    Some(s) => format!(
+                        "What the MCP server {s} needs, your sign-in or its key, is in TermOS's secrets file, locked with your passphrase (not {s}'s)."
+                    ),
+                };
                 let mut lines = wrap(
-                    "TermOS keeps API keys in its secrets file, locked with your passphrase. Enter it to unlock the file until the server stops.",
+                    &format!("{why} Enter it to unlock the file until TermOS stops."),
                     mid.width,
                     fg(theme, |c| c.fg),
                     Span::raw(""),

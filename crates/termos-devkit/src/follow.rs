@@ -363,8 +363,22 @@ impl Following {
         }
     }
 
-    /// How long to wait before the next look. `None`: it is over.
-    pub fn wait(&self, now: i64) -> Option<Duration> {
+    /// A minute, which tests make shorter.
+    pub fn minute(&self) -> Duration {
+        Duration::from_millis(self.minute.unsigned_abs())
+    }
+
+    /// Whether what is known is about another commit than `head`, the last one
+    /// in the checkout.
+    pub fn is_of_other_code(&self, head: Option<&str>) -> bool {
+        let look = self.record.look.as_ref();
+        look.is_some_and(|l| head.is_some_and(|h| h != l.head))
+    }
+
+    /// How long to wait before the next look. `None`: it is over. `ahead`: the
+    /// checkout has another commit than the one that is known: it may be
+    /// pushed any moment, and its checks are what is waited for.
+    pub fn wait(&self, now: i64, ahead: bool) -> Option<Duration> {
         if self.record.ended.is_some() {
             return None;
         }
@@ -379,7 +393,11 @@ impl Following {
             }
         };
         let few = look.and_then(|l| l.left).is_some_and(|l| l < SPARE);
-        let mut minutes = if runs && !few { RUNNING } else { QUIET };
+        let mut minutes = if (runs || ahead) && !few {
+            RUNNING
+        } else {
+            QUIET
+        };
         if self.troubles > 0 {
             minutes = minutes
                 .saturating_mul(1 << self.troubles.min(10))
@@ -638,7 +656,7 @@ pub(crate) mod tests {
     }
 
     fn wait(f: &Following, minutes: i64) -> u64 {
-        f.wait(after(minutes)).expect("it goes on").as_secs()
+        f.wait(after(minutes), false).expect("it goes on").as_secs()
     }
 
     #[test]
@@ -661,6 +679,20 @@ pub(crate) mod tests {
         assert_eq!(f.step(Ok(look("a", fine())), after(9)), [], "once");
         assert_eq!((wait(&f, 9), f.progress(after(9))), (300, None));
         assert_eq!(f.record.whole(after(9)), Some(Whole::Passed));
+    }
+
+    /// Nobody tells who follows it of a push, and the last checks are of the
+    /// commit before it.
+    #[test]
+    fn a_commit_made_here_is_waited_for_by_the_minute() {
+        let mut f = following();
+        assert!(!f.is_of_other_code(Some("b")), "nothing is known yet");
+        f.step(Ok(look("a", vec![check("test", Stand::Failed)])), after(0));
+        assert!(!f.is_of_other_code(Some("a")) && !f.is_of_other_code(None));
+        assert_eq!(wait(&f, 0), 300);
+        assert!(f.is_of_other_code(Some("b")));
+        let soon = f.wait(after(0), true).expect("it goes on");
+        assert_eq!(soon.as_secs(), 60);
     }
 
     #[test]
@@ -798,7 +830,7 @@ pub(crate) mod tests {
                 let stand = if runs { Stand::Running } else { Stand::Passed };
                 asked += 1;
                 f.step(Ok(look("a", vec![check("test", stand)])), now);
-                let Some(wait) = f.wait(now) else {
+                let Some(wait) = f.wait(now, false) else {
                     return asked;
                 };
                 now += i64::try_from(wait.as_millis()).expect("no year");
@@ -985,7 +1017,7 @@ pub(crate) mod tests {
             let mut f = following();
             let l = Look { state, ..runs() };
             assert_eq!(f.step(Ok(l), after(0)), [Tell::Over(says.into())]);
-            assert_eq!(f.wait(after(0)), None);
+            assert_eq!(f.wait(after(0), false), None);
             assert_eq!(f.record.ended.as_deref(), Some(says));
         }
         let mut f = following();
@@ -995,7 +1027,7 @@ pub(crate) mod tests {
             f.step(Ok(runs()), after(120)),
             [Tell::Over("the time is up".into())]
         );
-        assert_eq!(f.wait(after(120)), None);
+        assert_eq!(f.wait(after(120), false), None);
         // Also when nobody answers, and at once when nobody will.
         let mut f = following();
         assert_eq!(f.step(Err(Trouble::Limited(None)), after(121)).len(), 1);
@@ -1003,11 +1035,11 @@ pub(crate) mod tests {
         f.step(Ok(runs()), after(0));
         let told = f.step(Err(Trouble::SignedOut), after(1));
         assert!(matches!(&told[..], [Tell::Over(w)] if w.contains("gh auth login")));
-        assert!(f.record.look.is_some() && f.wait(after(1)).is_none());
+        assert!(f.record.look.is_some() && f.wait(after(1), false).is_none());
         // It can be followed again.
         assert!(
             Following::new(f.record, Some(after(500)))
-                .wait(after(2))
+                .wait(after(2), false)
                 .is_some()
         );
     }

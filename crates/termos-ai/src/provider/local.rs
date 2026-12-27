@@ -9,7 +9,6 @@
 //! token stays with TermOS.
 
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use secrecy::{ExposeSecret as _, SecretString};
@@ -17,32 +16,20 @@ use serde_json::Value;
 use termos_core::models_endpoint::{self, ModelsEndpoint};
 use termos_core::paths::Paths;
 
+use super::http::client;
 use super::{ErrorKind, ProviderError};
 
 /// How long a router may take to start listening (llama.cpp is installed
 /// later, on the first request for a GGUF model, so this is short).
 const START: Duration = Duration::from_secs(30);
 
-/// The client for this computer's own address: a proxy that the environment
-/// names would look for the router on its own machine.
-fn here() -> Result<&'static reqwest::Client, ProviderError> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    // It sets TLS up, which reqwest wants for any client.
-    super::http::client()?;
-    let made = || reqwest::Client::builder().no_proxy().build();
-    CLIENT
-        .get_or_init(|| made().map_err(|e| e.to_string()))
-        .as_ref()
-        .map_err(|e| ProviderError::new(ErrorKind::Config, format!("cannot set up HTTP: {e}")))
-}
-
 /// The router's endpoint, if its file names one that answers.
 pub async fn live(paths: &Paths) -> Option<ModelsEndpoint> {
     let e = models_endpoint::read(paths)?;
     let health = format!("{}/health", e.url.trim_end_matches("/v1"));
-    let r = here()
+    let r = client(&health)
         .ok()?
-        .get(health)
+        .get(&health)
         .timeout(Duration::from_secs(3))
         .send()
         .await
@@ -58,7 +45,7 @@ pub async fn router(
     config: Option<&Path>,
 ) -> Result<(String, SecretString), ProviderError> {
     // Without it none would be found, however long it is looked for.
-    here()?;
+    client("http://localhost")?;
     if let Some(e) = live(paths).await {
         return Ok((e.url, e.token));
     }
@@ -121,7 +108,7 @@ pub async fn router(
 /// than after it: a context too short for it, no tools. `None` also when it
 /// does not answer; the first question will tell why.
 pub async fn note(url: &str, token: &SecretString, model: &str) -> Option<String> {
-    let models: Value = here()
+    let models: Value = client(url)
         .ok()?
         .get(format!("{url}/models"))
         .bearer_auth(token.expose_secret())

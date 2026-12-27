@@ -938,9 +938,7 @@ pub(crate) fn resolve_external(
                 "{} is not installed. Install it now (the official program from {from}, checked against its SHA-256)? [Y/n] ",
                 tool.title(),
             );
-            let _ = std::io::stdout().flush();
-            let mut answer = String::new();
-            std::io::stdin().read_line(&mut answer)?;
+            let answer = crate::pane::answer()?;
             if answer.trim().to_ascii_lowercase().starts_with('n') {
                 return Ok(Resolved::NotHere);
             }

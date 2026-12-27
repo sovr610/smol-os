@@ -604,7 +604,7 @@ pub(crate) fn read_hidden(prompt: &str) -> anyhow::Result<SecretString> {
     // First, so that what is typed at once does not show either.
     enable_raw_mode().context("cannot read from the terminal")?;
     eprint!("{prompt}: ");
-    let _ = std::io::stderr().flush();
+    let _waits = crate::pane::Waits::begins(termos_term::program_status::Kind::Auth);
     let mut text = String::new();
     let result = loop {
         match read() {
@@ -637,7 +637,25 @@ pub(crate) enum For<'a> {
     /// To read this one.
     Reading(&'a str),
     Storing,
+    /// The same, of the sign-in to this MCP server.
+    SignIn(&'a str),
     Removing,
+}
+
+/// A new passphrase, typed twice. Who types a short one or two is asked again.
+fn new_passphrase() -> anyhow::Result<SecretString> {
+    loop {
+        let a = read_hidden("New passphrase")?;
+        if a.expose_secret().chars().count() < 8 {
+            eprintln!("Use at least 8 characters.");
+            continue;
+        }
+        let b = read_hidden("The same again")?;
+        if a.expose_secret() == b.expose_secret() {
+            return Ok(a);
+        }
+        eprintln!("The two are not the same: once more.");
+    }
 }
 
 /// Opens the configured store, unlocking (or creating) the secrets file where
@@ -648,31 +666,30 @@ pub(crate) fn open_store(
     what: For<'_>,
 ) -> anyhow::Result<SecretStore> {
     let store = SecretStore::open(config.secrets.store, &paths.data_dir);
-    let stores_in_file = matches!(what, For::Storing) && store.backend() == Backend::File;
+    let stores_in_file =
+        matches!(what, For::Storing | For::SignIn(_)) && store.backend() == Backend::File;
     let needed = match what {
         For::Looking => false,
         For::Reading(name) => store.needs_passphrase(name),
-        For::Storing => stores_in_file,
+        For::Storing | For::SignIn(_) => stores_in_file,
         For::Removing => store.is_locked(),
     };
     if needed {
+        if let For::SignIn(server) = what {
+            // Somebody who came to sign in there would type that password.
+            eprintln!(
+                "To keep your sign-in to {server}, TermOS needs the passphrase of its own secrets file, not {server}'s password."
+            );
+        }
         if store.file_exists() {
             let pass = read_hidden(&format!("Passphrase for {}", store.file().display()))?;
             store.unlock(pass)?;
         } else {
             eprintln!(
-                "TermOS keeps API keys in {}, an age file locked with a passphrase you choose.",
+                "TermOS keeps API keys and sign-ins in {}, a file locked with a passphrase you choose now: 8 characters or more. Write it down: nobody can open the file without it.",
                 store.file().display()
             );
-            let a = read_hidden("New passphrase")?;
-            if a.expose_secret().chars().count() < 8 {
-                bail!("use a passphrase of at least 8 characters");
-            }
-            let b = read_hidden("The same again")?;
-            if a.expose_secret() != b.expose_secret() {
-                bail!("the passphrases differ");
-            }
-            store.create(a)?;
+            store.create(new_passphrase()?)?;
         }
     }
     Ok(store)
@@ -1057,6 +1074,9 @@ fn external_command(
         if matches!(resume, Resume::From(_)) {
             bail!(codex_local::NOT_FROM_THERE);
         }
+        if preset.sandbox && !preset.network {
+            return pause(asked.window, Err(anyhow::anyhow!(codex_local::CUT_OFF)));
+        }
         let Some(ready) = codex_local::open(paths, config, config_path, asked)? else {
             return Ok(ExitCode::FAILURE);
         };
@@ -1158,6 +1178,19 @@ fn external_command(
     let caps = sandbox::probe_now(helper.as_deref());
     let recordings = config.record.folder(config_path);
     let private = sandbox::private_from_clis(paths, recordings.as_deref(), own.as_deref());
+    if preset.sandbox {
+        // What TermOS writes there while this window is open is hidden, too.
+        let mine = |d: &&PathBuf| {
+            [&paths.state_dir, &paths.runtime_dir]
+                .iter()
+                .any(|t| d.starts_with(t))
+        };
+        for dir in private.iter().filter(mine) {
+            if let Err(e) = termos_core::paths::ensure_private_dir(dir) {
+                tracing::warn!("{} cannot be hidden: {e}", dir.display());
+            }
+        }
+    }
     let get = &crate::coding_agents::env;
     let shared = account
         .map(|a| a.shared(get, home.as_deref()))

@@ -165,6 +165,7 @@ impl Harness {
         pane_env.push(("HOME".into(), at("home").display().to_string()));
         let seen = Arc::<Seen>::default();
         let opts = DesktopOptions {
+            browser: true,
             clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
             agents: termos_core::agents::Agents::default(),
             termos_exe: Some(exe),
@@ -353,7 +354,7 @@ async fn what_others_wrote_is_pasted_and_never_sent() {
         let window = h.send();
         let screen = h.screen();
         assert!(
-            screen.contains("read it in Agent's prompt, then press Enter"),
+            screen.contains("press Enter in Agent's prompt to send it"),
             "{screen}"
         );
         let last = h.seen.typed.lock().expect("lock").last().cloned();
@@ -384,7 +385,7 @@ async fn what_others_wrote_is_pasted_and_never_sent() {
     h.wait_for("the text", |_, _| read(&heard) == pasted).await;
     assert!(
         h.screen()
-            .contains("read it in claude's prompt, then press Enter")
+            .contains("press Enter in claude's prompt to send it")
     );
     // The user's own comments are sent at once where the prompt is empty. The
     // Enter after them would send this too.

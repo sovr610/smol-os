@@ -30,7 +30,7 @@ fn check(pull: &Pull, look: &Look) {
         assert_eq!(for_models::without_marks(&m.text), m.text);
         // Nothing that a CLI would read a file for.
         assert!(!["@/", "@~", "@."].iter().any(|at| m.text.contains(at)));
-        let rows = follow_words::rows(look, &items, &|_| String::new());
+        let rows = follow_words::rows(look, &items, std::path::Path::new("runs"), &|_| String::new());
         assert!(rows.iter().all(|r| !r.text().contains('\n')));
     }
 }

@@ -539,18 +539,24 @@ fn works(bwrap: &Path) -> Result<(), String> {
     let probe = nested_probe(bwrap);
     let mut c = Command::new(&probe[0]);
     c.args(&probe[1..]);
-    match cli_agents::output_within(c, LIMIT) {
-        Ok(o) if o.status.success() => Ok(()),
+    let why = match cli_agents::output_within(c, LIMIT) {
+        Ok(o) if o.status.success() => return Ok(()),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr);
             let line = err.lines().map(str::trim).find(|l| !l.is_empty());
-            Err(format!(
-                "bubblewrap does not work here ({})",
-                line.map_or_else(|| o.status.to_string(), |l| one_line(l, 200))
-            ))
+            line.map_or_else(|| o.status.to_string(), |l| one_line(l, 200))
         }
-        Err(e) => Err(format!("bubblewrap does not work here ({e})")),
-    }
+        Err(e) => e.to_string(),
+    };
+    Err(does_not_work(&why, &|f| std::fs::read_to_string(f).ok()))
+}
+
+/// What the user is told. Where the first level starts and the second does
+/// not, TermOS's own sandbox works, and nothing else says what to do.
+fn does_not_work(why: &str, read: &dyn Fn(&str) -> Option<String>) -> String {
+    let hint = termos_ai::sandbox::hint(read);
+    let hint = hint.map(|h| format!(". {h}")).unwrap_or_default();
+    format!("bubblewrap does not work here ({why}){hint}")
 }
 
 /// The version of the Claude Code at `p`; one that TermOS did not install is
@@ -608,9 +614,14 @@ fn settings(
         .iter()
         .map(|f| name(f))
         .collect::<Result<Vec<_>, _>>()?;
+    // It reads its own sign-ins itself, also in TermOS's sandbox. Its commands
+    // have no use for them, nor for the keys that `.claude.json` can have.
+    let own = p.around.iter();
+    let own = own.flat_map(|a| a.profile.iter().chain(&a.state_file));
     let hide = p
         .hide
         .iter()
+        .chain(own.filter(|f| f.exists()))
         .map(|f| name(&worktrees::canonical(f)))
         .collect::<Result<Vec<_>, _>>()?;
     let home = std::env::home_dir();
@@ -905,6 +916,60 @@ mod tests {
                 assert_eq!(first(name, &after), Ok(Some(system.join(name))));
             }
         }
+    }
+
+    /// Ubuntu's later releases let TermOS's sandbox start, and none in it.
+    #[test]
+    fn apparmor_is_named_where_the_second_level_fails() {
+        let with = |v: &'static str| does_not_work("no", &move |_| Some(v.to_owned()));
+        assert!(with("1\n").starts_with("bubblewrap does not work here (no). Ubuntu's"));
+        assert!(with("1\n").contains("sudo sysctl -w kernel.apparmor"));
+        assert_eq!(with("0\n"), "bubblewrap does not work here (no)");
+    }
+
+    /// Claude Code hides `~/.claude` from its commands itself, and nothing else
+    /// of its own: not where the Console's sign-ins are, nor the keys that can
+    /// be in `.claude.json`.
+    #[test]
+    fn its_commands_do_not_see_its_own_sign_ins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = worktrees::canonical(dir.path());
+        let (profile, state) = (home.join(".config/anthropic"), home.join(".claude.json"));
+        let other = home.join("other");
+        for d in [&profile, &other, &home.join("p")] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let program = Program {
+            hide: vec![other.clone()],
+            around: Some(crate::claude_box::Around {
+                helper: "/usr/bin/termos".into(),
+                paths: termos_core::paths::Paths {
+                    config_dir: home.join("c"),
+                    state_dir: home.join("s"),
+                    runtime_dir: home.join("r"),
+                    data_dir: home.join("d"),
+                },
+                home: Some(home.clone()),
+                record_dir: None,
+                state_file: Some(state.clone()),
+                shared: Vec::new(),
+                profile: Some(profile.clone()),
+            }),
+            ..Program::default()
+        };
+        let hidden = || {
+            let made = settings(&Wanted::default(), &program, &home.join("p"), &[]);
+            let v: Value = serde_json::from_str(&made.expect("settings").0).expect("json");
+            v["sandbox"]["credentials"]["files"].clone()
+        };
+        let deny = |all: &[&Path]| -> Value {
+            let one = |f: &&Path| json!({"path": f, "mode": "deny"});
+            all.iter().map(one).collect()
+        };
+        // One that is not there yet has no key in it.
+        assert_eq!(hidden(), deny(&[&other, &profile]));
+        std::fs::write(&state, "{}").expect("write");
+        assert_eq!(hidden(), deny(&[&other, &profile, &state]));
     }
 
     #[test]

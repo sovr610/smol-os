@@ -74,12 +74,14 @@ why.
 **What to expect:**
 
 - **It is slow without a graphics card.** Codex's first question is long. In our
-  trial on four CPU cores the first answer took more than five minutes, the next
-  ones much less; TermOS has since made the question shorter. TermOS's own agent
-  (`C-b a`) asks with less still and begins much sooner.
-- **It solves no more than TermOS's own agent does** with the same model. In our
-  trial of eight small tasks it solved as many with one model and fewer with
-  another. Take Codex for its window, not for better answers.
+  trial on four CPU cores the first answer took about three minutes, the next ones
+  much less. TermOS's own agent (`C-b a`) began after one.
+- **TermOS's own agent solves more in the same time.** Of 24 runs of small tasks,
+  with nine minutes for each, Codex solved 16 and TermOS's agent 23 with the same
+  model. What Codex did not solve ran out of time. Take it for its window, not for
+  better answers.
+- **TermOS gives Codex short instructions** in place of its own long ones. It solved
+  as many tasks with either (21 of 32), and the first answer came in half the time.
 - Codex may think for long before it says a word. `Esc` stops it.
 - At the first start Codex asks two things: whether you trust the folder, and
   whether you trust TermOS's hooks, which mark the window that needs you.
@@ -102,6 +104,12 @@ where Codex cannot open them. Arguments that you gave Codex in
   Windows without Developer Mode it is a copy, made once). A file of your own in
   the folder takes its place;
 - skills in `~/.agents/skills`.
+
+To start over, or to be rid of it, close its windows and delete that folder, with its
+conversations. The next start makes it anew.
+
+It does not start with `sandbox = true` and `network = false` in
+`[agents.external.codex]`: without a network it cannot reach the model either.
 
 TermOS's [MCP server](agents.md#termoss-mcp-server) is there with five of its
 tools (`enabled_tools` in that `config.toml`): each tool is more to read before

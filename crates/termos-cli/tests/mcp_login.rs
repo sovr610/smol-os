@@ -102,8 +102,21 @@ fn signs_in_lists_and_signs_out() {
 
     // The secrets file comes first: a code does not wait for a passphrase.
     let mut t = login(&env);
-    t.wait_for("a passphrase", LONG, |s| s.contains("New passphrase:"));
+    let asks = t.wait_for("a passphrase", LONG, |s| s.contains("New passphrase:"));
     assert_eq!(s.server.requests().len(), 0);
+    // Whoever came to sign in at a service would type that password.
+    for part in [
+        "To keep your sign-in to tracker",
+        "not tracker's password",
+        "8 characters or more",
+    ] {
+        let flat = asks.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(part), "{part} in {asks}");
+    }
+    t.send(b"short\r");
+    t.wait_for("another try", LONG, |s| {
+        s.contains("Use at least 8 characters.") && s.matches("New passphrase:").count() == 2
+    });
     t.send(format!("{PASS}\r").as_bytes());
     t.wait_for("the same", LONG, |s| s.contains("The same again:"));
     t.send(format!("{PASS}\r").as_bytes());
@@ -291,6 +304,27 @@ fn from_the_agents_window_and_back() {
     let link = drawn.split("\x1b]8;;").find(|l| l.starts_with("http"));
     let address = link.and_then(|l| l.split('\x1b').next());
     let address = address.expect("a link").to_owned();
+    // An agent can neither end it with an account of somebody else, nor read
+    // what it would need for that.
+    let pane = |method: &str, params: &str| {
+        let out = t.run(&["msg", method, params]);
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        (out.status.success(), text)
+    };
+    let (typed, why) = pane(
+        "pane.send-text",
+        r#"{"text":"http://localhost/callback\r"}"#,
+    );
+    assert!(!typed && why.contains("only the user answers"), "{why}");
+    let query = address.split_once("state=").expect("a state").1;
+    let state = query.split('&').next().expect("its value");
+    let shown = (1..9).map(|id| pane("pane.read", &format!(r#"{{"pane":{id}}}"#)).1);
+    let shown = shown.collect::<String>();
+    assert!(shown.contains(state), "{shown}");
+    // What agents get of it.
+    let masked = termos_ai::redact::Redactor::new().text(&shown);
+    assert!(!masked.contains(state), "{masked}");
     let status = on_the_web(async { get(&sign_in_at(&address).await).await.0 });
     assert_eq!(status, 200);
     t.wait_for("the end", LONG, |s| s.contains("[press Enter to close]"));

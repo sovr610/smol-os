@@ -6,16 +6,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ratatui_core::{buffer::Buffer, layout::Rect};
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use termos_ai::agent::{self, Input, Item, Launch, Phase};
+use termos_ai::mcp::oauth;
+use termos_ai::mcp::tokens::SignIns;
+use termos_ai::secrets::{Backend, SecretStore};
 use termos_ai::ui::AgentWindow;
 use termos_core::agents::Calm;
 use termos_core::app::{App as _, AppEffect};
 use termos_core::config::agents::{McpServerConfig, ProfileConfig, ProviderKind, Rule, ToolRules};
 use termos_core::input::{KeyCode, KeyEvent};
+use tokio::sync::mpsc;
 
 use super::MockServer;
 use super::long::{Chat, Step, all_messages, launch, wait_until};
+use super::service::{get, sign_in_at};
 
 pub struct Desk {
     pub window: AgentWindow,
@@ -45,6 +51,43 @@ fn model() -> MockServer {
     chat.start().0
 }
 
+/// What `termos mcp login` does, in another process, with a browser at hand.
+/// Its page, and the code in it, are given back.
+pub fn sign_in(desk: &Desk, url: &str) -> String {
+    let paths = &desk.launch.paths;
+    let file = termos_ai::secrets::file_path(&paths.data_dir);
+    let store = SecretStore::with_backend(Backend::File, file).with_work_factor(2);
+    store
+        .unlock(SecretString::from("pass".to_owned()))
+        .expect("unlock");
+    let sign_ins = SignIns::new(&paths.state_dir, Arc::new(store));
+    let cfg = McpServerConfig {
+        url: Some(url.to_owned()),
+        ..McpServerConfig::default()
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let earlier = sign_ins.load_any("tracker").expect("read");
+    let (entry, back) = rt.block_on(async {
+        let waiting = oauth::begin("tracker", &cfg, None, earlier).await;
+        let waiting = waiting.expect("a page");
+        let page = waiting.page().url.clone();
+        let (_keep, mut pasted) = mpsc::channel(1);
+        let browser = async {
+            let back = sign_in_at(&page).await;
+            get(&back).await;
+            back
+        };
+        tokio::join!(waiting.finish(&mut pasted, |_| {}), browser)
+    });
+    sign_ins
+        .keep("tracker", &entry.expect("signed in"))
+        .expect("kept");
+    back
+}
+
 impl Desk {
     /// With the server at `url`, whose tools need no asking.
     pub fn new(url: &str) -> Self {
@@ -52,19 +95,27 @@ impl Desk {
     }
 
     pub fn with(url: &str, change: impl FnOnce(&mut Launch)) -> Self {
+        Self::of(model(), Some(url), change)
+    }
+
+    /// With this model, and the server at `url` if there is one.
+    pub fn of(model: MockServer, url: Option<&str>, change: impl FnOnce(&mut Launch)) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("project")).expect("a project");
-        let model = model();
         let mut l = launch(dir.path(), &model.base, ProviderKind::OpenaiCompatible);
-        let tracker = McpServerConfig {
-            url: Some(url.to_owned()),
-            ..McpServerConfig::default()
-        };
-        l.agents.mcp.insert("tracker".into(), tracker);
+        let mut mcp_servers = Vec::new();
+        if let Some(url) = url {
+            let tracker = McpServerConfig {
+                url: Some(url.to_owned()),
+                ..McpServerConfig::default()
+            };
+            l.agents.mcp.insert("tracker".into(), tracker);
+            mcp_servers.push("tracker".into());
+        }
         l.agents.profiles.insert(
             "default".into(),
             ProfileConfig {
-                mcp_servers: vec!["tracker".into()],
+                mcp_servers,
                 tools: ToolRules {
                     mcp: Rule::Allow,
                     ..ToolRules::default()

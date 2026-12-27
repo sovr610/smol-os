@@ -71,8 +71,9 @@ fn task(words: u64, earlier: Earlier) -> String {
          turns will be left out. Write the notes you will go on with. Do not go on with the work \
          now, and call no tool: answer with the notes only, at most {words} words.{earlier}\n\n\
          You keep, word for word: what the user wrote, the project's rules, the skills you loaded, \
-         the last steps, and a list of the files you changed and the commands you ran. Do not \
-         repeat those. Use these headings, in English; leave out an empty one:\n\n\
+         the last steps, and a list of the files you changed, the commands you ran and the calls \
+         of MCP servers' tools, with one line of what came back. Do not repeat those. Use these \
+         headings, in English; leave out an empty one:\n\n\
          {headings}\n\
          - Keep what took work to find out: paths, names, error messages, how to run things.\n\
          - Where a result was left out, do not guess what it said.\n\
@@ -144,7 +145,7 @@ impl Session {
     }
 
     /// The room for the answer in a window.
-    fn reserve(&self, window: u64) -> u64 {
+    pub(super) fn reserve(&self, window: u64) -> u64 {
         let most = self.provider_cfg.max_tokens.map_or(REPLY, u64::from);
         most.min(window / 4)
     }

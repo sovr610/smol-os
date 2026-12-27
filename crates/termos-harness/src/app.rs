@@ -21,7 +21,7 @@ use termos_render::icons::Icon;
 use termos_render::theme::Theme;
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
-use crate::runner::{Answer, CheckResult, Checked, Harness, Phase, Question, RunView, TaskState};
+use crate::runner::{Answer, CheckResult, Checked, Harness, Phase, RunView, TaskState};
 
 /// A one-line text field.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -606,10 +606,7 @@ impl HarnessApp {
                 "This project brings commands of its own. May they run?".to_owned(),
                 c.warn,
             ),
-            _ if self.view.question.is_some() => (
-                "There is no sandbox here for some commands. May they run without one?".to_owned(),
-                c.warn,
-            ),
+            _ if let Some(q) = &self.view.question => (q.title().to_owned(), c.warn),
             Phase::Idle => (
                 "Say what should be done; a model plans it, you approve the plan.".to_owned(),
                 c.muted,
@@ -861,7 +858,7 @@ impl HarnessApp {
             (
                 missing.chain(commands).collect(),
                 [
-                    Question::MEANS.to_owned(),
+                    q.means().to_owned(),
                     "Yes: they run, in this plan and in later ones here.".to_owned(),
                     format!(
                         "No: {}. `termos trust --forget` makes TermOS ask again.",
@@ -1763,13 +1760,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut a = app(dir.path());
         let ask = |a: &mut HarnessApp| {
-            a.view.question = Some(Question {
+            a.view.question = Some(crate::runner::Question {
                 missing: vec![
                     "the project's checks (bubblewrap is not installed)".into(),
                     "what Claude Code runs (`socat` is not installed)".into(),
                 ],
                 commands: vec!["cargo clippy".into(), "cargo test".into()],
                 checks: true,
+                around: false,
             });
         };
         ask(&mut a);
@@ -1783,6 +1781,19 @@ mod tests {
         }
         let screen = render(&mut a);
         assert!(!screen.contains("unchecked"), "{screen}");
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat(&screen).contains("with your files, keys and network"),
+            "{screen}"
+        );
+        // Claude Code itself is in TermOS's sandbox: a yes means less.
+        if let Some(q) = &mut a.view.question {
+            q.around = true;
+        }
+        let screen = render(&mut a);
+        assert!(!flat(&screen).contains("as you:"), "{screen}");
+        assert!(flat(&screen).contains("do not see your keys"), "{screen}");
+        assert!(screen.contains("no sandbox of their own"), "{screen}");
         ask(&mut a);
         // Only the answer's keys do anything.
         a.handle_key(KeyEvent::ch('r'));

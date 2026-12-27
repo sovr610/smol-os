@@ -339,6 +339,28 @@ impl Hub {
         self.tools.iter().map(|(_, _, s)| s.clone()).collect()
     }
 
+    /// How many bytes the tools of each server take in every request, the most
+    /// first.
+    pub(crate) fn sizes(&self) -> Vec<(&str, usize)> {
+        let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
+        for (server, _, spec) in &self.tools {
+            *sizes.entry(server).or_default() += serde_json::to_string(spec).map_or(0, |s| s.len());
+        }
+        let mut sizes: Vec<_> = sizes.into_iter().collect();
+        sizes.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        sizes
+    }
+
+    /// `text` without the tokens that went to a server or came from its
+    /// service since [`Hub::new_secrets`] was asked: one can have been renewed
+    /// in the call that `text` came from.
+    pub(crate) fn without_new_secrets(&self, text: &str) -> String {
+        let mut secrets = crate::redact::Redactor::new();
+        let keepers = self.servers.values().filter_map(|s| s.keeper.as_ref());
+        keepers.for_each(|k| k.adds_new_secrets(&mut secrets));
+        secrets.text_known(text)
+    }
+
     /// One that knows a tool, and no server to call.
     #[cfg(test)]
     pub(crate) fn with_tool(server: &str, tool: &str) -> Self {
@@ -723,7 +745,7 @@ fn masked(e: Down, pass: &Pass) -> Down {
 async fn open_http(url: &str, pass: &Pass, handler: Handler) -> Result<Client, Down> {
     use rmcp::transport::StreamableHttpClientTransport as Transport;
     use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-    let http = crate::provider::http::client().map_err(|e| e.message)?;
+    let http = crate::provider::http::client(url).map_err(|e| e.message)?;
     let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
     let mut keeper = None;
     match pass {

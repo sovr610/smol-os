@@ -16,6 +16,9 @@ port=8771
 rm -rf "$work"
 mkdir -p "$work/repo" "$work/config/termos" ~/.ssh
 echo fixture > ~/.ssh/termos-box
+# Where sign-ins of the Console are.
+mkdir -p ~/.config/anthropic
+echo fixture > ~/.config/anthropic/termos-box
 
 echo "::group::Before: what TermOS says without the system's leave"
 sudo apt-get update -qq
@@ -35,6 +38,10 @@ w git-file "$PWD/.git"
 w settings "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
 try ssh cat "$HOME/.ssh/termos-box"
 try others cat "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/shell-snapshots/termos-box.sh"
+# Its own sign-ins and saved keys, which Claude Code needs and its commands
+# do not.
+try profile cat "$HOME/.config/anthropic/termos-box"
+try state cat "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
 try network curl -sSf -m 10 http://127.0.0.1:8771/v1/models
 try token sh -c '[ -n "$GITHUB_TOKEN" ]'
 BOX
@@ -142,4 +149,4 @@ while :; do
 done &
 busy=$!
 look default ~/.claude busy
-rm -f ~/.ssh/termos-box ~/.claude/box-hook.txt
+rm -f ~/.ssh/termos-box ~/.config/anthropic/termos-box ~/.claude/box-hook.txt

@@ -233,6 +233,38 @@ fn only_the_user_says_yes() {
     t.wait_exit(T);
 }
 
+/// In the window that TermOS opens on a terminal of the usual size, the
+/// sentence that people lost their access must not be above its edge.
+#[test]
+fn a_small_window_shows_all_of_it_before_it_asks() {
+    if no_build_here() {
+        return;
+    }
+    let w = World::new(&[], Vec::new()).with_a_release();
+    let mut t = Termos::spawn_sized(Arc::clone(&w.env), &[], (80, 24));
+    t.wait_ready();
+    let open = r#"{"command":"agent.external antigravity"}"#;
+    assert!(t.run(&["msg", "command.run", open]).status.success());
+    let first = t.wait_for("the beginning", T, |s| s.contains("[Enter shows the rest]"));
+    let flat = first.replace(['│', '┃'], " ");
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    for part in [
+        "Google's own program",
+        "some people report that Google closed",
+    ] {
+        assert!(flat.contains(part), "{part} in {first}");
+    }
+    assert!(!first.contains("[y/N]"), "{first}");
+    // A key that was meant for what was there before is no answer.
+    std::thread::sleep(termos_core::agents::Calm::TIME * 2);
+    t.send(b"y\r");
+    let last = t.wait_for("the question", T, |s| s.contains("[y/N]"));
+    assert!(last.contains("accepts Google's terms"), "{last}");
+    assert!(!w.fetched(), "a yes to the first page is none");
+    drop(t.run(&["kill-server"]));
+    t.wait_exit(T);
+}
+
 #[test]
 fn its_mcp_server_is_added_by_its_own_command() {
     if no_build_here() {

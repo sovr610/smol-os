@@ -418,6 +418,11 @@ pub(crate) fn build(
             v.push("--read".into());
             v.push(r.display().to_string());
         }
+        // Nothing is mounted anywhere: each is granted where it really is.
+        for b in binds {
+            v.push(if b.write { "--write" } else { "--read" }.into());
+            v.push(b.from.display().to_string());
+        }
         for p in &protected {
             v.push(
                 if spec.git_writable {
@@ -817,9 +822,16 @@ pub fn private_folders(
     out
 }
 
+/// Where the harness keeps the copies of `.claude.json` that its sandboxed
+/// Claude Codes work with: there can be keys in them.
+pub fn state_copies(paths: &termos_core::paths::Paths) -> PathBuf {
+    paths.runtime_dir.join("claude-box")
+}
+
 /// The same for an agent CLI in the sandbox, whose own sign-in is among them
 /// (`account`: its folder), and whose TermOS MCP server reads runs. (It
-/// cannot write its audit log there, so it only reads.)
+/// cannot write its audit log there, so it only reads.) What is not there yet
+/// has to be made first: nothing can be put over it.
 pub fn private_from_clis(
     paths: &termos_core::paths::Paths,
     record_dir: Option<&Path>,
@@ -830,6 +842,11 @@ pub fn private_from_clis(
         paths.log_dir(),
         paths.state_dir.join("sessions"),
         crate::history::dir(&paths.state_dir),
+        // Comments and logs of other projects' pull requests, and who is
+        // signed in where.
+        paths.state_dir.join("follows"),
+        crate::mcp::tokens::folder(&paths.state_dir),
+        state_copies(paths),
     ];
     out.extend(record_dir.map(Path::to_owned));
     // `accounts/CLI/NAME`
@@ -1237,13 +1254,20 @@ mod tests {
         let own = accounts.join("claude/work");
         let cli = private_from_clis(&paths, record, Some(&own));
         let hidden = |p: &Path| cli.iter().any(|h| p.starts_with(h));
-        for p in ["/s/recordings/a", "/s/log/a", "/h/rec/a"] {
+        for p in [
+            "/s/recordings/a",
+            "/s/log/a",
+            "/h/rec/a",
+            "/s/follows/a",
+            "/s/mcp/a",
+            "/r/claude-box/1-a/state.json",
+        ] {
             assert!(hidden(Path::new(p)), "{p}: {cli:?}");
         }
         for p in ["claude/home/x", "codex/work/x"] {
             assert!(hidden(&accounts.join(p)), "{p}: {cli:?}");
         }
-        for p in ["/s/runs/x.log", "/s/audit/x"] {
+        for p in ["/s/runs/x.log", "/s/audit/x", "/r/default.sock"] {
             assert!(!hidden(Path::new(p)), "{p}");
         }
         assert!(!hidden(&own.join("x")) && !hidden(&accounts.join("accounts.toml")));

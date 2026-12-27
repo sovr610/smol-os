@@ -93,11 +93,15 @@ static ONLY_OPTION: LazyLock<Regex> =
 
 /// A password in a place of its own: in an address
 /// (`postgres://user:PASSWORD@host`, up to the last `@` of it), in a header
-/// with name and password. The part before it stays.
+/// with name and password, in the address of a sign-in. The part before it
+/// stays.
 static IN_PLACE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r#"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@"'`<>,;(){}\[\]?#\\]{0,64}:)([^\s/"<>`\\]{3,})(@)"#,
         r#"(?i)\b(authorization["']?\s*[:=]\s*["']?basic\s+)([a-z0-9+/=]{8,})()"#,
+        // What an open sign-in in the browser goes on with: whoever has it can
+        // end it with an account of their own.
+        r"([?&](?:state|code)=)([A-Za-z0-9._~%+/\-]{16,})()",
     ]
     .iter()
     .map(|p| Regex::new(p).expect("a valid built-in pattern"))
@@ -475,6 +479,10 @@ mod tests {
                 "Authorization: Basic [redacted]",
             ),
             (
+                "https://x.example/authorize?state=aB3dE5gH7jK9mN1pQ2&client_id=termos&code=0123456789abcdef",
+                "https://x.example/authorize?state=[redacted]&client_id=termos&code=[redacted]",
+            ),
+            (
                 "curl -s -u bob:hunter22x https://x",
                 "curl -s -u bob:[redacted] https://x",
             ),
@@ -528,6 +536,7 @@ mod tests {
             r#"{"registry":"http://localhost:4873","needs":{"@scope/ui":"1"}}"#,
             "http://localhost:3000,bob@example.org,active",
             "http://localhost:3000?next=me@example.org",
+            "https://github.com/o/r/issues?state=open&code=de",
             "<a href=\"http://localhost:3000\">me@example.org</a>",
             "http://localhost:3000/@fs/x",
             "http://[::1]:3000/x@y",

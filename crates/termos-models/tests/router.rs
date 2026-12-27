@@ -1098,13 +1098,21 @@ async fn what_would_fail_again_is_asked_once() {
         );
     }
     let (status, text) = rig.respond(of_codex("org/missing", &[])).await;
-    assert_eq!((status, code(&text)), (404, "model_not_found".into()));
+    assert_eq!(
+        (status, code(&text)),
+        (404, "model_not_found".into()),
+        "{text}"
+    );
     assert!(text.contains("termos model pull org/missing"), "{text}");
     // What the translation refuses does not reach the model.
     let long = rig.model("long", serde_json::json!({"limit": 2_000}));
     let strange = serde_json::json!({"type": "local_shell_call"});
     let (status, text) = rig.respond(of_codex(&long, &[strange])).await;
-    assert_eq!((status, code(&text)), (400, "invalid_prompt".into()));
+    assert_eq!(
+        (status, code(&text)),
+        (400, "invalid_prompt".into()),
+        "{text}"
+    );
     assert!(text.contains("local_shell_call"), "{text}");
     assert!(rig.starts(&long).is_empty());
     // Too long, soon and late.
@@ -1115,15 +1123,17 @@ async fn what_would_fail_again_is_asked_once() {
         .await;
     assert_eq!(
         (status, code(&text)),
-        (400, "context_length_exceeded".into())
+        (400, "context_length_exceeded".into()),
+        "{text}"
     );
     let slow = rig.model("slow", serde_json::json!({"loads": 1.0, "limit": 2_000}));
     let (status, text) = rig.respond(of_codex(&slow, &[words])).await;
-    assert_eq!(status, 200);
+    assert_eq!(status, 200, "{text}");
     let events = events_of(&text);
     let last = events.last().expect("an event");
-    assert_eq!(last["type"], "response.failed");
-    assert_eq!(last["response"]["error"]["code"], "context_length_exceeded");
+    assert_eq!(last["type"], "response.failed", "{text}");
+    let failed = &last["response"]["error"]["code"];
+    assert_eq!(failed, "context_length_exceeded", "{text}");
     // The context is full in the middle of the answer.
     let fills = rig.model("fills", serde_json::json!({"fills": true}));
     let (_, text) = rig.respond(of_codex(&fills, &[])).await;

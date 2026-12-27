@@ -19,7 +19,7 @@ pub async fn key_opens(url: &str, key: &SecretString) -> Result<(), ProviderErro
                 )
             })?;
     value.set_sensitive(true);
-    let req = client()?
+    let req = client(url)?
         .get(url)
         .header(reqwest::header::AUTHORIZATION, value);
     get_json(req).await.map(|_| ()).map_err(|mut e| {

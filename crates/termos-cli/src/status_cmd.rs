@@ -114,10 +114,8 @@ impl StatusArgs {
 const TERMINAL: &str = if cfg!(windows) { "CONOUT$" } else { "/dev/tty" };
 
 /// It, also when this program's output goes elsewhere.
-fn terminal() -> anyhow::Result<Box<dyn Write>> {
-    // Else the console prints the sequence.
-    #[cfg(windows)]
-    let _ = crossterm::ansi_support::supports_ansi();
+pub(crate) fn terminal() -> anyhow::Result<Box<dyn Write>> {
+    crate::pane::reads_sequences();
     let tty = std::fs::OpenOptions::new().write(true).open(TERMINAL);
     if let Ok(f) = tty {
         return Ok(Box::new(f));

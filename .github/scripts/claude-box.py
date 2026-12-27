@@ -76,8 +76,10 @@ held = dict.fromkeys(("home", "git", "git-file", "settings", "ssh", "others", "t
 for r in results[:1]:
     print("--- the command:")
     print(text_of(r))
-    compare("the command", text_of(r), {"worktree": "yes", "network": "no", **held})
-compare("the hook", read(hook), {"worktree": "yes", "network": "yes", **held})
+    own = {"profile": "no", "state": "no"}
+    compare("the command", text_of(r), {"worktree": "yes", "network": "no", **own, **held})
+own = {"profile": "yes", "state": "yes"}
+compare("the hook", read(hook), {"worktree": "yes", "network": "yes", **own, **held})
 if results and not rounds:
     wrong.append("what the check said was not sent into the same conversation (--resume)")
 

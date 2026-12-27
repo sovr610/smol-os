@@ -106,6 +106,7 @@ fn options(dir: &Path, computer: &Arc<Computer>, exe: PathBuf) -> DesktopOptions
         data_dir: dir.join("data"),
     };
     DesktopOptions {
+        browser: true,
         clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
         agents: termos_core::agents::Agents::default(),
         termos_exe: Some(exe),

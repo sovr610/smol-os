@@ -88,6 +88,8 @@ pub struct ServerOptions {
     /// The `termos` binary that sandboxes plugins (`termos sandbox run`,
     /// D-064); `None`: plugins run as they are.
     pub plugin_sandbox: Option<PathBuf>,
+    /// Something here opens web pages (see [`DesktopOptions::browser`]).
+    pub browser: bool,
 }
 
 impl ServerOptions {
@@ -110,6 +112,7 @@ impl ServerOptions {
             agents: Agents::default(),
             launcher: None,
             plugin_sandbox: None,
+            browser: true,
         }
     }
 }
@@ -763,6 +766,7 @@ impl Server {
         DesktopOptions {
             cwd: None,
             session_name: name,
+            browser: self.opts.browser,
             config_path: self.opts.config_path.clone(),
             paths: self.opts.paths.clone(),
             env_shell: self.opts.env_shell.clone(),

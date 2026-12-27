@@ -95,9 +95,7 @@ fn index_url(config: &Path) -> String {
 
 fn ask(question: &str) -> bool {
     print!("{question} [y/N] ");
-    let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
+    let answer = crate::pane::answer().unwrap_or_default();
     matches!(answer.trim(), "y" | "Y" | "yes")
 }
 
@@ -338,9 +336,7 @@ fn run_settings(cmd: &SettingsCmd, paths: &Paths, config: &Path) -> anyhow::Resu
                 Some(f) => f.clone(),
                 None => {
                     print!("The settings archive to import: ");
-                    std::io::stdout().flush()?;
-                    let mut answer = String::new();
-                    std::io::stdin().read_line(&mut answer)?;
+                    let answer = crate::pane::answer()?;
                     let answer = answer.trim();
                     if answer.is_empty() {
                         return Ok(ExitCode::from(1));

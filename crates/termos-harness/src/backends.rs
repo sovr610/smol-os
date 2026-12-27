@@ -425,6 +425,9 @@ pub enum Sandboxed {
     /// The project's own commands, or some of them, would run without one:
     /// why. They are left out without [`Attempt::unsandboxed_commands`].
     No(String),
+    /// The same, but the CLI itself runs in TermOS's sandbox, and they in it
+    /// (D-159).
+    Around(String),
     /// The backend cannot take the attempt at all: why.
     Unusable(String),
 }
@@ -438,16 +441,26 @@ pub fn sandboxed(a: &Attempt, programs: &dyn Programs, api: Option<&ApiContext>)
     }
     match (a.choice.backend.kind, api) {
         (kind @ BackendKind::Claude, _) => match programs.cli(kind, account(a)).and_then(|p| {
-            let must = a.claude_box.mode == SandboxMode::Required;
-            match must.then(|| claude_box::why_not(&p, Some(&a.project))) {
-                Some(Some(why)) => Err(claude_box::required(&why)),
-                _ => claude_sandbox::how(a, &p),
+            let mode = a.claude_box.mode;
+            let not = match mode {
+                SandboxMode::Off => Some(String::new()),
+                _ => claude_box::why_not(&p, Some(&a.project)),
+            };
+            match not {
+                Some(why) if mode == SandboxMode::Required => Err(claude_box::required(&why)),
+                not => Ok((claude_sandbox::how(a, &p)?, not.is_none())),
             }
         }) {
-            Ok(How { open: None, .. }) => Sandboxed::Yes,
-            Ok(How {
-                open: Some(why), ..
-            }) => Sandboxed::No(why),
+            Ok((How { open: None, .. }, _)) => Sandboxed::Yes,
+            Ok((
+                How {
+                    open: Some(why), ..
+                },
+                around,
+            )) => match around {
+                true => Sandboxed::Around(why),
+                false => Sandboxed::No(why),
+            },
             Err(why) => Sandboxed::Unusable(why),
         },
         // Its own, which `--sandbox` asks for.

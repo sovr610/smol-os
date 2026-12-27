@@ -332,12 +332,15 @@ the harness turns it on for that run, whatever the project's settings say:
 - they reach only the hosts in `claude-hosts`, so without any they have no
   network;
 - `.git` is read-only for them: TermOS makes the commits;
-- they cannot read the sign-ins of your other accounts, Codex and Gemini, nor
+- they cannot read Claude Code's own sign-in, those of your other accounts, Codex
+  and Gemini, nor `.claude.json`, where keys of MCP servers can be, nor
   variables that look like secrets (`GITHUB_TOKEN`, `AWS_*`), except those you
   name in `claude-env`.
 
 It needs Claude Code 2.1.325 or newer. On Linux it also needs `bubblewrap` and
-`socat`, and a system that lets programs make namespaces. On macOS there is
+`socat`, and a system that lets programs make namespaces, also inside another
+sandbox. **Ubuntu since 24.04 does not,** until you allow it:
+[how](agents.md#on-ubuntu). On macOS there is
 nothing to install; on Windows there is none. A project in a folder with `*`,
 `?`, `[` or `]` in its name runs without it. `termos harness status` says
 whether it can be used, and why not. A task's log says how its commands ran.
@@ -380,7 +383,9 @@ all of Claude Code in a sandbox of its own (bubblewrap). Claude Code's goes on
 inside.
 
 - **It can write** in the project (a task that changes files) and in its account's
-  folder, where it renews its sign-in and keeps its conversations. `/tmp` is a
+  folder, where it keeps its conversations and renews its sign-in. (We could not try
+  the renewal in there. If Claude Code signs you out after a plan, set
+  `claude-box = "off"` and tell us.) `/tmp` is a
   private one. `claude-writable` counts here too, except for the project in a
   task that only reads.
 - **It cannot see** your keys (`~/.ssh`, `~/.aws` and
@@ -405,7 +410,8 @@ inside.
 - **TermOS's MCP server** is not there for Claude Code's tasks, in the sandbox or not:
   with it a task could run commands in a window, outside of every sandbox.
 
-It needs Claude Code 2.1.348 or newer and bubblewrap 0.5 or newer. TermOS tries it
+It needs Claude Code 2.1.348 or newer and bubblewrap 0.5 or newer, and on Ubuntu
+24.04 [your leave](agents.md#on-ubuntu). TermOS tries it
 before each run. `termos harness status` says whether it can be used, and each
 task's log how it ran.
 

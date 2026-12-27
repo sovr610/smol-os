@@ -82,6 +82,7 @@ impl Harness {
             home_dir.join(".config").display().to_string(),
         ));
         let opts = DesktopOptions {
+            browser: true,
             clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
             agents: termos_core::agents::Agents::default(),
             termos_exe: None,

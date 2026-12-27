@@ -8,6 +8,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::behind_a_proxy;
 use common::service::{Service, Ways, get, sign_in_at};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
@@ -910,4 +911,34 @@ async fn signing_out_tells_the_service() {
     s.change(|w| w.revokes = false);
     let entry = signed_in(&config(&s), None, None).await.expect("signed in");
     assert_eq!(oauth::revoke(&entry).await, Ok(false));
+}
+
+/// Over http nobody on the way may read the tokens, and with a proxy there is
+/// somebody on the way.
+#[test]
+fn a_server_on_this_computer_is_not_asked_through_a_proxy() {
+    let asked = behind_a_proxy(
+        "a_server_on_this_computer_is_not_asked_through_a_proxy",
+        || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            rt.block_on(async {
+                let s = Service::start(Ways::default());
+                let cfg = config(&s);
+                let entry = signed_in(&cfg, None, None).await.expect("signed in");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let all = sign_ins(&dir);
+                all.keep("tracker", &entry).expect("kept");
+                let hub = hub(&cfg, &all).await;
+                s.ends_access();
+                let (said, failed) = call(&hub).await;
+                assert!(!failed, "{said}");
+                hub.shutdown().await;
+                assert_eq!(oauth::revoke(&entry).await, Ok(true));
+            });
+        },
+    );
+    assert_eq!(asked, Vec::<String>::new());
 }

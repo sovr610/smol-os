@@ -126,7 +126,7 @@ impl Anthropic {
                 )
             })?;
         key.set_sensitive(true);
-        Ok(client()?
+        Ok(client(&self.base)?
             .request(method, format!("{}{path}", self.base))
             .header("x-api-key", key)
             .header("anthropic-version", API_VERSION))

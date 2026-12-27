@@ -2,10 +2,9 @@
 //! What the user has to know before Antigravity CLI comes to this computer,
 //! and their answer (D-156).
 
-use std::io::{IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 
 use anyhow::bail;
-use termos_term::program_status::{Kind, Message, Record, State};
 
 /// Said once, before TermOS installs it: what comes before each paragraph, and
 /// the paragraph. Google's terms, their head and points 5 and 6.
@@ -68,6 +67,32 @@ fn notice(cols: usize) -> String {
 
 const QUESTION: &str = "Install it (checked against Google's SHA-512)? [y/N] ";
 
+const MORE: &str = "[Enter shows the rest] ";
+
+/// `text` in parts of at most `rows` lines, each paragraph whole where that
+/// fits.
+fn pages(text: &str, rows: usize) -> Vec<String> {
+    let rows = rows.max(4);
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let mut pages = Vec::new();
+    let mut from = 0;
+    while lines.len() - from > rows {
+        let most = from + rows;
+        let begins = |i: &usize| {
+            let l = lines[*i];
+            l.starts_with("- ") || l.is_empty()
+        };
+        let to = (from + 1..=most).rev().find(begins).unwrap_or(most);
+        pages.push(lines[from..to].join("\n"));
+        from = to;
+        while lines.get(from).is_some_and(|l| l.is_empty()) {
+            from += 1;
+        }
+    }
+    pages.push(lines[from..].join("\n") + "\n");
+    pages
+}
+
 /// Google has no build that runs on this computer.
 pub(crate) const NOT_HERE: &str = "Google has no Antigravity CLI for this computer. On Linux it needs glibc in its usual place, which Alpine, NixOS and TermOS's own images do not have.";
 
@@ -76,8 +101,11 @@ pub(crate) const EARLIER: &str = "`/resume` in Antigravity CLI brings an earlier
 
 /// Says it, and asks. `yes`: they said yes on the command line.
 pub(crate) fn agreed(yes: bool) -> anyhow::Result<bool> {
-    let cols = crossterm::terminal::size().map_or(80, |(cols, _)| cols);
-    println!("{}", notice(cols.into()));
+    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let notice = notice(cols.into());
+    if yes || !std::io::stdin().is_terminal() {
+        println!("{notice}");
+    }
     if yes {
         return Ok(true);
     }
@@ -86,31 +114,19 @@ pub(crate) fn agreed(yes: bool) -> anyhow::Result<bool> {
             "Antigravity CLI needs your yes: run this in a terminal, or add --yes (docs/agents.md says what to know first)"
         );
     }
-    print!("{QUESTION}");
-    waits(true)?;
-    let mut answer = String::new();
-    let read = std::io::stdin().read_line(&mut answer);
-    waits(false)?;
-    read?;
-    Ok(is_yes(&answer))
-}
-
-/// Tells TermOS that this pane has a question for the user: it then keeps
-/// away what an agent or a script would type there as the answer.
-fn waits(now: bool) -> std::io::Result<()> {
-    let mut out = std::io::stdout();
-    if crate::inside_termos().is_some() {
-        let message = if now {
-            let mut r = Record::new(State::Blocked);
-            r.app = Some("termos".to_owned());
-            r.kind = Some(Kind::Question);
-            Message::Set(None, r)
-        } else {
-            Message::Clear(None)
-        };
-        out.write_all(message.sequence().as_bytes())?;
+    // In a small window the beginning would be gone when it asks.
+    let pages = pages(&notice, usize::from(rows).saturating_sub(2));
+    for (n, page) in pages.iter().enumerate() {
+        println!("{page}");
+        if n + 1 < pages.len() {
+            print!("{MORE}");
+            if crate::pane::answer()?.is_empty() {
+                return Ok(false);
+            }
+        }
     }
-    out.flush()
+    print!("{QUESTION}");
+    Ok(is_yes(&crate::pane::answer()?))
 }
 
 /// Only a yes is one: an Enter that was meant for something else is not.
@@ -121,6 +137,31 @@ fn is_yes(answer: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window of a terminal with 24 rows has about 15.
+    #[test]
+    fn a_small_window_gets_it_in_parts() {
+        let all = notice(60);
+        for rows in [1, 6, 13, 15, 100] {
+            let pages = pages(&all, rows);
+            for p in &pages {
+                assert!(p.trim_end().lines().count() <= rows.max(4), "{rows}: {p}");
+            }
+            assert_eq!(pages.len() == 1, rows == 100, "{rows}");
+            let words = |t: &str| t.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(words(&pages.join("\n")), words(&all), "{rows}");
+        }
+        let first = pages(&all, 13).remove(0);
+        let first = first.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            first.contains("some people report that Google closed"),
+            "{first}"
+        );
+        assert!(
+            first.ends_with("never reads your sign-in."),
+            "a paragraph is whole: {first}"
+        );
+    }
 
     #[test]
     fn only_a_yes_is_a_yes() {

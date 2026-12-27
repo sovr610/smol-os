@@ -226,6 +226,8 @@ impl Desktop {
             Some("there is no browser on the console")
         } else if self.ui.caps.remote {
             Some("your terminal is over SSH: open it from there")
+        } else if !self.opts.browser {
+            Some("no program here opens web pages")
         } else {
             None
         }

@@ -38,7 +38,7 @@ pub(crate) struct Asked<'a> {
     /// What Codex gets besides.
     pub(crate) args: &'a [String],
     /// A window of TermOS's asks, which closes with this process.
-    window: bool,
+    pub(crate) window: bool,
 }
 
 /// Whether the preset `name`, which runs `program`, is asked for on a model on
@@ -92,6 +92,10 @@ pub(crate) struct Ready {
     pub(crate) launch: Launch,
     pub(crate) options: Vec<String>,
 }
+
+/// `sandbox = true` and `network = false`: Codex has no network at all then,
+/// and would ask a model that it cannot reach again and again.
+pub(crate) const CUT_OFF: &str = "Codex reaches the model on this computer over the network, and [agents.external.codex] has `network = false`: take that line out. In its sandbox nothing else holds it from the internet then.";
 
 /// Gets everything ready. `None`: it cannot be, and the user has been told.
 pub(crate) fn open(

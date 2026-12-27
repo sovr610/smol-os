@@ -261,6 +261,39 @@ mod tests {
         assert_eq!(line, ["codex", "--help"]);
     }
 
+    /// On Windows nothing is mounted: what the account shares with the default
+    /// one, its rules among it, has to be granted by name.
+    #[test]
+    fn an_appcontainer_reads_what_its_account_shares() {
+        let preset = Preset {
+            name: "claude".into(),
+            command: vec!["claude".into()],
+            description: String::new(),
+            sandbox: true,
+            network: true,
+            write_paths: Vec::new(),
+            install: None,
+        };
+        let caps = sandbox::Capabilities {
+            appcontainer: true,
+            ..sandbox::Capabilities::none()
+        };
+        let settings = PathBuf::from("/h/.claude/settings.json");
+        let shared = [(settings, PathBuf::from("/d/work/settings.json"))];
+        let place = Place {
+            workspace: Path::new("/p"),
+            home: None,
+            private: &[],
+            shared: &shared,
+            nested: false,
+        };
+        let helper = Some(Path::new("/t/termos"));
+        let line = command_line(&preset, &[], place, &caps, helper).expect("line");
+        let at = line.iter().position(|a| a == "--read").expect("--read");
+        assert_eq!(line[at + 1], "/h/.claude/settings.json");
+        assert!(at < line.iter().position(|a| a == "--").expect("--"));
+    }
+
     /// The default account's folder is as hidden as any other, but for what
     /// this one shares with it.
     #[cfg(target_os = "linux")]

@@ -209,6 +209,29 @@ impl Talk {
         self.fixed = bytes;
     }
 
+    /// The model is offered other tools from now on: what was counted with
+    /// those before is so much longer or shorter.
+    pub(crate) fn has_other_tools(&mut self, bytes: usize) {
+        let more = (bytes as f64 - self.fixed as f64) * self.rate_of_all();
+        let lengths = self.length.iter_mut();
+        // Also of the conversation that comes back with `u`.
+        let before = self.before.iter_mut().flat_map(|b| {
+            b.counted = false;
+            b.kept.length.iter_mut()
+        });
+        for l in lengths.chain(before) {
+            l.tokens = (l.tokens as f64 + more).max(0.0) as u64;
+        }
+        self.counted = false;
+        self.fixed = bytes;
+    }
+
+    /// What goes with every request, however short the conversation is, in
+    /// tokens: the instructions and the tools.
+    pub(crate) fn instructions_and_tools(&self) -> u64 {
+        tokens(self.fixed)
+    }
+
     pub(crate) fn kept(&self) -> Kept {
         Kept {
             shortened: self.shortened.clone(),
@@ -725,6 +748,22 @@ pub(crate) fn about(tool: &str, input: &Value) -> String {
         _ => String::new(),
     };
     format!("{tool} {}", one_line(&what)).trim_end().to_owned()
+}
+
+/// The same for the record of a summary. What a call of a server was about,
+/// only its arguments say.
+fn what_it_did(tool: &str, input: &Value) -> String {
+    match input.as_object() {
+        Some(args) if is_of_a_server(tool) && !args.is_empty() => {
+            format!("{tool} {}", one_line(&input.to_string()))
+        }
+        _ => about(tool, input),
+    }
+}
+
+/// Whether `tool` is one of an MCP server.
+fn is_of_a_server(tool: &str) -> bool {
+    tool.starts_with(crate::mcp::PREFIX)
 }
 
 /// `text` in one line that is not too long.

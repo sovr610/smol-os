@@ -384,6 +384,8 @@ fn the_question_is_about_what_is_committed() {
     t.wait_for("the question", T, |s| {
         s.contains("Commit [s]taged (1 file)")
     });
+    // A key that was meant for what was there before is no answer.
+    std::thread::sleep(termos_core::agents::Calm::TIME * 2);
     t.send(b"a\r");
     until("it is staged", &|| status() != before);
     until("the editor", &|| {

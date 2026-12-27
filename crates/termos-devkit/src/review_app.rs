@@ -535,6 +535,8 @@ pub struct ReviewApp {
     checks: Checked,
     /// The pull request, as it was at the last look.
     pulled: Pulled,
+    /// The folder with the whole logs of its checks.
+    runs: PathBuf,
     /// What goes of it to the agent, by [`follow_words::Item::id`].
     picks: HashMap<String, Pick>,
     /// The part each of its lines belongs to, while it is shown, and how
@@ -700,7 +702,9 @@ impl ReviewApp {
     fn live(subject: Subject, since: Since, state_dir: &Path) -> Self {
         let marks = Marks::load(state_dir, subject.checkout().path());
         let source = Arc::new(Live::new(subject.clone(), state_dir));
-        Self::with(subject, since, marks, source, false)
+        let mut app = Self::with(subject, since, marks, source, false);
+        app.runs = state_dir.join("runs");
+        app
     }
 
     /// Over `source`; `inline` does the work at once (tests).
@@ -733,6 +737,7 @@ impl ReviewApp {
             prints: HashMap::new(),
             checks: Checked::default(),
             pulled: Pulled::default(),
+            runs: PathBuf::new(),
             picks: HashMap::new(),
             parts: Vec::new(),
             room: 80,
@@ -1340,7 +1345,7 @@ impl ReviewApp {
                 if changed { "(changed) " } else { "" }
             )
         };
-        let rows = follow_words::rows(look, &items, &mark);
+        let rows = follow_words::rows(look, &items, &self.runs, &mark);
         let at = self.parts.get(self.cursor).cloned().flatten();
         let first = |parts: &[Option<String>]| parts.iter().position(|p| *p == at);
         let was = first(&self.parts);
@@ -1412,14 +1417,21 @@ impl ReviewApp {
             );
             return AppEffect::Redraw;
         }
-        self.toggle(Instead::Pull)
+        let effect = self.toggle(Instead::Pull);
+        if self.instead == Some(Instead::Pull) && self.parts.get(self.cursor) == Some(&None) {
+            // On the first one that Enter chooses, with the title above it.
+            self.cursor = self.parts.iter().position(Option::is_some).unwrap_or(0);
+        }
+        effect
     }
 
     /// Enter on a part of the pull request: it goes along, or not.
     fn toggle_pick(&mut self) -> AppEffect {
         let part = self.parts.get(self.cursor).and_then(Option::as_ref);
         let Some(pick) = part.and_then(|id| self.picks.get_mut(id)) else {
-            return AppEffect::None;
+            let any = !self.picks.is_empty();
+            self.message = any.then(|| "Enter chooses a comment or a check: n goes to one".into());
+            return AppEffect::Redraw;
         };
         pick.chosen = !pick.chosen;
         pick.changed = false;
@@ -3960,10 +3972,11 @@ mod tests {
         // Back to the diff, by itself or for another file.
         press(&mut a, "g");
         assert!(a.instead.is_none() && !a.lines_here().is_empty());
-        // `n` goes through its parts there, past what they say.
+        // `n` goes through its parts there, past what they say, from the first.
         press(&mut a, "g");
         let at = |a: &ReviewApp| a.diff_lines()[a.cursor].text.clone();
-        press(&mut a, "nnn");
+        assert_eq!(at(&a), "[x] failed: lint (CI)");
+        press(&mut a, "nn");
         assert_eq!(at(&a), "[x] src/login.rs line 12");
         press(&mut a, "nnN");
         assert_eq!(at(&a), "[x] src/login.rs line 12");
@@ -4093,6 +4106,22 @@ mod tests {
         press(&mut a, "\n");
         assert_eq!(parts(&a)[4], "[x] src/login.rs line 12");
         assert_eq!(a.diff_lines()[a.cursor].text, parts(&a)[4]);
+    }
+
+    /// The keys line says that Enter chooses: it does at once, and elsewhere
+    /// it says what to do.
+    #[test]
+    fn enter_chooses_right_after_g() {
+        let (_dir, mut a, _) = with_pull(a_pull());
+        press(&mut a, "g");
+        assert_eq!(a.diff_top, 0, "its title stays in view");
+        let before = parts(&a)[0].clone();
+        press(&mut a, "\n");
+        assert_ne!(parts(&a)[0], before);
+        a.cursor = 0;
+        press(&mut a, "\n");
+        let screen = render(&mut a, 110, 24);
+        assert!(screen.contains("n goes to one"), "{screen}");
     }
 
     #[test]

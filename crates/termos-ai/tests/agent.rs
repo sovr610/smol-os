@@ -256,7 +256,7 @@ fn a_session_fixes_a_bug_with_approvals() {
     });
     handle.send(Input::Passphrase(SecretString::from("wrong".to_owned())));
     wait_until(&handle, "the error", |v| {
-        matches!(&v.phase, Phase::NeedPassphrase { error: Some(_) })
+        matches!(&v.phase, Phase::NeedPassphrase { error: Some(_), .. })
     });
     handle.send(Input::Passphrase(SecretString::from("pass".to_owned())));
 

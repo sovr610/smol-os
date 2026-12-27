@@ -109,6 +109,7 @@ fn options(dir: &std::path::Path, opened: &Opened, exe: PathBuf) -> DesktopOptio
         data_dir: dir.join("data"),
     };
     DesktopOptions {
+        browser: true,
         clipboard: termos_core::clipboard::ClipboardHistory::shared(50),
         agents: termos_core::agents::Agents::default(),
         termos_exe: Some(exe),
