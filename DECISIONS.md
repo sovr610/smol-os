@@ -2214,6 +2214,15 @@ rewrite history.
 - **Alternatives:** a hash of the text (a question after each edit, until nobody reads it); rules in the system prompt (lost or changed on a resume, and no better obeyed in the one study there is); taking comments out of files the agent reads (it could not edit them); telling the model to write marks itself (it forgets, and the file is damaged); reading `.claude/skills` as well (written for one CLI, with commands that run on loading); leaving rules to each profile's `instructions` (nobody keeps two copies).
 - **Known limits:** cleaning is no defence against bad advice in plain sight, and the list of marks is not every model's. An agent on a local model cannot find or change a character nobody sees. A dependency that rewrites `AGENTS.md` is not noticed. Where the home folder is a repository, one answer covers all below it. Codex reads its `AGENTS.md` whatever the answer is, and so does a trusted Claude Code its own files. Whether an untrusted Claude Code reads `AGENTS.md` by itself is not known.
 
+## D-155: M14g owner answers: summaries by themselves, Antigravity in windows with one account, which MCP servers
+- **Status:** Accepted (owner, 2026-12-27) · 2026-12-27 · amends D-143 (the agent's answers are never shortened) and D-152 (no summary by a model)
+- **Context:** the questions left for M14g ([plan](docs/plans/m14-code-and-ai.md#m14g--longer-unattended-work)). Summaries take the place of the agent's older answers in what is sent to the model, which D-143 had ruled out. Google changed Antigravity's terms on 1 December 2026: running its unmodified program inside another one is allowed, using its sign-in elsewhere is not; users still report suspensions.
+- **Decision:**
+  - **Summaries come by themselves** when a conversation with TermOS's agent is full although old results were left out. The window shows them. The user's own messages stay word for word, and the full text stays on disk.
+  - **Antigravity CLI: in windows only, with one account.** The user signs in with Google's own flow and types themself. TermOS never starts it for a task of its own, never touches its token, and offers no switching of accounts for it.
+  - **MCP servers that matter:** GitHub (a token is enough), Linear, Notion, Sentry, Atlassian (sign-in in the browser), Slack (an app of the user's own, then a sign-in). So the sign-in is built.
+- **Alternatives:** asking before each summary, or none (work that runs alone stops); Antigravity in the harness too (allowed by the text, a higher risk of a suspension), or not at all; only a general sign-in.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)
