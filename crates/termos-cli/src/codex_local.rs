@@ -100,7 +100,7 @@ pub(crate) fn open(
     config_file: &Path,
     asked: &Asked<'_>,
 ) -> anyhow::Result<Option<Ready>> {
-    match ready(paths, config, config_file, asked.model) {
+    match ready(paths, config, config_file, asked) {
         Ok(ready) => Ok(ready),
         Err(why) => {
             eprintln!("termos: {why:#}");
@@ -118,10 +118,10 @@ fn ready(
     paths: &Paths,
     config: &Config,
     config_file: &Path,
-    wanted: &str,
+    asked: &Asked<'_>,
 ) -> anyhow::Result<Option<Ready>> {
     let ids = crate::local_provider::models(config);
-    let id = choose(&ids, wanted)?;
+    let id = choose(&ids, asked.model)?;
     let resolved =
         crate::coding_agents::resolve_external(paths, config, Tool::Codex.name(), Some(DEFAULT))?;
     let launch = match resolved {
@@ -162,7 +162,7 @@ fn ready(
         tokens(context)
     );
     Ok(Some(Ready {
-        options: folder::options(&format!("{url}/v1"), id, &catalog),
+        options: folder::options(&format!("{url}/v1"), id, &catalog, asked.args),
         launch: on_the_model(launch, account, id, key, &env),
     }))
 }

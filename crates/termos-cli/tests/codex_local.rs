@@ -106,7 +106,7 @@ impl World {
         let mut args = call["args"].as_array().expect("arguments").iter();
         let mut out = Vec::new();
         while let Some(a) = args.next().and_then(Value::as_str) {
-            if a == "-c" {
+            if a == "-c" || a == "--model" {
                 args.next();
             } else {
                 out.push(a);
@@ -244,6 +244,21 @@ fn a_model_can_have_any_name() {
             assert_eq!(World::words(&call), ["exec", "say hello"]);
             assert_eq!(call["settings"]["model"], model);
         }
+    }
+}
+
+/// Codex takes `--model` once before its command and once after it.
+#[test]
+fn the_users_own_model_comes_first() {
+    let w = World::new("", &["org/a", "org/b"]);
+    for more in [
+        &["-m", "org/b", "exec", "say hello"][..],
+        &["exec", "--model", "org/b", "say hello"],
+    ] {
+        let mut args = vec!["codex", "--local", "org/a"];
+        args.extend(more);
+        let (well, said) = w.external(&args);
+        assert!(well && said.contains("said: served org/b as"), "{said}");
     }
 }
 
@@ -496,7 +511,7 @@ fn it_continues_with_its_model() {
     let call = w.calls().pop().expect("a call");
     assert_eq!(World::words(&call), ["--no-daemon", "resume", "ours"]);
     // The options come first: `resume` takes them as `codex` does.
-    assert_eq!(call["args"][1], "-c");
+    assert_eq!(call["args"][1], "--model");
     assert_eq!(call["settings"]["model"], "org/b");
     // Nor does one go on as another account's.
     let from = [

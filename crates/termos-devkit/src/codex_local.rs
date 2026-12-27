@@ -153,13 +153,22 @@ pub fn write_catalog(data_dir: &Path, models: &[Local]) -> io::Result<PathBuf> {
 
 /// The options that make Codex ask `model` at `url` (with `/v1`), before any
 /// command of it: they hold for `codex`, `codex exec` and `codex resume`.
-pub fn options(url: &str, model: &str, catalog: &Path) -> Vec<String> {
+/// `theirs`: what the user gives Codex besides.
+pub fn options(url: &str, model: &str, catalog: &Path, theirs: &[String]) -> Vec<String> {
     // Quoted by the rules of TOML, whatever is in a path.
     let text = |s: &str| toml_edit::Value::from(s).to_string();
     let provider = |key: &str| format!("model_providers.termos-local.{key}");
+    // Codex warns at each start of a model among the settings, but takes
+    // `--model` only once: the user's own then comes before the setting.
+    let named = theirs
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a.starts_with("--model") || (a.starts_with("-m") && !a.starts_with("--")));
+    let model = match named {
+        true => ["-c".to_owned(), format!("model={}", text(model))],
+        false => ["--model".to_owned(), model.to_owned()],
+    };
     let settings = [
-        // Not `-m`: `codex -m M exec` would not hear of it.
-        ("model".to_owned(), text(model)),
         ("model_provider".to_owned(), text("termos-local")),
         (provider("name"), text("TermOS")),
         (provider("base_url"), text(url)),
@@ -173,10 +182,10 @@ pub fn options(url: &str, model: &str, catalog: &Path) -> Vec<String> {
             text(&catalog.display().to_string()),
         ),
     ];
-    settings
+    let settings = settings
         .into_iter()
-        .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")])
-        .collect()
+        .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]);
+    model.into_iter().chain(settings).collect()
 }
 
 #[cfg(test)]
@@ -226,12 +235,33 @@ mod tests {
         assert_eq!(read(&theirs.join("AGENTS.md")), "Be brief.");
     }
 
+    /// Codex takes `--model` once before a command.
+    #[test]
+    fn the_users_own_model_comes_first() {
+        let with = |theirs: &[&str]| {
+            let theirs: Vec<String> = theirs.iter().map(|a| (*a).to_owned()).collect();
+            options("http://127.0.0.1:9/v1", "org/m", Path::new("/c"), &theirs)[..2].to_vec()
+        };
+        for own in [
+            &["-m", "org/x"][..],
+            &["-morg/x"],
+            &["--model", "org/x"],
+            &["exec", "--model=org/x", "hello"],
+        ] {
+            assert_eq!(with(own), ["-c", "model=\"org/m\""], "{own:?}");
+        }
+        for none in [&["exec", "hello"][..], &["--", "-m is an option"], &[]] {
+            assert_eq!(with(none), ["--model", "org/m"], "{none:?}");
+        }
+    }
+
     #[test]
     fn options_survive_a_windows_path() {
         let odd = r#"C:\Users\A "B" 'C'\new\termos-models.json"#;
-        let all = options("http://127.0.0.1:9/v1", "org/model:q4", Path::new(odd));
+        let all = options("http://127.0.0.1:9/v1", "org/model:q4", Path::new(odd), &[]);
+        assert_eq!(all[..2], ["--model", "org/model:q4"]);
         let mut read = std::collections::BTreeMap::new();
-        for pair in all.chunks(2) {
+        for pair in all[2..].chunks(2) {
             assert_eq!(pair[0], "-c");
             let (key, value) = pair[1].split_once('=').expect("a setting");
             // As Codex reads it.
@@ -241,7 +271,7 @@ mod tests {
             read.insert(key.to_owned(), v.unwrap_or_else(|| value.to_owned()));
         }
         assert_eq!(read["model_catalog_json"], odd);
-        assert_eq!(read["model"], "org/model:q4");
+        assert!(!read.contains_key("model"));
         assert_eq!(read["model_provider"], "termos-local");
         let of = |key: &str| read[&format!("model_providers.termos-local.{key}")].as_str();
         assert_eq!(of("base_url"), "http://127.0.0.1:9/v1");

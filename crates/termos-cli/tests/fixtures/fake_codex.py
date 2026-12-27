@@ -35,11 +35,22 @@ if args == ["--version"]:
     print("codex-cli " + read("version", "0.180.0").strip())
     sys.exit()
 
-settings = {}
-for option, value in zip(args, args[1:]):
+settings, named, command = {}, [], None
+for option, value in zip(args, args[1:] + [""]):
     if option == "-c":
         key, value = value.split("=", 1)
         settings[key] = toml(value)
+    elif option in ("-m", "--model"):
+        named.append((command, value))
+    elif option in ("exec", "resume"):
+        command = option
+# As the real one: once before the command and once after it, which counts more,
+# and each more than a setting.
+if len(named) != len({where for where, _ in named}):
+    print("error: the argument '--model <MODEL>' cannot be used multiple times", file=sys.stderr)
+    sys.exit(2)
+if named:
+    settings["model"] = named[-1][1]
 call = {"args": args, "settings": settings, "env": dict(os.environ), "cwd": os.getcwd()}
 if "model_catalog_json" in settings:
     with open(settings["model_catalog_json"], encoding="utf-8") as f:
