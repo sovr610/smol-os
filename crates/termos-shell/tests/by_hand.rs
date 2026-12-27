@@ -146,7 +146,8 @@ fn stand_in(dir: &std::path::Path, name: &str) -> PathBuf {
 impl Harness {
     async fn new() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().canonicalize().expect("a folder");
+        // cmd.exe cannot start in a `\\\\?\\` folder.
+        let root = termos_core::paths::plain(dir.path().canonicalize().expect("a folder"));
         std::fs::create_dir(root.join("fix")).expect("mkdir");
         let paths = Paths {
             config_dir: root.join("config"),

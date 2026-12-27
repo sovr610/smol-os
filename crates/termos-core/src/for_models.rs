@@ -709,21 +709,23 @@ mod tests {
     /// They are read before anyone was asked: a repository can bring any.
     #[test]
     fn a_large_page_takes_no_time() {
+        let time = |part: &str| {
+            let text = part.repeat(2 * 1024 * 1024 / part.len());
+            let started = std::time::Instant::now();
+            let page = without_marks(&page(&text)).into_owned();
+            assert!(Seen::new(&page).write("b").ends_with('b'));
+            started.elapsed()
+        };
         for part in [
             "a<!-- x -->",
             "<!-- x --> ",
             "` `` <!-- x -->",
             "<|<|<|a|>|>|>",
         ] {
-            let text = part.repeat(3 * 1024 * 1024 / part.len());
-            let started = std::time::Instant::now();
-            let page = without_marks(&page(&text)).into_owned();
-            assert!(Seen::new(&page).write("b").ends_with('b'));
-            assert!(
-                started.elapsed().as_secs() < 20,
-                "{part}: {:?}",
-                started.elapsed()
-            );
+            // In one line it takes about as long as in many, however busy the
+            // computer is; if each looked at all the rest again, many times.
+            let slow = || time(part) > 6 * time(&format!("{part}\n"));
+            assert!(!(slow() && slow()), "{part}");
         }
     }
 
