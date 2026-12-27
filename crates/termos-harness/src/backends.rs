@@ -1042,6 +1042,15 @@ async fn stop_child(child: &mut tokio::process::Child, _job: &()) {
     let _ = child.kill().await;
 }
 
+fn tokens_of(u: termos_ai::provider::Usage) -> Tokens {
+    Tokens {
+        input: u.input,
+        output: u.output,
+        cache_read: u.cache_read,
+        cache_write: u.cache_write,
+    }
+}
+
 /// The profile that API tasks use.
 const API_PROFILE: &str = "default";
 
@@ -1089,7 +1098,7 @@ async fn run_api(
     if let Some(why) = why_not {
         progress(Progress::Note(why));
     }
-    let launch = termos_ai::agent::Launch {
+    let mut launch = termos_ai::agent::Launch {
         // Its work is in a worktree, and goes with that.
         turns: None,
         rules: Some(Arc::new(found)),
@@ -1115,10 +1124,17 @@ async fn run_api(
         },
     };
     // Each tool once, when it finishes.
-    let shown = Mutex::new(std::collections::HashSet::<String>::new());
+    let shown = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+    let was_shown = Arc::clone(&shown);
     let note = Arc::clone(&progress);
-    let watcher = move |v: &View| {
+    // Whether its conversation is too long for the model, and what it has used.
+    let ends = Arc::new(Mutex::new((false, Tokens::default(), None)));
+    let seen = Arc::clone(&ends);
+    let watcher = Arc::new(move |v: &View| {
         use termos_ai::agent::{Item, ToolState};
+        if let Ok(mut seen) = seen.lock() {
+            *seen = (v.full, tokens_of(v.usage), v.cost);
+        }
         let Ok(mut shown) = shown.lock() else { return };
         for item in &v.items {
             let Item::Tool(t) = item else { continue };
@@ -1132,37 +1148,63 @@ async fn run_api(
                 });
             }
         }
-    };
-    let earlier = resume.map(|r| (r.tokens, r.cost)).unwrap_or_default();
+    });
+    let mut earlier = resume.map(|r| (r.tokens, r.cost)).unwrap_or_default();
     // What stays true when it is stopped: it can be gone on with.
-    let unfinished = Outcome {
+    let mut unfinished = Outcome {
         session: resume.map(|r| r.session.clone()),
         session_tokens: earlier.0,
         session_cost: earlier.1,
         ..Outcome::default()
     };
-    let asked = termos_ai::agent::ask(launch, prompt, watcher);
-    let answer = tokio::select! {
-        r = asked => r,
-        () = stopped(stop) => {
-            return Outcome { stopped: true, text: "stopped".into(), ..unfinished };
+    let stop = stopped(stop);
+    let time = tokio::time::sleep(a.timeout);
+    tokio::pin!(stop, time);
+    let ask = |launch, prompt| {
+        let watcher = Arc::clone(&watcher);
+        termos_ai::agent::ask(launch, prompt, move |v| watcher(v))
+    };
+    let mut asked = Box::pin(ask(launch.clone(), prompt));
+    let answer = loop {
+        let answer = tokio::select! {
+            r = &mut asked => r,
+            () = &mut stop => {
+                return Outcome { stopped: true, text: "stopped".into(), ..unfinished };
+            }
+            () = &mut time => {
+                return Outcome {
+                    text: format!("stopped after {} minutes ([harness] task-minutes)", a.timeout.as_secs() / 60),
+                    ..unfinished
+                };
+            }
+        };
+        let (full, tokens, cost) = ends.lock().map(|e| *e).unwrap_or_default();
+        let Some(r) = resume.filter(|_| full && answer.is_err() && launch.resume.is_some()) else {
+            break answer;
+        };
+        // Nothing more can be done in it, but the work is not done.
+        note(Progress::Note(new_session("it is too long for the model")));
+        unfinished = Outcome {
+            tokens: tokens.since(earlier.0),
+            cost: cost.map(|c| (c - earlier.1.unwrap_or(0.0)).max(0.0)),
+            ..Outcome::default()
+        };
+        earlier = Default::default();
+        // The ids of calls can come again.
+        if let Ok(mut shown) = was_shown.lock() {
+            shown.clear();
         }
-        () = tokio::time::sleep(a.timeout) => {
-            return Outcome {
-                text: format!("stopped after {} minutes ([harness] task-minutes)", a.timeout.as_secs() / 60),
-                ..unfinished
-            };
-        }
+        launch.resume = None;
+        asked = Box::pin(ask(launch.clone(), r.instead.clone()));
     };
     match answer {
         Ok(ans) => {
             // Its counts are of the whole conversation.
-            let total = Tokens {
-                input: ans.usage.input,
-                output: ans.usage.output,
-                cache_read: ans.usage.cache_read,
-                cache_write: ans.usage.cache_write,
-            };
+            let total = tokens_of(ans.usage);
+            // With those of one that was too long.
+            let mut tokens = total.since(earlier.0);
+            tokens.add(unfinished.tokens);
+            let before = unfinished.cost.unwrap_or(0.0);
             for n in ans.notes.iter().filter(|n| !ans.refused.contains(n)) {
                 note(Progress::Note(n.clone()));
             }
@@ -1173,8 +1215,10 @@ async fn run_api(
                     Some(why) => format!("{why}\n\n{}", ans.text),
                     None => ans.text,
                 },
-                tokens: total.since(earlier.0),
-                cost: ans.cost.map(|c| (c - earlier.1.unwrap_or(0.0)).max(0.0)),
+                tokens,
+                cost: ans
+                    .cost
+                    .map(|c| (c - earlier.1.unwrap_or(0.0)).max(0.0) + before),
                 session: Some(ans.session),
                 session_tokens: total,
                 session_cost: ans.cost,

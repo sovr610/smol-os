@@ -1193,6 +1193,7 @@ codex-daemon = false          # let Codex windows share its background server
 ask-each-run = false          # Claude Code asks before every command it runs in a window of TermOS
 undo = true                   # keep each turn's files in the repository, to take a turn back
 undo-days = 7                 # for so many days, also when undo is switched off (docs/undo.md)
+summaries = "auto"            # auto | ask | off: a full conversation goes on with the agent's own notes
 # Providers. API keys are never written here: name them as keyring:<name>
 # and store them with `termos secret set <name>`. Models are listed from
 # each provider when a window opens.

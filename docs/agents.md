@@ -247,24 +247,74 @@ TermOS keeps room for the work:
   what was there and, where it can have it again, how:
   `[Left out by TermOS to save room: read_file src/net.rs, 312 lines. Read it again if you need it.]`
   The window says so.
-- **Never left out:** what you said, what the agent said, the project's rules, the
-  skills it loaded, and the results the model has not read yet.
-- **Nothing is lost:** the saved conversation has every result as the agent got
-  it (`[agents] history = false` saves none).
-- **Anthropic** does this by itself, from 60% on. TermOS asks for it, because its
-  models refuse a conversation in which something was changed afterwards. The
-  window says once when it begins.
+- **Never left out:** what you said, the project's rules, the skills it loaded, and
+  the results the model has not read yet.
+- **When that is not enough,** the agent [summarises its older turns](#summaries).
+- **Nothing is lost:** the saved conversation has every message and every result as
+  the agent got it (`[agents] history = false` saves none).
+- **Anthropic** leaves out old results by itself, from 60% on. TermOS asks for it,
+  because its models refuse a conversation in which something was changed
+  afterwards. The window says once when it begins.
 
 If a provider refuses a conversation as too long all the same, TermOS makes it
 shorter and tries again, twice at most. Then the last results are cut, too, where
-they were too long together. When nothing more can be left out, the window says
-so: **`n` and Enter** starts a new conversation in the same window, with what you
-said last on the line. The old one stays in the list (`C-b A`).
+they were too long together. When nothing more can be left out or summarised, the
+window says so:
+
+- **`n` and Enter** starts a new conversation in the same window, with what you
+  said last on the line. The old one stays in the list (`C-b A`).
+- **`u` and Enter** takes your last message back, when it was that one that was too
+  long, such as a large paste. It is on the line again, and the conversation is as
+  it was before it.
 
 **Ollama:** with `context` set, TermOS leaves out old results before Ollama cuts
 the beginning off, and with it the instructions. Without it, the window tells you
-when Ollama seems to have read only a part of what it was sent. If `context` is
-less than the model takes, the window says that, too.
+when Ollama seems to have read only a part of what it was sent. With it, that means
+one of two things, and the window says which: nothing more can be left out, and `n`
+and Enter starts a new conversation; or `context` is more than Ollama was started
+with. If `context` is less than the model takes, the window says that, too.
+
+#### Summaries
+
+What the agent says and the files it writes are not results of tools, so after some
+hours of work they fill the conversation alone. Then the agent goes on with notes
+of its own in place of its older turns:
+
+- **What the model gets then:** the project's rules and loaded skills, everything
+  you wrote, word for word, a list by TermOS of the files the agent changed, the
+  commands it ran and how they ended, and what you refused; then the agent's own
+  notes: what the work is for, what was decided and why, what did not work, what is
+  done, what comes next. The latest steps follow as they were.
+- **In the window** the notes stand in full where they were made, and everything
+  before them stays readable. Read them: if something is wrong or missing, say so in
+  your next message, which is always kept word for word.
+- **When:** the next request would not fit or takes more than 85% of the window,
+  leaving out old results would not bring it down to half, and a summary frees at
+  least an eighth more. With a model that takes 16K tokens that is at about 12K, with 200K at
+  about 168K. To have it earlier, set `context` of the provider lower. A model that
+  takes less than 16,000 tokens has no room for it.
+- **What it costs:** one more request with nearly the whole conversation, most of it
+  from the provider's cache, and the next one is read anew. Both count in the header.
+- **Later ones** add to the notes. When these take more than an eighth of the window,
+  they are written anew as one.
+- **If the notes cannot be used** (empty, cut off, no notes at all, far too long, not
+  shorter), the conversation goes on without them, and the window says why. Before
+  it would end, the agent is asked for them once more. If there are none then, it
+  goes on with your messages and TermOS's list alone.
+- **Esc** while they are written stops the turn, and nothing has changed.
+
+The notes are the agent's words and allow nothing: what needs your yes is still
+asked. Keys in them are masked, as in the results of tools.
+
+```toml
+[agents]
+summaries = "auto"     # "ask": the window asks each time · "off": never
+```
+
+With `"ask"` the window asks when it is needed: **y** summarises, **n** goes on
+without, and then you are asked again when the conversation would end. Where
+nobody can answer (`termos agent ask`, the harness), `"ask"` is as `"off"`. It is in
+Settings, too, and counts for windows you open from then on.
 
 ### When a provider refuses
 
@@ -275,7 +325,7 @@ The window says what is wrong and what to do.
 | too many requests, overloaded, failed, no connection | tries again, four times in all, unless a part of the answer is there. It waits as long as the server asks, up to a minute; if that is longer, it says when to come back |
 | the key is missing, wrong, or may not do this | stops. Store the right key ([AI: get started](ai-start.md) tries it first), then open the conversation again (`C-b A`) |
 | no credit left, or a spending limit reached | stops: asking again would not help |
-| the conversation is too long for the model | leaves out old results of tools and tries again, twice at most ([more](#when-a-conversation-gets-long)). Then it stops: `n` and Enter starts a new conversation |
+| the conversation is too long for the model | leaves out old results of tools, or summarises the agent's older turns, and tries again ([more](#when-a-conversation-gets-long)). When neither helps it stops: `n` and Enter starts a new conversation, `u` and Enter takes your last message back |
 | an answer TermOS does not understand, such as a web page | stops. The `base-url` is wrong, the server does not have the API you set with `api`, or something else answered: a proxy, or a network that wants you to sign in |
 
 A turn that ends this way counts as failed: the window asks for you, and
@@ -900,9 +950,12 @@ presets` lists them.
 
 ## Limits
 
-- Old results of tools are left out of a long conversation, but what you and the
-  agent said is not summarised: in the end that alone fills the model's context.
-  Then start a new conversation.
+- A long conversation goes on with the agent's own [summary](#summaries) of its older
+  turns. How good that is depends on the model: small local ones forget more. It was
+  tested with stand-ins for models, not with real ones. The list of files has those
+  the agent wrote with its own tools, not what its commands changed.
+- What you wrote is never shortened. When it alone fills the model's context, start a
+  new conversation.
 - The agent sees text, not images.
 - Where a file has a key, the agent reads `[redacted]`. It can change what is around
   it, but not replace the whole file with that in the key's place: TermOS refuses.

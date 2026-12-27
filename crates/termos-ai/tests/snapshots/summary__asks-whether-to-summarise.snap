@@ -1,0 +1,19 @@
+---
+source: crates/termos-ai/tests/summary.rs
+expression: "below(rows(&mut shown, 80, 16))"
+---
+   ✓ write made2.txt
+     wrote made2.txt (257 lines)
+   ✓ write made3.txt
+     wrote made3.txt (257 lines)
+   ✓ write made4.txt
+     wrote made4.txt (257 lines)
+   ✓ write made5.txt
+     wrote made5.txt (1200 lines)
+ ──────────────────────────────────────────────────────────────────────────────
+ This conversation is nearly as long as the model takes (… of 32.8k
+ tokens). Let the agent summarise its older turns? Your messages stay word for
+ word, and all of it stays readable here.
+ y summarise · n go on without · Esc cancels
+ ─
+ › ▏

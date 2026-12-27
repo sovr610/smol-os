@@ -198,7 +198,8 @@ merged ([checks.md](checks.md) says which they are and how they run).
 
 - **What fails goes back to the agent that did the work,** in the same
   conversation, with the output. The checks run at most three times on a task
-  (`check-rounds`), so it gets two chances to repair it.
+  (`check-rounds`), so it gets two chances to repair it. When the conversation of
+  an API task is too long for the model by then, a new one gets the whole task.
 - **Then the task is merged all the same, and marked:** `!` in the list, with
   what fails, and in the plan's review. The plan goes on. Nothing reaches your
   branch before you merge it. The same goes for an agent that cannot go on: its
@@ -454,7 +455,8 @@ its checks. Ctrl-C stops the run.
   outcomes only). The CLIs' own logs give their tokens, and TermOS's agent
   records its usage, so the command center counts each task once.
 - **Saved sessions.** API tasks are saved conversations
-  (`termos agent history`).
+  (`termos agent history`). A long one goes on with the agent's own summary of its
+  older turns ([agents.md](agents.md#summaries)), and the task's log says so.
 
 **Costs.** The window and `termos harness run` show the tokens used and the
 dollars API backends spent, which counts toward `budget-usd`. Claude Code

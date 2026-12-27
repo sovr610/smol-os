@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 960c5a6f1b950d4265d9774dd89bf5617d739a414efef6d7c1f93952cd77156e # shrinks to claude = true, steps = [(2, 1, 309), (2, 0, 3391), (6, 0, 0), (0, 0, 0)]
+cc 4a1cd71c77b55a2d658ed9720387e69fd4f8265013311f973698f64d28a68ae5 # shrinks to anthropic = false, steps = [(2, 0, 292), (0, 0, 0), (10, 0, 0), (11, 0, 0), (9, 0, 0)]

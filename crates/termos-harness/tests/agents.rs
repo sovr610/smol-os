@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -169,8 +170,20 @@ exit "$(cat "$dir/exit-$n" 2>/dev/null || echo 0)"
 }
 
 fn run(a: &Attempt, programs: &dyn Programs, api: Option<&ApiContext>) -> (Outcome, String) {
+    let (out, notes, _) = run_seen(a, programs, api);
+    (out, notes)
+}
+
+/// The same, and how many calls of tools were shown.
+fn run_seen(
+    a: &Attempt,
+    programs: &dyn Programs,
+    api: Option<&ApiContext>,
+) -> (Outcome, String, usize) {
     let notes = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&notes);
+    let tools = Arc::new(AtomicUsize::new(0));
+    let shown = Arc::clone(&tools);
     let (_never, stop) = tokio::sync::watch::channel(false);
     let out = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -180,15 +193,17 @@ fn run(a: &Attempt, programs: &dyn Programs, api: Option<&ApiContext>) -> (Outco
             a,
             programs,
             api,
-            Arc::new(move |p| {
-                if let Progress::Note(t) = p {
-                    kept.lock().expect("lock").push(t);
+            Arc::new(move |p| match p {
+                Progress::Note(t) => kept.lock().expect("lock").push(t),
+                Progress::Tool { .. } => {
+                    shown.fetch_add(1, Ordering::SeqCst);
                 }
+                _ => {}
             }),
             stop,
         ));
     let notes = notes.lock().expect("lock").join("\n");
-    (out, notes)
+    (out, notes, tools.load(Ordering::SeqCst))
 }
 
 fn config(toml: &str) -> Config {
@@ -1323,6 +1338,15 @@ fn provider(command: &'static str) -> String {
 
 /// The same, and why its answer ends.
 fn provider_that_ends(command: &'static str, why: &'static str) -> String {
+    provider_that_takes(command, why, |_| true)
+}
+
+/// The same, whose model takes only these requests.
+fn provider_that_takes(
+    command: &'static str,
+    why: &'static str,
+    takes: fn(&str) -> bool,
+) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let base = format!("http://{}/v1", listener.local_addr().expect("addr"));
     std::thread::spawn(move || {
@@ -1348,6 +1372,18 @@ fn provider_that_ends(command: &'static str, why: &'static str) -> String {
                     break String::new();
                 }
             };
+            if !takes(&body) {
+                let no =
+                    json!({"error": {"code": "context_length_exceeded", "message": "too long"}});
+                let no = no.to_string();
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 400 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{no}",
+                    no.len()
+                );
+                continue;
+            }
             let req: Value = serde_json::from_str(&body).unwrap_or_default();
             let arguments = json!({"command": command}).to_string();
             let events = if let Some(items) = req["input"].as_array() {
@@ -1389,6 +1425,69 @@ fn provider_that_ends(command: &'static str, why: &'static str) -> String {
         }
     });
     base
+}
+
+/// A check round goes on in the conversation of whoever did the work. When that
+/// is too long for the model, the work is not given up: a new conversation gets
+/// the whole task, once.
+#[test]
+fn a_full_conversation_is_begun_anew() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // The checks' words, and what it did since, are too much together.
+    let takes = |body: &str| {
+        let results = body.matches("\"role\":\"tool\"").count();
+        body.len() < 40_000 && !(body.contains("it failed") && results > 1)
+    };
+    let base = provider_that_takes("cargo test", "stop", takes);
+    let config = config(&format!(
+        "[agents.providers.lab]\nkind = \"openai-compatible\"\nbase-url = \"{base}\"\n\
+         [agents.providers.lab.prices.fixture]\ninput = 1000.0\noutput = 1000.0\n\
+         [agents.profiles.default]\nsandbox = \"off\"\n"
+    ));
+    let api = api(dir.path(), &config);
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("mkdir");
+    let mut a = attempt("lab", &config, &project);
+    let bin = Bin::new(dir.path());
+    let (first, _) = run(&a, &bin, Some(&api));
+    assert!(first.ok, "{first:?}");
+
+    a.resume = first.resume(INSTEAD.into());
+    a.prompt = "error: it failed\n".into();
+    let (second, notes, tools) = run_seen(&a, &bin, Some(&api));
+    assert!(second.ok, "{second:?} {notes}");
+    // Those of both, though the ids of their calls are the same.
+    assert_eq!(tools, 2);
+    let said = "its earlier session cannot be continued (it is too long for the model): a new one";
+    assert!(notes.contains(said), "{notes}");
+    assert_ne!(second.session, first.session);
+    let folder = termos_ai::history::dir(&api.paths.state_dir);
+    let id = second.session.as_deref().expect("a session");
+    let saved = termos_ai::history::Saved::load(&folder, id).expect("saved");
+    assert_eq!(saved.first_words(), INSTEAD);
+    // Both count for the task: one request of the old one was answered. The
+    // new one is counted from its beginning.
+    assert_eq!(first.tokens.total(), 220);
+    assert_eq!(second.tokens.total(), 110 + 220);
+    assert_eq!(second.session_tokens, first.tokens);
+    let cost = |o: &Outcome| o.cost.expect("a cost");
+    assert!((cost(&second) - 1.5 * cost(&first)).abs() < 1e-9);
+
+    // The whole task does not fit either: no third time.
+    let mut again = first
+        .resume("the whole task\n".repeat(4000))
+        .expect("a session");
+    again.account = None;
+    a.resume = Some(again);
+    let (third, notes) = run(&a, &bin, Some(&api));
+    assert!(!third.ok && !third.limit, "{third:?}");
+    assert!(
+        third.text.contains("too long for the model"),
+        "{}",
+        third.text
+    );
+    assert_eq!(notes.matches(said).count(), 1);
+    assert_eq!(third.session, None, "there is none to go on with");
 }
 
 /// A part of an answer is no finished task. What it cost counts, and it can be

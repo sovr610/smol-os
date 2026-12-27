@@ -221,6 +221,9 @@ pub struct ChatRequest {
     /// What an earlier message says is not what it was when the model
     /// thought about it: the provider may drop that thinking.
     pub drop_thinking: bool,
+    /// The model may call no tool. They are named all the same: without them
+    /// nothing before is the same to the provider.
+    pub no_calls: bool,
 }
 
 /// What a provider left out of a conversation by itself.
@@ -682,6 +685,46 @@ mod tests {
             content: vec![text("Do"), text("ne.")],
         };
         assert_eq!(answer.text(), "Done.");
+    }
+
+    /// The model has used the tools, so they are named also when it may call
+    /// none; and nothing is said of it otherwise.
+    #[test]
+    fn no_calls_is_said_in_each_api() {
+        let tool = ToolSpec {
+            name: "list_dir".into(),
+            description: "List a folder".into(),
+            schema: json!({"type": "object"}),
+        };
+        let req = |no_calls, tools: Vec<ToolSpec>| ChatRequest {
+            messages: Arc::new(vec![Message::user_text("hi")]),
+            tools: Arc::new(tools),
+            no_calls,
+            ..ChatRequest::default()
+        };
+        let bodies = |req: &ChatRequest| {
+            [
+                anthropic::request_body(req, 100),
+                openai::request_body(req, ProviderKind::Local, None),
+                responses::plain_body(req),
+            ]
+        };
+        let none = json!({"type": "none"});
+        let with = bodies(&req(true, vec![tool.clone()]));
+        assert_eq!(
+            with.clone().map(|b| b["tool_choice"].clone()),
+            [none, json!("none"), json!("none")]
+        );
+        let without = bodies(&req(false, vec![tool]));
+        for (mut with, without) in with.into_iter().zip(without) {
+            assert!(without["tool_choice"].is_null());
+            with.as_object_mut().expect("object").remove("tool_choice");
+            assert_eq!(with, without, "all else is the same");
+        }
+        // Without tools the field is refused.
+        for body in bodies(&req(true, Vec::new())) {
+            assert!(body["tool_choice"].is_null());
+        }
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub fn refusal(body: &Value) -> Option<Answer> {
             "reasoning",
             "max_output_tokens",
             "tools",
+            "tool_choice",
         ];
         if !known.contains(&field.as_str()) {
             let message = format!("Unknown parameter: '{field}'.");

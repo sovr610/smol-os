@@ -234,8 +234,17 @@ fn request_body(
             })
         });
         body["tools"] = tools.collect();
+        if req.no_calls {
+            body["tool_choice"] = json!("none");
+        }
     }
     body
+}
+
+/// The body of a request to a server that has refused nothing yet.
+#[cfg(test)]
+pub(super) fn plain_body(req: &ChatRequest) -> Value {
+    request_body(req, "developer", None, &Refused::default())
 }
 
 fn input(req: &ChatRequest, system: &str, without: &Refused) -> Vec<Value> {

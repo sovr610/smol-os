@@ -52,6 +52,29 @@ const BINDING: &str = "thinking-binding-controls-2026-08-01";
 /// How many of the last results always stay.
 const KEEP: usize = 3;
 
+/// When and what the API leaves out of a conversation by itself, in tokens and
+/// results.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Clearing {
+    /// It begins when the conversation is longer than this.
+    pub(crate) trigger: u64,
+    /// So many of the last results stay.
+    pub(crate) keep: usize,
+    /// It does nothing for less than this.
+    pub(crate) at_least: u64,
+}
+
+impl Clearing {
+    /// Of a model that takes `window` tokens and has not read `unread` results.
+    pub(crate) fn of(window: u64, unread: usize) -> Self {
+        Self {
+            trigger: window * 6 / 10,
+            keep: unread.max(KEEP),
+            at_least: window / 5,
+        }
+    }
+}
+
 pub(super) struct Anthropic {
     base: String,
     key: SecretString,
@@ -307,6 +330,9 @@ pub(crate) fn request_body(req: &ChatRequest, max_tokens: u64) -> Value {
             .collect();
         body.insert("tools".into(), Value::Array(tools));
     }
+    if req.no_calls && !req.tools.is_empty() {
+        body.insert("tool_choice".into(), json!({"type": "none"}));
+    }
     body.insert("cache_control".into(), json!({"type": "ephemeral"}));
     if req.drop_thinking {
         // `adaptive` is what these models do without the field, too.
@@ -334,11 +360,12 @@ fn clearing(req: &ChatRequest) -> Option<Value> {
         let is_result = |b: &&Block| matches!(b, Block::ToolResult { .. });
         m.content.iter().filter(is_result).count()
     });
+    let does = Clearing::of(window, unread);
     let mut edit = json!({
         "type": CLEAR_RESULTS,
-        "trigger": {"type": "input_tokens", "value": window * 6 / 10},
-        "keep": {"type": "tool_uses", "value": unread.max(KEEP)},
-        "clear_at_least": {"type": "input_tokens", "value": window / 5},
+        "trigger": {"type": "input_tokens", "value": does.trigger},
+        "keep": {"type": "tool_uses", "value": does.keep},
+        "clear_at_least": {"type": "input_tokens", "value": does.at_least},
     });
     let offered = |name: &&&str| req.tools.iter().any(|t| t.name == **name);
     let never: Vec<&&str> = crate::room::NEVER.iter().filter(offered).collect();

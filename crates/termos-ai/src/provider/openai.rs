@@ -218,6 +218,9 @@ pub(crate) fn request_body(
             })
             .collect();
         body.insert("tools".into(), Value::Array(tools));
+        if req.no_calls {
+            body.insert("tool_choice".into(), json!("none"));
+        }
     }
     Value::Object(body)
 }

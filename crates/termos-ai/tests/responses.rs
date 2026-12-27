@@ -387,6 +387,7 @@ fn talk(launch: &Launch, words: &str) -> Talk {
             Item::Thinking { text, .. } => format!("thinks: {text}"),
             Item::Tool(t) => format!("tool: {} {:?}", t.tool, t.state),
             Item::Notice(t) => format!("notice: {t}"),
+            Item::Summary(t) => format!("summary: {t}"),
             Item::Error(t) => format!("error: {t}"),
         };
         let lines = v.items.iter().map(line).collect();

@@ -12,6 +12,7 @@
 //! [`View`]; the loop changes it and wakes the window.
 
 mod project;
+mod summary;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use termos_core::agents::{
 };
 use termos_core::app::{AppAttention, AppWaker};
 use termos_core::config::agents::{
-    AgentsConfig, Price, ProfileConfig, ProviderConfig, SecretStoreKind,
+    AgentsConfig, Price, ProfileConfig, ProviderConfig, SecretStoreKind, Summaries,
 };
 use termos_core::config::models::human_bytes;
 use termos_core::journal::{self, Journal};
@@ -84,6 +85,8 @@ pub struct View {
     pub window: Option<u32>,
     /// It is too long for the model, and nothing more of it can be left out.
     pub full: bool,
+    /// Then: what the user said last has no answer, and can be taken back.
+    pub takes_back: bool,
     pub sandbox: String,
     pub session_id: String,
     /// The last turn finished in this window and nothing was asked since:
@@ -115,6 +118,7 @@ impl View {
             used: None,
             window: None,
             full: false,
+            takes_back: false,
             sandbox: String::new(),
             session_id: String::new(),
             finished: None,
@@ -134,6 +138,7 @@ impl View {
             Phase::PickProvider { .. } => you("asks which provider to use"),
             Phase::PickModel { .. } => you("asks which model to use"),
             Phase::UseRules { .. } => you("asks whether to use the project's rules for agents"),
+            Phase::Summarise { .. } => you("asks whether to summarise"),
             Phase::Failed(why) => you(why.lines().next().unwrap_or_default()),
             Phase::Ready => match &self.failed {
                 Some(why) => Some(AppAttention::Failed(why.clone())),
@@ -150,7 +155,8 @@ impl View {
             | Phase::NeedPassphrase { .. }
             | Phase::PickProvider { .. }
             | Phase::PickModel { .. }
-            | Phase::UseRules { .. } => State::Asks,
+            | Phase::UseRules { .. }
+            | Phase::Summarise { .. } => State::Asks,
             Phase::Failed(_) if !self.seen => State::Failed,
             Phase::Ready if self.failed.is_some() && !self.seen => State::Failed,
             Phase::Ready if self.finished.is_some() => State::Finished { seen: self.seen },
@@ -251,6 +257,13 @@ pub enum Phase {
         what: String,
         question: QuestionId,
     },
+    /// Whether the agent may summarise its older turns: the conversation is
+    /// nearly as long as the model takes, in tokens.
+    Summarise {
+        used: u64,
+        window: u64,
+        question: QuestionId,
+    },
     /// Waiting for a message.
     Ready,
     /// A turn is running.
@@ -281,9 +294,18 @@ pub struct Pending {
 #[derive(Debug)]
 pub enum Item {
     User(String),
-    Assistant { text: String, done: bool },
-    Thinking { text: String, done: bool },
+    Assistant {
+        text: String,
+        done: bool,
+    },
+    Thinking {
+        text: String,
+        done: bool,
+    },
     Tool(Box<ToolItem>),
+    /// The agent's own notes, which it reads in place of its older turns. Not
+    /// something it said to the user.
+    Summary(String),
     Notice(String),
     Error(String),
 }
@@ -332,6 +354,14 @@ pub enum Input {
         question: QuestionId,
         yes: bool,
     },
+    /// The answer to [`Phase::Summarise`].
+    Summarise {
+        question: QuestionId,
+        yes: bool,
+    },
+    /// Takes back what the user said last, when it has no answer
+    /// ([`View::takes_back`]).
+    TakeBack,
     Close,
 }
 
@@ -616,7 +646,7 @@ const UNATTENDED_NOTE: &str = "\n\nThis is one task of a larger plan, run by Ter
 
 /// What the user reads for the system prompt of a conversation that began
 /// with another one.
-const NEW_INSTRUCTIONS: &str = "TermOS's instructions, changed since";
+const NEW_INSTRUCTIONS: &str = room::INSTRUCTIONS;
 
 /// A headless ask's result.
 #[derive(Debug, Clone, PartialEq)]
@@ -704,6 +734,9 @@ pub async fn ask(
                 texts.push(text.trim().to_owned());
             }
             Item::Notice(n) => notes.push(n.clone()),
+            Item::Summary(_) => {
+                notes.push("The agent summarised its earlier work to go on.".into());
+            }
             Item::Error(e) => errors.push(e.clone()),
             Item::Tool(t) => {
                 if let ToolState::Denied(why) = &t.state {
@@ -833,6 +866,7 @@ async fn run(launch: Launch, shared: Shared, mut rx: mpsc::UnboundedReceiver<Inp
                     Err(Interrupt::Closed) => break,
                 }
             }
+            Input::TakeBack => session.take_back(),
             Input::Close => break,
             _ => {}
         }
@@ -877,6 +911,13 @@ struct Session {
     /// How many tokens it read for the answer before, in this turn.
     last_read: Option<u64>,
     told: Told,
+    summaries: Summaries,
+    /// The model wrote no notes, in this turn: they are not asked for again
+    /// before the conversation would end.
+    no_notes: bool,
+    /// The user wants none for now; `true`: in this turn not even where the
+    /// conversation ends without one.
+    said_no: Option<bool>,
     usage: Usage,
     audit: Option<AuditLog>,
     history_dir: Option<PathBuf>,
@@ -903,6 +944,8 @@ struct Told {
     cleared: bool,
     /// The server does not read all it is sent, and says nothing.
     read_less: bool,
+    /// Then: nothing more can be left out, so each answer is as bad.
+    full: bool,
 }
 
 /// Waits for an input the predicate accepts; `None` when the window
@@ -1222,6 +1265,7 @@ impl Session {
             created,
             updated,
             shortened,
+            summaries,
             mut thinking_from,
             window: saved_window,
             system: began_with,
@@ -1283,26 +1327,9 @@ impl Session {
             .then(|| history::dir(&launch.paths.state_dir));
         let cost = price.map(|p| usage.cost(&p));
         let window = provider.window(&model).or(saved_window);
-        shared.update(|v| {
-            v.model.clone_from(&model);
-            v.window = window;
-            v.used = length.map(|l| l.tokens);
-            v.sandbox.clone_from(&sandbox_line);
-            v.session_id.clone_from(&id);
-            v.usage = usage;
-            v.cost = cost;
-            v.workspace.clone_from(&workspace);
-            for (i, m) in messages.iter().enumerate() {
-                push_message_items(v, m, messages.get(i + 1));
-            }
-            if !messages.is_empty() {
-                v.items.push(Item::Notice("resumed".into()));
-            }
-            v.items.extend(note.map(Item::Notice));
-        });
-        let ask_for_list = !listed_before && provider.window(&model).is_none();
         let kept = Kept {
             shortened,
+            summaries,
             thinking_from,
             length,
         };
@@ -1313,6 +1340,22 @@ impl Session {
             messages,
             kept,
         );
+        shared.update(|v| {
+            v.model.clone_from(&model);
+            v.window = window;
+            v.used = talk.kept().length.map(|_| talk.length());
+            v.sandbox.clone_from(&sandbox_line);
+            v.session_id.clone_from(&id);
+            v.usage = usage;
+            v.cost = cost;
+            v.workspace.clone_from(&workspace);
+            push_items(v, &talk);
+            if !talk.messages.is_empty() {
+                v.items.push(Item::Notice("resumed".into()));
+            }
+            v.items.extend(note.map(Item::Notice));
+        });
+        let ask_for_list = !listed_before && provider.window(&model).is_none();
         let list_after_answer = provider::uses_router(&provider_cfg);
         let mut session = Self {
             shared: shared.clone(),
@@ -1338,6 +1381,9 @@ impl Session {
             tight: false,
             last_read: None,
             told: Told::default(),
+            summaries: agents.summaries,
+            no_notes: false,
+            said_no: None,
             usage,
             audit,
             history_dir,
@@ -1395,37 +1441,6 @@ impl Session {
         self.window().map(u64::from).or(self.less_than)
     }
 
-    /// Before each request: when it would not fit with room for the answer,
-    /// old results of tools go, until the conversation takes half of the
-    /// window. Not where the provider does it, which costs no thinking.
-    fn make_room(&mut self) {
-        let Some(window) = self.at_most() else {
-            return;
-        };
-        if self.provider.clears() == Some(true) {
-            return;
-        }
-        let most = self.provider_cfg.max_tokens.map_or(REPLY, u64::from);
-        let long = self.talk.length();
-        if long + most.min(window / 4) <= window {
-            return;
-        }
-        let gone = self.talk.leave_out(window / 2);
-        if gone > 0 {
-            self.last_read = None;
-            self.write_down();
-        }
-        if gone > 0 && !std::mem::replace(&mut self.told.left_out, true) {
-            self.shared.notice(match gone {
-                1 => "To save room, an old result of a tool is not sent to the model any more."
-                    .into(),
-                n => format!(
-                    "To save room, {n} old results of tools are not sent to the model any more."
-                ),
-            });
-        }
-    }
-
     /// Some servers leave out the beginning of a conversation that is too long,
     /// and give an answer (Ollama). Of `sent` tokens, as TermOS estimates
     /// them, this one read `read`: what the user has to know of that. Also when
@@ -1459,7 +1474,16 @@ impl Session {
                     "Set `context` in [agents.providers.{name}] to what the model takes, and \
                      TermOS keeps conversations short enough."
                 ),
-                Some(_) => "Nothing more can be left out: start a new one.".to_owned(),
+                // A new conversation would have the same fault.
+                Some(w) if sent <= w => format!(
+                    "The model should take {w}: start the server with that much, or set `context` \
+                     in [agents.providers.{name}] to what the server was started with."
+                ),
+                Some(_) => {
+                    self.told.full = true;
+                    let how = if self.headless { "" } else { "send `n` to " };
+                    format!("Nothing more can be left out: {how}start a new one.")
+                }
             };
             format!(
                 "{name} seems to have read only the end of the conversation, which is about \
@@ -1529,19 +1553,25 @@ impl Session {
     }
 
     fn request(&self) -> ChatRequest {
+        self.request_of(self.talk.sent(), self.talk.length())
+    }
+
+    /// One with these messages, which have `long` tokens.
+    fn request_of(&self, messages: Vec<Message>, long: u64) -> ChatRequest {
         let window = self.window();
         let most = self.provider_cfg.max_tokens.map_or(REPLY, u64::from);
-        let free = window.map(|w| u64::from(w).saturating_sub(self.talk.length()) * 3 / 4);
+        let free = window.map(|w| u64::from(w).saturating_sub(long) * 3 / 4);
         ChatRequest {
             model: self.model.clone(),
             system: self.system.clone(),
-            messages: Arc::new(self.talk.sent()),
+            messages: Arc::new(messages),
             tools: Arc::new(self.tools.specs()),
             max_tokens: free
                 .filter(|_| self.tight)
                 .map(|f| f.clamp(256, most.max(256))),
             window,
             drop_thinking: self.talk.drop_thinking(),
+            no_calls: false,
         }
     }
 
@@ -1587,6 +1617,7 @@ impl Session {
             system: Some(self.system.clone()),
             tools_hash: Some(self.tools_hash.clone()),
             shortened: kept.shortened,
+            summaries: kept.summaries,
             thinking_from: kept.thinking_from,
             window: self.window(),
             length: kept.length,
@@ -1654,6 +1685,8 @@ impl Session {
         said.push(Block::Text { text });
         self.talk.turn_begins(said);
         self.told.left_out = false;
+        self.no_notes = false;
+        self.said_no = self.said_no.map(|_| false);
         // Servers leave out the thinking of the turns before.
         self.last_read = None;
         self.save();
@@ -1803,12 +1836,31 @@ impl Session {
         format!("The answer is cut off: {why}.{then}")
     }
 
+    /// What a request has used, for all who want to know.
+    fn count(&mut self, u: Usage) {
+        self.usage.add(u);
+        if let Some(j) = &self.journal {
+            j.record(journal::Event::Usage {
+                session: self.id.clone(),
+                provider: self.provider_name.clone(),
+                model: self.model.clone(),
+                input: u.input,
+                output: u.output,
+                cache_read: u.cache_read,
+                cache_write: u.cache_write,
+                cost: self.price().map(|p| u.cost(&p)),
+            });
+        }
+        let (usage, cost) = (self.usage, self.price().map(|p| self.usage.cost(&p)));
+        self.shared.update(|v| (v.usage, v.cost) = (usage, cost));
+    }
+
     /// Streams the model's reply, retrying what can be retried.
     async fn ask_model(
         &mut self,
         rx: &mut mpsc::UnboundedReceiver<Input>,
     ) -> Result<Reply, Interrupt> {
-        self.make_room();
+        self.make_room(rx).await?;
         let mut req = self.request();
         let mut sent = self.talk.length_of_plain_text();
         let new = self.talk.new_bytes();
@@ -1843,21 +1895,7 @@ impl Session {
             self.shared.update(View::close_streams);
             match result {
                 Ok(reply) => {
-                    self.usage.add(reply.usage);
-                    if let Some(j) = &self.journal {
-                        let u = reply.usage;
-                        j.record(journal::Event::Usage {
-                            session: self.id.clone(),
-                            provider: self.provider_name.clone(),
-                            model: self.model.clone(),
-                            input: u.input,
-                            output: u.output,
-                            cache_read: u.cache_read,
-                            cache_write: u.cache_write,
-                            cost: self.price().map(|p| u.cost(&p)),
-                        });
-                    }
-                    let (usage, cost) = (self.usage, self.price().map(|p| self.usage.cost(&p)));
+                    self.count(reply.usage);
                     // Not every server counts.
                     let used = Some(reply.usage.total()).filter(|t| *t > 0);
                     // The server was started again with more room.
@@ -1866,11 +1904,8 @@ impl Session {
                     self.less_than = self.less_than.filter(|l| used.is_none_or(|u| u < *l));
                     let window = self.window();
                     self.shared.update(|v| {
-                        v.usage = usage;
-                        v.cost = cost;
                         v.used = used.or(v.used);
                         v.window = window;
-                        v.full = false;
                     });
                     if std::mem::take(&mut self.list_after_answer) {
                         self.look_up();
@@ -1879,6 +1914,9 @@ impl Session {
                     if let Some(notice) = self.read_less(sent, read, grown) {
                         self.shared.notice(notice);
                     }
+                    let full = self.told.full;
+                    self.shared
+                        .update(|v| (v.full, v.takes_back) = (full, false));
                     self.last_read = Some(read);
                     if let Some(c) = reply.cleared
                         && !std::mem::replace(&mut self.told.cleared, true)
@@ -1904,9 +1942,10 @@ impl Session {
                             {
                                 true
                             }
-                            ErrorKind::TooLong if shorter < SHORTER => {
+                            ErrorKind::TooLong => {
                                 shorter += 1;
-                                self.shorten_after(&e, shorter)
+                                shorter <= SHORTER && self.shorten_after(&e, shorter)
+                                    || self.summarise(true, rx).await?
                             }
                             ErrorKind::Request
                                 if rethought < 2
@@ -1939,10 +1978,12 @@ impl Session {
                     }
                     let (sent, window) = (e.too_long.and_then(|t| t.sent), self.window());
                     let too_long = e.kind == ErrorKind::TooLong;
+                    let full = too_long && !streamed;
+                    let takes_back = full && !self.headless && self.talk.takes_back();
                     self.shared.update(|v| {
                         v.used = sent.or(v.used);
                         v.window = window;
-                        v.full = too_long && !streamed;
+                        (v.full, v.takes_back) = (full, takes_back);
                     });
                     let (name, cfg) = (&self.provider_name, &self.provider_cfg);
                     self.shared.error(if too_long && streamed {
@@ -1950,6 +1991,9 @@ impl Session {
                         format!("The answer broke off: the conversation got too long ({e}).")
                     } else if self.headless {
                         e.for_asker(name, cfg)
+                    } else if takes_back {
+                        let said = e.for_user(name, cfg);
+                        format!("{said} Or send `u` to take your last message back.")
                     } else {
                         e.for_user(name, cfg)
                     });
@@ -1957,6 +2001,27 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// Takes back what the user said last, when it has no answer: it was too
+    /// long, and nothing after it could be answered either. The window has the
+    /// text.
+    fn take_back(&mut self) {
+        if !self.talk.take_back() {
+            return;
+        }
+        self.write_down();
+        let more = self.talk.takes_back();
+        let used = self.talk.length();
+        self.shared.update(|v| {
+            let last = v.items.iter().rposition(|i| matches!(i, Item::User(_)));
+            let since = v.items.split_off(last.unwrap_or(v.items.len()));
+            // What stands for the older part does so still.
+            let stays = since.into_iter().filter(|i| matches!(i, Item::Summary(_)));
+            v.items.extend(stays);
+            (v.full, v.takes_back, v.failed) = (more, more, None);
+            v.used = v.used.map(|_| used);
+        });
     }
 
     async fn retry_pause(
@@ -2106,7 +2171,7 @@ impl Session {
                         self.finish_call(&call, "refused", "the user refused", None);
                         self.set_tool_state(id, ToolState::Denied("you refused".into()));
                         return Ok(Output {
-                            text: "the user refused this call; ask them how to go on".into(),
+                            text: room::REFUSED.into(),
                             is_error: true,
                         });
                     }
@@ -2356,6 +2421,21 @@ fn fixed_size(system: &str, tools: &[provider::ToolSpec]) -> usize {
 /// What stands in the window for a [`Block::Context`].
 fn context_line(name: &str, text: &str) -> String {
     format!("{name} ({})", human_bytes(text.len() as u64))
+}
+
+/// The transcript of a stored conversation, each summary where it was made.
+fn push_items(v: &mut View, talk: &Talk) {
+    let summaries = |v: &mut View, at: usize| {
+        let here = talk.summaries().iter().filter(|s| s.made == at);
+        let written = here.filter(|s| !s.text.is_empty());
+        v.items
+            .extend(written.map(|s| Item::Summary(s.text.clone())));
+    };
+    for (i, m) in talk.messages.iter().enumerate() {
+        summaries(v, i);
+        push_message_items(v, m, talk.messages.get(i + 1));
+    }
+    summaries(v, talk.messages.len());
 }
 
 /// Transcript items for a stored message (when resuming) and the `next` one,

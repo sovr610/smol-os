@@ -1,0 +1,27 @@
+---
+source: crates/termos-ai/tests/summary.rs
+expression: "below(rows(&mut shown, 80, 24))"
+---
+     wrote made1.txt (257 lines)
+   ✓ write made2.txt
+     wrote made2.txt (257 lines)
+   ✓ write made3.txt
+     wrote made3.txt (257 lines)
+   ✓ write made4.txt
+     wrote made4.txt (257 lines)
+   ✓ write made5.txt
+     wrote made5.txt (1200 lines)
+   — Summary by the agent. It reads this in place of its older turns; your
+     messages stay word for word. Say so if something is wrong.
+     Goal: all the files.
+
+     **Decisions:** Name all of them after the kestrel. Values are kept in
+     heron units. I decided on falcon buffers, as rings were too slow.
+
+     ## Next step
+     the next file
+   ✓ write made6.txt
+     wrote made6.txt (257 lines)
+   All written.
+ ─ Enter sends · Alt+Enter new line · PgUp/PgDn scroll ·
+ › ▏

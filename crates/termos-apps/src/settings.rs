@@ -244,6 +244,14 @@ const SETTINGS: &[Setting] = &[
         Kind::Bool,
     ),
     s(
+        "Developer",
+        "agents",
+        "summaries",
+        "Long conversations",
+        "TermOS's agent sums up its older turns when it is full",
+        Kind::Choice(&["auto", "ask", "off"]),
+    ),
+    s(
         "Clipboard",
         "clipboard",
         "history",

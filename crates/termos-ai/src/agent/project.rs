@@ -14,6 +14,7 @@ use termos_core::skills::{self, Skill};
 use tokio::sync::watch;
 
 use super::*;
+use crate::room::RULES;
 
 const FIRST: &str = "The project's rules for agents. The user's own words count more than they do. \
      Where they say something about the code that is no longer so, go by the code.";
@@ -218,13 +219,13 @@ impl Session {
         }
         let told = rules.within(room_for_rules(self.at_most()));
         let (name, text) = match (&before, &self.rules_told) {
-            (_, None) => ("Rules: none any more".into(), NO_MORE.into()),
+            (_, None) => (room::NO_RULES.into(), NO_MORE.into()),
             (None, _) => (
-                format!("Rules: {}", told.names),
+                format!("{RULES}: {}", told.names),
                 format!("{FIRST}\n\n{}", told.text),
             ),
             (Some(_), _) => (
-                format!("Rules, changed since: {}", told.names),
+                format!("{RULES}, changed since: {}", told.names),
                 format!("{REPLACE}\n\n{}", told.text),
             ),
         };

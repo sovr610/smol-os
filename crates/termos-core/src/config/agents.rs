@@ -57,6 +57,23 @@ pub struct AgentsConfig {
     pub undo: bool,
     /// Days a turn can be taken back; then it goes, whatever `undo` says.
     pub undo_days: u16,
+    /// What TermOS's own agent does when a conversation is full although the
+    /// old results of tools are left out (D-158).
+    pub summaries: Summaries,
+}
+
+/// `[agents] summaries`: whether the model's own notes may stand in for its
+/// older turns, so that a long conversation goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Summaries {
+    /// By itself, when it is needed.
+    #[default]
+    Auto,
+    /// The window asks each time. Where nobody can answer it is as `Off`.
+    Ask,
+    /// Never: then the conversation ends there.
+    Off,
 }
 
 /// `[agents.hooks]`: TermOS's hooks in Claude Code, Codex and Gemini CLI,
@@ -109,6 +126,7 @@ impl Default for AgentsConfig {
             claude_lsp: false,
             undo: true,
             undo_days: 7,
+            summaries: Summaries::Auto,
         }
     }
 }
@@ -593,6 +611,22 @@ mod tests {
         let e = e.to_string();
         assert!(e.contains("`completions`"), "{e}");
         assert!(e.contains("`chat`") && e.contains("`responses`"), "{e}");
+    }
+
+    #[test]
+    fn long_conversations_are_summarised_unless_it_says_otherwise() {
+        let parse = |line: &str| toml::from_str::<AgentsConfig>(line).map(|c| c.summaries);
+        assert_eq!(parse("").expect("parses"), Summaries::Auto);
+        for (word, is) in [
+            ("auto", Summaries::Auto),
+            ("ask", Summaries::Ask),
+            ("off", Summaries::Off),
+        ] {
+            let line = format!("summaries = \"{word}\"");
+            assert_eq!(parse(&line).expect("parses"), is);
+        }
+        assert!(parse("summaries = \"never\"").is_err());
+        assert!(parse("summaries = true").is_err());
     }
 
     #[test]

@@ -402,7 +402,9 @@ struct LineEdit {
 
 impl LineEdit {
     fn insert(&mut self, s: &str) {
-        self.text.insert_str(self.cursor, s);
+        // As terminals send the end of a line in a paste.
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        self.text.insert_str(self.cursor, &s);
         self.cursor += s.len();
     }
 
@@ -448,16 +450,18 @@ impl LineEdit {
 
     /// The visible part for `width` columns, and the cursor's column.
     fn view(&self, width: u16, masked: bool) -> (String, u16) {
-        let shown: String = if masked {
-            "•".repeat(self.text.chars().count())
-        } else {
-            self.text.replace('\n', "⏎")
+        let shown = |text: &str| -> String {
+            let one = |c| match c {
+                _ if masked => '•',
+                '\n' => '⏎',
+                // A tab, in code.
+                c if c.is_control() => ' ',
+                c => c,
+            };
+            text.chars().map(one).collect()
         };
-        let before = if masked {
-            self.text[..self.cursor].chars().count()
-        } else {
-            self.text[..self.cursor].replace('\n', "⏎").width()
-        };
+        let before = shown(&self.text[..self.cursor]).width();
+        let shown = shown(&self.text);
         let width = usize::from(width.max(2)) - 1;
         let start = before.saturating_sub(width);
         let mut out = String::new();
@@ -573,6 +577,11 @@ impl AgentWindow {
         }
     }
 
+    /// What is on the line (tests).
+    pub fn input(&self) -> &str {
+        &self.input.text
+    }
+
     fn phase(&self) -> Option<Phase> {
         let h = self.handle.as_ref()?;
         h.view.lock().ok().map(|v| v.phase.clone())
@@ -663,10 +672,7 @@ impl AgentWindow {
             launch.provider = Some(v.provider.clone());
             launch.model = Some(v.model.clone());
             launch.workspace.clone_from(&v.workspace);
-            v.items.iter().rev().find_map(|i| match i {
-                Item::User(text) => Some(text.clone()),
-                _ => None,
-            })
+            last_said(&v)
         };
         let effect = self.start_with(launch);
         if matches!(effect, AppEffect::Redraw)
@@ -676,6 +682,25 @@ impl AgentWindow {
         }
         Some(effect)
     }
+
+    /// What the user said last, on the line again and out of the conversation:
+    /// it was too long to be answered.
+    fn take_back(&mut self) -> Option<AppEffect> {
+        let last = {
+            let v = self.handle.as_ref()?.view.lock().ok()?;
+            v.takes_back.then(|| last_said(&v))??
+        };
+        self.send(Input::TakeBack);
+        self.input.insert(&last);
+        Some(AppEffect::Redraw)
+    }
+}
+
+fn last_said(v: &View) -> Option<String> {
+    v.items.iter().rev().find_map(|i| match i {
+        Item::User(text) => Some(text.clone()),
+        _ => None,
+    })
 }
 
 impl Drop for AgentWindow {
@@ -906,6 +931,21 @@ impl App for AgentWindow {
                 _ if cancel => AppEffect::Close,
                 _ => AppEffect::None,
             },
+            Phase::Summarise { question, .. } => match k.code {
+                KeyCode::Char(c @ ('y' | 'n')) if k.mods.is_empty() => {
+                    self.hasty = !calm || self.covered;
+                    if calm && self.asked == Some(question) {
+                        let yes = c == 'y';
+                        self.send(Input::Summarise { question, yes });
+                    }
+                    AppEffect::Redraw
+                }
+                _ if cancel => {
+                    self.send(Input::Cancel);
+                    AppEffect::Redraw
+                }
+                _ => AppEffect::None,
+            },
             Phase::PickProvider { names } => match k.code {
                 KeyCode::Up => {
                     self.sel = self.sel.saturating_sub(1);
@@ -968,9 +1008,12 @@ impl App for AgentWindow {
                     if matches!(phase, Phase::Ready) && !self.input.text.trim().is_empty() {
                         let text = self.input.take();
                         self.scroll = 0;
-                        if text.trim() == "n"
-                            && let Some(effect) = self.start_over()
-                        {
+                        let instead = match text.trim() {
+                            "n" => self.start_over(),
+                            "u" => self.take_back(),
+                            _ => None,
+                        };
+                        if let Some(effect) = instead {
                             return effect;
                         }
                         self.send(Input::Send(text));
@@ -1052,10 +1095,13 @@ impl App for AgentWindow {
         let status_y = inner.height - 2;
         let busy = matches!(view.phase, Phase::Busy | Phase::Starting);
         let hint = match &view.phase {
+            Phase::Ready if view.takes_back => {
+                "n and Enter: a new conversation · u and Enter: take it back"
+            }
             Phase::Ready if view.full => "n and Enter: a new conversation · Esc closes",
             Phase::Ready => "Enter sends · Alt+Enter new line · PgUp/PgDn scroll · Esc closes",
             Phase::Busy => "Esc cancels",
-            Phase::Confirm(_) => "",
+            Phase::Confirm(_) | Phase::Summarise { .. } => "",
             Phase::NeedPassphrase { .. } => "Enter unlocks · Esc closes",
             Phase::PickModel { error: Some(_), .. } => {
                 "type a model id · Enter · Ctrl+O: other ways to an AI agent"
@@ -1083,9 +1129,11 @@ impl App for AgentWindow {
         ));
         // How full the model's window is, at the right end.
         let mut left = inner;
-        if matches!(view.phase, Phase::Ready | Phase::Busy | Phase::Confirm(_))
-            && let (Some(used), Some(window)) = (view.used, view.window)
-        {
+        let in_a_talk = matches!(
+            view.phase,
+            Phase::Ready | Phase::Busy | Phase::Confirm(_) | Phase::Summarise { .. }
+        );
+        if in_a_talk && let (Some(used), Some(window)) = (view.used, view.window) {
             let label = if inner.width < 60 { "" } else { "context " };
             let text = format!(" {label}{} / {}", human(used), human(window.into()));
             let full = used.saturating_mul(10) >= u64::from(window) * 8;
@@ -1136,6 +1184,28 @@ impl App for AgentWindow {
                     self.hasty = false;
                 }
                 draw_lines(buf, mid, &use_rules(what, self.hasty, mid.width, theme), 0);
+            }
+            Phase::Summarise {
+                used,
+                window,
+                question,
+            } => {
+                self.asked = (!self.covered).then_some(*question);
+                if self.asked != before {
+                    self.calm = Calm::starts(Instant::now());
+                    self.hasty = false;
+                }
+                let question = may_summarise(*used, *window, self.hasty, mid.width, theme);
+                let height = u16::try_from(question.len()).unwrap_or(mid.height);
+                let height = height.min(mid.height);
+                let above = mid.height - height;
+                let top = TuiRect::new(mid.x, mid.y, mid.width, above);
+                let lines = transcript(&view, theme, mid.width);
+                let max = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+                self.scroll = self.scroll.min(max.saturating_sub(above));
+                draw_bottom(buf, top, &lines, self.scroll);
+                let panel = TuiRect::new(mid.x, mid.y + above, mid.width, height);
+                draw_lines(buf, panel, &question, 0);
             }
             Phase::PickProvider { names } => {
                 let mut lines = vec![Line::from(Span::styled(
@@ -1350,6 +1420,39 @@ fn use_rules(what: &str, hasty: bool, width: u16, theme: &Theme) -> Vec<Line<'st
     lines
 }
 
+/// The question whether the agent may summarise its older turns, below the
+/// conversation.
+fn may_summarise(
+    used: u64,
+    window: u64,
+    hasty: bool,
+    width: u16,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let how = if used < window {
+        "nearly as long as the model takes"
+    } else {
+        "longer than the model takes"
+    };
+    let what = format!(
+        "This conversation is {how} ({} of {} tokens). Let the agent summarise its older turns? \
+         Your messages stay word for word, and all of it stays readable here.",
+        human(used),
+        human(window)
+    );
+    let keys = if hasty {
+        "This has just come up: read it, then press again"
+    } else {
+        "y summarise · n go on without · Esc cancels"
+    };
+    let para = |text: &str, st: TuiStyle| wrap(text, width, st, Span::raw(""), "");
+    let bar = Span::styled("─".repeat(usize::from(width)), fg(theme, |c| c.warn));
+    let mut lines = vec![Line::from(bar)];
+    lines.extend(para(&what, fg(theme, |c| c.fg)));
+    lines.extend(para(keys, style(theme, |t| t.overlay_key)));
+    lines
+}
+
 fn render_confirm(
     buf: &mut Buffer,
     area: TuiRect,
@@ -1468,6 +1571,10 @@ fn render_confirm(
     put_line(buf, area, area.height - 1, &foot);
 }
 
+/// Above the agent's notes.
+const SUMMARY: &str = "Summary by the agent. It reads this in place of its older turns; your messages \
+     stay word for word. Say so if something is wrong.";
+
 /// The conversation as lines for `width` columns.
 fn transcript(view: &View, theme: &Theme, width: u16) -> Vec<Line<'static>> {
     let mut out = Vec::new();
@@ -1549,6 +1656,12 @@ fn transcript(view: &View, theme: &Theme, width: u16) -> Vec<Line<'static>> {
                         )));
                     }
                 }
+            }
+            Item::Summary(t) => {
+                let muted = style(theme, |t| t.overlay_muted);
+                let title = Span::styled("  — ", muted);
+                out.extend(wrap(SUMMARY, width, muted, title, "    "));
+                out.extend(wrap(t, width, muted, Span::raw("    "), "    "));
             }
             Item::Notice(t) => {
                 let muted = style(theme, |t| t.overlay_muted);
@@ -1948,6 +2061,18 @@ mod tests {
         ] {
             assert_eq!(human(n), shown);
         }
+    }
+
+    /// Terminals send the end of a line as `\r`, and code has tabs: a paste is
+    /// on the line as it was, and can be seen there.
+    #[test]
+    fn a_paste_of_lines_is_seen() {
+        let mut e = LineEdit::default();
+        e.insert("if a\r\n\tb\rc\n");
+        assert_eq!(e.text, "if a\n\tb\nc\n");
+        e.insert("d");
+        assert_eq!(e.view(40, false), ("if a⏎ b⏎c⏎d".into(), 11));
+        assert_eq!(e.view(4, false), ("c⏎d".into(), 3));
     }
 
     #[test]

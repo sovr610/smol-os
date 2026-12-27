@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A conversation and the room it has in the model's window (D-143, D-152).
+//! A conversation and the room it has in the model's window (D-143, D-152,
+//! D-158).
 //!
 //! Everything that was said stays in [`Talk::messages`], which is what is
 //! saved. What is *sent* is made from it by [`Talk::sent`], the same bytes
@@ -10,16 +11,21 @@
 //!   window can then only fill step by step.
 //! - When the next request would not fit, old results are left out, many at
 //!   once. What is said in their place is kept and does not change again.
-//! - Only results of tools are ever left out, never the user's words or the
-//!   agent's, and not those of the running round, which the model has not
-//!   read yet.
+//! - Not those of the running round, which the model has not read yet, and
+//!   never the user's words.
+//! - When that is not enough, the agent's own notes stand for its older turns
+//!   ([`summary`]).
+
+mod summary;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use termos_core::config::agents::ProviderKind;
 
-use crate::history::{LeftOut, Length};
+pub(crate) use summary::{INSTRUCTIONS, NO_RULES, RULES, TASK, inside, tokens_of_words, words_for};
+
+use crate::history::{LeftOut, Length, Summary};
 use crate::provider::{Block, Message, Reply, Role, sent_back};
 
 /// How a text is counted without the model's own tokenizer. Code has about
@@ -43,6 +49,9 @@ const LEFT_OUT: &str = "[Left out by TermOS to save room: ";
 pub(crate) const NEVER: &[&str] = &["skill"];
 /// The result of a call that never got one.
 const NO_RESULT: &str = "cancelled: this call was stopped, and nobody knows how far it came";
+
+/// The result of a call that the user did not allow.
+pub(crate) const REFUSED: &str = "the user refused this call; ask them how to go on";
 
 /// Bytes as tokens.
 pub(crate) fn tokens(bytes: usize) -> u64 {
@@ -124,12 +133,37 @@ pub(crate) struct Talk {
     takes_back: Option<&'static str>,
     /// The bytes of the system prompt and the tools.
     fixed: usize,
+    summaries: Vec<Summary>,
+    /// The message made from them, and its bytes. Empty without a summary.
+    opening: Vec<Block>,
+    opening_size: usize,
+    /// How it was before the messages of the user that have no answer.
+    before: Option<Before>,
+}
+
+/// A conversation as it was before a message, to take that back.
+#[derive(Debug)]
+struct Before {
+    kept: Kept,
+    counted: bool,
+    /// How many texts of the user stood in its last message.
+    texts: usize,
+}
+
+/// Results that could be left out, and the tokens that would save: in all, and
+/// of what the provider has counted.
+#[derive(Debug, Default)]
+struct Outs {
+    all: Vec<LeftOut>,
+    saved: f64,
+    of_counted: f64,
 }
 
 /// What of a conversation is saved besides its messages.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Kept {
     pub(crate) shortened: Vec<LeftOut>,
+    pub(crate) summaries: Vec<Summary>,
     pub(crate) thinking_from: usize,
     pub(crate) length: Option<Length>,
 }
@@ -143,20 +177,31 @@ impl Talk {
         messages: Vec<Message>,
         kept: Kept,
     ) -> Self {
-        Self {
+        let all = kept.summaries.len();
+        let summaries = summary::fitting(kept.summaries, &messages);
+        let starts = summaries.last().map_or(0, |s| s.to);
+        // Of another file, or one that was changed.
+        let holds =
+            |l: &Length| (starts..=messages.len()).contains(&l.messages) && summaries.len() == all;
+        let mut talk = Self {
             shortened: kept.shortened,
             thinking_from: kept.thinking_from,
             left_from: kept.thinking_from,
             drop_thinking: false,
-            // Of another file, or one that was changed.
-            length: kept.length.filter(|l| l.messages <= messages.len()),
+            length: kept.length.filter(holds),
             counted: false,
             rate: RATE,
             messages,
             kind,
             takes_back,
             fixed,
-        }
+            summaries,
+            opening: Vec::new(),
+            opening_size: 0,
+            before: None,
+        };
+        talk.open();
+        talk
     }
 
     /// The tools were made to fit after it began.
@@ -167,6 +212,7 @@ impl Talk {
     pub(crate) fn kept(&self) -> Kept {
         Kept {
             shortened: self.shortened.clone(),
+            summaries: self.summaries.clone(),
             thinking_from: self.thinking_from,
             length: self.length,
         }
@@ -184,6 +230,13 @@ impl Talk {
 
     /// What the user says begins a turn.
     pub(crate) fn turn_begins(&mut self, said: Vec<Block>) {
+        if self.before.is_none() {
+            self.before = Some(Before {
+                kept: self.kept(),
+                counted: self.counted,
+                texts: self.unanswered_texts(),
+            });
+        }
         self.left_from = self.thinking_from;
         self.drop_thinking = false;
         match self.messages.last_mut() {
@@ -227,12 +280,14 @@ impl Talk {
         };
         if says {
             self.messages.push(reply.message.clone());
+            self.before = None;
         }
         // Not every server counts.
         if read > 0 {
             self.length = Some(Length {
                 messages: self.messages.len(),
                 tokens: read + wrote,
+                cleared: reply.cleared.map_or(0, |c| c.tokens),
             });
             self.counted = true;
         }
@@ -264,14 +319,24 @@ impl Talk {
     }
 
     fn length_at(&self, rate: f64) -> u64 {
-        let known = self.length.map_or(tokens(self.fixed), |l| l.tokens);
+        let known = self.length.map_or(tokens(self.always()), |l| l.tokens);
         known + (self.new_bytes() as f64 * rate).ceil() as u64
     }
 
     /// The bytes that came after the last answer.
     pub(crate) fn new_bytes(&self) -> usize {
-        let from = self.length.map_or(0, |l| l.messages);
-        self.bytes(from, self.messages.len())
+        self.bytes_from(self.length.map_or(self.starts(), |l| l.messages))
+    }
+
+    /// The bytes that go with every request: the system prompt, the tools, and
+    /// what stands for the older part.
+    fn always(&self) -> usize {
+        self.fixed + self.opening_size
+    }
+
+    /// The first message that is sent as it is.
+    fn starts(&self) -> usize {
+        self.summaries.last().map_or(0, |s| s.to)
     }
 
     /// The request that was refused had `sent` tokens, or more than `limit`.
@@ -282,27 +347,35 @@ impl Talk {
         self.length = Some(Length {
             messages: self.messages.len(),
             tokens: all,
+            ..Length::default()
         });
         self.counted = false;
     }
 
     /// Of the messages from `from` up to `to`, as they are sent.
     fn bytes(&self, from: usize, to: usize) -> usize {
-        let mut bytes = 0;
-        for (i, m) in self.messages.iter().enumerate().take(to).skip(from) {
-            let there = |b: &&Block| i >= self.left_from || !is_thinking(b);
-            let sent = sent_back(self.takes_back, &m.content).filter(there);
-            bytes += MESSAGE + sent.map(size).sum::<usize>();
-        }
-        let less = self
-            .shortened
+        let all = from..to.min(self.messages.len());
+        all.map(|i| self.size_of(i, self.left_from)).sum()
+    }
+
+    fn bytes_from(&self, from: usize) -> usize {
+        self.bytes(from, self.messages.len())
+    }
+
+    /// Of one message, when thinking before `left_from` is not sent.
+    fn size_of(&self, message: usize, left_from: usize) -> usize {
+        let there = |b: &&Block| message >= left_from || !is_thinking(b);
+        let sent = sent_back(self.takes_back, &self.messages[message].content);
+        let whole = MESSAGE + sent.filter(there).map(size).sum::<usize>();
+        let at = self.shortened.partition_point(|l| l.message < message);
+        let less = self.shortened[at..]
             .iter()
-            .filter(|l| (from..to).contains(&l.message));
+            .take_while(|l| l.message == message);
         let saved = less.filter_map(|l| {
             let whole = self.result(l.message, l.block)?.2;
             whole.len().checked_sub(l.instead.len())
         });
-        bytes.saturating_sub(saved.sum())
+        whole.saturating_sub(saved.sum())
     }
 
     /// The tool, its input and its whole result at this place.
@@ -347,23 +420,49 @@ impl Talk {
         }
     }
 
+    /// How many tokens a byte has of what the provider was sent last, with what
+    /// it left out itself.
+    fn rate_of_all(&self) -> f64 {
+        let Some(counted) = self.length else {
+            return RATE;
+        };
+        let bytes = self.always() + self.bytes(self.starts(), counted.messages);
+        let tokens = counted.tokens + counted.cleared;
+        // What was counted may be odd.
+        (tokens as f64 / bytes.max(1) as f64).clamp(0.2, 0.7)
+    }
+
     /// Leaves out the oldest results until the conversation has `goal`
     /// tokens, as far as that is possible. How many went.
     pub(crate) fn leave_out(&mut self, goal: u64) -> usize {
-        let counted = self.length.unwrap_or(Length {
-            messages: 0,
-            tokens: 0,
-        });
+        let outs = self.outs(goal);
+        if outs.all.is_empty() {
+            return 0;
+        }
+        let gone = outs.all.len();
+        for l in outs.all {
+            self.shorten(l.message, l.block, l.instead);
+        }
+        if let Some(l) = &mut self.length {
+            l.tokens = l.tokens.saturating_sub(outs.of_counted as u64);
+        }
+        self.counted = false;
+        self.thinking_is_stale();
+        gone
+    }
+
+    /// What [`Talk::leave_out`] would leave out.
+    fn outs(&self, goal: u64) -> Outs {
+        let counted = self.length.map_or(0, |l| l.messages);
         // What the provider counted is of its own tokens: so many a byte.
-        let bytes = self.fixed + self.bytes(0, counted.messages);
-        let rate = (counted.tokens as f64 / bytes.max(1) as f64).clamp(0.2, 0.7);
+        let rate = self.rate_of_all();
         let mut now = self.length() as f64;
-        let (mut gone, mut saved_of_counted) = (0, 0.0);
+        let mut outs = Outs::default();
         // The last message has what the model has not read yet.
-        for message in 0..self.messages.len().saturating_sub(1) {
+        for message in self.starts()..self.messages.len().saturating_sub(1) {
             for block in 0..self.messages[message].content.len() {
                 if now <= goal as f64 {
-                    break;
+                    return outs;
                 }
                 let Some((tool, input, whole)) = self.result(message, block) else {
                     continue;
@@ -380,24 +479,22 @@ impl Talk {
                 if less < WORTH {
                     continue;
                 }
-                self.shorten(message, block, instead);
-                gone += 1;
-                if message < counted.messages {
-                    now -= less as f64 * rate;
-                    saved_of_counted += less as f64 * rate;
+                let saved = if message < counted {
+                    outs.of_counted += less as f64 * rate;
+                    less as f64 * rate
                 } else {
-                    now -= less as f64 * self.rate;
-                }
+                    less as f64 * self.rate
+                };
+                now -= saved;
+                outs.saved += saved;
+                outs.all.push(LeftOut {
+                    message,
+                    block,
+                    instead,
+                });
             }
         }
-        if let Some(l) = &mut self.length {
-            l.tokens = l.tokens.saturating_sub(saved_of_counted as u64);
-        }
-        if gone > 0 {
-            self.counted = false;
-            self.thinking_is_stale();
-        }
-        gone
+        outs
     }
 
     /// Cuts the results that the model has not read yet to their share of
@@ -482,12 +579,24 @@ impl Talk {
     /// The conversation as it is sent. Always one that a provider takes: each
     /// call has a result, and no message is empty, whatever was saved.
     pub(crate) fn sent(&self) -> Vec<Message> {
+        self.sent_until(self.messages.len())
+    }
+
+    /// The same of the messages before `to`.
+    fn sent_until(&self, to: usize) -> Vec<Message> {
         let mut instead: BTreeMap<(usize, usize), &str> = BTreeMap::new();
         for l in &self.shortened {
             instead.insert((l.message, l.block), &l.instead);
         }
-        let mut out: Vec<Message> = Vec::with_capacity(self.messages.len());
-        for (i, m) in self.messages.iter().enumerate() {
+        let mut out: Vec<Message> = Vec::with_capacity(to);
+        if !self.opening.is_empty() {
+            out.push(Message {
+                role: Role::User,
+                content: self.opening.clone(),
+            });
+        }
+        let all = self.messages.iter().enumerate();
+        for (i, m) in all.take(to).skip(self.starts()) {
             let mut content = Vec::with_capacity(m.content.len());
             if m.role == Role::Assistant {
                 if !says_something(&m.content) {
@@ -604,10 +713,9 @@ fn without_result(before: Option<&Message>, answers: &[Block]) -> Vec<Block> {
 /// What a call was about, in one line: for what stands in place of its
 /// result, and for the log its whole result is in.
 pub(crate) fn about(tool: &str, input: &Value) -> String {
-    const MOST: usize = 120;
     let arg = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default();
     let what = match tool {
-        "read_file" | "list_dir" => arg("path").to_owned(),
+        "read_file" | "list_dir" | "write_file" | "edit_file" => arg("path").to_owned(),
         "search_code" if arg("path").is_empty() => format!("{:?}", arg("pattern")),
         "search_code" => format!("{:?} in {}", arg("pattern"), arg("path")),
         "run_command" => arg("command").to_owned(),
@@ -616,12 +724,18 @@ pub(crate) fn about(tool: &str, input: &Value) -> String {
         "skill" => arg("name").to_owned(),
         _ => String::new(),
     };
-    let mut line = what.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{tool} {}", one_line(&what)).trim_end().to_owned()
+}
+
+/// `text` in one line that is not too long.
+fn one_line(text: &str) -> String {
+    const MOST: usize = 120;
+    let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some((end, _)) = line.char_indices().nth(MOST) {
         line.truncate(end);
         line.push('…');
     }
-    format!("{tool} {line}").trim_end().to_owned()
+    line
 }
 
 /// What the model reads in place of the result `text`.
@@ -1287,7 +1401,7 @@ mod tests {
         #[test]
         fn it_can_always_be_sent(
             anthropic in any::<bool>(),
-            steps in proptest::collection::vec((0u8..10, 0usize..5, 0usize..9000), 1..60),
+            steps in proptest::collection::vec((0u8..12, 0usize..5, 0usize..9000), 1..60),
         ) {
             let kind = if anthropic { ProviderKind::Anthropic } else { ProviderKind::Kimi };
             let mut t = talk(kind, Vec::new());
@@ -1343,6 +1457,38 @@ mod tests {
                         rewritten = t.cut_unread(size as u64, &mut cut) > 0;
                     }
                     8 => { rewritten = t.leave_out_thinking(); }
+                    10 => {
+                        // At any place where one may end.
+                        let clears = anthropic && size % 2 == 0;
+                        let most = t.length_until(t.messages.len(), 9000, clears) * size as u64 / 9000;
+                        if let Some(to) = t.cut(size as u64, clears, (some > 1).then_some(most)) {
+                            let new = Summary {
+                                to,
+                                text: if some == 0 { String::new() } else { format!("Goal: {n}") },
+                                record: t.record(to, 9000),
+                                whole: some == 4,
+                                made: t.messages.len(),
+                                ..Summary::default()
+                            };
+                            let is = t.messages[to - 1].clone();
+                            let asks = t.asked_for_summary(to, "notes".into());
+                            prop_assert_eq!(unanswered_calls(&asks), Vec::<String>::new());
+                            prop_assert!(asks.last().is_some_and(|m| m.role == Role::User
+                                && m.content.len() > is.content.len()));
+                            t.summarised(new);
+                            rewritten = true;
+                        }
+                    }
+                    11 => {
+                        let had = t.takes_back();
+                        prop_assert_eq!(t.take_back(), had);
+                        if t.messages.is_empty() {
+                            t.turn_begins(Message::user_text("again").content);
+                        }
+                        if had {
+                            continue;
+                        }
+                    }
                     _ => t = Talk::new(kind, own(kind), 300, t.messages.clone(), t.kept()),
                 }
                 prop_assert_eq!(&t.messages[..whole.len().min(t.messages.len())][..whole.len() - 1],
@@ -1392,6 +1538,17 @@ mod tests {
                 let answers: Vec<Message> = t.messages.iter()
                     .filter(|m| says_something(&m.content)).cloned().collect();
                 prop_assert!(signed(&answers).ends_with(&signed(&now)));
+                // Every word of the user is there, once.
+                let said: String = t.messages.iter().filter(|m| m.role == Role::User)
+                    .map(Message::text).collect();
+                let sent: String = now.iter().filter(|m| m.role == Role::User)
+                    .map(Message::text_to_send).collect();
+                for n in 0..=n {
+                    let word = format!("say {n}");
+                    let ends = |t: &str| t.split(&word).skip(1)
+                        .filter(|r| !r.starts_with(|c: char| c.is_ascii_digit())).count();
+                    prop_assert_eq!(ends(&said), ends(&sent), "{}", word);
+                }
             }
         }
 

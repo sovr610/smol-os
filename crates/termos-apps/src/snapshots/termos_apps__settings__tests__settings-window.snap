@@ -2,7 +2,6 @@
 source: crates/termos-apps/src/settings.rs
 expression: snap
 ---
-   Images                      auto
 
  Status line
    Position                    top
@@ -22,6 +21,7 @@ expression: snap
    Allow and Deny              on
    Servers in Claude Code      off
    Undo for agents' turns      on
+   Long conversations          auto
 
  Clipboard
    History entries           ‹ 0 ›  kept in memory only; 0 keeps none

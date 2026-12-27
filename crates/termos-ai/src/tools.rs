@@ -29,6 +29,7 @@ use crate::redact::{MARK, Redactor};
 use crate::room;
 use crate::sandbox::{self, Capabilities};
 
+pub(crate) use skill::NAME as SKILL;
 pub use skill::Skills;
 
 /// Said when the model would write over a key that it was not shown.
