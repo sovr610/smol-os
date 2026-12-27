@@ -1058,7 +1058,8 @@ mod tests {
         pane.write(b"sleep 30\r".to_vec());
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(argv) = pane.foreground_command() {
+            // At first it is a copy of the shell, which macOS shows.
+            if let Some(argv) = pane.foreground_command().filter(|a| *a != ["/bin/sh"]) {
                 assert_eq!(argv, ["sleep", "30"]);
                 break;
             }

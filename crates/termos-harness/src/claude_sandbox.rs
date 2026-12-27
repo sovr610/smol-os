@@ -929,7 +929,8 @@ mod tests {
 
     /// Claude Code hides `~/.claude` from its commands itself, and nothing else
     /// of its own: not where the Console's sign-ins are, nor the keys that can
-    /// be in `.claude.json`.
+    /// be in `.claude.json`. (On Windows it has no sandbox for them.)
+    #[cfg(unix)]
     #[test]
     fn its_commands_do_not_see_its_own_sign_ins() {
         let dir = tempfile::tempdir().expect("tempdir");

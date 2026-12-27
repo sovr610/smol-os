@@ -906,6 +906,8 @@ mod tests {
         .iter()
         .map(|r| format!("{}\n", r.text().trim_start()))
         .collect();
+        // Windows puts it together with its own sign.
+        let shown = shown.replace(&file, "/s/runs/a1b2c3.log");
         insta::assert_snapshot!("pull-rows", shown.replace(&when(1_000), "THEN"));
         let m = for_agent(&pull(), &l, true, &all.iter().collect::<Vec<_>>());
         let mut inside = false;
