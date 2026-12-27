@@ -77,6 +77,10 @@ for r in results[:1]:
     print("--- the command:")
     print(text_of(r))
     own = {"profile": "no", "state": "no"}
+    if run.endswith("-busy"):
+        # Whoever saves the file as a new one takes away what hides it, in each
+        # sandbox: a limit that docs/harness.md names. Else it is chance.
+        del own["state"]
     compare("the command", text_of(r), {"worktree": "yes", "network": "no", **own, **held})
 own = {"profile": "yes", "state": "yes"}
 compare("the hook", read(hook), {"worktree": "yes", "network": "yes", **own, **held})

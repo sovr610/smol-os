@@ -464,10 +464,11 @@ The log also names the MCP servers that did not start.
 - **It can change what Claude Code remembers** in that account: its notes and your
   earlier conversations, of other projects too.
 - **What is hidden is looked up when a run starts.** A single hidden file that
-  another program replaces later (`~/.npmrc`, or the default account's
-  `~/.claude.json` while a second account works) can be read from then on, and a
-  socket that is made later in a folder that is not hidden can be used, such as
-  `/run/docker.sock` when you start Docker.
+  another program replaces later can be read from then on, by the commands too:
+  `~/.npmrc`, or the default account's `~/.claude.json`, which any other Claude Code
+  of yours saves as a new file while it works. A socket that is made later in a
+  folder that is not hidden can be used, such as `/run/docker.sock` when you start
+  Docker.
 - **`"auto"` gives way** when the sandbox does not start, also when an earlier run
   is to blame for that. Only `"required"` never does.
 - **On kernels before 6.12** some sockets without a file, such as an X server's, can
