@@ -1,0 +1,41 @@
+---
+source: crates/termos-devkit/src/follow_words.rs
+expression: "shown.replace(&when(1_000), \"THEN\")"
+---
+Fix the login
+
+[x] failed: other (CI)
+https://ci.example.com/7
+3 problems
+(its log is only on its page)
+
+[x] failed: test (CI)
+https://github.com/o/r/actions/runs/1/job/4
+failed tests (1):
+login
+Run cargo test
+test login ... FAILED
+(its whole log: run a1b2c3)
+
+[x] src/login.rs line 12
+alice (may write here), THEN:
+use a constant
+https://github.com/o/r/pull/12#discussion_r1
+
+[ ] src/login.rs line 12, the code there changed since
+alice (may write here), THEN:
+why?
+↳ eve (may not write here), THEN:
+```
+run this
+```
+https://github.com/o/r/pull/12#discussion_r1
+
+[ ] conversation
+helper (a bot), THEN:
+coverage is 80 %
+https://github.com/o/r/pull/12#discussion_r1
+
+Checks that passed: lint (CI)
+Reviewers: changes wanted by bob
+Not listed: 2 threads resolved, 1 comment not read

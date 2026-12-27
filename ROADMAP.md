@@ -1358,7 +1358,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 **Status:** 🚧 in progress (D-129; plan: [docs/plans/m14-code-and-ai.md](docs/plans/m14-code-and-ai.md#m14g--longer-unattended-work)) · Owner answers (D-143): all three trials; the owner reads Google's terms before the second; D-155: summaries come by themselves; Antigravity in windows only, with one account; sign-in for MCP servers.
 
 **Deliverables**
-- [ ] Following a pull request's checks and comments, sent to the agent on request.
+- [x] Following a pull request's checks and comments, handed to the agent on request (D-157).
 - [ ] Summaries of long conversations in TermOS's agent.
 - [ ] The harness's Claude Code inside TermOS's Linux sandbox.
 - [x] Antigravity CLI (trial 2): in windows only, with one account, typed into by the user alone (D-156).

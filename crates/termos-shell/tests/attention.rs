@@ -972,6 +972,7 @@ impl termos_core::app::App for ReviewWindow {
                 worktree: None,
                 dir: self.0.clone(),
                 text: "please fix\nthis".into(),
+                paste: false,
             },
             termos_core::input::KeyCode::Char('e') => {
                 AppEffect::Command(format!("file.edit {}", self.0.join("a.rs").display()))

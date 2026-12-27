@@ -129,6 +129,8 @@ before it runs them ([trust.md](trust.md)).
 - **Commit (`C`), Merge (`m`), Pull request (`p`), Archive (`a`), Discard
   (`d`):** each runs `termos worktree …` in a window, where git's editor,
   hooks and questions work as usual. **Open (`o`)** goes to its workspace.
+- **Follow (`w`)** watches the pull request's checks and comments for a while
+  ([pull-requests.md](pull-requests.md)).
 
 ## Finishing
 
@@ -136,7 +138,7 @@ before it runs them ([trust.md](trust.md)).
 | --- | --- |
 | **Commit** | `git add -A`, then `git commit` with your editor (or `-m`); your hooks run. |
 | **Merge** | Its branch into the branch it started from. Where that branch is checked out (your main checkout, usually) it must have no changes not committed; elsewhere TermOS merges without a checkout. A conflict changes nothing and lists the files. Then the worktree is archived and its branch deleted (`[worktrees] archive-merged`; `--keep` keeps it). |
-| **Pull request** | Pushes its branch, then `gh pr create` (GitHub) or `glab mr create` (GitLab) with its title and commits. Without them, it shows the page that opens one. `--draft` too. TermOS keeps no forge token: `gh` and `glab` have their own sign-in. |
+| **Pull request** | Pushes its branch, then `gh pr create` (GitHub) or `glab mr create` (GitLab) with its title and commits. Without them, it shows the page that opens one. `--draft` too. TermOS keeps no forge token: `gh` and `glab` have their own sign-in. When there is one already, it only pushes, and says where it is. From a fork it goes to the repository that was forked, after a question ([pull-requests.md](pull-requests.md#forks)). |
 | **Archive** | Removes its folder and keeps its branch. Its ports go back. |
 | **Discard** | Removes its folder and its branch, changes included (it asks first). |
 | **Restore** | Checks an archived or discarded worktree out again, with new ports. TermOS keeps each one's last commit as `refs/termos/archive/<name>`, so a discarded branch comes back too. |
@@ -186,7 +188,8 @@ settings name, and an agent may have written those.
 | `termos worktree setup [NAME]` | Copy the ignored files and run the setup again |
 | `termos worktree commit [NAME] [-m MSG]` | Commit everything |
 | `termos worktree merge [NAME] [--keep]` | Merge into its base, then archive it |
-| `termos worktree pr [NAME] [--title T] [--draft]` | Push and open a pull request |
+| `termos worktree pr [NAME] [--title T] [--draft] [--yes]` | Push and open a pull request, or push to the one that is there. `--yes` answers the question about [forks](pull-requests.md#forks) |
+| `termos pr follow [FOLDER] [--for 2h]`, `termos pr status [FOLDER] [--json]` | How its checks and comments stand, for a while or once ([pull-requests.md](pull-requests.md)) |
 | `termos worktree archive [NAME] [--force]` / `discard [NAME] [--yes]` | Put it away |
 | `termos worktree restore NAME` / `forget NAME` | Bring it back / drop it |
 | `termos worktree open [NAME]` | Open it as a workspace (in a TermOS pane) |

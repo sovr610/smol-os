@@ -117,6 +117,16 @@ again. `f` sends what failed to the agent that works here, with your comments, a
 `s` does. After a plan of the [harness](harness.md#checks) TermOS knows what
 failed before it: that is not sent, or named as not the agent's to repair.
 
+## The pull request
+
+`w` follows the pull request of this checkout for two hours: its checks on
+GitHub or GitLab, and what is written to it. TermOS tells you when the checks
+end and when somebody comments, and the line above the keys says how it
+stands. `g` shows the logs of the failed checks and the comments in place of
+the diff. There Enter chooses what your agent should deal with, and `f` puts it
+into the agent's prompt; you press Enter yourself
+([pull-requests.md](pull-requests.md)).
+
 ## In your editor
 
 `e` opens the file in your editor, at the line under the cursor (in the list,
@@ -155,7 +165,8 @@ It asks every time.
   cloned there, stays out.
 
 In your own checkout the window only commits. It never merges, pushes or
-throws anything away there. In a worktree it does what worktrees do
+throws anything away there, also when it follows a pull request. In a worktree
+it does what worktrees do
 ([worktrees.md](worktrees.md#finishing)).
 
 Agents cannot run `review.commit` through TermOS's MCP server
@@ -230,6 +241,7 @@ written out as `<U+202E>`.
 | `review.open [FOLDER]` | What changed since the last commit (`C-b v`) |
 | `review.since BRANCH [FOLDER]` | What changed since a branch, or any commit |
 | `review.commit [FOLDER]` | Commit there: shows and asks |
+| `review.follow [FOLDER]` | Follow the pull request there ([pull-requests.md](pull-requests.md)) |
 | `agent.days` | What the agents did each day |
 | `tos review [FOLDER] [--since BRANCH]` | The window, from a shell in TermOS |
 | `termos commit [FOLDER] [-m MSG] [--all\|--staged] [--allow-secrets]` | The commit, from any shell |
@@ -242,5 +254,7 @@ written out as `<U+202E>`.
 | `c`, `u`, `s` | Comment, take the last back, send |
 | `e` | Open in the editor |
 | `C` | Commit |
+| `x`, `l`, `f` | Run the checks; what they printed; what failed to the agent |
+| `w`, `g` | Follow the pull request; show what was found (there Enter chooses, `f` hands it over) |
 | `b`, `t`, `r` | Compare with the branch or the last commit; order; look and sort again |
 | `q` | Close (twice with comments that were not sent) |

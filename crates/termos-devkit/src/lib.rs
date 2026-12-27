@@ -34,7 +34,10 @@
 //! - [`snapshots`], [`turns`]: a checkout's files as they are at a moment,
 //!   and an agent's turns between two of them, which can be undone (D-140);
 //! - [`turns_app`]: the window that undoes them;
-//! - [`check_words`]: what is said of a project's [`checks`] (D-141).
+//! - [`check_words`]: what is said of a project's [`checks`] (D-141);
+//! - [`forge`], [`follow`], [`follow_words`]: pull requests on GitHub and
+//!   GitLab through `gh` and `glab`, how their checks and comments stand, and
+//!   what is said of them (D-157).
 
 pub mod accounts;
 pub mod antigravity;
@@ -48,9 +51,13 @@ pub mod cli_agents;
 pub mod conversations;
 pub mod devroot;
 pub mod editor;
+pub mod follow;
+pub mod follow_words;
+pub mod forge;
 pub mod lang;
 pub mod langs;
 pub mod leaks;
+mod lock;
 pub mod marks;
 pub mod mise;
 pub mod order;

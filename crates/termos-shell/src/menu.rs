@@ -155,6 +155,7 @@ fn command_icon(c: &Command) -> Option<Icon> {
         | Command::ReviewSince(_)
         | Command::ReviewTurn(_)
         | Command::ReviewCommit(_)
+        | Command::ReviewFollow(_)
         | Command::UndoOpen(_) => Icon::Git,
         Command::ReviewCheck(_) => Icon::Test,
         Command::ClipboardOpen => Icon::Clipboard,

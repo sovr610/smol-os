@@ -53,6 +53,7 @@ impl App for Window {
             worktree: worktree.map(str::to_owned),
             dir,
             text: TEXT.into(),
+            paste: false,
         };
         match key.code {
             KeyCode::Char('s') => tell(None, self.0.clone()),

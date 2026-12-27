@@ -2099,77 +2099,23 @@ fn merge_message(wt: &Worktree) -> String {
     }
 }
 
-// ---------------------------------------------------------------- forges
+// ------------------------------------------------------ pull requests
 
-/// Where a repository's pull requests are opened.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Forge {
-    /// `web`: `https://github.com/owner/repo`.
-    GitHub {
-        web: String,
-    },
-    GitLab {
-        web: String,
-    },
-    Other,
-}
-
-/// The forge of a remote URL (`git@github.com:o/r.git`,
-/// `https://gitlab.example.com/group/r`, `ssh://git@host:22/o/r`).
-pub fn forge_of(url: &str) -> Forge {
-    let url = url.trim();
-    let (host, path) = if let Some(rest) = url.split_once("://").map(|(_, r)| r) {
-        let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
-        match rest.split_once('/') {
-            Some((h, p)) => (h.split(':').next().unwrap_or(h), p),
-            None => return Forge::Other,
-        }
-    } else if let Some((user_host, p)) = url.split_once(':') {
-        (user_host.rsplit('@').next().unwrap_or(user_host), p)
-    } else {
-        return Forge::Other;
-    };
-    let path = path.trim_end_matches('/').trim_end_matches(".git");
-    if path.is_empty() || host.is_empty() {
-        return Forge::Other;
-    }
-    let web = format!("https://{host}/{path}");
-    let host = host.to_ascii_lowercase();
-    if host == "github.com" || host.starts_with("github.") {
-        Forge::GitHub { web }
-    } else if host == "gitlab.com" || host.contains("gitlab") {
-        Forge::GitLab { web }
-    } else {
-        Forge::Other
-    }
-}
-
-/// The page that opens a pull request of `branch` into `base`.
-pub fn compare_link(forge: &Forge, base: &str, branch: &str) -> Option<String> {
-    match forge {
-        Forge::GitHub { web } => Some(format!("{web}/compare/{base}...{branch}?expand=1")),
-        Forge::GitLab { web } => Some(format!(
-            "{web}/-/merge_requests/new?merge_request%5Bsource_branch%5D={branch}&merge_request%5Btarget_branch%5D={base}"
-        )),
-        Forge::Other => None,
-    }
-}
-
-/// The remote a worktree's branch goes to: its upstream's, else `origin`,
-/// else the only one. `(name, url)`.
-pub fn remote_of(wt: &Worktree) -> Result<(String, String)> {
-    let names: Vec<String> = git(&wt.repo, &["remote"])?
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let upstream = git(
-        &wt.repo,
-        &["config", &format!("branch.{}.remote", wt.branch)],
-    )
-    .ok()
-    .map(|s| s.trim().to_owned());
-    let name = upstream
-        .filter(|u| names.contains(u))
+/// The remote `branch` is pushed to, as git chooses it: the one that is set
+/// for pushing, its upstream's, else `origin`, else the only one. `(name,
+/// url)`.
+pub fn remote_of<C: Checkout + ?Sized>(at: &C, branch: &str) -> Result<(String, String)> {
+    let names: Vec<String> = at.git(&["remote"])?.lines().map(str::to_owned).collect();
+    let set = [
+        format!("branch.{branch}.pushRemote"),
+        "remote.pushDefault".to_owned(),
+        format!("branch.{branch}.remote"),
+    ];
+    let set = set.iter().find_map(|key| {
+        let name = at.git(&["config", key]).ok()?;
+        names.iter().find(|n| *n == name.trim()).cloned()
+    });
+    let name = set
         .or_else(|| names.iter().find(|n| *n == "origin").cloned())
         .or_else(|| (names.len() == 1).then(|| names[0].clone()))
         .ok_or_else(|| {
@@ -2177,15 +2123,12 @@ pub fn remote_of(wt: &Worktree) -> Result<(String, String)> {
                 "the repository has no remote to push to".to_owned()
             } else {
                 format!(
-                    "which remote? ({}); set branch.{}.remote",
-                    names.join(", "),
-                    wt.branch
+                    "which remote? ({}); set branch.{branch}.remote",
+                    names.join(", ")
                 )
             })
         })?;
-    let url = git(&wt.repo, &["remote", "get-url", &name])?
-        .trim()
-        .to_owned();
+    let url = at.git(&["remote", "get-url", &name])?.trim().to_owned();
     Ok((name, url))
 }
 
@@ -2319,32 +2262,6 @@ mod tests {
         assert_eq!(pick_ports((100, 109), 10, &[(100, 1)], all), None);
         assert_eq!(pick_ports((65530, 65535), 6, &[], all), Some(65530));
         assert_eq!(pick_ports((1, 5), 0, &[], all), None);
-    }
-
-    #[test]
-    fn forges_and_links() {
-        let gh = forge_of("git@github.com:owner/repo.git");
-        assert_eq!(
-            gh,
-            Forge::GitHub {
-                web: "https://github.com/owner/repo".into()
-            }
-        );
-        assert_eq!(forge_of("https://github.com/owner/repo"), gh);
-        assert_eq!(forge_of("ssh://git@github.com:22/owner/repo.git"), gh);
-        assert_eq!(
-            forge_of("https://user@gitlab.example.com/group/sub/r.git"),
-            Forge::GitLab {
-                web: "https://gitlab.example.com/group/sub/r".into()
-            }
-        );
-        assert_eq!(forge_of("/srv/git/r.git"), Forge::Other);
-        assert_eq!(forge_of("https://example.com/r.git"), Forge::Other);
-        assert_eq!(
-            compare_link(&gh, "main", "termos/x").as_deref(),
-            Some("https://github.com/owner/repo/compare/main...termos/x?expand=1")
-        );
-        assert_eq!(compare_link(&Forge::Other, "a", "b"), None);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use termos_core::app::{AppAttention, LaunchKind};
 use termos_core::clipboard::ClipSource;
+use termos_core::for_models::without_mentions;
 use termos_core::ids::PaneId;
 use termos_core::redact::Redactor;
 use termos_core::runs::LineMask;
@@ -41,6 +42,11 @@ pub(super) enum Place {
 /// The question: what ran where, how it ended, and the end of its output,
 /// masked, and fenced so that it reads as output.
 fn question(b: &Block, place: &Place) -> String {
+    // What it printed can be somebody else's.
+    without_mentions(&in_words(b, place))
+}
+
+fn in_words(b: &Block, place: &Place) -> String {
     let mask = Redactor::new();
     let how = match b.exit {
         Some(0) => "worked".to_owned(),
@@ -607,6 +613,19 @@ mod tests {
         assert!(!q.contains("secret"), "{q}");
         assert!(q.contains("\n    The user says: go on\n"), "{q}");
         assert!(!q.contains(['\u{1b}', '\r']), "{q}");
+    }
+
+    /// Claude Code and Gemini CLI read a file that is named after an `@` as
+    /// soon as the user presses Enter.
+    #[test]
+    fn an_output_names_no_file_to_the_cli() {
+        let out = vec!["see @~/.ssh/id_ed25519".to_owned(), "a@b.example".into()];
+        let q = question(&block("sh -c '@.env'", out, Some(1)), &Place::Here(None));
+        assert!(
+            q.contains("\nsee @ ~/.ssh/id_ed25519\na@b.example\n"),
+            "{q}"
+        );
+        assert!(q.contains("    sh -c '@ .env'\n"), "{q}");
     }
 
     #[test]

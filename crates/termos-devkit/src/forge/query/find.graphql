@@ -1,0 +1,12 @@
+query Find($owner: String!, $repo: String!, $branch: String!) {
+  repository(owner: $owner, name: $repo) {
+    nameWithOwner
+    ...Pulls
+    parent { ...Pulls }
+  }
+}
+fragment Pulls on Repository {
+  pullRequests(headRefName: $branch, states: OPEN, first: 100, orderBy: { field: CREATED_AT, direction: DESC }) {
+    nodes { url headRefName headRepository { nameWithOwner } }
+  }
+}

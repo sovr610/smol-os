@@ -257,3 +257,10 @@ path = "fuzz_targets/check_failures.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "forge_replies"
+path = "fuzz_targets/forge_replies.rs"
+test = false
+doc = false
+bench = false

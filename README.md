@@ -74,6 +74,7 @@ That checks the latency, idle-CPU and memory budgets on a release build
 - [docs/checks.md](docs/checks.md): the project's tests and linter run by TermOS, in the sandbox, and what a result says about the code.
 - [docs/review.md](docs/review.md): reviewing what changed in any git folder, answering the agent that did it, committing; what the agents did each day.
 - [docs/worktrees.md](docs/worktrees.md): a git worktree per task, with its own branch, ports and workspace; merging it or opening a pull request.
+- [docs/pull-requests.md](docs/pull-requests.md): following a pull request on GitHub or GitLab: its checks, logs and comments, and handing them to your agent.
 - [docs/center.md](docs/center.md): the command center: every agent in one list, Allow and Deny, costs, the machine.
 - [docs/attention.md](docs/attention.md): the agent that needs you marked and one key away, agents continuing after a restore, command blocks (jump between prompts, copy one command's output, failed commands marked).
 - [ARCHITECTURE.md](ARCHITECTURE.md): how the system is put together.

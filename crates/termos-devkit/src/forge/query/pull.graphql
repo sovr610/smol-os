@@ -1,0 +1,62 @@
+query Follow(
+  $owner: String!, $repo: String!, $number: Int!
+  $checks: String, $threads: String
+  $wantChecks: Boolean!, $wantTalk: Boolean!, $wantThreads: Boolean!
+) {
+  rateLimit { remaining }
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      title state isDraft mergeable headRefName headRefOid
+      commits(last: 1) @include(if: $wantChecks) {
+        nodes { commit {
+          oid
+          statusCheckRollup {
+            contexts(first: 100, after: $checks) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                __typename
+                ... on CheckRun {
+                  name status conclusion startedAt detailsUrl title summary
+                  checkSuite { workflowRun { event workflow { name } } }
+                }
+                ... on StatusContext { context state description targetUrl createdAt }
+              }
+            }
+          }
+          checkSuites(last: 50) @include(if: $wantTalk) {
+            nodes { conclusion workflowRun { url event workflow { name } } }
+          }
+        } }
+      }
+      reviewThreads(first: 50, after: $threads) @include(if: $wantThreads) {
+        totalCount
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved isOutdated path line originalLine
+          comments(first: 30) {
+            totalCount
+            nodes {
+              id url state body createdAt lastEditedAt isMinimized viewerDidAuthor
+              authorAssociation author { __typename login }
+              pullRequestReview { authorCanPushToRepository }
+            }
+          }
+        }
+      }
+      reviews(last: 50) @include(if: $wantTalk) {
+        totalCount
+        nodes {
+          id url state body submittedAt lastEditedAt isMinimized viewerDidAuthor
+          authorAssociation authorCanPushToRepository author { __typename login }
+        }
+      }
+      comments(last: 50) @include(if: $wantTalk) {
+        totalCount
+        nodes {
+          id url body createdAt lastEditedAt isMinimized viewerDidAuthor
+          authorAssociation author { __typename login }
+        }
+      }
+    }
+  }
+}

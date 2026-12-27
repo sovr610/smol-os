@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::checkout::{Checkout as _, Own};
 use crate::run::End;
 use crate::snapshots::{Glance, LeftOut, Shots, Why};
-use crate::{tasks, worktrees};
+use crate::{lock, tasks, worktrees};
 
 pub use changed::{changed_since, gone_since};
 pub use names::failing;
@@ -684,7 +684,7 @@ pub fn print(text: &str) -> String {
     hex(&hash.finalize(), 16)
 }
 
-fn hex(bytes: &[u8], digits: usize) -> String {
+pub(crate) fn hex(bytes: &[u8], digits: usize) -> String {
     let all: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     all[..digits.min(all.len())].to_owned()
 }
@@ -858,30 +858,13 @@ struct OnDisk {
     records: Vec<Record>,
 }
 
-/// Checks are running in the checkout, for as long as this is there: also
-/// after a crash nobody has to clean up.
-#[derive(Debug)]
-pub struct Running {
-    held: std::fs::File,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        // Closing it is not enough: a program that another thread is just
-        // starting has a copy until it runs, and would hold the lock on.
-        let _ = self.held.unlock();
-    }
-}
+/// Checks are running in the checkout, for as long as this is there.
+pub use crate::lock::Held as Running;
 
 impl Records {
     /// Of the checkout whose top folder is `top`.
     pub fn new(state_dir: &Path, top: &Path) -> Self {
-        use sha2::Digest as _;
-        let top = worktrees::canonical(top);
-        let id = hex(
-            &sha2::Sha256::digest(top.as_os_str().as_encoded_bytes()),
-            16,
-        );
+        let (id, top) = lock::id_of(top);
         Self {
             file: state_dir.join("checks").join(format!("{id}.json")),
             top,
@@ -922,8 +905,6 @@ impl Records {
                 "a record of checks without the code they were for",
             ));
         }
-        let dir = self.file.parent().unwrap_or(Path::new("."));
-        termos_core::paths::ensure_private_dir(dir)?;
         // In a checkout with several projects a name alone says too little.
         for c in &mut record.compared {
             if let Some(d) = record.steps.iter().find(|d| d.step == c.step) {
@@ -948,12 +929,7 @@ impl Records {
             all.records.drain(..all.records.len() / 2);
             body = serde_json::to_vec_pretty(&all)?;
         }
-        // Whole or not at all.
-        let tmp = self
-            .file
-            .with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, &self.file)
+        lock::write_whole(&self.file, &body)
     }
 
     fn lock_file(&self) -> PathBuf {
@@ -963,45 +939,12 @@ impl Records {
     /// Says that checks run in this checkout now; `None` when some do
     /// already.
     pub fn begin(&self) -> io::Result<Option<Running>> {
-        let file = self.lock_file();
-        termos_core::paths::ensure_private_dir(file.parent().unwrap_or(Path::new(".")))?;
-        let held = std::fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&file)?;
-        // Again for a moment: [`Records::running`] may be looking.
-        for _ in 0..20 {
-            match held.try_lock() {
-                Ok(()) => {
-                    // Since when, for those who look.
-                    held.set_modified(std::time::SystemTime::now())?;
-                    return Ok(Some(Running { held }));
-                }
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(std::fs::TryLockError::Error(e)) => return Err(e),
-            }
-        }
-        Ok(None)
+        lock::hold(&self.lock_file())
     }
 
     /// Since when checks run in this checkout (Unix milliseconds).
     pub fn running(&self) -> Option<i64> {
-        let file = std::fs::File::open(self.lock_file()).ok()?;
-        match file.try_lock_shared() {
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Ok(()) => {
-                // As in [`Running`]'s end.
-                let _ = file.unlock();
-                return None;
-            }
-            Err(std::fs::TryLockError::Error(_)) => return None,
-        }
-        let since = file.metadata().ok()?.modified().ok()?;
-        let since = since.duration_since(std::time::UNIX_EPOCH).ok()?;
-        i64::try_from(since.as_millis()).ok()
+        lock::since(&self.lock_file())
     }
 }
 

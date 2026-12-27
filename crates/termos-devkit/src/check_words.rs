@@ -5,6 +5,8 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use termos_core::for_models::without_mentions;
+
 use crate::checks::{self, Done, Outcome, Record, Records};
 
 /// The most names of tests in one list, and the most characters of one. A
@@ -257,7 +259,8 @@ pub fn for_agent(failed: &[Failure<'_>]) -> String {
         }
     }
     m.push_str("\nFix the cause. Do not weaken, skip or remove tests or checks to make them pass.");
-    m
+    // Tests and what they print can be somebody else's.
+    without_mentions(&m)
 }
 
 #[cfg(test)]
@@ -357,6 +360,21 @@ mod tests {
             !ours.contains("approves") && !ours.contains("push"),
             "{ours}"
         );
+    }
+
+    /// Claude Code and Gemini CLI read a file that is named after an `@`.
+    #[test]
+    fn a_failure_names_no_file_to_the_cli() {
+        let mut test = done("test", Outcome::Failed, Some(1));
+        test.tail = vec!["see @~/.ssh/id_ed25519".into()];
+        let told = for_agent(&[Failure {
+            done: &test,
+            new: &["@.env::adds".into()],
+            before: &[],
+            compared: true,
+        }]);
+        assert!(told.contains("see @ ~/.ssh/id_ed25519"), "{told}");
+        assert!(told.contains("@ .env::adds"), "{told}");
     }
 
     /// Nobody is told to have broken what nobody has compared (D-140).

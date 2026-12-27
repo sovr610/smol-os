@@ -73,6 +73,9 @@ one would keep your computer drawing for as long as an agent works. With
 A **long command** that finishes out of sight gets a ✓ or a ✗ on its
 tab too, and a toast; see [links.md](links.md#when-a-long-command-finishes).
 
+**A pull request** that you have TermOS follow calls you too: when its checks
+end, and when somebody comments ([pull-requests.md](pull-requests.md)).
+
 **Prefix `j`** (`agent.waiting`, or the first item of ◆ Menu → AI agents
 while one waits) goes to the agent that needs you most: one that asks, the
 longest first, then one that failed, then one that finished and that you have

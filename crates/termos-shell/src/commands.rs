@@ -213,6 +213,9 @@ pub enum Command {
     ReviewCommit(String),
     /// `termos check` for this checkout, in a window (D-141).
     ReviewCheck(String),
+    /// `termos pr follow` for this checkout, in a window that is put aside
+    /// (D-157).
+    ReviewFollow(String),
     /// The agents' turns in the checkout a folder is in (empty: the focused
     /// pane's), to take one back (D-141).
     UndoOpen(String),
@@ -504,6 +507,10 @@ pub const COMMANDS: &[CommandInfo] = &[
         "Check here: runs the project's checks, lint and tests",
     ),
     info(
+        "review.follow",
+        "Follow the pull request here: its checks and comments",
+    ),
+    info(
         "undo.open",
         "Undo: the agents' turns here, to take one back",
     ),
@@ -669,7 +676,7 @@ pub const COMMANDS: &[CommandInfo] = &[
 
 /// Commands whose argument is the rest of the line: a path, spaces and
 /// all. The flag says whether the path may be left out.
-const PATH_COMMANDS: [(&str, bool); 11] = [
+const PATH_COMMANDS: [(&str, bool); 12] = [
     ("image.open", false),
     ("markdown.open", false),
     ("files.open", true),
@@ -677,6 +684,7 @@ const PATH_COMMANDS: [(&str, bool); 11] = [
     ("review.commit", true),
     ("review.turn", true),
     ("review.check", true),
+    ("review.follow", true),
     ("undo.open", true),
     // Before `file.open`, which it starts with.
     ("file.open-system", false),
@@ -693,6 +701,7 @@ fn path_command(name: &str, path: String) -> Option<Command> {
         "review.commit" => Command::ReviewCommit(path),
         "review.turn" => Command::ReviewTurn(path),
         "review.check" => Command::ReviewCheck(path),
+        "review.follow" => Command::ReviewFollow(path),
         "undo.open" => Command::UndoOpen(path),
         "file.open" => Command::FileOpen(path),
         "file.edit" => Command::FileEdit(path),
@@ -1278,6 +1287,8 @@ impl fmt::Display for Command {
             Command::ReviewTurn(d) => write!(f, "review.turn {d}"),
             Command::ReviewCheck(d) if d.is_empty() => f.write_str("review.check"),
             Command::ReviewCheck(d) => write!(f, "review.check {d}"),
+            Command::ReviewFollow(d) if d.is_empty() => f.write_str("review.follow"),
+            Command::ReviewFollow(d) => write!(f, "review.follow {d}"),
             Command::UndoOpen(d) if d.is_empty() => f.write_str("undo.open"),
             Command::UndoOpen(d) => write!(f, "undo.open {d}"),
             Command::ReviewSend(w, to) => write!(f, "review.send {} {to}", w.0),
@@ -1374,6 +1385,8 @@ mod tests {
             ("review.commit /a", Command::ReviewCommit("/a".into())),
             ("review.turn", Command::ReviewTurn(String::new())),
             ("review.check /a b", Command::ReviewCheck("/a b".into())),
+            ("review.follow", Command::ReviewFollow(String::new())),
+            ("review.follow /a b", Command::ReviewFollow("/a b".into())),
             ("undo.open", Command::UndoOpen(String::new())),
             ("undo.open /a b", Command::UndoOpen("/a b".into())),
             (

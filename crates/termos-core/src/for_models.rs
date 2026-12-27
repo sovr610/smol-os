@@ -62,6 +62,29 @@ pub fn without_marks(text: &str) -> Cow<'_, str> {
     out
 }
 
+/// `text` with a space after each `@` that a CLI could take for a mention:
+/// Claude Code and Gemini CLI put the file, the server's resource or the
+/// subagent it names into the conversation when the user presses Enter. An
+/// address or a version (`tool@1.2`) stays as it is.
+pub fn without_mentions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut before = None;
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
+        out.push(c);
+        if c == '@'
+            && let Some(next) = rest.peek().filter(|n| !n.is_whitespace() && **n != '@')
+        {
+            let begins = before.is_none_or(|b: char| !b.is_alphanumeric() && b != '/');
+            if begins || matches!(next, '/' | '\\' | '~' | '.' | '"') {
+                out.push(' ');
+            }
+        }
+        before = Some(c);
+    }
+    out
+}
+
 /// Adds `text` to `out` with its marks as they were before [`without_marks`],
 /// but for those that `stays` says are written so.
 fn with_marks(out: &mut String, text: &str, mut stays: impl FnMut(&str) -> bool) {

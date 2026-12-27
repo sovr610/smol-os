@@ -34,6 +34,7 @@ mod opener;
 mod password;
 mod permission;
 mod pkg_cmd;
+mod pr_cmd;
 mod probe;
 mod review_cmd;
 #[cfg(any(windows, test))]
@@ -251,6 +252,12 @@ enum Cmd {
         wait: bool,
         #[command(subcommand)]
         action: worktree_cmd::WorktreeCmd,
+    },
+    /// The pull request of a checkout: how its checks stand and what was
+    /// written to it, once or for a while.
+    Pr {
+        #[command(subcommand)]
+        action: pr_cmd::PrCmd,
     },
     /// Commit in your own checkout: shows what changed and asks, then runs
     /// git's commit with your hooks and editor.
@@ -550,6 +557,7 @@ fn run_cli(args: impl IntoIterator<Item = String>) -> anyhow::Result<ExitCode> {
             *wait,
             worktree_cmd::worktree_command(action, &paths, &config_path),
         ),
+        Some(Cmd::Pr { action }) => pr_cmd::pr_command(action, &paths, &config_path),
         Some(Cmd::Commit(args)) => {
             let done = review_cmd::commit_command(args, &paths, &config_path);
             agents::pause(args.wait && !review_cmd::closed(), done)
@@ -733,6 +741,7 @@ fn run(cli: &Cli, paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Resu
             | Cmd::Harness { .. }
             | Cmd::Account { .. }
             | Cmd::Worktree { .. }
+            | Cmd::Pr { .. }
             | Cmd::Commit(_)
             | Cmd::Undo(_)
             | Cmd::Check(_)

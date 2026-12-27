@@ -168,6 +168,13 @@ pub const DENIED_COMMANDS: &[&str] = &[
     // send (D-139).
     "review.commit",
     "review.send",
+    // Which pull request is followed says whose words are read there, and
+    // when the user is called (D-157).
+    "review.follow",
+    // `termos worktree VERB`: commits, merges and pushes, and `discard X --yes`
+    // asks nothing. `worktree.open` stays.
+    "worktree.at",
+    "worktree.run",
 ];
 
 impl Default for TermosMcpConfig {
@@ -620,5 +627,26 @@ mod tests {
         let err = toml::from_str::<AgentsConfig>("[termos-mcp]\ndeny = [\"rm_rf\"]\n")
             .expect_err("unknown tool");
         assert!(err.to_string().contains("no tool `rm_rf`"), "{err}");
+    }
+
+    /// What an agent could push, merge or throw away with, and whose words it
+    /// would have read to it, are the user's to start (D-157).
+    #[test]
+    fn agents_cannot_follow_merge_or_push_by_a_command() {
+        let d = TermosMcpConfig::default();
+        for command in [
+            "review.follow",
+            "review.follow /p",
+            "worktree.at pr /p",
+            "worktree.at merge /p",
+            "worktree.at commit /p",
+            "worktree.run pr fix --yes",
+            "worktree.run discard fix --yes",
+        ] {
+            assert!(!d.command_allowed(command), "{command}");
+        }
+        for command in ["worktree.open fix", "review.open", "review.check"] {
+            assert!(d.command_allowed(command), "{command}");
+        }
     }
 }

@@ -53,6 +53,11 @@ pub enum AppEffect {
         worktree: Option<String>,
         dir: std::path::PathBuf,
         text: String,
+        /// Put it into the agent's prompt and leave the Enter to the user,
+        /// whatever the agent does: others wrote a part of it (D-157). Then
+        /// no agent is started for it either: a new one sends its first
+        /// message at once.
+        paste: bool,
     },
     /// The window goes, and what `command` opens (`agent.open`, `agent.with`,
     /// `agent.external`, `start.open`) comes in its place, for the folder
@@ -203,6 +208,9 @@ pub trait App: Send {
     fn drafting(&self) -> bool {
         false
     }
+    /// What an [`AppEffect::TellAgent`] of this window asked for is with the
+    /// agent, or on the clipboard.
+    fn handed_over(&mut self) {}
     /// What was written here for somebody and not sent yet: it is kept when
     /// the window closes.
     fn unsent(&self) -> Option<String> {

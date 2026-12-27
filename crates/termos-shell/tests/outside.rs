@@ -241,6 +241,32 @@ async fn others_are_told_nothing() {
     );
 }
 
+/// Who follows a pull request tells the user also when they look elsewhere
+/// (D-157). A plain notice stays in TermOS.
+#[tokio::test]
+async fn notify_send_can_go_outside() {
+    let r = start();
+    let mut c = r.attach("main", Caps::default()).await;
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    let text = format!("#12 passed: all 7 checks {key}");
+    let send = |outside: bool| json!({ "text": text, "outside": outside });
+    r.call("notify.send", send(false)).await;
+    let bodies = |all: Vec<ServerMsg>| -> Vec<String> {
+        let all = all.into_iter();
+        all.filter_map(|m| match m {
+            ServerMsg::Notify { body, .. } => Some(body),
+            _ => None,
+        })
+        .collect()
+    };
+    assert_eq!(bodies(told(&r, &mut c).await), Vec::<String>::new());
+    r.call("notify.send", send(true)).await;
+    assert_eq!(
+        bodies(told(&r, &mut c).await),
+        ["#12 passed: all 7 checks [redacted]"]
+    );
+}
+
 /// An agent at work in any session keeps the image awake; one that waits for
 /// the user does not.
 #[tokio::test]

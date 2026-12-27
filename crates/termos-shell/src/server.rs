@@ -2533,6 +2533,9 @@ impl Server {
                     level: Option<String>,
                     #[serde(default)]
                     session: Option<String>,
+                    /// Also as a notification of the system.
+                    #[serde(default)]
+                    outside: bool,
                 }
                 let p: P = req.params_as()?;
                 let level = match p.level.as_deref() {
@@ -2551,7 +2554,11 @@ impl Server {
                 };
                 for k in &keys {
                     if let Some(e) = self.sessions.get_mut(k) {
-                        e.desktop.post(level, p.text.clone());
+                        if p.outside {
+                            e.desktop.post_outside(level, &p.text);
+                        } else {
+                            e.desktop.post(level, p.text.clone());
+                        }
                     }
                 }
                 Ok(json!({ "sessions": keys.len() }))

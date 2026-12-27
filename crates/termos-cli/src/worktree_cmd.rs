@@ -18,10 +18,12 @@ use termos_core::trust::visible;
 use termos_devkit::changes;
 use termos_devkit::check_words::{self, Known, Standing};
 use termos_devkit::checkout::Checkout as _;
+use termos_devkit::follow::Follows;
+use termos_devkit::forge::tool::Tool;
+use termos_devkit::forge::{self, Place, Pull};
 use termos_devkit::leaks;
 use termos_devkit::worktrees::{
-    self, Forge, Hooks, Merged, NewWorktree, ProjectSettings, Repo, State, Store, Worktree,
-    WorktreeError,
+    self, Hooks, Merged, NewWorktree, ProjectSettings, Repo, State, Store, Worktree, WorktreeError,
 };
 
 #[derive(Debug, Subcommand)]
@@ -114,6 +116,10 @@ pub(crate) enum WorktreeCmd {
         title: Option<String>,
         #[arg(long)]
         draft: bool,
+        /// Open it in another repository than the one with the branch (the
+        /// one that was forked) without asking.
+        #[arg(long)]
+        yes: bool,
         /// Even with credentials in the changes.
         #[arg(long)]
         allow_secrets: bool,
@@ -279,12 +285,19 @@ pub(crate) fn worktree_command(
             name,
             title,
             draft,
+            yes,
             allow_secrets,
         } => {
             let wt = active(&store, &cwd, name.as_deref())?;
             no_secrets(leaks::in_branch(&wt)?, *allow_secrets, "Push")?;
             let failed = failed_checks(paths, &wt);
-            pull_request(&store, &wt, title.as_deref(), *draft, failed.as_deref())?;
+            let ask = NewPull {
+                title: title.as_deref(),
+                draft: *draft,
+                yes: *yes,
+                failed: failed.as_deref(),
+            };
+            pull_request(&store, paths, &wt, &ask)?;
             Ok(ExitCode::SUCCESS)
         }
         WorktreeCmd::Archive { name, force } => {
@@ -650,12 +663,33 @@ fn merge(store: &Store, config: &Config, wt: &Worktree, keep: bool) -> anyhow::R
     Ok(())
 }
 
+/// What is asked of a new pull request.
+struct NewPull<'a> {
+    title: Option<&'a str>,
+    draft: bool,
+    /// Also in another repository.
+    yes: bool,
+    /// How the checks failed here.
+    failed: Option<&'a str>,
+}
+
+/// Where the pull request of a branch goes, and from where.
+struct Route {
+    from: Place,
+    to: Place,
+}
+
+impl Route {
+    fn is_fork(&self) -> bool {
+        !self.from.is(&self.to)
+    }
+}
+
 fn pull_request(
     store: &Store,
+    paths: &Paths,
     wt: &Worktree,
-    title: Option<&str>,
-    draft: bool,
-    failed: Option<&str>,
+    new: &NewPull<'_>,
 ) -> anyhow::Result<()> {
     let c = changes::of(wt)?;
     if c.uncommitted {
@@ -681,101 +715,178 @@ fn pull_request(
             wt.name
         );
     }
-    let (remote, url) = worktrees::remote_of(wt)?;
+    let place = |url: &str| forge::place_here(url, &paths.state_dir);
+    let pushed = forge::pushed(wt, &wt.branch, &place)?;
+    let route = pushed.place.map(|from| Route {
+        to: forge::base_of(&forge::remotes_of(wt, &place), &from),
+        from,
+    });
+    // Before anything leaves this computer. One that is there already only
+    // gets the new commits.
+    let fork = route.as_ref().filter(|r| r.is_fork() && !new.yes);
+    let known = |r: &Route| {
+        let pull = wt.pr.as_deref().and_then(|u| Pull::parse(u, r.to.kind));
+        pull.is_some_and(|p| p.place.is(&r.to))
+    };
+    if let Some(r) = fork.filter(|r| !known(r))
+        && !sure_of(r, &pushed.remote)?
+    {
+        println!("termos: nothing was pushed");
+        return Ok(());
+    }
+    let remote = &pushed.remote;
     println!("termos: pushing {} to {remote}", wt.branch);
     let s = wt
         .user_git()?
-        .args(["push", "-u", &remote, &wt.branch])
+        .args(["push", "-u", remote, &wt.branch])
         .status()
         .context("cannot run git")?;
     if !s.success() {
         bail!("the push failed");
     }
+    let failed = || {
+        if let Some(how) = new.failed {
+            println!("termos: ! its checks fail: {how}");
+        }
+    };
+    let Some(route) = &route else {
+        failed();
+        println!(
+            "termos: pushed {}; open a pull request on your forge",
+            wt.branch
+        );
+        return Ok(());
+    };
+    let follows = Follows::new(&paths.state_dir, wt.path());
+    let keep = |pull: &Pull| -> anyhow::Result<()> {
+        store.set_pr(wt, &pull.url())?;
+        // An open review shows it, and can follow it.
+        follows.opened(pull).context("cannot keep it")
+    };
+    let kind = route.to.kind;
+    let link = forge::compare_link(&route.to, &wt.base, &route.from, &wt.branch);
+    let Ok(tool) = Tool::find(kind, &route.from.host, &paths.state_dir) else {
+        failed();
+        println!("termos: open the pull request here: {link}");
+        println!(
+            "        (with `{}` installed and signed in, TermOS opens it for you)",
+            kind.program()
+        );
+        return Ok(());
+    };
+    // After a repair the pull request is there, and the push was all it takes.
+    // When that cannot be told, the forge says so below.
+    if let Ok(Some(pull)) = forge::find(&tool, &route.from, &wt.branch) {
+        failed();
+        keep(&pull)?;
+        println!("termos: pushed; the pull request is there: {}", pull.url());
+        println!("        `w` in the review follows its checks and comments");
+        return Ok(());
+    }
+    if fork.is_some_and(known) && !sure_of(route, &pushed.remote)? {
+        // The one it had is merged or closed.
+        println!("termos: pushed, and no new pull request opened");
+        return Ok(());
+    }
+    if let Some(how) = new.failed {
+        // Whoever reads it has to know, not only who opens it.
+        println!("termos: ! its checks fail, which the pull request says: {how}");
+    }
+    let opened = open_pull(wt, new, route)?;
+    let Some(text) = opened else {
+        if route.is_fork() {
+            // `gh` cannot, when the fork belongs to an organisation.
+            println!("termos: open it here instead: {link}");
+        }
+        bail!("{} did not open it", kind.program());
+    };
+    let pull = text
+        .split_whitespace()
+        .rev()
+        .find_map(|w| Pull::parse(w, kind))
+        .filter(|p| p.place.host == route.to.host);
+    match pull {
+        Some(pull) => {
+            keep(&pull)?;
+            println!("termos: pull request {}", pull.url());
+            println!("        `w` in the review follows its checks and comments");
+        }
+        None => println!("termos: opened; its address was not among what was printed"),
+    }
+    Ok(())
+}
+
+/// Asks before a pull request is opened in another repository, where others
+/// see it.
+fn sure_of(r: &Route, remote: &str) -> anyhow::Result<bool> {
+    let sure = confirm(&format!("Open it in {}, from {}?", r.to.repo, r.from.repo))?;
+    if !sure {
+        let set = match r.to.kind {
+            forge::Kind::GitHub => format!("gh repo set-default {}", r.from.argument()),
+            forge::Kind::GitLab => {
+                format!("git config remote.{remote}.glab-resolved-base base")
+            }
+        };
+        println!("termos: `{set}` keeps this project's in {}", r.from.repo);
+    }
+    Ok(sure)
+}
+
+/// Lets `gh` or `glab` open the pull request: what it printed, or `None` when
+/// it could not.
+fn open_pull(wt: &Worktree, new: &NewPull<'_>, route: &Route) -> anyhow::Result<Option<String>> {
+    let kind = route.to.kind;
     let subject = || {
         wt.git(&["log", "-1", "--format=%s"])
             .map(|s| s.trim().to_owned())
             .unwrap_or_default()
     };
-    let title = title
+    let title = new
+        .title
         .map(str::to_owned)
         .or_else(|| (!wt.title.is_empty()).then(|| wt.title.clone()))
         .unwrap_or_else(subject);
     let mut body = worktrees::pr_body(wt);
-    if let Some(how) = failed {
-        // Whoever reads it has to know, not only who opens it.
-        println!("termos: ! its checks fail, which the pull request says: {how}");
+    if let Some(how) = new.failed {
         body.push_str(&format!("\n\nThe project's checks fail on this: {how}."));
     }
-    let forge = worktrees::forge_of(&url);
-    let tool = match &forge {
-        Forge::GitHub { .. } => termos_core::programs::find("gh").map(|p| (p, "gh")),
-        Forge::GitLab { .. } => termos_core::programs::find("glab").map(|p| (p, "glab")),
-        Forge::Other => None,
-    };
-    if let Some((program, kind)) = tool {
-        let mut c = Command::new(program);
-        if kind == "gh" {
-            c.args([
-                "pr", "create", "--base", &wt.base, "--head", &wt.branch, "--title", &title,
-                "--body", &body,
-            ]);
-        } else {
-            c.args([
-                "mr",
-                "create",
-                "--source-branch",
-                &wt.branch,
-                "--target-branch",
-                &wt.base,
-                "--title",
-                &title,
-                "--description",
-                &body,
-                "--yes",
-            ]);
-        }
-        if draft {
-            c.arg("--draft");
-        }
-        // From the main checkout: they run `git status` where they start,
-        // and an agent wrote the worktree (D-131). The branches are named.
-        let out = c
-            .current_dir(&wt.repo)
-            .stdin(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .output()
-            .with_context(|| format!("cannot run {kind}"))?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        print!("{text}");
-        if !out.status.success() {
-            bail!("{kind} did not open it");
-        }
-        if let Some(link) = text
-            .split_whitespace()
-            .rev()
-            .find(|w| w.starts_with("https://"))
-        {
-            store.set_pr(wt, link)?;
-            println!("termos: pull request {link}");
-        }
-        return Ok(());
-    }
-    match worktrees::compare_link(&forge, &wt.base, &wt.branch) {
-        Some(link) => {
-            println!("termos: open the pull request here: {link}");
-            let missing = if matches!(forge, Forge::GitLab { .. }) {
-                "glab"
+    let program = termos_core::programs::find(kind.program())
+        .with_context(|| format!("{} is gone", kind.program()))?;
+    let mut c = Command::new(program);
+    let to = route.to.argument();
+    match kind {
+        forge::Kind::GitHub => {
+            let head = if route.is_fork() {
+                format!("{}:{}", route.from.owner(), wt.branch)
             } else {
-                "gh"
+                wt.branch.clone()
             };
-            println!("        (with `{missing}` installed and signed in, TermOS opens it for you)");
+            c.args(["pr", "create", "--base", &wt.base, "--head", &head])
+                .args(["--title", &title, "--body", &body, "--repo", &to]);
         }
-        None => println!(
-            "termos: pushed {}; open a pull request on your forge",
-            wt.branch
-        ),
+        forge::Kind::GitLab => {
+            c.args(["mr", "create", "--source-branch", &wt.branch])
+                .args(["--target-branch", &wt.base, "--title", &title])
+                .args(["--description", &body, "--yes", "--repo", &to]);
+            if route.is_fork() {
+                c.args(["--head", &route.from.argument()]);
+            }
+        }
     }
-    Ok(())
+    if new.draft {
+        c.arg("--draft");
+    }
+    // From the main checkout: they run `git status` where they start,
+    // and an agent wrote the worktree (D-131). The branches are named.
+    let out = c
+        .current_dir(&wt.repo)
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .output()
+        .with_context(|| format!("cannot run {}", kind.program()))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    print!("{text}");
+    Ok(out.status.success().then_some(text))
 }
 
 pub(crate) fn confirm(question: &str) -> anyhow::Result<bool> {

@@ -31,6 +31,8 @@ pub(super) struct Comments {
     /// The checkout they are about.
     pub(super) dir: PathBuf,
     pub(super) text: String,
+    /// Only into its prompt: others wrote a part of it.
+    pub(super) paste: bool,
 }
 
 /// `review.send`'s choice to put them on the clipboard.
@@ -172,6 +174,54 @@ impl Desktop {
         }
     }
 
+    /// `termos pr follow` for the checkout of `dir`, in a window that is put
+    /// aside at once: it has something to say only now and then, and says it
+    /// by itself. While it runs there, that one is shown.
+    pub(super) fn open_follow(&mut self, dir: &str, area: termos_render::grid::Rect) {
+        let Some(dir) = self.folder_named(dir, "review.follow") else {
+            return;
+        };
+        self.follow_panes
+            .retain(|_, id| self.panes.contains_key(id));
+        let mut open = self.follow_panes.iter();
+        let open = open.find(|(d, _)| same_project(Some(d), Some(&dir)));
+        if let Some(id) = open.map(|(_, id)| *id) {
+            self.show_pane(id);
+            return;
+        }
+        let Some(exe) = self.termos_exe() else {
+            self.notify(Level::Error, "cannot find the termos program");
+            return;
+        };
+        let named = dir.display().to_string();
+        let args = ["pr", "follow", "--window", &named].map(str::to_owned);
+        // Not in the checkout: on Windows a folder in which a program runs
+        // cannot be put away.
+        let there = self.opts.paths.state_dir.clone();
+        let there = std::fs::create_dir_all(&there).is_ok().then_some(there);
+        let size = (area.w * 7 / 10, area.h / 2);
+        let program = (exe.display().to_string(), args.to_vec());
+        let id = match self.spawn_pane(there, size, Some(program)) {
+            Ok(id) => id,
+            Err(e) => {
+                self.notify(Level::Error, format!("cannot follow it: {e}"));
+                return;
+            }
+        };
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.title = format!("PR {}", name.unwrap_or_default());
+        }
+        let ws = self.session.active_mut();
+        ws.add_float_behind(id, area);
+        if !ws.minimized().contains(&id) {
+            ws.toggle_minimize(id);
+        }
+        self.follow_panes.insert(dir, id);
+        self.layout_changed = true;
+        self.dirty = true;
+    }
+
     /// The agents that work in the checkout `dir`, the one that finished
     /// last first: it did the work.
     fn agents_at(&self, worktree: Option<&str>, dir: &Path) -> Vec<PaneId> {
@@ -291,7 +341,8 @@ impl Desktop {
     pub(super) fn send_review(&mut self, window: PaneId, c: Comments) {
         let agents = self.agents_at(c.worktree.as_deref(), &c.dir);
         match (agents.as_slice(), &c.worktree) {
-            ([one], _) => self.deliver(window, *one, &c.text),
+            ([one], _) => self.deliver(window, *one, &c),
+            ([], _) if c.paste => self.put_on_clipboard(window, c.text, "no agent works here"),
             ([], Some(_)) => self.start_worktree_agent(window, &c),
             _ => self.offer_review(window, &agents, c),
         }
@@ -359,14 +410,19 @@ impl Desktop {
         };
         if to == COPY {
             self.copy_text(c.text, ClipSource::App("review".into()));
+            self.handed_over(window);
             return;
         }
         if let Ok(id) = to.parse::<u64>().map(PaneId) {
             if self.agents_at(c.worktree.as_deref(), &c.dir).contains(&id) {
-                self.deliver(window, id, &c.text);
+                self.deliver(window, id, &c);
             } else {
                 self.notify(Level::Warn, "that agent is gone: send them again");
             }
+            return;
+        }
+        if c.paste {
+            self.put_on_clipboard(window, c.text, "a new agent would send it at once");
             return;
         }
         // In the place of the review, which closes: not a window over it.
@@ -414,13 +470,28 @@ impl Desktop {
         })
     }
 
+    fn handed_over(&mut self, window: PaneId) {
+        if let Some(PaneKind::App(app)) = self.panes.get_mut(&window).map(|p| &mut p.kind) {
+            app.handed_over();
+        }
+    }
+
+    /// What was chosen in a review goes to the clipboard, because `why`. The
+    /// window stays.
+    fn put_on_clipboard(&mut self, window: PaneId, text: String, why: &str) {
+        self.copy_quietly(text, ClipSource::App("review".into()));
+        self.handed_over(window);
+        self.notify(Level::Info, format!("on the clipboard: {why}"));
+    }
+
     /// The comments as the next message of the agent in `to`. The review
     /// closes: that agent's pane is what to watch now.
-    fn deliver(&mut self, window: PaneId, to: PaneId, text: &str) {
+    fn deliver(&mut self, window: PaneId, to: PaneId, c: &Comments) {
         if self.driven_by_hand(to) && self.is_refused(to) {
             // The review keeps them.
             return;
         }
+        let text = c.text.as_str();
         let who = self.agent_in(to).unwrap_or_default();
         if self.asks(to) {
             // The window would hide the question, and the keys go there.
@@ -439,16 +510,21 @@ impl Desktop {
             );
             return;
         }
-        let sure = self.takes_messages(to);
+        // What others wrote is sent by the user's own Enter.
+        let sure = !c.paste && self.takes_messages(to);
+        let pasted =
+            format!("read it in {who}'s prompt, then press Enter (it is on the clipboard too)");
         let mut says = format!("sent the review to {who}");
         match self.panes.get_mut(&to).map(|p| &mut p.kind) {
             Some(PaneKind::App(app)) => {
                 // While it works its prompt takes text, but does not send.
-                let pasted = app.handle_paste(text);
+                let taken = app.handle_paste(text);
                 let entered = if sure {
                     app.handle_key(KeyEvent::plain(KeyCode::Enter))
                 } else {
-                    says = if app.busy() {
+                    says = if c.paste {
+                        pasted.clone()
+                    } else if app.busy() {
                         format!("the review is in {who}'s prompt: Enter sends it when it is done")
                     } else {
                         format!(
@@ -460,11 +536,16 @@ impl Desktop {
                 if !sure {
                     self.copy_quietly(text.to_owned(), ClipSource::App("review".into()));
                 }
-                self.app_effect(to, pasted);
+                self.app_effect(to, taken);
                 self.app_effect(to, entered);
             }
             Some(PaneKind::Term { vt, .. }) => {
                 let modes = vt.modes();
+                if !modes.bracketed_paste && c.paste {
+                    let why = format!("{who} does not take pasted text now");
+                    self.put_on_clipboard(window, text.to_owned(), &why);
+                    return;
+                }
                 if !modes.bracketed_paste {
                     // Every line would be a message of its own.
                     self.copy_quietly(text.to_owned(), ClipSource::App("review".into()));
@@ -483,13 +564,18 @@ impl Desktop {
                 } else {
                     // An Enter could say yes to something.
                     self.copy_quietly(text.to_owned(), ClipSource::App("review".into()));
-                    says = format!(
-                        "look at {who}, then press Enter: the review is in its prompt (and on the clipboard)"
-                    );
+                    says = if c.paste {
+                        pasted
+                    } else {
+                        format!(
+                            "look at {who}, then press Enter: the review is in its prompt (and on the clipboard)"
+                        )
+                    };
                 }
             }
             None => return,
         }
+        self.handed_over(window);
         self.remove_pane(window);
         self.show_pane(to);
         self.notify(Level::Info, says);

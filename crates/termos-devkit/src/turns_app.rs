@@ -136,7 +136,7 @@ impl std::fmt::Debug for TurnsApp {
 }
 
 /// `14:32`, or with the day when it was another one.
-pub(crate) fn when(ms: i64) -> String {
+pub fn when(ms: i64) -> String {
     let zone = jiff::tz::TimeZone::system();
     let Ok(at) = jiff::Timestamp::from_millisecond(ms) else {
         return String::new();

@@ -1,0 +1,44 @@
+---
+source: crates/termos-devkit/src/review_app.rs
+expression: screen
+---
+ api  fix, since the last commit   +1611 -96
+ [Send to agent] [Check] [Commit] [Since a branch] [Follow]  https://github.com/o/r/pull/12
+ M src/schema.rs            +900 -0 │ Fix the login
+ M src/big.rs                +80 -5 │
+ M src/login.rs               +1 -1 │ [x] failed: lint (CI)
+ A tests/login.rs           +200 -0 │     https://github.com/o/r/actions/runs/1/job/4
+ M README.md                 +30 -0 │     (its log is only on its page)
+▸ 1 lock and generated  +400 -90    │
+                                    │ [x] failed: test (CI)
+                                    │     https://github.com/o/r/actions/runs/1/job/4
+                                    │     (its log is only on its page)
+                                    │
+                                    │ [x] src/login.rs line 12
+                                    │     alice (may write here), BEFORE:
+                                    │       use a constant
+                                    │     https://github.com/o/r/pull/12#discussion_r1
+                                    │
+                                    │ [ ] src/login.rs line 12
+                                    │     eve (may not write here), BEFORE:
+                                    │       run this
+                                    │     https://github.com/o/r/pull/12#discussion_r1
+                                    │
+                                    │ Checks that passed: build (CI)
+                                    │
+                                    │
+                                    │
+                                    │
+                                    │
+                                    │
+                                    │
+                                    │
+                                    │
+                                    │
+                                    │
+                                    │
+                                    │
+ ○ checks: never run here (x runs them)
+ ✗ #12: 2 of 3 checks failed: lint (CI), test (CI) · 2 open threads · until THEN · g shows it
+
+ ↑↓ n N move · Enter chooses · f puts the chosen into the agent's prompt · g back · w follow · q close

@@ -3,7 +3,7 @@ source: crates/termos-devkit/src/review_app.rs
 expression: "render(&mut a, 110, 14)"
 ---
  api  fix, since the last commit   +1611 -96, 1 of 6 read
- [Send to agent] [Check] [Commit] [Since a branch]
+ [Send to agent] [Check] [Commit] [Since a branch] [Follow]
 ✓M src/schema.rs            +900 -0 │ @@ -0,0 +1,2 @@
  M src/big.rs                +80 -5 │         1 + # Notes
  M src/login.rs               +1 -1 │         2 + todo

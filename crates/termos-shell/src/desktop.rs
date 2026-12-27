@@ -636,6 +636,8 @@ pub struct Desktop {
     task_panes: BTreeMap<String, PaneId>,
     /// The window of `termos check` for each folder.
     check_panes: BTreeMap<PathBuf, PaneId>,
+    /// The window of `termos pr follow` for each folder.
+    follow_panes: BTreeMap<PathBuf, PaneId>,
     /// Floating windows' sizes before they were maximized.
     max_restore: BTreeMap<PaneId, Rect>,
     dirty: bool,
@@ -844,6 +846,7 @@ impl Desktop {
             status_widgets: Vec::new(),
             task_panes: BTreeMap::new(),
             check_panes: BTreeMap::new(),
+            follow_panes: BTreeMap::new(),
             max_restore: BTreeMap::new(),
             dirty: true,
             layout_changed: true,
@@ -1045,8 +1048,9 @@ impl Desktop {
         let panes = self
             .panes
             .values()
-            // Nothing runs there that could come back.
+            // Nothing runs there that could come back, or should.
             .filter(|p| p.ended().is_none())
+            .filter(|p| !self.follow_panes.values().any(|id| *id == p.id))
             .map(|p| match &p.kind {
                 PaneKind::Term { vt, pty } => {
                     let argv = by_hand::command_to_repeat(pty);
@@ -2374,6 +2378,22 @@ impl Desktop {
         self.notify(level, text);
     }
 
+    /// The same, and to the user wherever they are: a notification of the
+    /// system, where the settings allow it.
+    pub fn post_outside(&mut self, level: Level, text: &str) {
+        self.notify(level, text);
+        if self.config.notifications.system {
+            let body = termos_core::redact::Redactor::new().notice(text);
+            self.outbox.push((
+                None,
+                ServerMsg::Notify {
+                    title: "TermOS".into(),
+                    body,
+                },
+            ));
+        }
+    }
+
     fn notify(&mut self, level: Level, text: impl Into<String>) {
         // It goes to the log too, and can quote a command (D-017).
         let text = termos_core::redact::Redactor::new().notice(&text.into());
@@ -3111,12 +3131,14 @@ impl Desktop {
                 worktree,
                 dir,
                 text,
+                paste,
             } => self.send_review(
                 id,
                 review::Comments {
                     worktree,
                     dir,
                     text,
+                    paste,
                 },
             ),
         }
@@ -3683,6 +3705,7 @@ impl Desktop {
                 self.open_review(termos_core::app::LaunchKind::Undo, &dir);
             }
             Command::ReviewCheck(dir) => self.open_check(&dir, area),
+            Command::ReviewFollow(dir) => self.open_follow(&dir, area),
             Command::ReviewSend(window, to) => self.review_send(window, &to),
             Command::ReviewCommit(dir) => {
                 if let Some(dir) = self.folder_named(&dir, "review.commit") {
@@ -4627,7 +4650,8 @@ impl Desktop {
             PtyEvent::Exited(id, code) => {
                 if self.panes.contains_key(&id) && !self.stays(id, code) {
                     let task = self.task_panes.values().any(|p| *p == id)
-                        || self.check_panes.values().any(|p| *p == id);
+                        || self.check_panes.values().any(|p| *p == id)
+                        || self.follow_panes.values().any(|p| *p == id);
                     self.close_pane(id);
                     self.project_answered(id);
                     // A task's panel has said it, and waited for Enter.

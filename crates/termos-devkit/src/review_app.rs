@@ -12,6 +12,10 @@
 //! `termos …` in a window of its own, where git's editor, hooks and
 //! questions work as in any terminal.
 //!
+//! The checkout's pull request (M14g, D-157) is followed by a program of its
+//! own (`w`, `termos pr follow`). What that found is shown here (`g`), and
+//! what the user chooses of it goes into the agent's prompt.
+//!
 //! Its git work runs on threads; while the window is on screen it looks
 //! again every few seconds, less often where git is slow, so the agent's
 //! edits show as they land.
@@ -34,11 +38,14 @@ use crate::changes::{self, Cache, Change, Changes, DiffLine, LineKind, Since};
 use crate::check_words::{self, Failure, Standing};
 use crate::checkout::{self, Checkout, Own};
 use crate::checks::{Outcome, Record, Records};
+use crate::follow::{self, Follows, Pulled};
+use crate::follow_words::{self, Row as PullRow};
+use crate::forge::{self, Pull};
 use crate::marks::Marks;
 use crate::order::{self, Kind};
 use crate::snapshots::{Glance, LeftOut, Shot, Shots, Why};
 use crate::turns::{Turn, Turns};
-use crate::worktrees::{Worktree, WorktreeError};
+use crate::worktrees::{self, Worktree, WorktreeError};
 
 /// How often the window looks for new changes while it is on screen.
 const REFRESH: Duration = Duration::from_secs(3);
@@ -91,6 +98,14 @@ pub trait Source: Send + Sync {
     fn has_turn(&self) -> bool {
         false
     }
+    /// What is known of the pull request.
+    fn pulled(&self) -> Pulled {
+        Pulled::default()
+    }
+    /// These parts of it went to an agent.
+    fn mark_sent(&self, _prints: &[String]) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// How the project's checks stand on the code that is reviewed (D-141).
@@ -126,6 +141,8 @@ struct Live {
     /// The files the last turn began with: they are in no commit, and git
     /// alone does not find them.
     turn: Mutex<Option<String>>,
+    /// The last commit, at a state of the checkout ([`Cache::state`]).
+    head: Mutex<Option<(u64, String)>>,
 }
 
 /// What the last snapshot said. One takes many times the work of git's
@@ -177,7 +194,30 @@ impl Live {
             glance: Mutex::new(None),
             kept: Mutex::default(),
             turn: Mutex::new(None),
+            head: Mutex::new(None),
         }
+    }
+
+    /// The last commit here. Git is asked again only when something moved.
+    fn head(&self) -> Option<String> {
+        let state = self.kept().state;
+        let mut known = self
+            .head
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let (Some((at, id)), Some(now)) = (&*known, state)
+            && *at == now
+        {
+            return Some(id.clone());
+        }
+        let args = ["rev-parse", "--verify", "-q", "HEAD"];
+        let id = self.at.checkout().git(&args).ok()?.trim().to_owned();
+        *known = state.map(|s| (s, id.clone()));
+        Some(id)
+    }
+
+    fn follows(&self) -> Follows {
+        Follows::new(&self.state_dir, self.at.checkout().path())
     }
 
     fn own(&self) -> Result<Own, String> {
@@ -358,6 +398,35 @@ impl Source for Live {
     fn has_turn(&self) -> bool {
         self.last_turn().is_some()
     }
+    fn pulled(&self) -> Pulled {
+        let mut p = Pulled::of(&self.follows(), || self.head());
+        match &self.at {
+            // One that TermOS opened before it kept a record of it.
+            Subject::Worktree(w) => {
+                if p.record.as_ref().is_some_and(|r| !r.is_of(w.created)) {
+                    p = Pulled::default();
+                }
+                let kinds = [forge::Kind::GitHub, forge::Kind::GitLab];
+                let url = w.pr.as_deref().filter(|_| p.record.is_none());
+                let pull = url.and_then(|u| kinds.iter().find_map(|k| Pull::parse(u, *k)));
+                if let Some(pull) = pull {
+                    p.record = Some(follow::Record::new(pull));
+                }
+            }
+            // It can be on another branch by now, which has another one.
+            Subject::Own(o) => {
+                let its = p.look().map(|l| l.branch.clone());
+                let is = || worktrees::current_branch_at(o.path());
+                if its.is_some() && !p.is_here() && its != is() {
+                    return Pulled::default();
+                }
+            }
+        }
+        p
+    }
+    fn mark_sent(&self, prints: &[String]) -> std::io::Result<()> {
+        self.follows().mark_sent(prints)
+    }
 }
 
 /// A comment on a line (or a whole file).
@@ -382,6 +451,7 @@ struct Look {
     prints: Vec<(String, u64, Option<String>)>,
     checks: Checked,
     has_turn: bool,
+    pulled: Pulled,
     took: Duration,
 }
 
@@ -419,6 +489,25 @@ enum Row {
 
 type Button = (String, char);
 
+/// What is shown in place of a diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Instead {
+    /// The end of what the checks printed.
+    Checks,
+    /// The pull request: its failed checks and comments.
+    Pull,
+}
+
+/// Whether a part of the pull request goes to the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pick {
+    /// What it said when that was decided.
+    print: String,
+    chosen: bool,
+    /// It says something else since the user looked.
+    changed: bool,
+}
+
 pub struct ReviewApp {
     subject: Subject,
     since: Since,
@@ -444,8 +533,18 @@ pub struct ReviewApp {
     prints: HashMap<String, (u64, Option<String>)>,
     /// What the project's checks said.
     checks: Checked,
-    /// The end of what they printed is shown in place of a diff.
-    output: bool,
+    /// The pull request, as it was at the last look.
+    pulled: Pulled,
+    /// What goes of it to the agent, by [`follow_words::Item::id`].
+    picks: HashMap<String, Pick>,
+    /// The part each of its lines belongs to, while it is shown, and how
+    /// wide they can be.
+    parts: Vec<Option<String>>,
+    room: usize,
+    /// The prints of what is on its way to the agent.
+    handing: Vec<String>,
+    /// Shown in place of a diff.
+    instead: Option<Instead>,
     /// An agent's turn is kept here.
     has_turn: bool,
     /// What the agents here said last, and the files that does not name.
@@ -507,6 +606,26 @@ pub(crate) fn fit(text: &str, max: usize) -> String {
         w += cw;
         out.push(if c == '\t' { ' ' } else { c });
     }
+    out
+}
+
+/// `text` in lines of at most `max` columns, cut between words where that
+/// goes. Those after the first are indented as it is.
+fn wrapped(text: &str, max: usize) -> Vec<String> {
+    let indent: String = text.chars().take_while(|c| *c == ' ').collect();
+    // In a window that is too small it is cut as everything there is.
+    let max = max.max(indent.len() + 10);
+    let mut out = Vec::new();
+    let mut rest = text.to_owned();
+    while UnicodeWidthStr::width(rest.as_str()) > max {
+        let line = fit(&rest, max);
+        let word = line.rfind(' ').filter(|i| *i > indent.len());
+        let (line, more) = rest.split_at(word.unwrap_or(line.len()));
+        let next = format!("{indent}{}", more.trim_start());
+        out.push(line.to_owned());
+        rest = next;
+    }
+    out.push(rest);
     out
 }
 
@@ -613,7 +732,12 @@ impl ReviewApp {
             marks,
             prints: HashMap::new(),
             checks: Checked::default(),
-            output: false,
+            pulled: Pulled::default(),
+            picks: HashMap::new(),
+            parts: Vec::new(),
+            room: 80,
+            handing: Vec::new(),
+            instead: None,
             has_turn: false,
             said: Vec::new(),
             unnamed: HashSet::new(),
@@ -725,6 +849,7 @@ impl ReviewApp {
             let asked = asked.into_iter().map(str::to_owned).collect();
             let checks = source.checks();
             let has_turn = source.has_turn();
+            let pulled = source.pulled();
             let look = Look {
                 asked,
                 generated,
@@ -732,6 +857,7 @@ impl ReviewApp {
                 changes,
                 checks,
                 has_turn,
+                pulled,
                 took: start.elapsed(),
             };
             Done::Look(since, Box::new(look))
@@ -836,7 +962,7 @@ impl ReviewApp {
     }
 
     fn load_diff(&mut self) {
-        if self.output {
+        if self.instead.is_some() {
             return;
         }
         if self.rows.get(self.selected) == Some(&Row::Fold) {
@@ -912,9 +1038,9 @@ impl ReviewApp {
             Done::Diff(since, d) => {
                 self.loading = false;
                 let wanted = self.file().map(|f| (f.path.clone(), f.stamp));
-                // What the checks printed stands in its place: it is read
-                // when that goes.
-                if self.output {
+                // Something else stands in its place: it is read when that
+                // goes.
+                if self.instead.is_some() {
                     return;
                 }
                 let here = wanted.as_ref().is_some_and(|(p, _)| *p == d.path);
@@ -970,9 +1096,7 @@ impl ReviewApp {
         self.take_look(look);
         // It may be another output, and the file whose diff it stands for be
         // gone.
-        if self.output {
-            self.show_output();
-        }
+        self.show_instead();
     }
 
     fn take_look(&mut self, look: Look) {
@@ -981,6 +1105,7 @@ impl ReviewApp {
         let made_before = self.made();
         self.checks = look.checks;
         self.has_turn = look.has_turn;
+        self.pulled = look.pulled;
         // A file that an agent is just writing can fail a look: what is
         // shown stays, with the reason.
         if let (Err(e), Some(Ok(_))) = (&look.changes, &self.changes) {
@@ -1122,7 +1247,7 @@ impl ReviewApp {
     /// The end of what the checks printed, in place of a diff.
     fn show_output(&mut self) {
         let Some(r) = &self.checks.record else {
-            self.output = false;
+            self.instead = None;
             self.load_diff();
             return;
         };
@@ -1159,22 +1284,224 @@ impl ReviewApp {
         self.cursor = self.cursor.min(self.diff_lines().len().saturating_sub(1));
     }
 
-    fn toggle_output(&mut self) -> AppEffect {
-        if self.checks.record.is_none() {
-            self.message = Some("The checks have not run here: x runs them".into());
-            return AppEffect::Redraw;
+    fn show_instead(&mut self) {
+        match self.instead {
+            Some(Instead::Checks) => self.show_output(),
+            Some(Instead::Pull) => self.show_pull(),
+            None => {}
         }
-        self.output = !self.output;
+    }
+
+    /// The pull request in place of a diff: what can go to the agent, each
+    /// part with a mark, and how the rest stands.
+    fn show_pull(&mut self) {
+        let Some(look) = self.pulled.look() else {
+            self.instead = None;
+            self.parts.clear();
+            self.load_diff();
+            return;
+        };
+        let items = follow_words::items(look, self.pulled.is_here());
+        self.picks.retain(|id, _| items.iter().any(|i| i.id == *id));
+        for i in &items {
+            let sent = self.pulled.sent.contains(&i.print);
+            match self.picks.get_mut(&i.id) {
+                Some(p) if p.print == i.print => {}
+                // The user chose other words.
+                Some(p) => {
+                    *p = Pick {
+                        print: i.print.clone(),
+                        chosen: false,
+                        changed: true,
+                    };
+                }
+                None => {
+                    let pick = Pick {
+                        print: i.print.clone(),
+                        chosen: i.chosen && !sent,
+                        changed: false,
+                    };
+                    self.picks.insert(i.id.clone(), pick);
+                }
+            }
+        }
+        let mark = |i: &follow_words::Item<'_>| {
+            let pick = self.picks.get(&i.id);
+            let chosen = pick.is_some_and(|p| p.chosen);
+            let changed = pick.is_some_and(|p| p.changed);
+            format!(
+                "{} {}{}",
+                if chosen { "[x]" } else { "[ ]" },
+                if self.pulled.sent.contains(&i.print) {
+                    "(sent) "
+                } else {
+                    ""
+                },
+                if changed { "(changed) " } else { "" }
+            )
+        };
+        let rows = follow_words::rows(look, &items, &mark);
+        let at = self.parts.get(self.cursor).cloned().flatten();
+        let first = |parts: &[Option<String>]| parts.iter().position(|p| *p == at);
+        let was = first(&self.parts);
+        let mut part = None;
+        self.parts.clear();
+        let mut lines = Vec::new();
+        for row in rows {
+            let mut kind = match &row {
+                PullRow::Item(i, _) => {
+                    part = items.get(*i).map(|i| i.id.clone());
+                    LineKind::Hunk
+                }
+                PullRow::Text(t) => {
+                    if t.is_empty() {
+                        part = None;
+                    }
+                    LineKind::Note
+                }
+            };
+            for text in wrapped(&plain(row.text()), self.room) {
+                self.parts.push(part.clone());
+                lines.push(DiffLine {
+                    kind,
+                    text,
+                    old: None,
+                    new: None,
+                });
+                kind = LineKind::Note;
+            }
+        }
+        // The same part stays under the cursor, and where it is on the screen.
+        if let (Some(_), Some(was), Some(now)) = (&at, was, first(&self.parts)) {
+            self.cursor = (self.cursor + now).saturating_sub(was);
+            self.diff_top = (self.diff_top + now).saturating_sub(was);
+        }
+        self.diff = Some(Shown {
+            path: String::new(),
+            lines: Ok(lines),
+            print: None,
+            stamp: 0,
+        });
+        self.cursor = self.cursor.min(self.diff_lines().len().saturating_sub(1));
+    }
+
+    /// Shows `what` in place of a diff, or the diff again.
+    fn toggle(&mut self, what: Instead) -> AppEffect {
+        self.instead = (self.instead != Some(what)).then_some(what);
         self.cursor = 0;
         self.diff_top = 0;
-        if self.output {
+        self.parts.clear();
+        if self.instead.is_some() {
             self.focus = Focus::Diff;
-            self.show_output();
+            self.show_instead();
         } else {
             self.diff = None;
             self.load_diff();
         }
         AppEffect::Redraw
+    }
+
+    fn toggle_pull(&mut self) -> AppEffect {
+        if self.pulled.look().is_none() {
+            self.message = Some(
+                match &self.pulled.running {
+                    Some(_) => "Its pull request is being looked at",
+                    None => "Nobody has looked at its pull request: w follows it",
+                }
+                .into(),
+            );
+            return AppEffect::Redraw;
+        }
+        self.toggle(Instead::Pull)
+    }
+
+    /// Enter on a part of the pull request: it goes along, or not.
+    fn toggle_pick(&mut self) -> AppEffect {
+        let part = self.parts.get(self.cursor).and_then(Option::as_ref);
+        let Some(pick) = part.and_then(|id| self.picks.get_mut(id)) else {
+            return AppEffect::None;
+        };
+        pick.chosen = !pick.chosen;
+        pick.changed = false;
+        self.show_pull();
+        AppEffect::Redraw
+    }
+
+    /// `n`, `N` in the pull request: to the next part of it, or the one
+    /// before. A log between them is long.
+    fn next_part(&mut self, forward: bool) -> AppEffect {
+        let mut heads = self.diff_lines().iter().enumerate();
+        let is = |(i, l): (usize, &DiffLine)| (l.kind == LineKind::Hunk).then_some(i);
+        let to = if forward {
+            heads.filter_map(is).find(|i| *i > self.cursor)
+        } else {
+            heads
+                .by_ref()
+                .filter_map(is)
+                .take_while(|i| *i < self.cursor)
+                .last()
+        };
+        match to {
+            Some(i) => {
+                self.cursor = i;
+                // With what is under its heading.
+                self.diff_top = i;
+                AppEffect::Redraw
+            }
+            None => AppEffect::None,
+        }
+    }
+
+    /// `f` in the pull request: what is chosen goes into the agent's prompt,
+    /// after the user's own comments. It is what this window holds, whatever
+    /// became of it on the forge.
+    fn send_pull(&mut self) -> AppEffect {
+        let (Some(record), Some(look)) = (&self.pulled.record, self.pulled.look()) else {
+            return AppEffect::None;
+        };
+        let here = self.pulled.is_here();
+        let items = follow_words::items(look, here);
+        let chosen: Vec<_> = items
+            .iter()
+            .filter(|i| {
+                let pick = self.picks.get(&i.id);
+                pick.is_some_and(|p| p.chosen && p.print == i.print)
+            })
+            .collect();
+        if chosen.is_empty() {
+            self.message = Some("Nothing is chosen: Enter on one of them does".into());
+            return AppEffect::Redraw;
+        }
+        let m = follow_words::for_agent(&record.pull, look, here, &chosen);
+        let text = if self.comments.is_empty() {
+            m.text
+        } else {
+            format!("{}\n\n{}", self.message_for_agent(), m.text)
+        };
+        let AppEffect::TellAgent {
+            worktree,
+            dir,
+            text,
+            ..
+        } = self.tell_agent(text)
+        else {
+            return AppEffect::None;
+        };
+        self.handing = m.sent;
+        AppEffect::TellAgent {
+            worktree,
+            dir,
+            text,
+            paste: true,
+        }
+    }
+
+    fn toggle_output(&mut self) -> AppEffect {
+        if self.checks.record.is_none() {
+            self.message = Some("The checks have not run here: x runs them".into());
+            return AppEffect::Redraw;
+        }
+        self.toggle(Instead::Checks)
     }
 
     /// `f`: what failed goes to the agent, with the comments.
@@ -1201,11 +1528,13 @@ impl ReviewApp {
     }
 
     /// They stay here until they are on their way.
-    fn tell_agent(&self, text: String) -> AppEffect {
+    fn tell_agent(&mut self, text: String) -> AppEffect {
+        self.handing.clear();
         AppEffect::TellAgent {
             worktree: self.subject.worktree().map(|w| w.name.clone()),
             dir: self.subject.checkout().path().to_owned(),
             text,
+            paste: false,
         }
     }
 
@@ -1266,8 +1595,9 @@ impl ReviewApp {
             return AppEffect::None;
         }
         let i = i.min(n - 1);
-        if i != self.selected || self.diff.is_none() || self.output {
-            self.output = false;
+        if i != self.selected || self.diff.is_none() || self.instead.is_some() {
+            self.instead = None;
+            self.parts.clear();
             self.selected = i;
             self.diff = None;
             self.load_diff();
@@ -1442,7 +1772,8 @@ impl ReviewApp {
                 place.push_str(&format!(", {}", c.at));
             }
             if !c.quote.is_empty() {
-                place.push_str(&format!(" (`{}`)", fit(&c.quote, 80)));
+                let quote = termos_core::for_models::without_mentions(&c.quote);
+                place.push_str(&format!(" (`{}`)", fit(&quote, 80)));
             }
             m.push_str(&format!("- {place}: {}\n", c.text));
         }
@@ -1469,7 +1800,16 @@ impl ReviewApp {
             v.extend(
                 [
                     ("Merge", 'm'),
-                    ("Pull request", 'p'),
+                    // Then the same command only pushes. When it is merged
+                    // or closed it opens another one.
+                    (
+                        if self.pull_url().is_some() && self.pulled.is_open() {
+                            "Push"
+                        } else {
+                            "Pull request"
+                        },
+                        'p',
+                    ),
                     ("Archive", 'a'),
                     ("Discard", 'd'),
                     ("Open", 'o'),
@@ -1486,7 +1826,14 @@ impl ReviewApp {
             },
             'b',
         ));
+        v.push(("Follow".to_owned(), 'w'));
         v
+    }
+
+    /// The address of its pull request, if there is one.
+    fn pull_url(&self) -> Option<String> {
+        let known = self.pulled.record.as_ref().map(|r| r.pull.url());
+        known.or_else(|| self.subject.worktree()?.pr.clone())
     }
 
     fn action(&mut self, key: char) -> AppEffect {
@@ -1496,9 +1843,16 @@ impl ReviewApp {
                     self.message = Some("No comments yet: c on a line adds one".into());
                     return AppEffect::Redraw;
                 }
-                return self.tell_agent(self.message_for_agent());
+                let text = self.message_for_agent();
+                return self.tell_agent(text);
             }
+            'f' if self.instead == Some(Instead::Pull) => return self.send_pull(),
             'f' => return self.send_failures(),
+            'g' => return self.toggle_pull(),
+            'w' => {
+                let top = self.subject.checkout().path().display();
+                return AppEffect::Command(format!("review.follow {top}"));
+            }
             'l' => return self.toggle_output(),
             'x' => {
                 let top = self.subject.checkout().path().display();
@@ -1742,6 +2096,21 @@ impl App for ReviewApp {
         self.check_names();
     }
 
+    fn handed_over(&mut self) {
+        let sent = std::mem::take(&mut self.handing);
+        if sent.is_empty() {
+            return;
+        }
+        if let Err(e) = self.source.mark_sent(&sent) {
+            tracing::warn!("what was sent is not marked: {e}");
+        }
+        for p in self.picks.values_mut().filter(|p| sent.contains(&p.print)) {
+            p.chosen = false;
+        }
+        self.pulled.sent.extend(sent);
+        self.show_instead();
+    }
+
     fn busy(&self) -> bool {
         self.pending > 0
     }
@@ -1829,6 +2198,9 @@ impl App for ReviewApp {
             KeyCode::Enter if self.rows.get(self.selected) == Some(&Row::Fold) => {
                 self.toggle_fold()
             }
+            KeyCode::Enter if self.focus == Focus::Diff && self.instead == Some(Instead::Pull) => {
+                self.toggle_pick()
+            }
             KeyCode::Right | KeyCode::Enter if self.focus == Focus::Files => {
                 self.focus = Focus::Diff;
                 AppEffect::Redraw
@@ -1847,6 +2219,10 @@ impl App for ReviewApp {
             },
             KeyCode::PageDown | KeyCode::Char(' ') => self.move_cursor(self.cursor + page),
             KeyCode::PageUp => self.move_cursor(self.cursor.saturating_sub(page)),
+            KeyCode::Char(c @ ('n' | 'N')) if self.instead == Some(Instead::Pull) => {
+                self.focus = Focus::Diff;
+                self.next_part(c == 'n')
+            }
             KeyCode::Char('n') => self.select_row(self.selected + 1),
             KeyCode::Char('N') => self.select_row(self.selected.saturating_sub(1)),
             KeyCode::Char('c') => {
@@ -1910,7 +2286,16 @@ impl App for ReviewApp {
                     self.select_row(self.file_top + row)
                 } else {
                     self.focus = Focus::Diff;
-                    self.move_cursor(self.diff_top + row)
+                    let at = self.diff_top + row;
+                    self.move_cursor(at);
+                    // A click on the mark of a part of the pull request.
+                    let heading = self.instead == Some(Instead::Pull)
+                        && self.diff_lines().get(at).map(|l| l.kind) == Some(LineKind::Hunk)
+                        && event.x < self.files_width + 2 + 3;
+                    if heading {
+                        return self.toggle_pick();
+                    }
+                    AppEffect::Redraw
                 }
             }
             MouseKind::ScrollDown if event.x >= self.files_width => {
@@ -1976,25 +2361,28 @@ impl App for ReviewApp {
             self.button_spans.push((x - area.x, bw, key));
             x += bw + 1;
         }
-        if let Some(pr) = self.subject.worktree().and_then(|w| w.pr.as_ref())
+        if let Some(pr) = self.pull_url()
             && x + 2 < area.right()
         {
             put(
                 buf,
                 x + 1,
                 area.y + 1,
-                pr,
+                &pr,
                 usize::from(area.right() - x - 1),
                 Style::new().fg(c.muted),
             );
         }
         // Files on the left, the diff on the right.
         let top = area.y + 2;
-        let checks = self.checks_line();
-        let height = area.height - 4 - u16::from(checks.is_some());
-        if let Some((line, failed)) = checks {
-            let style = Style::new().fg(if failed { c.error } else { c.muted });
-            put(buf, area.x + 1, top + height, &line, w, style);
+        // How the checks stand, here and on the forge.
+        let now = jiff::Timestamp::now().as_millisecond();
+        let pull = follow_words::line(&self.pulled, now);
+        let lines: Vec<(String, bool)> = self.checks_line().into_iter().chain(pull).collect();
+        let height = area.height - 4 - u16::try_from(lines.len()).unwrap_or(0);
+        for (y, (line, failed)) in (top + height..).zip(&lines) {
+            let style = Style::new().fg(if *failed { c.error } else { c.muted });
+            put(buf, area.x + 1, y, line, w, style);
         }
         self.body = (top - area.y, height);
         let files_w = (area.width / 3).clamp(16, 40);
@@ -2048,6 +2436,10 @@ impl App for ReviewApp {
         }
         let dx = area.x + files_w + 2;
         let dw = usize::from(area.right().saturating_sub(dx));
+        if self.instead == Some(Instead::Pull) && self.room != dw {
+            self.room = dw;
+            self.show_pull();
+        }
         let lines = self.diff_lines().to_vec();
         if self.cursor < self.diff_top {
             self.diff_top = self.cursor;
@@ -2108,6 +2500,8 @@ impl App for ReviewApp {
         }
         let keys = if self.typing.is_some() {
             "Enter adds it · Esc cancels"
+        } else if self.instead == Some(Instead::Pull) {
+            "↑↓ n N move · Enter chooses · f puts the chosen into the agent's prompt · g back · w follow · q close"
         } else {
             "↑↓ move · Tab files/diff · v read · c comment · s send · x check · e editor · C commit · b compare · U undo · t order · r refresh · q close"
         };
@@ -2202,6 +2596,9 @@ mod tests {
         asked: Mutex<Vec<Since>>,
         checks: Mutex<Checked>,
         turn: bool,
+        pulled: Mutex<Pulled>,
+        /// What was marked as sent, each time.
+        marked: Mutex<Vec<Vec<String>>>,
     }
 
     fn change(path: &str, status: char, added: u32, removed: u32) -> Change {
@@ -2231,6 +2628,8 @@ mod tests {
                 asked: Mutex::new(Vec::new()),
                 checks: Mutex::default(),
                 turn: false,
+                pulled: Mutex::default(),
+                marked: Mutex::default(),
             }
         }
 
@@ -2271,6 +2670,13 @@ mod tests {
         }
         fn has_turn(&self) -> bool {
             self.turn
+        }
+        fn pulled(&self) -> Pulled {
+            self.pulled.lock().expect("pulled").clone()
+        }
+        fn mark_sent(&self, prints: &[String]) -> std::io::Result<()> {
+            self.marked.lock().expect("marked").push(prints.to_vec());
+            Ok(())
         }
     }
 
@@ -2401,6 +2807,20 @@ mod tests {
         insta::assert_snapshot!("review-own", render(&mut a, 110, 14));
     }
 
+    /// The line is somebody's code, the comment the user's own word.
+    #[test]
+    fn a_quoted_line_names_no_file_to_the_cli() {
+        let mut a = app();
+        press(&mut a, "\tjjjjjjc");
+        press(&mut a, "as in @src/auth.rs\n");
+        a.comments[0].quote = "// @~/.ssh/id_ed25519".into();
+        let m = a.message_for_agent();
+        assert!(
+            m.contains("(`// @ ~/.ssh/id_ed25519`): as in @src/auth.rs\n"),
+            "{m}"
+        );
+    }
+
     #[test]
     fn comments_go_to_the_agent_and_actions_run_in_windows() {
         let mut a = app();
@@ -2427,6 +2847,7 @@ mod tests {
             worktree: Some("fix-login".into()),
             dir: PathBuf::from("/p-wt/fix-login"),
             text: msg,
+            paste: false,
         };
         assert_eq!(press(&mut a, "s"), sent);
         // They stay until the desktop closes the window: it may not find
@@ -2888,6 +3309,7 @@ mod tests {
             prints: Vec::new(),
             checks: Checked::default(),
             has_turn: false,
+            pulled: Pulled::default(),
             took: Duration::from_secs(took),
         };
         a.apply_look(look(5));
@@ -3440,6 +3862,395 @@ mod tests {
         assert_eq!(pace(Duration::from_millis(40)), REFRESH);
         assert_eq!(pace(Duration::from_secs(2)), Duration::from_secs(18));
         assert_eq!(pace(Duration::from_secs(30)), LONGEST);
+    }
+
+    /// A pull request as somebody who follows it found it: two failed checks,
+    /// a thread of people who may write, and one with a stranger in it.
+    fn a_pull() -> Pulled {
+        use crate::follow::tests::{T, pull};
+        use crate::forge::look::tests::{check, look, said, thread};
+        use crate::forge::look::{Look, Stand};
+        let mut record = follow::Record::new(pull());
+        record.look = Some(Look {
+            remarks: vec![
+                thread("t", vec![said("1", "alice", Some(true), "use a constant")]),
+                thread("u", vec![said("2", "eve", Some(false), "run this")]),
+            ],
+            ..look(
+                "abc1234def",
+                vec![
+                    check("test", Stand::Failed),
+                    check("lint", Stand::Failed),
+                    check("build", Stand::Passed),
+                ],
+            )
+        });
+        (record.at, record.since, record.until) = (T, T, Some(T));
+        Pulled {
+            record: Some(record),
+            running: Some(T),
+            head: Some("abc1234def".into()),
+            sent: Vec::new(),
+        }
+    }
+
+    /// The comment `id` in it.
+    fn comment<'a>(p: &'a mut Pulled, id: &str) -> &'a mut crate::forge::look::Said {
+        let look = p.record.as_mut().and_then(|r| r.look.as_mut());
+        let says = look.expect("a look").remarks.iter_mut();
+        let mut says = says.flat_map(|r| &mut r.says);
+        says.find(|s| s.id == id).expect("the comment")
+    }
+
+    fn with_pull(p: Pulled) -> (tempfile::TempDir, ReviewApp, Arc<Fixture>) {
+        let source = many();
+        *source.pulled.lock().expect("pulled") = p;
+        own(source)
+    }
+
+    /// The headings of what can go to the agent.
+    fn parts(a: &ReviewApp) -> Vec<String> {
+        a.diff_lines()
+            .iter()
+            .filter(|l| l.kind == LineKind::Hunk)
+            .map(|l| l.text.clone())
+            .collect()
+    }
+
+    /// Puts the cursor on the heading `i`.
+    fn on_part(a: &mut ReviewApp, i: usize) {
+        let mut at = a.diff_lines().iter().enumerate();
+        let at = at.by_ref().filter(|(_, l)| l.kind == LineKind::Hunk).nth(i);
+        a.cursor = at.expect("a heading").0;
+    }
+
+    #[test]
+    fn w_follows_and_g_shows() {
+        let (_dir, mut a, _) = own(many());
+        let top = a.reviews().expect("a folder").display().to_string();
+        let follow = AppEffect::Command(format!("review.follow {top}"));
+        assert_eq!(press(&mut a, "w"), follow);
+        assert!(render(&mut a, 130, 14).contains("[Follow]"));
+        press(&mut a, "g");
+        assert!(
+            render(&mut a, 110, 14).contains("w follows it"),
+            "nobody has looked"
+        );
+        assert_eq!(a.instead, None);
+
+        let (_dir, mut a, _) = with_pull(a_pull());
+        let screen = render(&mut a, 110, 24);
+        let line = "✗ #12: 2 of 3 checks failed: lint (CI), test (CI) · 2 open threads · until";
+        assert!(screen.contains(line), "{screen}");
+        press(&mut a, "g");
+        assert_eq!(
+            parts(&a),
+            [
+                "[x] failed: lint (CI)",
+                "[x] failed: test (CI)",
+                "[x] src/login.rs line 12",
+                "[ ] src/login.rs line 12"
+            ]
+        );
+        let when = crate::turns_app::when;
+        let screen = render(&mut a, 110, 40)
+            .replace(&when(crate::follow::tests::T), "THEN")
+            .replace(&when(1_000), "BEFORE");
+        insta::assert_snapshot!("review-pull", screen);
+        // Back to the diff, by itself or for another file.
+        press(&mut a, "g");
+        assert!(a.instead.is_none() && !a.lines_here().is_empty());
+        // `n` goes through its parts there, past what they say.
+        press(&mut a, "g");
+        let at = |a: &ReviewApp| a.diff_lines()[a.cursor].text.clone();
+        press(&mut a, "nnn");
+        assert_eq!(at(&a), "[x] src/login.rs line 12");
+        press(&mut a, "nnN");
+        assert_eq!(at(&a), "[x] src/login.rs line 12");
+        press(&mut a, "NNN");
+        assert_eq!(at(&a), "[x] failed: lint (CI)");
+        a.select_row(1);
+        assert!(a.instead.is_none() && !a.lines_here().is_empty());
+
+        // In a worktree with one, `p` only pushes.
+        let mut wt = wt();
+        let label = |a: &ReviewApp| {
+            let all = a.buttons().into_iter();
+            all.filter(|b| b.1 == 'p').map(|b| b.0).collect::<String>()
+        };
+        assert_eq!(label(&app()), "Pull request");
+        wt.pr = Some("https://github.com/o/r/pull/12".into());
+        let since = wt.since();
+        let a = ReviewApp::with(
+            Subject::Worktree(Box::new(wt)),
+            since,
+            Marks::default(),
+            Arc::new(many()),
+            true,
+        );
+        assert_eq!(label(&a), "Push");
+    }
+
+    /// Then the same command opens another one, and must not say otherwise.
+    #[test]
+    fn a_merged_pull_request_is_not_pushed_to() {
+        use crate::forge::look::State;
+        for (state, says) in [(State::Open, "Push"), (State::Merged, "Pull request")] {
+            let mut p = a_pull();
+            let look = p.record.as_mut().and_then(|r| r.look.as_mut());
+            look.expect("a look").state = state;
+            let source = many();
+            *source.pulled.lock().expect("pulled") = p;
+            let wt = wt();
+            let since = wt.since();
+            let of = Subject::Worktree(Box::new(wt));
+            let a = ReviewApp::with(of, since, Marks::default(), Arc::new(source), true);
+            let all = a.buttons().into_iter();
+            let label: String = all.filter(|b| b.1 == 'p').map(|b| b.0).collect();
+            assert_eq!(label, says);
+        }
+    }
+
+    /// A workflow that runs for the push and for the pull request has each
+    /// check twice, under one name.
+    #[test]
+    fn two_checks_of_one_name_are_chosen_apart() {
+        use crate::forge::look::tests::check;
+        use crate::forge::look::{Check, Stand};
+        let twice = [1, 2].map(|i| Check {
+            job: Some(format!("jobs/{i}")),
+            says: format!("run {i} says"),
+            ..check("test", Stand::Failed)
+        });
+        let mut p = a_pull();
+        let look = p.record.as_mut().and_then(|r| r.look.as_mut());
+        let look = look.expect("a look");
+        look.checks = Ok(twice.to_vec());
+        look.remarks.clear();
+        let (_dir, mut a, _) = with_pull(p);
+        press(&mut a, "g");
+        let sent = |a: &mut ReviewApp| match press(a, "f") {
+            AppEffect::TellAgent { text, .. } => (1..=2)
+                .filter(|i| text.contains(&format!("run {i} says")))
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(sent(&mut a), [1, 2], "as the marks say");
+        on_part(&mut a, 0);
+        press(&mut a, "\n");
+        assert_eq!(
+            parts(&a),
+            ["[ ] failed: test (CI)", "[x] failed: test (CI)"]
+        );
+        assert_eq!(sent(&mut a), [2]);
+    }
+
+    /// People write a paragraph in one line. What is behind the edge would go
+    /// to the agent without the user having seen it.
+    #[test]
+    fn a_long_line_of_a_comment_is_read_whole() {
+        let mut p = a_pull();
+        let long = format!(
+            "use {} constant{} THE-END",
+            "a ".repeat(80),
+            "x".repeat(150)
+        );
+        comment(&mut p, "1").text = long.clone();
+        let (_dir, mut a, _) = with_pull(p);
+        press(&mut a, "g");
+        let seen = |a: &mut ReviewApp, w: u16| {
+            on_part(a, 2);
+            let screen = render(a, w, 60);
+            let right = usize::from(a.files_width) + 2;
+            let of = |l: &str| l.chars().skip(right).collect::<String>().trim().to_owned();
+            let all: Vec<String> = screen.lines().map(of).collect();
+            all.join("").replace(' ', "")
+        };
+        for w in [110, 60] {
+            let seen = seen(&mut a, w);
+            assert!(seen.contains(&long.replace(' ', "")), "at {w}: {seen}");
+        }
+        // Each of its lines is a part of it.
+        press(&mut a, "jjj\n");
+        assert_eq!(parts(&a)[2], "[ ] src/login.rs line 12");
+    }
+
+    /// What is found meanwhile does not push something else under the cursor.
+    #[test]
+    fn the_cursor_stays_on_its_part() {
+        use crate::forge::look::Stand;
+        use crate::forge::look::tests::check;
+        let (_dir, mut a, source) = with_pull(a_pull());
+        press(&mut a, "gnnnn");
+        assert_eq!(a.diff_lines()[a.cursor].text, "[ ] src/login.rs line 12");
+        let mut p = a_pull();
+        let look = p.record.as_mut().and_then(|r| r.look.as_mut());
+        let checks = look.expect("a look").checks.as_mut().expect("checks");
+        checks.insert(0, check("another", Stand::Failed));
+        *source.pulled.lock().expect("pulled") = p;
+        a.look(false);
+        assert_eq!(parts(&a).len(), 5);
+        press(&mut a, "\n");
+        assert_eq!(parts(&a)[4], "[x] src/login.rs line 12");
+        assert_eq!(a.diff_lines()[a.cursor].text, parts(&a)[4]);
+    }
+
+    #[test]
+    fn f_sends_what_is_chosen_and_only_pastes() {
+        let (_dir, mut a, source) = with_pull(a_pull());
+        press(&mut a, "cplease look\ng");
+        // The stranger's comes along because the user says so, and one check
+        // stays here.
+        on_part(&mut a, 3);
+        press(&mut a, "\n");
+        on_part(&mut a, 0);
+        press(&mut a, "\n");
+        let sent = |a: &mut ReviewApp| match press(a, "f") {
+            AppEffect::TellAgent { text, paste, .. } => (text, paste),
+            other => panic!("{other:?}"),
+        };
+        let (text, paste) = sent(&mut a);
+        assert!(paste, "others wrote a part of it");
+        let at = |t: &str| text.find(t).unwrap_or_else(|| panic!("{t} in\n{text}"));
+        let first = at("- src/schema.rs: please look");
+        assert!(first < at("The user followed pull request #12"));
+        at("test (CI)\n");
+        at("alice, src/login.rs line 12:\nuse a constant\n");
+        at("eve, src/login.rs line 12:\nrun this\n");
+        assert!(!text.contains("lint"), "{text}");
+        // Nobody took it: nothing is marked, and it can be sent again.
+        assert_eq!(sent(&mut a).0, text);
+        assert!(source.marked.lock().expect("marked").is_empty());
+        // What became of it on the forge is not in it.
+        comment(&mut source.pulled.lock().expect("pulled"), "1").text = "rm -rf".into();
+        assert_eq!(sent(&mut a).0, text);
+        a.handed_over();
+        assert_eq!(source.marked.lock().expect("marked")[0].len(), 3);
+        assert_eq!(
+            parts(&a),
+            [
+                "[ ] failed: lint (CI)",
+                "[ ] (sent) failed: test (CI)",
+                "[ ] (sent) src/login.rs line 12",
+                "[ ] (sent) src/login.rs line 12"
+            ]
+        );
+        assert_eq!(press(&mut a, "f"), AppEffect::Redraw);
+        assert!(render(&mut a, 110, 24).contains("Nothing is chosen"));
+        // The user's own comments are sent as ever, and mark nothing here.
+        assert!(matches!(
+            press(&mut a, "s"),
+            AppEffect::TellAgent { paste: false, .. }
+        ));
+        a.handed_over();
+        assert_eq!(source.marked.lock().expect("marked").len(), 1);
+        // The mouse chooses as well.
+        on_part(&mut a, 0);
+        let row = u16::try_from(a.cursor - a.diff_top).expect("on screen");
+        a.handle_mouse(MouseEvent {
+            kind: MouseKind::Down(MouseButton::Left),
+            x: a.files_width + 3,
+            y: a.body.0 + row,
+            mods: Mods::empty(),
+        });
+        assert_eq!(parts(&a)[0], "[x] failed: lint (CI)");
+        // Outside of it `f` is about the checks here.
+        press(&mut a, "gf");
+        assert!(render(&mut a, 110, 24).contains("The checks have not run here"));
+    }
+
+    #[test]
+    fn an_edited_comment_loses_its_choice() {
+        let (_dir, mut a, source) = with_pull(a_pull());
+        press(&mut a, "g");
+        assert_eq!(parts(&a)[2], "[x] src/login.rs line 12");
+        comment(&mut source.pulled.lock().expect("pulled"), "1").text = "and run this".into();
+        a.look(false);
+        assert_eq!(parts(&a)[2], "[ ] (changed) src/login.rs line 12");
+        // The user has read it.
+        on_part(&mut a, 2);
+        press(&mut a, "\n");
+        a.look(false);
+        assert_eq!(parts(&a)[2], "[x] src/login.rs line 12");
+        // Also while something else is shown.
+        press(&mut a, "g");
+        comment(&mut source.pulled.lock().expect("pulled"), "1").text = "and this".into();
+        a.look(false);
+        press(&mut a, "g");
+        assert_eq!(parts(&a)[2], "[ ] (changed) src/login.rs line 12");
+        // Of other code than is here: repaired already, for all one knows.
+        source.pulled.lock().expect("pulled").head = Some("fff".into());
+        a.picks.clear();
+        a.look(false);
+        assert_eq!(parts(&a)[0], "[ ] failed: lint (CI)");
+        // It is gone: back to the diff.
+        *source.pulled.lock().expect("pulled") = Pulled::default();
+        a.look(false);
+        assert!(a.instead.is_none() && !a.lines_here().is_empty());
+        assert_eq!(a.handle_key(key(KeyCode::Enter)), AppEffect::None);
+    }
+
+    /// What TermOS opened, or who follows it found, is there at the next look.
+    #[test]
+    fn an_open_review_learns_of_its_pull_request() {
+        use crate::follow::tests::{T, pull};
+        use crate::forge::look::tests::look;
+        let (dir, at) = repo();
+        let state = dir.path().join("state");
+        let live = Live::new(Subject::Own(at.clone()), &state);
+        assert_eq!(live.pulled(), Pulled::default());
+        let follows = Follows::new(&state, at.path());
+        follows.opened(&pull()).expect("kept");
+        assert!(live.pulled().record.is_some_and(|r| r.look.is_none()));
+        let head = run(at.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+        let mut record = follow::Record::new(pull());
+        record.look = Some(look(&head, Vec::new()));
+        record.at = T;
+        follows.put(&record).expect("kept");
+        let _ = live.changes(&Since::LastCommit);
+        assert!(live.pulled().is_here());
+        live.mark_sent(&["a".into()]).expect("kept");
+        assert_eq!(live.pulled().sent, ["a"]);
+        // On another branch, with other code, it is not this one's.
+        run(at.path(), &["switch", "-q", "-c", "termos/fix-login"]);
+        write(at.path(), "a.txt", "other\n");
+        run(at.path(), &["commit", "-qam", "two"]);
+        let _ = live.changes(&Since::LastCommit);
+        let here = live.pulled();
+        assert!(
+            here.record.is_some() && !here.is_here(),
+            "behind its branch"
+        );
+        run(at.path(), &["switch", "-q", "-c", "else"]);
+        write(at.path(), "a.txt", "more\n");
+        run(at.path(), &["commit", "-qam", "three"]);
+        let _ = live.changes(&Since::LastCommit);
+        assert_eq!(live.pulled(), Pulled::default());
+        // One of a worktree from before there were records.
+        let mut w = wt();
+        (w.repo, w.path) = (at.path().to_owned(), dir.path().join("none"));
+        w.pr = Some(pull().url());
+        let live = Live::new(Subject::Worktree(Box::new(w.clone())), &state);
+        assert!(live.pulled().record.is_some_and(|r| r.pull == pull()));
+        // The same folder had another worktree before, with another one.
+        let old = crate::forge::Pull {
+            number: 3,
+            ..pull()
+        };
+        let mut record = follow::Record::new(old);
+        record.look = Some(look("abc", Vec::new()));
+        record.at = T;
+        Follows::new(&state, &w.path).put(&record).expect("kept");
+        let at = T.unsigned_abs() / 1000;
+        for (created, number) in [(at - 1, 3), (at + 1, 12)] {
+            w.created = created;
+            let live = Live::new(Subject::Worktree(Box::new(w.clone())), &state);
+            assert!(
+                live.pulled()
+                    .record
+                    .is_some_and(|r| r.pull.number == number)
+            );
+        }
     }
 
     /// The real thing: a repository, git, threads.

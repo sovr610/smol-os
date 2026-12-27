@@ -1232,7 +1232,7 @@ undo-days = 7                 # for so many days, also when undo is switched off
 # [agents.termos-mcp]
 # register = true
 # deny = []                   # e.g. ["read_pane", "send_to_pane"]
-# deny-commands = ["session.quit", "client.detach", "workspace.kill", "pane.kill", "system.*", "session.lock", "clock.zone", "workspace.sync", "pane.sync", "pane.record", "paste", "layout.open", "snippet.run", "review.commit", "review.send"]
+# deny-commands = ["session.quit", "client.detach", "workspace.kill", "pane.kill", "system.*", "session.lock", "clock.zone", "workspace.sync", "pane.sync", "pane.record", "paste", "layout.open", "snippet.run", "review.commit", "review.send", "review.follow", "worktree.at", "worktree.run"]
 # Their hooks, which mark an agent that needs you or finished (docs/attention.md).
 # [agents.hooks]
 # register = true

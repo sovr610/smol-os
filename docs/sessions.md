@@ -200,7 +200,7 @@ termos msg server.info
 | `pane.focus` | `pane` | shows a pane in its session |
 | `pane.kill` | `pane` | closes a pane without asking |
 | `agents.list` | `session?` | every agent TermOS knows, those that need you first: `kind`, `cli`, `account`, `session`, `pane`, `folder`, `state` (`asking`, `failed`, `finished`, `working`, `idle`, or `running` where nothing tells), `seconds` in it, in `asks` the kind of question (`permission`, `question`, `plan`, `sign-in`, `other`), and `progress` in percent where it says so. Not what it asks, and no method answers it |
-| `notify.send` | `text`, `level?`, `session?` | shows a notification |
+| `notify.send` | `text`, `level?`, `session?`, `outside?` | shows a notification; with `outside` also one of the system, where the terminal can and the settings allow it |
 | `command.run` | `command`, `session?` | runs a named command |
 | `plugin.list` | — | plugins, their windows, commands and widgets |
 

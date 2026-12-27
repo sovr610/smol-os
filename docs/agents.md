@@ -763,9 +763,14 @@ so they can work with your desktop:
     "system.*", "session.lock", "clock.zone",
     "workspace.sync", "pane.sync", "pane.record", "paste",
     "layout.open", "snippet.run",
-    "review.commit", "review.send",
+    "review.commit", "review.send", "review.follow",
+    "worktree.at", "worktree.run",
   ]
   ```
+
+  `worktree.at` and `worktree.run` can push, merge and discard; an agent can
+  still open a worktree's workspace. If you have a list of your own, add these
+  two and `review.follow` to it.
 
   A denied tool is not offered at all; `deny-commands` takes names, and
   `name.*` covers a group. Your list replaces the default one. Denying
