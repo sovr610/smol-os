@@ -10,9 +10,12 @@ use clap::Subcommand;
 use termos_core::config::Config;
 use termos_core::paths::Paths;
 use termos_devkit::accounts::{self, Account, Meta};
-use termos_devkit::cli_agents::Tool;
+use termos_devkit::antigravity;
+use termos_devkit::cli_agents::{Tool, no_updates};
 
-use crate::coding_agents::{accounts as load, describe, env, home, program_of, register_tool};
+use crate::coding_agents::{
+    accounts as load, describe, env, home, is_ours, listed, program_of, register_tool,
+};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AccountCmd {
@@ -121,12 +124,15 @@ fn ask(question: &str) -> anyhow::Result<String> {
 fn tool(cli: &str) -> anyhow::Result<Tool> {
     match Tool::from_name(cli) {
         Some(t) => Ok(t),
-        None => {
-            bail!(
-                "accounts are for `claude` (Claude Code), `codex` (Codex CLI) and `gemini` (Gemini CLI), not {cli:?}"
-            )
-        }
+        None => bail!("accounts are for {}, not {cli:?}", listed(&Tool::ALL)),
     }
+}
+
+/// [`tool`], for what only those have that can have several accounts.
+fn with_accounts(cli: &str) -> anyhow::Result<Tool> {
+    let t = tool(cli)?;
+    accounts::only_one(t).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(t)
 }
 
 /// "2M", "500k", "1.5M", "2000000"; 0 is none.
@@ -162,7 +168,7 @@ pub(crate) fn account_command(
         AccountCmd::List { cli } => {
             let tools = match cli {
                 Some(c) => vec![tool(c)?],
-                None => Tool::ALL.to_vec(),
+                None => Tool::WITH_ACCOUNTS.to_vec(),
             };
             for t in tools {
                 let active = all.active(t).name;
@@ -189,7 +195,7 @@ pub(crate) fn account_command(
             label,
             no_sign_in,
         } => {
-            let t = tool(cli)?;
+            let t = with_accounts(cli)?;
             let name = match name {
                 Some(n) => n.clone(),
                 None => ask(&format!(
@@ -252,7 +258,7 @@ pub(crate) fn account_command(
         }
         AccountCmd::Use { cli, name } => {
             let a = all
-                .use_account(tool(cli)?, name)
+                .use_account(with_accounts(cli)?, name)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!(
                 "termos: {} is in use; new windows follow it (running ones keep theirs until switched)",
@@ -298,6 +304,11 @@ pub(crate) fn account_command(
         }
         AccountCmd::Key { cli, name, remove } => {
             let t = tool(cli)?;
+            if t.by_hand() {
+                bail!(
+                    "TermOS opens Antigravity CLI for a Google account, and keeps no key for it. A key works in Gemini CLI: `termos account key gemini default`"
+                );
+            }
             let a = all.get(t, name).map_err(|e| anyhow::anyhow!("{e}"))?;
             let config = Config::load(config_path).unwrap_or_default();
             return if *remove {
@@ -307,7 +318,7 @@ pub(crate) fn account_command(
             };
         }
         AccountCmd::Label { cli, name, label } => {
-            let t = tool(cli)?;
+            let t = with_accounts(cli)?;
             let mut meta = all.get(t, name).map_err(|e| anyhow::anyhow!("{e}"))?.meta;
             meta.label = Some(label.clone()).filter(|l| !l.is_empty());
             all.set_meta(t, name, meta)
@@ -319,7 +330,7 @@ pub(crate) fn account_command(
             five_hour,
             week,
         } => {
-            let t = tool(cli)?;
+            let t = with_accounts(cli)?;
             let mut meta: Meta = all.get(t, name).map_err(|e| anyhow::anyhow!("{e}"))?.meta;
             let (mut five_hour, mut week) = (five_hour.clone(), week.clone());
             if five_hour.is_none() && week.is_none() {
@@ -352,7 +363,7 @@ pub(crate) fn account_command(
             return crate::coding_agents::set_statusline(paths, state == "on");
         }
         AccountCmd::Remove { cli, name, yes } => {
-            let t = tool(cli)?;
+            let t = with_accounts(cli)?;
             let a = all.get(t, name).map_err(|e| anyhow::anyhow!("{e}"))?;
             if !yes {
                 if !std::io::stdin().is_terminal() {
@@ -403,6 +414,9 @@ fn as_account(program: &std::path::Path, a: &Account) -> std::process::Command {
         }
     }
     cmd.envs(a.env());
+    if is_ours(program, a.tool) {
+        cmd.envs(no_updates(a.tool));
+    }
     cmd
 }
 
@@ -486,7 +500,7 @@ fn sign_in_how(paths: &Paths, a: &Account, how: How) -> anyhow::Result<ExitCode>
                 "termos: Google sign-in in Gemini CLI is for Gemini Code Assist Standard and Enterprise licences and Code Assist for GitHub. Those need a Google Cloud project: set GOOGLE_CLOUD_PROJECT."
             );
             println!(
-                "termos: free, Google AI Pro and Ultra accounts moved to Google's Antigravity CLI on 2026-06-18, Google says. With a paid Gemini API key, use `termos account key gemini {}`.",
+                "termos: free, Google AI Pro and Ultra accounts moved to Google's Antigravity CLI on 2026-06-18, Google says. It is here too: `termos agent external antigravity`. With a paid Gemini API key, use `termos account key gemini {}`.",
                 a.name
             );
             println!(
@@ -494,10 +508,25 @@ fn sign_in_how(paths: &Paths, a: &Account, how: How) -> anyhow::Result<ExitCode>
                 describe(a)
             );
         }
+        Tool::Antigravity => {
+            cmd.arg("login");
+            if !accounts::browser_here(&env) {
+                cmd.arg("--no-browser");
+            }
+            println!(
+                "termos: Google's sign-in for Antigravity CLI: it opens your browser, or shows a link and asks for the code you get. TermOS never sees it. Antigravity's editor and app use the same one."
+            );
+        }
     }
     let status = cmd.status()?;
     if !status.success() {
-        bail!("the sign-in did not finish ({status})");
+        // One from before 1.5.28 has no such command.
+        let other = if a.tool == Tool::Antigravity {
+            "; or start `agy`, which asks for it"
+        } else {
+            ""
+        };
+        bail!("the sign-in did not finish ({status}){other}");
     }
     println!("termos: {}", status_line(&auth_status(&program, a)));
     Ok(ExitCode::SUCCESS)
@@ -517,6 +546,7 @@ pub(crate) fn auth_status(program: &std::path::Path, a: &Account) -> accounts::A
     match a.tool {
         Tool::Claude => cmd.args(["auth", "status"]),
         Tool::Codex => cmd.args(["login", "status"]),
+        Tool::Antigravity => cmd.args(["login", "--status"]),
         // No status command: its folder says.
         Tool::Gemini => {
             return accounts::gemini_status(a.home(&env, home().as_deref()).as_deref());
@@ -530,18 +560,14 @@ pub(crate) fn auth_status(program: &std::path::Path, a: &Account) -> accounts::A
         };
     };
     let ok = out.status.success();
+    let text = String::from_utf8_lossy(&out.stdout);
+    // Codex reports on standard error.
+    let both = || format!("{}{text}", String::from_utf8_lossy(&out.stderr));
     match a.tool {
-        Tool::Claude => accounts::claude_status(&String::from_utf8_lossy(&out.stdout), ok),
+        Tool::Claude => accounts::claude_status(&text, ok),
         Tool::Gemini => accounts::AuthStatus::default(),
-        // It reports on standard error.
-        Tool::Codex => accounts::codex_status(
-            &format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stderr),
-                String::from_utf8_lossy(&out.stdout)
-            ),
-            ok,
-        ),
+        Tool::Codex => accounts::codex_status(&both(), ok),
+        Tool::Antigravity => antigravity::status(&both(), out.status.code()),
     }
 }
 

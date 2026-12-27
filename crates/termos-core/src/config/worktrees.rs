@@ -14,13 +14,15 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorktreeAgent {
-    /// The first of Claude Code, Codex and Gemini CLI that is installed;
-    /// none when none is.
+    /// The first of Claude Code, Codex, Gemini CLI and Antigravity CLI that
+    /// is installed; none when none is.
     #[default]
     Auto,
     Claude,
     Codex,
     Gemini,
+    /// The user types its first message there themselves (D-156).
+    Antigravity,
     /// TermOS's own agent window.
     Termos,
     /// No agent pane.
@@ -34,6 +36,7 @@ impl WorktreeAgent {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
+            Self::Antigravity => "antigravity",
             Self::Termos => "termos",
             Self::None => "none",
         }
@@ -156,6 +159,8 @@ mod tests {
         assert_eq!(c.agent, WorktreeAgent::Codex);
         assert_eq!(c.branch_prefix, "wt/");
         assert!(c.archive_merged);
+        let c = parse("[worktrees]\nagent = \"antigravity\"\n").expect("valid");
+        assert_eq!(c.agent.name(), "antigravity");
         assert_eq!(
             parse("[worktrees]\n").expect("defaults"),
             WorktreesConfig::default()

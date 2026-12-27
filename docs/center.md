@@ -35,9 +35,9 @@ The first tab has the most important things on one screen:
   [hooks](attention.md#how-termos-hears-from-the-agents) tell), Claude Code's
   sessions in the background, and the harness's plan with the tasks that run
   now. Programs that [say themselves](attention.md#what-programs-say-themselves)
-  how they stand are in it too, such as an agent on another machine or your own
-  script. A sign and a word say what each one does, with how far it is where it
-  says so, and the number at the right for how long. Below the chosen one stands
+  how they stand are in it too, such as Antigravity CLI, an agent on another
+  machine or your own script. A sign and a word say what each one does, with how
+  far it is where it says so, and the number at the right for how long. Below the chosen one stands
   what it asks, or says of its work, and what you can do.
   See [the list of agents](#the-list-of-agents). With none, `n` starts TermOS's
   own, and `g` leads to [the ways to one](ai-start.md).
@@ -83,7 +83,7 @@ first one: answer it, and the next that asks is there.
 | **[Show]** | `o` | Opens a question that is too long for the list |
 | **[Go]** | `Enter`, `g` | Shows its pane or window, in another session too |
 | **[Review]** | `v` | Opens the [review](review.md) of its folder |
-| **[Stop]** | `s` | Ends its turn or task. For Claude Code, Codex and Gemini CLI that is Esc in their window, and only while they work: in a question Esc would be an answer |
+| **[Stop]** | `s` | Ends its turn or task. For Claude Code, Codex and Gemini CLI that is Esc in their window, and only while they work: in a question Esc would be an answer. Not for Antigravity CLI, where only you press keys |
 | **[Audit]** | | Opens that session's audit log (TermOS's own agent) |
 
 **You allow what you see.**

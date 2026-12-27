@@ -2,11 +2,11 @@
 
 TermOS teaches the coding CLIs you run in it what TermOS can do for them.
 It does this with *skills*: short instructions that Claude Code, Codex CLI,
-Gemini CLI and opencode load when a task calls for them. With them, an agent
-starts your dev server in a pane beside its own instead of blocking on it,
-reads that pane when it needs the output, opens a file or picture for you,
-tells you when a long job is done, and can hand a question to one of your
-own models.
+Gemini CLI, Antigravity CLI and opencode load when a task calls for them. With
+them, an agent starts your dev server in a pane beside its own instead of
+blocking on it, reads that pane when it needs the output, opens a file or
+picture for you, tells you when a long job is done, and can hand a question to
+one of your own models.
 
 ## The skills
 
@@ -31,9 +31,9 @@ through the `tos` command otherwise ([tos.md](tos.md)).
   ([accounts.md](accounts.md)). Accounts that share the default's folder
   (the usual case) share the skills.
 - **Everyone else:** `~/.agents/skills`, the shared folder of the Agent
-  Skills format, which Codex CLI, Gemini CLI and opencode read. opencode also
-  reads `~/.claude/skills`, so it may list a TermOS skill twice; the two
-  copies are the same.
+  Skills format, which Codex CLI, Gemini CLI, Antigravity CLI and opencode read.
+  opencode also reads `~/.claude/skills`, so it may list a TermOS skill twice;
+  the two copies are the same.
 - **TermOS's own agent** loads skills from `~/.agents/skills` too, and a project's
   from `.agents/skills` ([agents.md](agents.md#the-projects-rules-and-skills)). Of
   TermOS's three it uses `termos-dev` only: the others are about asking that agent,

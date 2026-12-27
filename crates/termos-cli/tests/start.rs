@@ -366,6 +366,7 @@ fn a_cli_is_opened_with_the_message() {
     // Never the machine's own.
     write_script(&bin.path().join("codex"), "#!/bin/sh\nexit 1\n");
     write_script(&bin.path().join("gemini"), "#!/bin/sh\nexit 1\n");
+    write_script(&bin.path().join("agy"), "#!/bin/sh\nexit 1\n");
     let path = std::env::join_paths(std::iter::once(bin.path().to_owned()).chain(
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
     ))
@@ -401,6 +402,7 @@ fn a_cli_that_ends_at_once_says_so() {
         ("claude", "echo 'the stand-in fails' >&2\nexit 9"),
         ("codex", "exit 1"),
         ("gemini", "exit 1"),
+        ("agy", "exit 1"),
     ] {
         write_script(&bin.path().join(cli), &format!("#!/bin/sh\n{body}\n"));
     }

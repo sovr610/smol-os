@@ -409,6 +409,9 @@ impl Sheet {
     }
 }
 
+/// The CLI that only the user types into, with an account and no key (D-156).
+const BY_HAND: &str = "antigravity";
+
 /// The makers of each CLI, and what one needs for it.
 fn about_cli(name: &str) -> &'static str {
     match name {
@@ -416,7 +419,10 @@ fn about_cli(name: &str) -> &'static str {
         "codex" => "By OpenAI. For a ChatGPT plan, or an account that pays by use.",
         "gemini" => {
             "By Google. For an API key from Google AI Studio (press k), or a company's Gemini Code \
-             Assist licence."
+             Assist licence. Personal Google accounts have moved to Antigravity CLI."
+        }
+        BY_HAND => {
+            "By Google, for a Google account; its plans set the limits. You type there yourself."
         }
         _ => "",
     }
@@ -766,6 +772,12 @@ impl StartPage {
         }
         let missing = state == CliState::Missing;
         match what {
+            Button::KeyFor(_) if name == BY_HAND => {
+                self.note = Some(format!(
+                    "{title} is used with a Google account here. A key works in Gemini CLI."
+                ));
+                AppEffect::Redraw
+            }
             Button::Install(_) if missing => self.command(
                 format!("agent.install {name}"),
                 "The installation runs in a window of its own. Once it is done, close that: the next \
@@ -1116,7 +1128,7 @@ impl StartPage {
         s.gap();
         s.choice(
             Button::Go(Page::Clis),
-            "Claude Code, Codex or Gemini CLI",
+            "Claude Code, Codex, Gemini or Antigravity",
             "For a plan or an account you have with Anthropic, OpenAI or Google. TermOS installs the \
              program, and you sign in there.",
         );
@@ -1159,7 +1171,7 @@ impl StartPage {
     }
 
     fn clis(&self, s: &mut Sheet) {
-        s.title("Claude Code, Codex or Gemini CLI");
+        s.title("Claude Code, Codex, Gemini or Antigravity");
         s.gap();
         let Some(clis) = &self.clis else {
             s.say("Looking what is installed…", Tone::Muted);
@@ -1187,7 +1199,9 @@ impl StartPage {
             if there {
                 buttons.push(("Open  o".to_owned(), Button::OpenCli(n)));
                 buttons.push(("Sign in  s".to_owned(), Button::SignIn(n)));
-                buttons.push(("API key  k".to_owned(), Button::KeyFor(n)));
+                if c.name != BY_HAND {
+                    buttons.push(("API key  k".to_owned(), Button::KeyFor(n)));
+                }
             }
             s.buttons(2, buttons);
             s.gap();

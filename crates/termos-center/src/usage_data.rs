@@ -321,7 +321,7 @@ pub fn account_sources(
 ) -> (Vec<Source>, Vec<AccountSource>) {
     let mut sources = Vec::new();
     let mut infos = Vec::new();
-    for tool in Tool::ALL {
+    for tool in Tool::WITH_ACCOUNTS {
         let list = all.map_or_else(
             || {
                 vec![accounts::Account {
@@ -349,6 +349,8 @@ pub fn account_sources(
                         Tool::Claude => d.claude,
                         Tool::Codex => d.codex,
                         Tool::Gemini => d.gemini,
+                        // Its counts are in a form Google does not describe.
+                        Tool::Antigravity => Vec::new(),
                     },
                 }
             } else {

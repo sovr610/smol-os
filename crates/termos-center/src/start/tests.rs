@@ -130,6 +130,7 @@ fn fake() -> Fake {
             ),
             cli("codex", "Codex CLI", CliState::SignedOut),
             cli("gemini", "Gemini CLI", CliState::Missing),
+            cli("antigravity", "Antigravity CLI", CliState::SignedOut),
         ]),
         providers: Vec::new(),
         needs: Needs::Nothing,
@@ -486,6 +487,33 @@ fn a_cli_is_installed_signed_in_and_opened() {
     );
     t.click("Claude Code · signed in");
     assert_eq!(t.does(), opened);
+}
+
+/// Google's program signs in with an account, and only the user types there:
+/// the desktop puts their message on the clipboard.
+#[test]
+fn antigravity_has_no_key_and_opens_with_the_message() {
+    let mut t = open(fake());
+    t.page.first_message("Why does this fail?");
+    t.keys("1");
+    t.sees("Antigravity CLI · installed, not signed in");
+    t.sees("type there yourself.");
+    t.keys("↓↓↓");
+    assert_eq!(t.keys("k"), AppEffect::Redraw);
+    t.sees("Antigravity CLI is used with a Google account here.");
+    // One button less than the others have.
+    let screen = t.sees("Antigravity CLI ·");
+    let own = screen.split("Antigravity CLI ·").nth(1).expect("listed");
+    assert!(
+        own.contains("[Sign in") && !own.contains("API key"),
+        "{own}"
+    );
+    assert_eq!(t.keys("\n"), command("account.sign-in antigravity default"));
+    t.keys("o");
+    assert_eq!(
+        t.does(),
+        instead("agent.external antigravity", Some("Why does this fail?"))
+    );
 }
 
 #[test]

@@ -18,7 +18,10 @@ name: Agent CLIs
 # CLI (M11d, D-112) is installed the same way (Google's bundle, checked
 # against GitHub's digest, run by Node.js from mise), with TermOS's server
 # in its settings and an account of its own; each CLI is asked who each
-# account is signed in as (no one, here). In a git repository (M12a,
+# account is signed in as (no one, here). Antigravity CLI (M14g, D-156)
+# comes from Google's own server, checked against its SHA-512; it is
+# asked whether somebody is signed in, and lists TermOS's server. In a git
+# repository (M12a,
 # D-113) the harness gives the plan a branch and each edit a worktree of
 # its own: the CLIs work there.
 # No account and no API key: nothing here signs in. Runs when the
@@ -35,6 +38,8 @@ on:
       - "crates/termos-ai/src/mcp_server.rs"
       - "crates/termos-ai/src/mcp_server/**"
       - "crates/termos-devkit/src/accounts.rs"
+      - "crates/termos-devkit/src/antigravity.rs"
+      - "crates/termos-cli/src/antigravity.rs"
       - "crates/termos-devkit/src/conversations.rs"
       - "crates/termos-center/src/theirs.rs"
       - "crates/termos-cli/src/accounts_cmd.rs"
@@ -91,6 +96,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions-rust-lang/setup-rust-toolchain@v1
       - name: Build
+        id: build
         run: cargo build --locked -p termos-cli --no-default-features
       - name: Install Claude Code and Codex CLI
         run: |
@@ -329,3 +335,75 @@ jobs:
           if grep -q "mcp_servers.termos" "$CODEX_HOME/config.toml"; then
             echo "still registered"; exit 1
           fi
+      # Google's program, last and by itself: a change there must not hide what
+      # the others do, nor the other way round. Nobody signs in. Each failure
+      # says what TermOS relies on that is no longer so.
+      - name: Antigravity CLI, installed by TermOS
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          # Nothing here asks GitHub: Google's program gets no token.
+          GITHUB_TOKEN: ""
+        run: |
+          termos=target/debug/termos
+          ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
+          agy="$XDG_DATA_HOME/termos/bin/agy$ext"
+          config="$HOME/.gemini/config/mcp_config.json"
+          fail() {
+            echo "::error title=Antigravity CLI::$1"
+            [ -z "${2:-}" ] || { echo "--- $2"; cat "$2"; }
+            exit 1
+          }
+          # Runs it without input, for a minute at most; its words go to a file.
+          agy_says() {
+            local out=$1; shift
+            "$agy" "$@" < /dev/null > "$out" 2>&1 &
+            local pid=$!
+            for _ in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
+            if kill -0 $pid 2>/dev/null; then
+              kill $pid
+              echo "(it did not end within a minute)" >> "$out"
+            fi
+            wait $pid
+          }
+
+          if $termos agent install antigravity < /dev/null > agy.txt 2>&1; then
+            fail "it was installed although nobody said yes" agy.txt
+          fi
+          grep -q "needs your yes" agy.txt || fail "TermOS did not ask first" agy.txt
+          $termos agent install antigravity --yes > agy.txt 2>&1 \
+            || fail "TermOS cannot install it: has Google's bucket or its manifest.json changed?" agy.txt
+          cat agy.txt
+          grep -q "checksum verified" agy.txt || fail "the download was not checked" agy.txt
+
+          agy_says agy.txt --version || fail "agy --version fails: does the program run here?" agy.txt
+          cat agy.txt
+          version=$($termos agent status | sed -n 's/^Antigravity CLI *\([0-9][^ ]*\) .*/\1/p')
+          grep -qF "$version" agy.txt || echo "::warning::it calls itself something else than $version"
+
+          # Nobody is signed in: 1, and nothing else.
+          code=0; agy_says agy.txt login --status || code=$?
+          echo "agy login --status ends with $code and says:"; cat agy.txt
+          [ "$code" = 1 ] || fail "agy login --status ends with $code and not with 1" agy.txt
+          $termos account status antigravity | tee who.txt
+          grep -qE "^  default +not signed in" who.txt \
+            || fail "TermOS reads something else out of agy login --status" who.txt
+
+          agy_says agy.txt mcp list || fail "agy mcp list fails" agy.txt
+          grep -q "termos" agy.txt \
+            || fail "agy does not list TermOS's MCP server: has agy mcp add changed?" agy.txt
+          [ -f "$config" ] || {
+            find "$HOME/.gemini" -name "*.json" || true
+            fail "agy mcp add writes to another file than $config"
+          }
+          grep -q '"termos"' "$config" || fail "TermOS's MCP server is not in its file" "$config"
+          $termos agent status > agy.txt
+          grep -A3 "^Antigravity CLI" agy.txt | grep -q "TermOS's MCP server: registered" \
+            || fail "termos agent status does not see TermOS's MCP server" agy.txt
+          [ ! -e "$HOME/.gemini/config/hooks.json" ] || fail "somebody has written hooks"
+
+          $termos mcp unregister antigravity
+          if grep -q '"termos"' "$config"; then
+            fail "agy mcp remove leaves TermOS's MCP server there" "$config"
+          fi
+          $termos agent remove antigravity
+          [ ! -e "$agy" ] || fail "agy is still in TermOS's folder"

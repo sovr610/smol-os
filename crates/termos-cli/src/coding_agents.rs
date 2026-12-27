@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `termos agent install|update|remove|status`: Claude Code and Codex CLI,
-//! the vendors' own programs, checked against their published SHA-256
-//! (M10d, D-094; `termos_devkit::cli_agents`).
+//! `termos agent install|update|remove|status`: the coding CLIs, the
+//! vendors' own programs, checked against the sums they publish (M10d,
+//! D-094; `termos_devkit::cli_agents`).
 
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,8 @@ use termos_core::paths::Paths;
 use termos_devkit::accounts::{Account, Accounts};
 use termos_devkit::cli_agents::{self as ca, Curl, Platform, Tool};
 
+use crate::antigravity;
+
 /// `claude` or `claude@2.1.90`.
 fn parse(spec: &str) -> anyhow::Result<(Tool, Option<&str>)> {
     let (name, version) = match spec.split_once('@') {
@@ -21,9 +23,19 @@ fn parse(spec: &str) -> anyhow::Result<(Tool, Option<&str>)> {
     };
     match Tool::from_name(name) {
         Some(t) => Ok((t, version)),
-        None => {
-            bail!("TermOS installs `claude` (Claude Code) and `codex` (Codex CLI), not {name:?}")
+        None => bail!("TermOS installs {}, not {name:?}", listed(&Tool::ALL)),
+    }
+}
+
+/// "`claude` (Claude Code), … and `gemini` (Gemini CLI)".
+pub(crate) fn listed(tools: &[Tool]) -> String {
+    let each = |t: &Tool| format!("`{}` ({})", t.name(), t.title());
+    match tools {
+        [rest @ .., last] if !rest.is_empty() => {
+            let rest: Vec<String> = rest.iter().map(each).collect();
+            format!("{} and {}", rest.join(", "), each(last))
         }
+        _ => tools.iter().map(each).collect(),
     }
 }
 
@@ -32,10 +44,17 @@ pub(crate) fn say(line: &str) {
 }
 
 /// `termos agent install NAME[@VERSION]`.
-pub(crate) fn install(paths: &Paths, config: &Config, spec: &str) -> anyhow::Result<ExitCode> {
+pub(crate) fn install(
+    paths: &Paths,
+    config: &Config,
+    spec: &str,
+    yes: bool,
+) -> anyhow::Result<ExitCode> {
     let (tool, version) = parse(spec)?;
-    install_tool(paths, config, tool, version)?;
-    let program = tool.name();
+    if install_tool(paths, config, tool, version, yes)?.is_none() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let program = tool.command();
     println!();
     println!(
         "{} is ready. Start it with `{program}` in any TermOS window, or from the menu (AI agents → {}); it asks you to sign in the first time.",
@@ -47,20 +66,33 @@ pub(crate) fn install(paths: &Paths, config: &Config, spec: &str) -> anyhow::Res
 
 /// Installs `tool` (unless that version is there) and, the first time,
 /// registers TermOS's MCP server with it (`[agents.termos-mcp] register`).
+/// Before Antigravity CLI comes here for the first time the user is told what
+/// that means, and asked (`yes`: they have said so already). `None`: they do
+/// not want it.
 pub(crate) fn install_tool(
     paths: &Paths,
     config: &Config,
     tool: Tool,
     version: Option<&str>,
-) -> anyhow::Result<ca::Installed> {
+    yes: bool,
+) -> anyhow::Result<Option<ca::Installed>> {
     let platform = Platform::here();
-    let release = ca::release(&Curl, tool, platform, version)?;
     let had = ca::installed(&paths.data_dir, tool);
+    if tool.by_hand() && had.is_none() {
+        if !tool_supported(tool, platform) {
+            bail!(antigravity::NOT_HERE);
+        }
+        if !antigravity::agreed(yes)? {
+            say("nothing was installed");
+            return Ok(None);
+        }
+    }
+    let release = ca::release(&Curl, tool, platform, version)?;
     if let Some(have) = &had
         && have.is(&release)
     {
         say(&format!("{} {} is installed", tool.title(), have.version));
-        return Ok(have.clone());
+        return Ok(Some(have.clone()));
     }
     let node = if tool == Tool::Gemini {
         Some(gemini_node(paths)?)
@@ -104,7 +136,7 @@ pub(crate) fn install_tool(
         crate::agent_hooks::ensure(config, &account);
         refresh(&account);
     }
-    Ok(got)
+    Ok(Some(got))
 }
 
 /// The Node.js that runs Gemini CLI: installed by mise (not made your
@@ -178,6 +210,11 @@ pub(crate) fn termos_exe() -> anyhow::Result<PathBuf> {
     Ok(termos_core::paths::plain(real))
 }
 
+/// Whether `program` is the copy of `tool` that TermOS installed.
+pub(crate) fn is_ours(program: &Path, tool: Tool) -> bool {
+    program.starts_with(ca::dir(&termos_data(), tool))
+}
+
 /// How long a CLI may take to add or remove an MCP server.
 const REGISTER_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -189,7 +226,9 @@ pub(crate) fn register_tool(program: &Path, account: &Account) -> anyhow::Result
         Some(lines) => {
             for (i, argv) in lines.iter().enumerate() {
                 let mut cmd = std::process::Command::new(&argv[0]);
-                cmd.args(&argv[1..]).envs(account.env());
+                cmd.args(&argv[1..])
+                    .envs(account.env())
+                    .envs(ca::no_updates(tool));
                 let out = ca::output_within(cmd, REGISTER_LIMIT)
                     .with_context(|| format!("cannot run {}", argv[0]))?;
                 // The first line removes an older entry, which may not
@@ -197,7 +236,7 @@ pub(crate) fn register_tool(program: &Path, account: &Account) -> anyhow::Result
                 if i + 1 == lines.len() && !out.status.success() {
                     bail!(
                         "`{} mcp add` failed: {}",
-                        tool.name(),
+                        tool.command(),
                         String::from_utf8_lossy(&out.stderr).trim()
                     );
                 }
@@ -205,7 +244,7 @@ pub(crate) fn register_tool(program: &Path, account: &Account) -> anyhow::Result
             Ok(format!(
                 "registered TermOS's MCP server with {} (`{} mcp list` shows it)",
                 describe(account),
-                tool.name()
+                tool.command()
             ))
         }
         None => {
@@ -222,8 +261,7 @@ pub(crate) fn register_tool(program: &Path, account: &Account) -> anyhow::Result
                 ca::codex_config(&before, &termos)?
             } else {
                 // TermOS's own install updates through TermOS.
-                let managed = program.starts_with(ca::dir(&termos_data(), tool));
-                ca::gemini_settings(&before, &termos, managed)?
+                ca::gemini_settings(&before, &termos, is_ours(program, tool))?
             };
             std::fs::create_dir_all(&dir)?;
             write_replacing(&file, &after)?;
@@ -288,7 +326,7 @@ pub(crate) fn program_of(paths: &Paths, tool: Tool) -> Option<PathBuf> {
         .or_else(|| elsewhere(paths, tool))
 }
 
-/// The tools named, or both.
+/// The tools named, or all.
 fn tools_named(name: Option<&str>) -> anyhow::Result<Vec<Tool>> {
     Ok(match name {
         Some(n) => vec![parse(n)?.0],
@@ -343,13 +381,18 @@ pub(crate) fn unregister_tool(paths: &Paths, account: &Account) -> anyhow::Resul
     let tool = account.tool;
     {
         match tool {
-            Tool::Claude => {
+            Tool::Claude | Tool::Antigravity => {
                 let Some(program) = program_of(paths, tool) else {
                     return Ok(());
                 };
                 let mut cmd = std::process::Command::new(&program);
-                cmd.args(["mcp", "remove", "--scope", "user", "termos"])
-                    .envs(account.env());
+                cmd.args(["mcp", "remove"]);
+                if tool == Tool::Claude {
+                    cmd.args(["--scope", "user"]);
+                }
+                cmd.arg("termos")
+                    .envs(account.env())
+                    .envs(ca::no_updates(tool));
                 let ok = ca::output_within(cmd, REGISTER_LIMIT).is_ok_and(|o| o.status.success());
                 if ok {
                     say(&format!(
@@ -385,16 +428,21 @@ pub(crate) fn unregister_tool(paths: &Paths, account: &Account) -> anyhow::Resul
     Ok(())
 }
 
-/// Whether TermOS's MCP server is in `account`'s settings.
+/// Whether TermOS's MCP server is in `account`'s settings; `None`: they are
+/// not there, or in a form that only the CLI reads.
 pub(crate) fn is_registered(account: &Account) -> Option<bool> {
     let tool = account.tool;
     let file = match tool {
         Tool::Claude => account.claude_settings(&env, home().as_deref())?,
-        Tool::Codex | Tool::Gemini => account
+        Tool::Codex | Tool::Gemini | Tool::Antigravity => account
             .home(&env, home().as_deref())?
             .join(settings_file(tool)),
     };
     let text = std::fs::read_to_string(file).ok()?;
+    if tool == Tool::Antigravity {
+        // It allows comments there.
+        serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    }
     Some(ca::registered(tool, &text))
 }
 
@@ -438,6 +486,7 @@ pub(crate) fn update(
     paths: &Paths,
     config: &Config,
     name: Option<&str>,
+    yes: bool,
 ) -> anyhow::Result<ExitCode> {
     let tools: Vec<Tool> = match name {
         Some(n) => vec![parse(n)?.0],
@@ -447,17 +496,16 @@ pub(crate) fn update(
             .collect(),
     };
     if tools.is_empty() {
-        println!(
-            "TermOS has not installed Claude Code or Codex CLI (`termos agent install claude`)"
-        );
+        println!("TermOS has not installed any coding CLI (`termos agent install claude`)");
         return Ok(ExitCode::SUCCESS);
     }
     let mut failed = false;
     for tool in tools {
         let before = ca::installed(&paths.data_dir, tool).map(|i| i.version);
-        match install_tool(paths, config, tool, None) {
-            Ok(now) if before.as_deref() == Some(now.version.as_str()) => {}
-            Ok(now) => say(&format!(
+        match install_tool(paths, config, tool, None, yes) {
+            Ok(None) => {}
+            Ok(Some(now)) if before.as_deref() == Some(now.version.as_str()) => {}
+            Ok(Some(now)) => say(&format!(
                 "{}: {} → {}",
                 tool.title(),
                 before.as_deref().unwrap_or("not installed"),
@@ -494,10 +542,8 @@ pub(crate) fn remove(paths: &Paths, name: &str) -> anyhow::Result<ExitCode> {
 
 /// What runs as `name` outside TermOS's own folder.
 fn elsewhere(paths: &Paths, tool: Tool) -> Option<PathBuf> {
-    let ours = ca::bin_dir(&paths.data_dir);
     let path = std::env::var_os("PATH")?;
-    let rest = std::env::join_paths(std::env::split_paths(&path).filter(|d| *d != ours)).ok()?;
-    termos_devkit::mise::which(tool.name(), Some(&rest))
+    crate::shim::others(&paths.data_dir, tool, &path).next()
 }
 
 pub(crate) fn status(paths: &Paths) -> anyhow::Result<ExitCode> {
@@ -508,9 +554,9 @@ pub(crate) fn status(paths: &Paths) -> anyhow::Result<ExitCode> {
             None if tool_supported(tool, platform) => "not installed by TermOS".to_owned(),
             None => "not offered for this computer".to_owned(),
         };
-        println!("{:<12} {line}", tool.title());
+        println!("{:<16} {line}", tool.title());
         if let Some(other) = elsewhere(paths, tool) {
-            println!("{:<12} also on PATH: {}", "", other.display());
+            println!("{:<16} also on PATH: {}", "", other.display());
         }
         let all = accounts(paths)?;
         let list = all.list(tool);
@@ -521,9 +567,9 @@ pub(crate) fn status(paths: &Paths) -> anyhow::Result<ExitCode> {
                 String::new()
             };
             match is_registered(account) {
-                Some(true) => println!("{:<12} TermOS's MCP server{whose}: registered", ""),
+                Some(true) => println!("{:<16} TermOS's MCP server{whose}: registered", ""),
                 Some(false) => println!(
-                    "{:<12} TermOS's MCP server{whose}: not registered (`termos mcp register {}`)",
+                    "{:<16} TermOS's MCP server{whose}: not registered (`termos mcp register {}`)",
                     "",
                     tool.name()
                 ),
@@ -541,14 +587,20 @@ pub(crate) fn tool_supported(tool: Tool, p: Platform) -> bool {
         Tool::Gemini => {
             matches!(p.os, "linux" | "macos" | "windows") && matches!(p.arch, "x86_64" | "aarch64")
         }
+        Tool::Antigravity => {
+            use termos_devkit::antigravity::{has_glibc, platform};
+            platform(p, has_glibc()).is_some()
+        }
     }
 }
 
-/// The settings file TermOS edits in a CLI's folder (Claude Code's is
-/// changed through `claude mcp`).
+/// The settings file with the MCP servers in a CLI's folder: TermOS edits it,
+/// but for Antigravity CLI's (`agy mcp` does) and Claude Code's, which is
+/// another one (`claude mcp`).
 fn settings_file(tool: Tool) -> &'static str {
     match tool {
         Tool::Codex => "config.toml",
+        Tool::Antigravity => "mcp_config.json",
         _ => "settings.json",
     }
 }
@@ -741,6 +793,10 @@ pub(crate) fn continue_args(
     let Some(to) = &launch.account else {
         return Ok(Vec::new());
     };
+    if to.tool.by_hand() {
+        say(antigravity::EARLIER);
+        return Ok(Vec::new());
+    }
     let home = home();
     let source = accounts(paths)?
         .get(to.tool, from)
@@ -788,6 +844,12 @@ pub(crate) fn resume_args_here(
     let Some(account) = &launch.account else {
         return Vec::new();
     };
+    if account.tool.by_hand() {
+        // An interrupted turn can go on by itself in a conversation that is
+        // continued: that is for the user to begin.
+        say(antigravity::EARLIER);
+        return Vec::new();
+    }
     let Some(dir) = account.home(&env, home().as_deref()) else {
         return Vec::new();
     };
@@ -835,7 +897,7 @@ pub(crate) fn show_other_ways() {
 }
 
 /// The program and environment for an external agent preset whose
-/// program is `program`: for Claude Code and Codex, the real program as
+/// program is `program`: for the CLIs TermOS installs, the real program as
 /// `account` (else the pinned one, else the one in use, D-097); when it
 /// is not installed and TermOS can install it, it asks (in the agent's
 /// window).
@@ -849,28 +911,43 @@ pub(crate) fn resolve_external(
         return Ok(Resolved::AsItIs);
     };
     if program_of(paths, tool).is_none() {
-        if !std::io::stdin().is_terminal() || !tool_supported(tool, Platform::here()) {
-            return Ok(Resolved::AsItIs);
-        }
-        print!(
-            "{} is not installed. Install it now (the official program from {}, checked against its SHA-256)? [Y/n] ",
-            tool.title(),
-            match tool {
-                Tool::Claude => "Anthropic",
-                Tool::Codex => "OpenAI's GitHub releases",
-                Tool::Gemini => "Google's GitHub releases, run by Node.js from mise",
-            }
-        );
-        let _ = std::io::stdout().flush();
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        if answer.trim().to_ascii_lowercase().starts_with('n') {
-            return Ok(Resolved::NotHere);
-        }
-        if let Err(e) = install_tool(paths, config, tool, None) {
-            eprintln!("termos: {e:#}");
+        let supported = tool_supported(tool, Platform::here());
+        if tool.by_hand() && !supported {
+            // Not "install it first": nobody can.
+            eprintln!("termos: {}", antigravity::NOT_HERE);
             show_other_ways();
             return Ok(Resolved::NotHere);
+        }
+        if !std::io::stdin().is_terminal() || !supported {
+            return Ok(Resolved::AsItIs);
+        }
+        let from = match tool {
+            Tool::Claude => "Anthropic",
+            Tool::Codex => "OpenAI's GitHub releases",
+            Tool::Gemini => "Google's GitHub releases, run by Node.js from mise",
+            // `install_tool` asks, with what there is to know first.
+            Tool::Antigravity => "",
+        };
+        if !from.is_empty() {
+            print!(
+                "{} is not installed. Install it now (the official program from {from}, checked against its SHA-256)? [Y/n] ",
+                tool.title(),
+            );
+            let _ = std::io::stdout().flush();
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if answer.trim().to_ascii_lowercase().starts_with('n') {
+                return Ok(Resolved::NotHere);
+            }
+        }
+        match install_tool(paths, config, tool, None, false) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(Resolved::NotHere),
+            Err(e) => {
+                eprintln!("termos: {e:#}");
+                show_other_ways();
+                return Ok(Resolved::NotHere);
+            }
         }
     }
     let launch = crate::shim::plan(paths, tool, account)?;
@@ -887,6 +964,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn antigravity_is_offered_where_google_has_a_build() {
+        let on = |os, arch| Platform {
+            os,
+            arch,
+            // A static TermOS runs anywhere: its own build says nothing.
+            musl: true,
+        };
+        let offered = |p| tool_supported(Tool::Antigravity, p);
+        assert!(offered(on("windows", "aarch64")) && !offered(on("macos", "riscv64")));
+        let glibc = termos_devkit::antigravity::has_glibc();
+        assert_eq!(offered(on("linux", "x86_64")), glibc);
+    }
+
+    #[test]
     fn specs_parse() {
         assert_eq!(parse("claude").expect("ok"), (Tool::Claude, None));
         assert_eq!(
@@ -894,6 +985,15 @@ mod tests {
             (Tool::Codex, Some("0.46.0"))
         );
         assert_eq!(parse("gemini").expect("ok"), (Tool::Gemini, None));
-        assert!(parse("aider").is_err());
+        assert_eq!(parse("antigravity").expect("ok").0, Tool::Antigravity);
+        assert_eq!(
+            parse("agy@9.9.9").expect("ok"),
+            (Tool::Antigravity, Some("9.9.9"))
+        );
+        let e = parse("aider").expect_err("not one of them").to_string();
+        assert!(
+            e.contains("`gemini` (Gemini CLI) and `antigravity` (Antigravity CLI), not \"aider\""),
+            "{e}"
+        );
     }
 }

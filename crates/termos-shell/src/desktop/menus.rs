@@ -32,6 +32,7 @@ const EXTERNAL_AGENTS: &[(&str, &str)] = &[
     ("claude", "Claude Code"),
     ("codex", "Codex CLI"),
     ("gemini", "Gemini CLI"),
+    ("antigravity", "Antigravity CLI"),
     ("aider", "aider"),
     ("opencode", "opencode"),
 ];
@@ -105,10 +106,7 @@ impl Desktop {
         if !switch.is_empty() {
             agents.push(Entry::submenu("Accounts", switch).icon(Icon::Agent));
         }
-        agents.push(Entry::item(
-            "Update Claude Code and Codex",
-            Command::AgentUpdate,
-        ));
+        agents.push(Entry::item("Update the coding CLIs", Command::AgentUpdate));
         let layouts = Preset::ALL
             .into_iter()
             .map(|p| Entry::item(capitalized(p.name()), Command::LayoutSelect(p)))

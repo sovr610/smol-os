@@ -3,7 +3,8 @@ source: crates/termos-center/src/start/tests.rs
 expression: t.everywhere()
 ---
 ── 34 columns ──
- Claude Code, Codex or Gemini CLI
+ Claude Code, Codex, Gemini or
+ Antigravity
 
  ▸ Claude Code · signed in:
    Claude Max · you@example.com
@@ -25,14 +26,24 @@ expression: t.everywhere()
    By Google. For an API key from
    Google AI Studio (press k), or
    a company's Gemini Code Assist
-   licence.
+   licence. Personal Google
+   accounts have moved to
+   Antigravity CLI.
    [Install  i]
+
+   Antigravity CLI · installed,
+   not signed in
+   By Google, for a Google
+   account; its plans set the
+   limits. You type there
+   yourself.
+   [Open  o] [Sign in  s]
 
  [Look again  r] [Back  Esc]
 
  Esc back · ↑↓ choose
 ── 70 columns ──
- Claude Code, Codex or Gemini CLI
+ Claude Code, Codex, Gemini or Antigravity
 
  ▸ Claude Code · signed in: Claude Max · you@example.com
    By Anthropic. For a paid Claude plan, or an account that pays by
@@ -45,14 +56,20 @@ expression: t.everywhere()
 
    Gemini CLI · not installed
    By Google. For an API key from Google AI Studio (press k), or a
-   company's Gemini Code Assist licence.
+   company's Gemini Code Assist licence. Personal Google accounts
+   have moved to Antigravity CLI.
    [Install  i]
+
+   Antigravity CLI · installed, not signed in
+   By Google, for a Google account; its plans set the limits. You
+   type there yourself.
+   [Open  o] [Sign in  s]
 
  [Look again  r] [Back  Esc]
 
  Esc back · ↑↓ choose · Enter: next step · r looks again
 ── 106 columns ──
- Claude Code, Codex or Gemini CLI
+ Claude Code, Codex, Gemini or Antigravity
 
  ▸ Claude Code · signed in: Claude Max · you@example.com
    By Anthropic. For a paid Claude plan, or an account that pays by use.
@@ -64,7 +81,12 @@ expression: t.everywhere()
 
    Gemini CLI · not installed
    By Google. For an API key from Google AI Studio (press k), or a company's Gemini Code Assist licence.
+   Personal Google accounts have moved to Antigravity CLI.
    [Install  i]
+
+   Antigravity CLI · installed, not signed in
+   By Google, for a Google account; its plans set the limits. You type there yourself.
+   [Open  o] [Sign in  s]
 
  [Look again  r] [Back  Esc]
 

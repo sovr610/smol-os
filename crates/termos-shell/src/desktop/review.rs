@@ -17,7 +17,7 @@ use termos_wm::workspace::SplitHow;
 
 use super::ask::same_project;
 use super::listing::Turn;
-use super::{Desktop, FirstMessage, PaneKind, encode_paste, first_prompt_args};
+use super::{Desktop, FirstMessage, PaneKind, by_hand, encode_paste, first_prompt_args};
 use crate::attention::short;
 use crate::commands::Command;
 use crate::menu::Entry;
@@ -371,14 +371,18 @@ impl Desktop {
         }
         // In the place of the review, which closes: not a window over it.
         if self.start_agent_with(to, Some(c.dir), &c.text, true) {
-            self.started_with(window, c.text);
+            self.started_with(window, to, c.text);
         }
     }
 
     /// An agent starts with the comments. It may stop at a question of its
     /// own first (a sign-in, an update), so they are kept.
-    fn started_with(&mut self, window: PaneId, text: String) {
+    fn started_with(&mut self, window: PaneId, preset: &str, text: String) {
         self.remove_pane(window);
+        if by_hand::is_by_hand(preset) {
+            // Said already, and that they are for the user to paste.
+            return;
+        }
         self.copy_quietly(text, ClipSource::App("review".into()));
         self.notify(
             Level::Info,
@@ -394,6 +398,9 @@ impl Desktop {
     /// turn, and its hooks do not say so. What the user has begun to type
     /// there is theirs to finish.
     fn takes_messages(&self, id: PaneId) -> bool {
+        if self.driven_by_hand(id) {
+            return false;
+        }
         self.panes.get(&id).is_some_and(|p| match &p.kind {
             PaneKind::App(app) => !app.busy() && !app.drafting(),
             PaneKind::Term { pty, .. } => {
@@ -410,6 +417,10 @@ impl Desktop {
     /// The comments as the next message of the agent in `to`. The review
     /// closes: that agent's pane is what to watch now.
     fn deliver(&mut self, window: PaneId, to: PaneId, text: &str) {
+        if self.driven_by_hand(to) && self.is_refused(to) {
+            // The review keeps them.
+            return;
+        }
         let who = self.agent_in(to).unwrap_or_default();
         if self.asks(to) {
             // The window would hide the question, and the keys go there.
@@ -504,7 +515,7 @@ impl Desktop {
         let agent = layout.as_ref().and_then(|l| l.agent.clone());
         let (Some(layout), Some(preset)) = (
             layout,
-            agent.filter(|a| !first_prompt_args(a, "").is_empty()),
+            agent.filter(|a| !first_prompt_args(a, "").is_empty() || by_hand::is_by_hand(a)),
         ) else {
             self.offer_review(window, &[], c.clone());
             return;
@@ -516,7 +527,7 @@ impl Desktop {
                 .worktree_workspace(&layout.name, &layout.path)
                 .is_some()
             {
-                self.started_with(window, c.text.clone());
+                self.started_with(window, &preset, c.text.clone());
             }
             return;
         };
@@ -528,7 +539,7 @@ impl Desktop {
                 if !ws.add_split(id, SplitHow::Auto, area) {
                     ws.add_float(id, area);
                 }
-                self.started_with(window, c.text.clone());
+                self.started_with(window, &preset, c.text.clone());
                 self.dirty = true;
                 self.layout_changed = true;
             }

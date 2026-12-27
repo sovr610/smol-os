@@ -20,7 +20,7 @@ use termos_term::input::{encode_key_event, encode_paste};
 use termos_wm::layout::{Dir, Node};
 use termos_wm::workspace::{MIN_FLOAT_H, SplitHow, Workspace};
 
-use super::{Desktop, Pane, PaneKind};
+use super::{Desktop, Pane, PaneKind, by_hand};
 use crate::anim;
 use crate::commands::Command;
 use crate::notify::Level;
@@ -387,7 +387,7 @@ impl Desktop {
                     spec.name.clone_from(&p.name);
                     match &p.kind {
                         PaneKind::Term { pty, .. } => {
-                            if let Some(argv) = pty.foreground_command()
+                            if let Some(argv) = by_hand::command_to_repeat(pty)
                                 && let Some(prog) = argv.first().map(|a| snapshot::program_name(a))
                                 && prog != shell_name
                             {
@@ -590,6 +590,8 @@ impl Desktop {
             .panes()
             .into_iter()
             .filter(|p| self.is_term(*p))
+            // The user's keys would go there without their doing.
+            .filter(|p| !self.by_control || !self.driven_by_hand(*p))
             .collect();
         if panes.len() < 2 {
             self.notify(Level::Info, "this workspace has one terminal pane");
@@ -611,6 +613,9 @@ impl Desktop {
             return;
         };
         if !self.sync.remove(&id) {
+            if self.driven_by_hand(id) && self.is_refused(id) {
+                return;
+            }
             self.sync.insert(id);
         }
         let n = self.sync.len();
@@ -801,13 +806,16 @@ impl Desktop {
     }
 
     /// Types a saved command into `id` as text, whatever is in it; `enter`:
-    /// and runs it. More than one line needs a program that takes pastes:
-    /// others would run each line as it comes.
+    /// and runs it, unless that is for the user to do
+    /// ([`Desktop::driven_by_hand`]). More than one line needs a program that
+    /// takes pastes: others would run each line as it comes.
     pub(crate) fn type_line(&mut self, id: PaneId, text: &str, enter: bool) -> Result<(), String> {
         let Some(PaneKind::Term { vt, .. }) = self.panes.get(&id).map(|p| &p.kind) else {
             return Err(format!("pane {id} is not a terminal"));
         };
         let modes = vt.modes();
+        let held = enter && self.driven_by_hand(id);
+        let enter = enter && !held;
         let text: String = text
             .trim_end_matches(['\r', '\n'])
             .chars()
@@ -822,6 +830,10 @@ impl Desktop {
         self.write_to_pane(id, encode_paste(&text, &modes));
         if enter {
             self.write_to_pane(id, b"\r".to_vec());
+        }
+        if held && !self.by_control {
+            let text = "press Enter yourself: only you send what is in Antigravity CLI";
+            self.notify(Level::Info, text);
         }
         Ok(())
     }

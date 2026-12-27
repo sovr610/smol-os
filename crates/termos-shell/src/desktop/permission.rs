@@ -16,7 +16,7 @@ use termos_core::input::{KeyCode, KeyEvent};
 use termos_term::input::encode_key;
 
 use super::listing::Heard;
-use super::{Desktop, Pane, PaneKind};
+use super::{Desktop, Pane, PaneKind, by_hand};
 use crate::attention::{AgentEvent, Need};
 use crate::permission::{Ask, Hold, note};
 
@@ -279,6 +279,9 @@ impl Desktop {
             PaneKind::App(_) => return Err(over()),
         };
         self.agent_in(id).ok_or_else(over)?;
+        if self.driven_by_hand(id) {
+            return Err(by_hand::REFUSED.to_owned());
+        }
         self.write_quietly(id, esc);
         Ok(())
     }

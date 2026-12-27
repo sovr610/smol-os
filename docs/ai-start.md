@@ -14,7 +14,8 @@ failed command you want to ask about (`C-b e`). You also find it as
 
 What you had typed for the agent is kept, and goes to the agent you choose. In
 TermOS's own agent it is in the prompt, not sent yet; an agent CLI gets it as
-your first message. When you close the page instead, it is on the clipboard.
+your first message. For Antigravity CLI, and when you close the page instead, it
+is on the clipboard.
 
 `↑` `↓` and Enter, or the mouse, choose. `Esc` goes one step back.
 
@@ -22,13 +23,13 @@ your first message. When you close the page instead, it is on the clipboard.
 
 | | Costs | Where your words go |
 | --- | --- | --- |
-| **Claude Code, Codex or Gemini CLI** | a plan you have, or by use | to Anthropic, OpenAI or Google |
+| **Claude Code, Codex, Gemini or Antigravity** | a plan you have, or by use | to Anthropic, OpenAI or Google |
 | **An API key** | by use | to the company whose key it is |
 | **A model on this computer** | nothing | nowhere |
 
 You can use more than one, and add another later.
 
-## Claude Code, Codex or Gemini CLI
+## Claude Code, Codex, Gemini or Antigravity
 
 Each line says how the program stands here: not installed, not signed in, or
 signed in, and as whom. Enter does the next step:
@@ -36,9 +37,14 @@ signed in, and as whom. Enter does the next step:
 1. **Install** downloads the official program and checks it.
 2. **Sign in** is the program's own; TermOS never sees your login. For Gemini
    CLI the next step is an API key: signing in there is only for companies'
-   licences.
+   licences. Personal Google accounts have moved to
+   Antigravity CLI.
 3. **Open** starts it, in this window's place. When it ends at once, the window
    stays and shows why.
+
+**Antigravity CLI** is Google's, and only you type there: TermOS tells you what to
+know about it and asks before it installs it, and your message is on the
+clipboard for you to paste ([more](agents.md#antigravity-cli)).
 
 The first two run in a window of their own. Close that when it is done, and the
 page shows the next step. More: [AI accounts](accounts.md).

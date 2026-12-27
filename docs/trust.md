@@ -142,9 +142,9 @@ The answers are in `~/.local/share/termos/trust.json`.
   the menu, runs what the repository says, as `make test` would.
 - **The project's code itself.** An agent that runs a project's tests runs
   its code, trusted or not. The [sandbox](agents.md#the-sandbox) is for that.
-- **Claude Code, Codex and Gemini CLI in windows of their own.** They ask
-  their own questions. Gemini CLI's come from its Trusted Folders feature, which
-  is on by default: in a folder you do not trust it leaves out the project's
+- **Claude Code, Codex, Gemini CLI and Antigravity CLI in windows of their
+  own.** They ask their own questions. Gemini CLI's come from its Trusted Folders
+  feature, which is on by default: in a folder you do not trust it leaves out the project's
   settings, rules and skills. TermOS never answers for you
   there, nor writes to their list of trusted folders.
 - **An agent outside the sandbox with your permissions** can change

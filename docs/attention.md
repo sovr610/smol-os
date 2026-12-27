@@ -137,7 +137,8 @@ Coding agents can also say in the terminal itself what they are doing (the
 Program Status Protocol, OSC 7501). TermOS tells them that it reads this.
 Claude Code (from 2.1.295), Codex (from 0.163), OpenCode 2 and others then
 report `working`, `blocked`, `done`, `error` or `idle`, some with a line of
-text and how far they are. Gemini CLI does not yet.
+text and how far they are. Gemini CLI does not yet. Antigravity CLI does
+(from 1.4.0), and it is all that TermOS knows of it: TermOS adds no hooks there.
 
 - **It works where hooks cannot reach:** for an agent on another machine over
   SSH, or in a container. There it is all that TermOS knows, and the marks,

@@ -2223,6 +2223,21 @@ rewrite history.
   - **MCP servers that matter:** GitHub (a token is enough), Linear, Notion, Sentry, Atlassian (sign-in in the browser), Slack (an app of the user's own, then a sign-in). So the sign-in is built.
 - **Alternatives:** asking before each summary, or none (work that runs alone stops); Antigravity in the harness too (allowed by the text, a higher risk of a suspension), or not at all; only a general sign-in.
 
+## D-156: M14g: Antigravity CLI in windows, driven by the user alone
+- **Status:** Accepted · 2026-12-27 · carries out D-155 for Antigravity; builds on D-094 (installed and checked), D-111 (the vendor's own sign-in), D-116 (hooks) and D-145 (OSC 7501)
+- **Context:** Personal Google accounts have moved from Gemini CLI to Antigravity CLI (`agy`). Google's terms allow running the unmodified program inside another one; some users still report suspensions. The program keeps one sign-in for each user of a computer, and has no documented way to move its folder.
+- **Decision:**
+  - **Installed like the others,** from Google's bucket: `latest`, that version's `manifest.json`, its SHA-512. An address outside the bucket, another version inside, or a short sum is refused. Whether it runs on a Linux is asked of the system (glibc's loader), not of how TermOS was built. Its own updates are off for TermOS's copy only.
+  - **Said before the first install,** in plain words: Google decides who may use it, some were suspended, staff may read what is written unless telemetry is off, Google uses some of it either way, and installing accepts Google's terms. Only a yes installs; scripts have `--yes`. While the question stands, nothing from the control socket can answer it.
+  - **Two lists of CLIs:** `Tool::ALL` is what TermOS installs and opens, `Tool::WITH_ACCOUNTS` those with accounts, hooks, conversations and usage. Antigravity is in the first only, and last.
+  - **Only the user types there.** Whatever comes through the control socket is dropped, with the reason, also the user's own `tos send`: the socket cannot tell them apart. The program is known by its window, by all programs in the terminal's foreground (it can be started by TermOS, a script or the sandbox), or by the name it gives itself. What another agent starts for itself is that agent's affair. A script cannot add it to panes that are typed into together.
+  - **Messages from TermOS:** a first message goes to the clipboard, with the key that pastes it: sign-in, setup and trust questions come first, and nothing says when the prompt is ready. What the user sends to a running one is pasted without the Enter, whatever hooks said in that pane before. Stop is not offered.
+  - **One account:** sign-in and status are `agy login` and `agy login --status`, asked only when the user looks. A status other than 0 and 1 is no answer. No second account, no key, no `agent.swap`. The token is never read.
+  - **How it stands** comes from OSC 7501; no hooks are written. The MCP server goes in through `agy mcp add`, the skills through `~/.agents/skills`.
+  - **A restored window opens without its conversation** and names `/resume`: in older versions an interrupted turn went on by itself. A restored or saved command loses what followed `agy`.
+- **Alternatives:** its token or ACP in TermOS's own agent (the terms forbid the first, D-155 both); a `HOME` for each account (undocumented, hides git's and ssh's settings); `-i` for first messages (sends by itself); writing `mcp_config.json` directly (its own command knows the format); Homebrew's or the updater's version (another host, no older versions).
+- **Known limits:** the sum is on the same server as the program, and nothing is signed. `latest` can be a day ahead of Google's own updater. Google has published a version in two builds; TermOS takes the second only with the next version. Google's command drops comments from `mcp_config.json`. An agent can run `agy -p` or `termos agent install antigravity --yes` in its own shell, and what it types right behind `agy` before the program is there gets in. With a key instead of an account, `agy login --status` says "not signed in". Signing in and a conversation have not been tried.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

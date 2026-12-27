@@ -16,7 +16,7 @@ use termos_core::runs::LineMask;
 use termos_term::blocks::Block;
 use termos_wm::workspace::SplitHow;
 
-use super::{Desktop, Pane, PaneKind, encode_paste, first_prompt_args};
+use super::{Desktop, Pane, PaneKind, by_hand, encode_paste, first_prompt_args};
 use crate::attention::short;
 use crate::commands::Command;
 use crate::menu::Entry;
@@ -26,8 +26,8 @@ use crate::notify::Level;
 const LINES: usize = 80;
 const BYTES: usize = 12 * 1024;
 
-/// The CLIs an agent can be, by the program's name.
-const CLIS: &[&str] = &["claude", "codex", "gemini"];
+/// The CLIs an agent can be, as TermOS calls them ([`by_hand::in_front`]).
+pub(super) const CLIS: &[&str] = &["claude", "codex", "gemini", "antigravity"];
 
 /// Where a command ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,11 +301,7 @@ impl Desktop {
                     let runs = same && (p.own_program || !is_shell(&pty.foreground_name()?));
                     runs.then(|| h.cli.clone())
                 })
-                .or_else(|| {
-                    let name = pty.foreground_name()?;
-                    let name = name.strip_suffix(".exe").unwrap_or(&name);
-                    CLIS.iter().find(|c| **c == name).map(|c| (*c).to_owned())
-                }),
+                .or_else(|| by_hand::in_front(pty).map(str::to_owned)),
         }
     }
 
@@ -381,6 +377,9 @@ impl Desktop {
             self.offer_agents(&block);
             return;
         };
+        if self.driven_by_hand(to) && self.is_refused(to) {
+            return;
+        }
         let who = self.agent_in(to).unwrap_or_default();
         self.show_pane(to);
         if self.asks(to) {
@@ -489,11 +488,11 @@ impl Desktop {
             }
             return false;
         }
-        if first_prompt_args(preset, "").is_empty() {
+        if first_prompt_args(preset, "").is_empty() && !by_hand::is_by_hand(preset) {
             self.notify(
                 Level::Error,
                 format!(
-                    "claude, codex, gemini or termos can be started with a message, not {preset}"
+                    "claude, codex, gemini, antigravity or termos can be started with a message, not {preset}"
                 ),
             );
             return false;

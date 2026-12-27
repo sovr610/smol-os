@@ -614,7 +614,7 @@ fn key_variables(p: &Program) -> Vec<String> {
     let mut out: BTreeSet<String> = p.secrets.names().map(str::to_owned).collect();
     // Always: how a key for Claude Code comes, also from its own settings.
     out.insert("ANTHROPIC_API_KEY".into());
-    for v in Tool::ALL
+    for v in Tool::WITH_ACCOUNTS
         .iter()
         .flat_map(|t| accounts::credential_variables(*t))
         .filter(|v| is_secret_env(v))
@@ -683,7 +683,7 @@ pub fn other_sign_ins(
 ) -> Vec<PathBuf> {
     let own = home.map(|h| h.join(".claude"));
     let mut out: Vec<PathBuf> = Vec::new();
-    for tool in Tool::ALL {
+    for tool in Tool::WITH_ACCOUNTS {
         let folders = all
             .list(tool)
             .iter()
@@ -920,6 +920,20 @@ mod tests {
         assert!(hide(&play).contains(&work) && !hide(&play).contains(&play));
     }
 
+    /// Antigravity CLI's sign-in, where it is a file, is in Gemini CLI's
+    /// folder: hidden whole, and not once more for a folder in it.
+    #[test]
+    fn other_sign_ins_name_gemini_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gemini = dir.path().join(".gemini");
+        for d in ["config", "antigravity-cli"] {
+            std::fs::create_dir_all(gemini.join(d)).expect("mkdir");
+        }
+        let all = Accounts::load(&dir.path().join("data")).expect("accounts");
+        let hidden = other_sign_ins(&all, None, &|_| None, Some(dir.path()));
+        assert_eq!(hidden, [gemini]);
+    }
+
     #[test]
     fn keys_that_commands_would_inherit_are_named() {
         let mut p = Program {
@@ -928,7 +942,7 @@ mod tests {
         };
         p.secrets.set("FIXTURE_TOKEN", "fixture".into());
         // What this test's own environment has is not known.
-        p.unset = Tool::ALL
+        p.unset = Tool::WITH_ACCOUNTS
             .iter()
             .flat_map(|t| accounts::credential_variables(*t))
             .map(|v| (*v).to_owned())

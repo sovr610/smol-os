@@ -5,7 +5,7 @@
 //! Code, Codex and the other CLIs that read Agent Skills what TermOS
 //! offers. They are built into the binary and written into each Claude
 //! Code account's `skills` folder and into `~/.agents/skills`, which
-//! Codex, Gemini CLI and opencode read.
+//! Codex, Gemini CLI, Antigravity CLI and opencode read.
 //!
 //! TermOS owns only what it wrote: each copy holds a `.termos-skill` file
 //! with the SHA-256 of every file in it. A copy whose files still match is
@@ -258,7 +258,7 @@ pub struct Folder {
 }
 
 /// The CLIs that read the shared folder.
-pub const SHARED_READERS: &str = "Codex CLI, Gemini CLI, opencode";
+pub const SHARED_READERS: &str = "Codex CLI, Gemini CLI, Antigravity CLI, opencode";
 
 /// The shared Agent Skills folder: `~/.agents/skills`.
 pub fn shared_dir(home: &Path) -> PathBuf {

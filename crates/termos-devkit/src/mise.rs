@@ -294,8 +294,13 @@ fn fetch(data_dir: &Path, platform: &str, file: &str, url: &str) -> Result<Mise,
 
 /// The SHA-256 of a file, in lowercase hex.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
+    hash_file::<Sha256>(path)
+}
+
+/// A file's hash, in lowercase hex.
+pub(crate) fn hash_file<D: Digest>(path: &Path) -> io::Result<String> {
     let mut f = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = D::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf)?;

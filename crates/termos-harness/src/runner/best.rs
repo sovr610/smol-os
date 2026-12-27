@@ -520,11 +520,11 @@ mod tests {
                 .unwrap_err()
                 .contains("at least two")
         );
-        assert!(
-            parse_spec("aider:2", &c)
-                .unwrap_err()
-                .contains("no backend named")
-        );
+        // Antigravity CLI is for the user alone (D-156).
+        for none in ["aider:2", "antigravity:1,claude:1"] {
+            let e = parse_spec(none, &c).unwrap_err();
+            assert!(e.contains("no backend named"), "{none}: {e}");
+        }
         assert!(parse_spec("claude:x", &c).is_err());
         assert!(parse_spec("claude:0,codex:2", &c).is_err());
         assert!(parse_spec("claude:9", &c).unwrap_err().contains("at most"));

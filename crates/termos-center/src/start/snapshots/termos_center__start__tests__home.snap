@@ -14,8 +14,8 @@ expression: t.everywhere()
  Your message is kept: it goes to
  the agent you choose here.
 
- ▸ 1 Claude Code, Codex or Gemini
-     CLI
+ ▸ 1 Claude Code, Codex, Gemini
+     or Antigravity
      For a plan or an account you
      have with Anthropic, OpenAI
      or Google. TermOS installs
@@ -53,7 +53,7 @@ expression: t.everywhere()
 
  Your message is kept: it goes to the agent you choose here.
 
- ▸ 1 Claude Code, Codex or Gemini CLI
+ ▸ 1 Claude Code, Codex, Gemini or Antigravity
      For a plan or an account you have with Anthropic, OpenAI or
      Google. TermOS installs the program, and you sign in there.
 
@@ -80,7 +80,7 @@ expression: t.everywhere()
 
  Your message is kept: it goes to the agent you choose here.
 
- ▸ 1 Claude Code, Codex or Gemini CLI
+ ▸ 1 Claude Code, Codex, Gemini or Antigravity
      For a plan or an account you have with Anthropic, OpenAI or Google. TermOS installs the program, and
      you sign in there.
 

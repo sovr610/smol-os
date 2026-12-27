@@ -11,7 +11,7 @@ use termos_core::ids::{ClientId, PaneId};
 use termos_wm::workspace::Workspace;
 
 use super::permission::Held;
-use super::{Desktop, Pane, PaneKind, PaneStatus, SessionRequest};
+use super::{Desktop, Pane, PaneKind, PaneStatus, SessionRequest, by_hand};
 use crate::attention::{AgentEvent, Attention, Hooked, Need};
 use crate::notify::Level;
 use crate::permission::Hold;
@@ -483,12 +483,17 @@ impl Desktop {
     }
 
     /// Whether what goes into `id` now comes from the control socket and
-    /// could answer a question there: it is dropped then. For every way in.
+    /// could answer a question there, or only the user types there at all: it
+    /// is dropped then. For every way in.
     /// What the user has begun is theirs to finish: a key can also have been
     /// a stray one, or the first of several.
     pub(super) fn is_refused(&mut self, id: PaneId) -> bool {
         if !self.by_control {
             return false;
+        }
+        if self.driven_by_hand(id) {
+            self.refused = Some(by_hand::REFUSED.to_owned());
+            return true;
         }
         let asks = self.asks(id);
         let Some(p) = self.panes.get(&id).filter(|p| Self::is_the_users(p)) else {

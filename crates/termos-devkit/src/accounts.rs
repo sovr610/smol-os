@@ -28,6 +28,10 @@ pub const DEFAULT: &str = "default";
 pub enum AccountError {
     #[error("{0}")]
     Invalid(String),
+    #[error(
+        "Antigravity CLI has one account: Google's program keeps one sign-in for each user of this computer. `/logout` in it, or `agy logout`, ends that"
+    )]
+    OnlyOne,
     #[error("no {tool} account named {name} (there are {known})")]
     Unknown {
         tool: &'static str,
@@ -94,15 +98,18 @@ pub fn credential_variables(tool: Tool) -> &'static [&'static str] {
             "GOOGLE_GENAI_USE_GCA",
             "GOOGLE_GEMINI_BASE_URL",
         ],
+        // It has no account of TermOS's to keep them from.
+        Tool::Antigravity => &[],
     }
 }
 
 /// The variable an account's API key is given to the CLI in; `None` for
-/// Codex, which keeps the key itself (`codex login --with-api-key`).
+/// Codex, which keeps the key itself (`codex login --with-api-key`), and for
+/// Antigravity CLI, which TermOS uses with a sign-in only.
 pub fn key_variable(tool: Tool) -> Option<&'static str> {
     match tool {
         Tool::Claude => Some("ANTHROPIC_API_KEY"),
-        Tool::Codex => None,
+        Tool::Codex | Tool::Antigravity => None,
         Tool::Gemini => Some("GEMINI_API_KEY"),
     }
 }
@@ -279,26 +286,25 @@ impl Account {
         !self.is_default() || self.meta.api_key.is_some()
     }
 
-    /// The variable that points the CLI at its folder.
-    pub fn variable(tool: Tool) -> &'static str {
+    /// The variable that points the CLI at its folder; Antigravity CLI has
+    /// none.
+    pub fn variable(tool: Tool) -> Option<&'static str> {
         match tool {
-            Tool::Claude => "CLAUDE_CONFIG_DIR",
-            Tool::Codex => "CODEX_HOME",
+            Tool::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Tool::Codex => Some("CODEX_HOME"),
             // A home folder: Gemini CLI keeps its files in `.gemini` in it.
-            Tool::Gemini => "GEMINI_CLI_HOME",
+            Tool::Gemini => Some("GEMINI_CLI_HOME"),
+            Tool::Antigravity => None,
         }
     }
 
     /// The environment the CLI runs with for this account (empty for
     /// `default`, which the CLI finds itself).
     pub fn env(&self) -> Vec<(String, String)> {
-        let Some(d) = &self.dir else {
+        let (Some(d), Some(variable)) = (&self.dir, Self::variable(self.tool)) else {
             return Vec::new();
         };
-        let mut env = vec![(
-            Self::variable(self.tool).to_owned(),
-            d.display().to_string(),
-        )];
+        let mut env = vec![(variable.to_owned(), d.display().to_string())];
         if self.tool == Tool::Gemini {
             // Its keychain entries are the same for every home: logins in
             // the account's folder instead (D-112).
@@ -370,6 +376,8 @@ impl Account {
                 }
             }
             Tool::Gemini => gemini_status(self.home(get, home).as_deref()).line_or_empty(),
+            // Only its own command says so (`agy login --status`).
+            Tool::Antigravity => String::new(),
         }
     }
 
@@ -395,7 +403,8 @@ pub fn default_home(
     get: &dyn Fn(&str) -> Option<String>,
     home: Option<&Path>,
 ) -> Option<PathBuf> {
-    get(Account::variable(tool))
+    Account::variable(tool)
+        .and_then(get)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .map(|d| match tool {
@@ -407,6 +416,9 @@ pub fn default_home(
                 Tool::Claude => h.join(".claude"),
                 Tool::Codex => h.join(".codex"),
                 Tool::Gemini => h.join(GEMINI_DIR),
+                // Its settings, also those of the editor. The sign-in is in
+                // the system's keyring, or in a folder beside this one.
+                Tool::Antigravity => h.join(GEMINI_DIR).join("config"),
             })
         })
 }
@@ -483,15 +495,19 @@ impl Accounts {
         Ok(())
     }
 
+    /// Those of the list; of a CLI that has one account, none.
+    fn known(&self, tool: Tool) -> Option<&BTreeMap<String, Meta>> {
+        let all = self.index.accounts.get(tool.name());
+        all.filter(|_| !tool.by_hand())
+    }
+
     fn dir_of(&self, tool: Tool, name: &str) -> PathBuf {
         self.root.join(tool.name()).join(name)
     }
 
     fn account(&self, tool: Tool, name: &str) -> Account {
         let meta = self
-            .index
-            .accounts
-            .get(tool.name())
+            .known(tool)
             .and_then(|m| m.get(name))
             .cloned()
             .unwrap_or_default();
@@ -506,7 +522,7 @@ impl Accounts {
     /// `default` first, then the others by name.
     pub fn list(&self, tool: Tool) -> Vec<Account> {
         let mut out = vec![self.account(tool, DEFAULT)];
-        if let Some(m) = self.index.accounts.get(tool.name()) {
+        if let Some(m) = self.known(tool) {
             out.extend(
                 m.keys()
                     .filter(|n| n.as_str() != DEFAULT)
@@ -517,11 +533,7 @@ impl Accounts {
     }
 
     pub fn get(&self, tool: Tool, name: &str) -> Result<Account, AccountError> {
-        let known = self
-            .index
-            .accounts
-            .get(tool.name())
-            .is_some_and(|m| m.contains_key(name));
+        let known = self.known(tool).is_some_and(|m| m.contains_key(name));
         if name == DEFAULT || known {
             Ok(self.account(tool, name))
         } else {
@@ -546,11 +558,7 @@ impl Accounts {
             .get(tool.name())
             .filter(|n| {
                 n.as_str() == DEFAULT
-                    || self
-                        .index
-                        .accounts
-                        .get(tool.name())
-                        .is_some_and(|m| m.contains_key(n.as_str()))
+                    || self.known(tool).is_some_and(|m| m.contains_key(n.as_str()))
             })
             .map_or(DEFAULT, String::as_str);
         self.account(tool, name)
@@ -558,6 +566,7 @@ impl Accounts {
 
     /// Makes `name` the account new windows use.
     pub fn use_account(&mut self, tool: Tool, name: &str) -> Result<Account, AccountError> {
+        only_one(tool)?;
         let a = self.get(tool, name)?;
         if name == DEFAULT {
             self.index.active.remove(tool.name());
@@ -579,6 +588,7 @@ impl Accounts {
         label: Option<&str>,
         default_home: Option<&Path>,
     ) -> Result<Account, AccountError> {
+        only_one(tool)?;
         check_name(name)?;
         if name == DEFAULT || self.get(tool, name).is_ok() {
             return Err(AccountError::Exists(tool.title(), name.to_owned()));
@@ -661,6 +671,7 @@ impl Accounts {
         name: &str,
         meta: Meta,
     ) -> Result<Account, AccountError> {
+        only_one(tool)?;
         self.get(tool, name)?;
         self.index
             .accounts
@@ -670,6 +681,14 @@ impl Accounts {
         self.save()?;
         Ok(self.account(tool, name))
     }
+}
+
+/// Refuses what is about several accounts for a CLI that has one.
+pub fn only_one(tool: Tool) -> Result<(), AccountError> {
+    if tool.by_hand() {
+        return Err(AccountError::OnlyOne);
+    }
+    Ok(())
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -688,6 +707,7 @@ fn share(tool: Tool, from: &Path, to: &Path) -> io::Result<()> {
         Tool::Claude => (CLAUDE_SHARED, &[]),
         Tool::Codex => (CODEX_SHARED, CODEX_COPIED),
         Tool::Gemini => (GEMINI_SHARED, GEMINI_COPIED),
+        Tool::Antigravity => (&[], &[]),
     };
     for name in linked {
         let src = from.join(name);
@@ -925,6 +945,45 @@ mod tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    /// Google's program keeps one sign-in: a second account would share it.
+    #[test]
+    fn antigravity_has_one_account() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = Tool::Antigravity;
+        let mut all = Accounts::load(dir.path()).expect("loads");
+        let refused = |r: Result<Account, AccountError>| {
+            assert!(matches!(r, Err(AccountError::OnlyOne)), "{r:?}");
+        };
+        refused(all.add(tool, "work", None, None));
+        refused(all.use_account(tool, DEFAULT));
+        refused(all.set_meta(tool, DEFAULT, Meta::default()));
+        assert!(!dir.path().join("accounts").exists(), "nothing was made");
+        // One that somebody wrote into the list is no way around it.
+        std::fs::create_dir(dir.path().join("accounts")).expect("mkdir");
+        std::fs::write(
+            dir.path().join("accounts/accounts.toml"),
+            "[active]\nantigravity = \"work\"\n[accounts.antigravity.work]\n",
+        )
+        .expect("write");
+        let mut all = Accounts::load(dir.path()).expect("loads");
+        assert!(all.active(tool).is_default());
+        assert_eq!(all.list(tool).len(), 1);
+        assert!(all.get(tool, "work").is_err());
+        refused(all.use_account(tool, "work"));
+
+        let one = all.active(tool);
+        assert_eq!(one.env(), []);
+        assert!(!one.isolated() && key_variable(tool).is_none());
+        // Nothing moves its folder, not what moves Gemini CLI's.
+        let get = |k: &str| (k == "GEMINI_CLI_HOME").then(|| "/elsewhere".to_owned());
+        assert_eq!(
+            one.home(&get, Some(Path::new("home"))),
+            Some(Path::new("home").join(GEMINI_DIR).join("config"))
+        );
+        // Whether it is signed in says its own command, and only when asked.
+        assert_eq!(one.signed_in(&get, Some(dir.path())), "");
     }
 
     #[test]

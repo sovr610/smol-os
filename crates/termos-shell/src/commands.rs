@@ -445,10 +445,13 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         name: "agent.install",
-        description: "Install Claude Code or Codex CLI (checked download)",
+        description: "Install Claude Code, Codex, Gemini or Antigravity CLI (checked)",
         arg: Some("claude"),
     },
-    info("agent.update", "Update Claude Code and Codex CLI"),
+    info(
+        "agent.update",
+        "Update the coding CLIs that TermOS installed",
+    ),
     CommandInfo {
         name: "account.use",
         description: "Use another Claude Code or Codex account",
@@ -1000,13 +1003,13 @@ impl FromStr for Command {
             "agent.external" => match arg {
                 Some(a) => Ok(Command::AgentExternal(a.to_owned())),
                 None => Err(CommandError(
-                    "`agent.external` needs a name: claude, codex, gemini, aider, opencode or one from [agents.external]".into(),
+                    "`agent.external` needs a name: claude, codex, gemini, antigravity, aider, opencode or one from [agents.external]".into(),
                 )),
             },
             "agent.install" => match arg {
                 Some(a) => Ok(Command::AgentInstall(a.to_owned())),
                 None => Err(CommandError(
-                    "`agent.install` needs a name: claude or codex".into(),
+                    "`agent.install` needs a name: claude, codex, gemini or antigravity".into(),
                 )),
             },
             "agent.update" => no_arg(Command::AgentUpdate),

@@ -52,6 +52,13 @@ const BUILTIN: &[(&str, &str, &str, &[&str], &str)] = &[
         "https://github.com/google-gemini/gemini-cli",
     ),
     (
+        "antigravity",
+        "agy",
+        "Antigravity CLI",
+        &["~/.gemini"],
+        "https://antigravity.google/product/antigravity-cli",
+    ),
+    (
         "aider",
         "aider",
         "aider",
@@ -205,6 +212,7 @@ mod tests {
             [PathBuf::from("~/.claude"), PathBuf::from("~/.claude.json")]
         );
         assert!(!p["codex"].sandbox);
+        assert_eq!(p["antigravity"].command, ["agy"]);
         assert_eq!(p["mine"].command, ["my-agent", "--fast"]);
         assert_eq!(p["mine"].description, "mine");
 

@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `claude` and `codex` in TermOS's windows (M11a, D-097).
 //!
-//! `<data>/bin/claude` and `<data>/bin/codex` (first on every pane's
-//! `PATH`) are links to `termos`, which answers to the name it was
-//! started by: it picks the account (one pinned for the window with
-//! `TERMOS_ACCOUNT_CLAUDE`, else the one in use), points the CLI at that
-//! account's folder, and runs the real program (TermOS's install, else
-//! the next on `PATH`) with the same arguments. A folder the user set
-//! themselves (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) is left alone.
+//! `<data>/bin/claude`, `<data>/bin/codex` and those of the other CLIs that
+//! TermOS installs (first on every pane's `PATH`) are links to `termos`,
+//! which answers to the name it was started by: it picks the account (one
+//! pinned for the window with `TERMOS_ACCOUNT_CLAUDE`, else the one in use),
+//! points the CLI at that account's folder, and runs the real program
+//! (TermOS's install, else the next on `PATH`) with the same arguments. A
+//! folder the user set themselves (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) is left
+//! alone.
 //!
 //! For TermOS's accounts, credential variables inherited from the
 //! environment that would override the account's own sign-in are dropped,
 //! and an account that uses an API key gets it from TermOS's secret store
 //! (D-112).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -22,6 +23,7 @@ use secrecy::SecretString;
 use termos_core::paths::Paths;
 use termos_core::secret_env::SecretEnv;
 use termos_devkit::accounts::{self, Account};
+use termos_devkit::antigravity;
 use termos_devkit::cli_agents::{self as ca, Tool};
 
 /// The CLI this process was started as, by its link's name.
@@ -53,36 +55,37 @@ pub(crate) struct Launch {
     pub account: Option<Account>,
 }
 
-/// The real program: TermOS's install, else the first on `path` that is
-/// not TermOS itself (a link like this one).
-fn real_program(paths: &Paths, tool: Tool, path: Option<&OsString>) -> Option<(PathBuf, bool)> {
-    if let Some(i) = ca::installed(&paths.data_dir, tool) {
-        return Some((i.path, true));
-    }
-    let me = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.canonicalize().ok());
-    let ours = ca::bin_dir(&paths.data_dir);
-    std::env::split_paths(path?)
-        .filter(|d| *d != ours)
-        .map(|d| d.join(crate::tos::file_name(tool.name())))
-        .filter(|p| p.is_file())
-        .find(|p| me.is_none() || p.canonicalize().ok() != me)
-        .map(|p| (p, false))
-}
-
-/// Whether a `tool` that is not TermOS's is on `PATH`.
-pub(crate) fn another_on_path(data_dir: &Path, tool: Tool) -> bool {
+/// The programs on `path` that are `tool`: not TermOS itself (a link like
+/// this one), and not Antigravity's editor, which has an `agy` too.
+pub(crate) fn others<'a>(
+    data_dir: &Path,
+    tool: Tool,
+    path: &'a OsStr,
+) -> impl Iterator<Item = PathBuf> + 'a {
     let me = std::env::current_exe()
         .ok()
         .and_then(|e| e.canonicalize().ok());
     let ours = ca::bin_dir(data_dir);
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path)
-            .filter(|d| *d != ours)
-            .map(|d| d.join(crate::tos::file_name(tool.name())))
-            .any(|p| p.is_file() && (me.is_none() || p.canonicalize().ok() != me))
-    })
+    std::env::split_paths(path)
+        .filter(move |d| *d != ours)
+        .map(move |d| d.join(crate::tos::file_name(tool.command())))
+        .filter(|p| p.is_file())
+        .filter(move |p| me.is_none() || p.canonicalize().ok() != me)
+        .filter(move |p| tool != Tool::Antigravity || !antigravity::is_the_editors(p))
+}
+
+/// The real program: TermOS's install, else the first on `path`.
+fn real_program(paths: &Paths, tool: Tool, path: Option<&OsString>) -> Option<(PathBuf, bool)> {
+    if let Some(i) = ca::installed(&paths.data_dir, tool) {
+        return Some((i.path, true));
+    }
+    let found = others(&paths.data_dir, tool, path?).next();
+    found.map(|p| (p, false))
+}
+
+/// Whether a `tool` that is not TermOS's is on `PATH`.
+pub(crate) fn another_on_path(data_dir: &Path, tool: Tool) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| others(data_dir, tool, &path).next().is_some())
 }
 
 /// The first Codex with `--no-daemon`, and with a shared background server
@@ -258,15 +261,17 @@ fn plan_with(
         );
     };
     let mut env = Vec::new();
-    if ours && tool == Tool::Claude {
-        // TermOS updates its copy (`termos agent update`), not Claude Code.
-        env.push(("DISABLE_AUTOUPDATER".to_owned(), "1".to_owned()));
+    if ours && let Some((k, v)) = ca::no_updates(tool) {
+        // TermOS updates its copy (`termos agent update`), not the CLI.
+        env.push((k.to_owned(), v.to_owned()));
     }
     let set = |k: &str| get(k).filter(|v| !v.is_empty());
-    let chosen = account
-        .map(str::to_owned)
-        .or_else(|| set(&pin_variable(tool)).map(|v| v.to_string_lossy().into_owned()));
-    let account = if chosen.is_none() && set(Account::variable(tool)).is_some() {
+    let pinned = || {
+        let pin = set(&pin_variable(tool)).filter(|_| !tool.by_hand())?;
+        Some(pin.to_string_lossy().into_owned())
+    };
+    let chosen = account.map(str::to_owned).or_else(pinned);
+    let account = if chosen.is_none() && Account::variable(tool).and_then(set).is_some() {
         // The user pointed it at a folder themselves.
         None
     } else {
@@ -281,7 +286,9 @@ fn plan_with(
     if let Some(a) = &account {
         env.extend(a.env());
         // Children (a `claude` run from this one) stay on the account.
-        env.push((pin_variable(tool), a.name.clone()));
+        if !tool.by_hand() {
+            env.push((pin_variable(tool), a.name.clone()));
+        }
         // The account's own sign-in, not one inherited from the
         // environment; `default` keeps the environment as it is.
         if a.isolated() {
@@ -307,7 +314,7 @@ fn plan_with(
     })
 }
 
-/// Runs as the `claude` or `codex` shim.
+/// Runs as the shim of `tool`.
 pub(crate) fn main(tool: Tool) -> ExitCode {
     let paths = Paths::detect();
     let launch = match plan(&paths, tool, None) {
@@ -381,9 +388,9 @@ pub(crate) fn ensure(paths: &Paths) {
     let dir = ca::bin_dir(&paths.data_dir);
     for tool in Tool::ALL {
         let available = real_program(paths, tool, std::env::var_os("PATH").as_ref()).is_some();
-        let link = dir.join(crate::tos::file_name(tool.name()));
+        let link = dir.join(crate::tos::file_name(tool.command()));
         if available {
-            if let Err(e) = crate::tos::make_link(&exe, &dir, tool.name()) {
+            if let Err(e) = crate::tos::make_link(&exe, &dir, tool.command()) {
                 tracing::warn!("cannot make {}: {e}", link.display());
             }
         } else if link.exists() {

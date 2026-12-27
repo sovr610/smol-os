@@ -799,7 +799,7 @@ async fn agent_windows_switch_accounts() {
     h.wait_text("AI agents").await;
     // New terminal, New floating terminal, Drop-down terminal, Apps, AI agents.
     h.keys("Down Down Down Down Down Right");
-    h.wait_text("Update Claude Code and Codex").await;
+    h.wait_text("Update the coding CLIs").await;
     let screen = h.screen();
     assert!(screen.contains("Accounts"), "{screen}");
 }

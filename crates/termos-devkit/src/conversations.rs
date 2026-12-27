@@ -224,6 +224,8 @@ pub fn latest(tool: Tool, home: &Path, cwd: &Path) -> Option<Conversation> {
                 relative,
             })
         }
+        // Its folder is not looked into.
+        Tool::Antigravity => None,
         Tool::Gemini => {
             let slug = gemini_project(home, cwd)?;
             let path = newest_jsonl(&home.join("tmp").join(&slug).join("chats"))
@@ -317,6 +319,7 @@ pub fn find(tool: Tool, home: &Path, cwd: &Path, id: &str) -> Option<Conversatio
                 .max_by_key(|p| modified(p))
                 .and_then(found)
         }
+        Tool::Antigravity => None,
         Tool::Gemini => {
             let slug = gemini_project(home, cwd)?;
             newest_jsonl(&home.join("tmp").join(&slug).join("chats"))
@@ -520,6 +523,7 @@ pub fn resume_args(c: &Conversation) -> Vec<String> {
         Tool::Claude => vec!["--resume".into(), c.path.display().to_string()],
         Tool::Codex => vec!["resume".into(), c.id.clone()],
         Tool::Gemini => vec!["--resume".into(), c.id.clone()],
+        Tool::Antigravity => Vec::new(),
     }
 }
 

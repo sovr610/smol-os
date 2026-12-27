@@ -354,8 +354,8 @@ pub struct WorktreeLayout {
     pub name: String,
     pub path: std::path::PathBuf,
     /// The agent in its first pane: an agent CLI (`claude`, `codex`,
-    /// `gemini`, run as the account in use) or `termos` (TermOS's agent);
-    /// `None`: no agent pane.
+    /// `gemini`, `antigravity`, run as the account in use) or `termos`
+    /// (TermOS's agent); `None`: no agent pane.
     pub agent: Option<String>,
     /// Commands each started in a shell pane of their own.
     pub servers: Vec<String>,

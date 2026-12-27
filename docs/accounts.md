@@ -55,13 +55,19 @@ TermOS never sees or stores your password or your subscription's tokens
     licences and Code Assist for GitHub. They need a Google Cloud project:
     set `GOOGLE_CLOUD_PROJECT`.
   - Free, Google AI Pro and Ultra accounts moved to Google's Antigravity
-    CLI on 2026-06-18. TermOS does not install that one yet.
+    CLI on 2026-06-18 (below).
   - A paid Gemini API key works too (below).
 
+- **Antigravity CLI** has one account only, `default`: Google's program keeps
+  one sign-in for each user of the computer. `termos account sign-in antigravity
+  default` runs `agy login`: it opens your browser, or shows a link and asks for
+  the code (over SSH). TermOS keeps no key for it. What to know before you use
+  it: [Antigravity CLI](agents.md#antigravity-cli).
+
 `termos account status` asks each CLI itself (`claude auth status`,
-`codex login status`); Gemini CLI has no such command, so TermOS looks for
-its login file, and for the Google account it names, without reading the
-login.
+`codex login status`, `agy login --status`); Gemini CLI has no such command, so
+TermOS looks for its login file, and for the Google account it names, without
+reading the login.
 
 ## API keys
 

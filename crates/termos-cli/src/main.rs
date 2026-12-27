@@ -13,6 +13,7 @@ mod accounts_cmd;
 mod agent_hooks;
 mod agents;
 mod answers;
+mod antigravity;
 mod background;
 mod check_cmd;
 mod client;

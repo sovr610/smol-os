@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Claude Code and Codex CLI, installed by TermOS (M10d, D-084, D-094).
+//! The coding CLIs that TermOS installs (M10d, D-084, D-094).
 //!
 //! Each vendor's official native binary, downloaded with the system's
 //! `curl` (as mise is, D-053) and checked before it is kept:
@@ -10,6 +10,8 @@
 //! - **Codex CLI** from OpenAI's GitHub releases: the latest release's
 //!   asset for this platform, with the SHA-256 digest GitHub publishes for
 //!   it.
+//! - **Gemini CLI** from Google's GitHub releases, in the same way (D-112).
+//! - **Antigravity CLI** from Google's own server ([`crate::antigravity`]).
 //!
 //! They go to `<data>/agents/<name>/<version>/`, with a link in
 //! `<data>/bin` (first on every pane's `PATH`), and are registered with
@@ -23,7 +25,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::mise::sha256_file;
+use crate::antigravity;
+use crate::mise::{hash_file, sha256_file};
 
 /// Anthropic's release site for Claude Code.
 pub const CLAUDE_RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
@@ -65,10 +68,24 @@ pub enum Tool {
     /// Gemini CLI (M11d, D-112): Google's JavaScript bundle, run by the
     /// Node.js mise installs.
     Gemini,
+    /// Google's Antigravity CLI: only the user drives it (D-156).
+    Antigravity,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 3] = [Tool::Claude, Tool::Codex, Tool::Gemini];
+    /// What TermOS installs, in the order in which it looks for one to open
+    /// by itself: who has another one is not sent to Google's terms.
+    pub const ALL: [Tool; 4] = [Tool::Claude, Tool::Codex, Tool::Gemini, Tool::Antigravity];
+
+    /// Those that can have several accounts, whose conversations TermOS finds
+    /// and whose hooks it registers.
+    pub const WITH_ACCOUNTS: [Tool; 3] = [Tool::Claude, Tool::Codex, Tool::Gemini];
+
+    /// Whether only the user types into it and signs in there. TermOS opens
+    /// it, and does nothing else with it.
+    pub fn by_hand(self) -> bool {
+        self == Tool::Antigravity
+    }
 
     /// The name in commands (`termos agent install claude`).
     pub fn name(self) -> &'static str {
@@ -76,6 +93,15 @@ impl Tool {
             Tool::Claude => "claude",
             Tool::Codex => "codex",
             Tool::Gemini => "gemini",
+            Tool::Antigravity => "antigravity",
+        }
+    }
+
+    /// What one types in a shell to start it.
+    pub fn command(self) -> &'static str {
+        match self {
+            Tool::Antigravity => "agy",
+            _ => self.name(),
         }
     }
 
@@ -84,6 +110,7 @@ impl Tool {
             Tool::Claude => "Claude Code",
             Tool::Codex => "Codex CLI",
             Tool::Gemini => "Gemini CLI",
+            Tool::Antigravity => "Antigravity CLI",
         }
     }
 
@@ -93,12 +120,14 @@ impl Tool {
         match self {
             Tool::Gemini if cfg!(windows) => "gemini.cmd".to_owned(),
             Tool::Gemini => "gemini".to_owned(),
-            _ => exe(self.name()),
+            _ => exe(self.command()),
         }
     }
 
+    /// By its name, or by that of its program.
     pub fn from_name(name: &str) -> Option<Tool> {
-        Tool::ALL.into_iter().find(|t| t.name() == name)
+        let mut all = Tool::ALL.into_iter();
+        all.find(|t| t.name() == name || t.command() == name)
     }
 }
 
@@ -137,7 +166,7 @@ impl Platform {
         }
     }
 
-    fn describe(self) -> String {
+    pub(crate) fn describe(self) -> String {
         format!(
             "{} {}{}",
             self.os,
@@ -187,14 +216,44 @@ pub enum Packing {
     Zip,
 }
 
+/// What a download is checked against, in lowercase hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sum {
+    Sha256(String),
+    Sha512(String),
+}
+
+impl Sum {
+    pub(crate) fn sha256(hex: &str) -> Result<Self, AgentError> {
+        check_hex(hex, 64).map(Self::Sha256)
+    }
+
+    pub(crate) fn sha512(hex: &str) -> Result<Self, AgentError> {
+        check_hex(hex, 128).map(Self::Sha512)
+    }
+
+    pub fn hex(&self) -> &str {
+        match self {
+            Self::Sha256(hex) | Self::Sha512(hex) => hex,
+        }
+    }
+
+    /// The same sum of `file`.
+    fn of(&self, file: &Path) -> io::Result<String> {
+        match self {
+            Self::Sha256(_) => sha256_file(file),
+            Self::Sha512(_) => hash_file::<sha2::Sha512>(file),
+        }
+    }
+}
+
 /// A release to install.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub tool: Tool,
     pub version: String,
     pub url: String,
-    /// Lowercase hex.
-    pub sha256: String,
+    pub sum: Sum,
     pub packing: Packing,
     /// For an archive: the program's name in it (an archive can hold
     /// helper programs too).
@@ -296,9 +355,8 @@ pub fn claude_release(
         .and_then(Value::as_str)
         .ok_or_else(|| {
             AgentError::Unsupported("Claude Code", format!("{plat}, not in the manifest"))
-        })?
-        .to_ascii_lowercase();
-    check_hex(&sha256)?;
+        })?;
+    let sum = Sum::sha256(sha256)?;
     Ok(Release {
         tool: Tool::Claude,
         url: format!(
@@ -310,7 +368,7 @@ pub fn claude_release(
             }
         ),
         version,
-        sha256,
+        sum,
         packing: Packing::Plain,
         inner: None,
         package: false,
@@ -377,13 +435,13 @@ pub fn codex_release(
             AgentError::Unsupported("Codex CLI", format!("{triple}, not in release {tag}"))
         })?;
     let whole = asset.get("name").and_then(Value::as_str) == Some(&package);
-    let (url, sha256) = github_download(asset)?;
+    let (url, sum) = github_download(asset)?;
     let exe = if platform.os == "windows" { ".exe" } else { "" };
     Ok(Release {
         tool: Tool::Codex,
         version,
         url,
-        sha256,
+        sum,
         packing,
         inner: Some(if whole {
             format!("codex{exe}")
@@ -396,7 +454,7 @@ pub fn codex_release(
 
 /// A GitHub release asset's HTTPS download and the SHA-256 GitHub gives
 /// for it (an asset without one is refused).
-fn github_download(asset: &Value) -> Result<(String, String), AgentError> {
+fn github_download(asset: &Value) -> Result<(String, Sum), AgentError> {
     let url = asset
         .get("browser_download_url")
         .and_then(Value::as_str)
@@ -415,10 +473,8 @@ fn github_download(asset: &Value) -> Result<(String, String), AgentError> {
                     .and_then(Value::as_str)
                     .unwrap_or("the asset")
             ))
-        })?
-        .to_ascii_lowercase();
-    check_hex(&sha256)?;
-    Ok((url, sha256))
+        })?;
+    Ok((url, Sum::sha256(sha256)?))
 }
 
 /// Gemini CLI's release: its JavaScript bundle (`gemini-cli-bundle.zip`),
@@ -458,12 +514,12 @@ pub fn gemini_release(
         .ok_or_else(|| {
             AgentError::Release(format!("release {tag} has no gemini-cli-bundle.zip"))
         })?;
-    let (url, sha256) = github_download(asset)?;
+    let (url, sum) = github_download(asset)?;
     Ok(Release {
         tool: Tool::Gemini,
         version,
         url,
-        sha256,
+        sum,
         packing: Packing::Zip,
         inner: Some(GEMINI_SCRIPT.to_owned()),
         package: false,
@@ -495,7 +551,7 @@ pub fn gemini_launcher(node: &Path, script: &Path) -> String {
 }
 
 /// A version is a plain name: it becomes part of URLs and a folder.
-fn check_version(v: &str) -> Result<(), AgentError> {
+pub(crate) fn check_version(v: &str) -> Result<(), AgentError> {
     let plain = !v.is_empty()
         && v.len() <= 64
         && v.starts_with(|c: char| c.is_ascii_digit())
@@ -508,9 +564,9 @@ fn check_version(v: &str) -> Result<(), AgentError> {
     }
 }
 
-fn check_hex(sha: &str) -> Result<(), AgentError> {
-    if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(())
+fn check_hex(sha: &str, digits: usize) -> Result<String, AgentError> {
+    if sha.len() == digits && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(sha.to_ascii_lowercase())
     } else {
         Err(AgentError::Release(format!("checksum {sha:?}")))
     }
@@ -527,6 +583,9 @@ pub fn release(
         Tool::Claude => claude_release(fetch, platform, version),
         Tool::Codex => codex_release(fetch, platform, version),
         Tool::Gemini => gemini_release(fetch, platform, version),
+        Tool::Antigravity => {
+            antigravity::release(fetch, platform, antigravity::has_glibc(), version)
+        }
     }
 }
 
@@ -622,22 +681,36 @@ pub fn install_with(
     std::fs::create_dir_all(&root)?;
     let work = root.join(format!(".{}.partial", release.version));
     let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)?;
+    let got = install_by_way_of(&work, fetch, &root, release, node, say);
+    if got.is_err() {
+        // It can be large, and the disk full.
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    got
+}
+
+/// [`install_with`], in the folder `work` first.
+fn install_by_way_of(
+    work: &Path,
+    fetch: &dyn Fetch,
+    root: &Path,
+    release: &Release,
+    node: Option<&Path>,
+    say: &mut dyn FnMut(&str),
+) -> Result<Installed, AgentError> {
+    let tool = release.tool;
+    std::fs::create_dir_all(work)?;
     let download = work.join("download");
     say(&format!(
         "downloading {} {}…",
         tool.title(),
         release.version
     ));
-    if let Err(e) = fetch.file(&release.url, &download) {
-        let _ = std::fs::remove_dir_all(&work);
-        return Err(e);
-    }
-    let got = sha256_file(&download)?;
-    if got != release.sha256 {
-        let _ = std::fs::remove_dir_all(&work);
+    fetch.file(&release.url, &download)?;
+    let got = release.sum.of(&download)?;
+    if got != release.sum.hex() {
         return Err(AgentError::Checksum {
-            expected: release.sha256.clone(),
+            expected: release.sum.hex().to_owned(),
             got,
         });
     }
@@ -646,38 +719,35 @@ pub fn install_with(
     let target = root.join(&release.version);
     match release.packing {
         Packing::Zip if tool == Tool::Gemini => {
-            unpack_zip(&download, &work)?;
+            unpack_zip(&download, work)?;
             let _ = std::fs::remove_file(&download);
-            let Some(script) = find_file(&work, GEMINI_SCRIPT, 3) else {
-                let _ = std::fs::remove_dir_all(&work);
+            let Some(script) = find_file(work, GEMINI_SCRIPT, 3) else {
                 return Err(AgentError::Release(format!(
                     "the bundle has no {GEMINI_SCRIPT}; nothing was installed"
                 )));
             };
             // Where it will be once the folder is in place.
-            let relative = script.strip_prefix(&work).unwrap_or(&script).to_owned();
+            let relative = script.strip_prefix(work).unwrap_or(&script).to_owned();
             let node = node.unwrap_or(Path::new("node"));
             std::fs::write(&program, gemini_launcher(node, &target.join(relative)))?;
         }
         Packing::Plain => std::fs::rename(&download, &program)?,
         Packing::TarGz | Packing::Zip => {
             if release.packing == Packing::Zip {
-                unpack_zip(&download, &work)?;
+                unpack_zip(&download, work)?;
             } else {
-                unpack(&download, &work)?;
+                unpack(&download, work)?;
             }
             let _ = std::fs::remove_file(&download);
             if release.package && !work.join("bin").join(tool.program()).is_file() {
-                let _ = std::fs::remove_dir_all(&work);
                 return Err(AgentError::Release(format!(
                     "the package has no bin/{}; nothing was installed",
                     tool.program()
                 )));
             }
             // The program by its exact name; helpers beside it stay.
-            let inner = release.inner.as_deref().unwrap_or(tool.name());
-            let Some(found) = find_file(&work, inner, 3) else {
-                let _ = std::fs::remove_dir_all(&work);
+            let inner = release.inner.as_deref().unwrap_or(tool.command());
+            let Some(found) = find_file(work, inner, 3) else {
                 return Err(AgentError::Release(format!(
                     "the archive has no {inner}; nothing was installed"
                 )));
@@ -690,14 +760,14 @@ pub fn install_with(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let program = program_in(&work, tool).unwrap_or(program);
+        let program = program_in(work, tool).unwrap_or(program);
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
     }
     let _ = std::fs::remove_dir_all(&target);
-    std::fs::rename(&work, &target)?;
+    std::fs::rename(work, &target)?;
     std::fs::write(root.join("current"), format!("{}\n", release.version))?;
     // Older versions go (one still running stays until next time).
-    if let Ok(entries) = std::fs::read_dir(&root) {
+    if let Ok(entries) = std::fs::read_dir(root) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if e.path().is_dir() && name != release.version && !name.starts_with('.') {
@@ -806,6 +876,32 @@ pub fn mcp_register(tool: Tool, program: &Path, termos: &Path) -> Option<Vec<Vec
                 "serve".into(),
             ],
         ]),
+        // Through its own command: its file can hold comments, and keys of
+        // other servers.
+        Tool::Antigravity => Some(vec![
+            vec![p.clone(), "mcp".into(), "remove".into(), "termos".into()],
+            vec![
+                p,
+                "mcp".into(),
+                "add".into(),
+                "termos".into(),
+                "--".into(),
+                t,
+                "mcp".into(),
+                "serve".into(),
+            ],
+        ]),
+        Tool::Codex | Tool::Gemini => None,
+    }
+}
+
+/// The variable that keeps `tool` from updating itself: TermOS updates the
+/// copy it has installed. Gemini CLI has a setting for it.
+pub fn no_updates(tool: Tool) -> Option<(&'static str, &'static str)> {
+    match tool {
+        Tool::Claude => Some(("DISABLE_AUTOUPDATER", "1")),
+        // Before 1.6.2 it knew no other word.
+        Tool::Antigravity => Some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true")),
         Tool::Codex | Tool::Gemini => None,
     }
 }
@@ -940,16 +1036,13 @@ pub fn claude_settings(
 /// file's text); only that one entry is looked at.
 pub fn registered(tool: Tool, settings: &str) -> bool {
     match tool {
-        Tool::Claude => serde_json::from_str::<Value>(settings)
+        Tool::Claude | Tool::Gemini | Tool::Antigravity => serde_json::from_str::<Value>(settings)
             .ok()
             .is_some_and(|v| v.pointer("/mcpServers/termos").is_some()),
         Tool::Codex => settings
             .parse::<toml_edit::DocumentMut>()
             .ok()
             .is_some_and(|d| d.get("mcp_servers").and_then(|s| s.get("termos")).is_some()),
-        Tool::Gemini => serde_json::from_str::<Value>(settings)
-            .ok()
-            .is_some_and(|v| v.pointer("/mcpServers/termos").is_some()),
     }
 }
 
@@ -1213,6 +1306,8 @@ fn base_hook_events(tool: Tool) -> &'static [&'static str] {
             "Notification",
             "AfterAgent",
         ],
+        // It says itself how it stands (OSC 7501).
+        Tool::Antigravity => &[],
     }
 }
 
@@ -1220,7 +1315,7 @@ fn base_hook_events(tool: Tool) -> &'static [&'static str] {
 /// Gemini CLI's `settings.json`, Codex's `hooks.json`.
 pub fn hooks_file(tool: Tool) -> &'static str {
     match tool {
-        Tool::Codex => "hooks.json",
+        Tool::Codex | Tool::Antigravity => "hooks.json",
         Tool::Claude | Tool::Gemini => "settings.json",
     }
 }
@@ -1364,7 +1459,7 @@ fn hook_for(termos: &Path, tool: Tool, event: &str, form: HookForm) -> Value {
             hook["statusMessage"] = Value::from("asking you in TermOS");
         }
         Tool::Codex => hook["timeout"] = Value::from(3),
-        Tool::Gemini => {}
+        Tool::Gemini | Tool::Antigravity => {}
     }
     hook
 }
@@ -1494,6 +1589,33 @@ mod tests {
         arch: "x86_64",
         musl: false,
     };
+
+    #[test]
+    fn each_cli_is_known_by_its_name_and_its_program() {
+        for tool in Tool::ALL {
+            assert_eq!(Tool::from_name(tool.name()), Some(tool));
+            assert_eq!(Tool::from_name(tool.command()), Some(tool));
+            assert!(tool.program().starts_with(tool.command()), "{tool:?}");
+        }
+        assert_eq!(Tool::from_name("agy"), Some(Tool::Antigravity));
+        assert_eq!(Tool::Antigravity.name(), "antigravity");
+        assert_eq!(dir(Path::new("d"), Tool::Antigravity).file_name(), {
+            Some("antigravity".as_ref())
+        });
+        // Which has an account, hooks and conversations TermOS knows of, and
+        // which only the user drives.
+        for tool in Tool::ALL {
+            assert_ne!(Tool::WITH_ACCOUNTS.contains(&tool), tool.by_hand());
+            assert_eq!(hook_events(tool, HookForm::default()).is_empty(), {
+                tool.by_hand()
+            });
+        }
+        assert_eq!(
+            no_updates(Tool::Antigravity),
+            Some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true"))
+        );
+        assert_eq!(no_updates(Tool::Codex), None);
+    }
 
     #[test]
     fn platforms_are_named_as_each_vendor_names_them() {
@@ -1803,7 +1925,7 @@ mod tests {
         let r = latest(&f, Tool::Codex, LINUX).expect("release");
         assert_eq!(r.version, "0.166.0");
         assert_eq!(r.packing, Packing::TarGz);
-        assert_eq!(r.sha256, "a".repeat(64));
+        assert_eq!(r.sum, Sum::Sha256("a".repeat(64)));
         assert!(r.url.ends_with("/codex-x86_64-unknown-linux-musl.tar.gz"));
         // A version asked for is looked up by its tag.
         let err = super::release(&f, Tool::Codex, LINUX, Some("0.1.0")).expect_err("not recorded");
@@ -2025,6 +2147,15 @@ mod tests {
             "/d/claude mcp add --scope user termos -- /opt/termos/termos mcp serve"
         );
         assert!(mcp_register(Tool::Codex, Path::new("/d/codex"), termos).is_none());
+        let lines = mcp_register(Tool::Antigravity, Path::new("/d/agy"), termos);
+        let lines: Vec<String> = lines.expect("lines").iter().map(|l| l.join(" ")).collect();
+        assert_eq!(
+            lines,
+            [
+                "/d/agy mcp remove termos",
+                "/d/agy mcp add termos -- /opt/termos/termos mcp serve"
+            ]
+        );
         let before = "# my settings\nmodel = \"fixture-model\"\n\n[mcp_servers.other]\ncommand = \"other\"\n";
         let after = codex_config(before, termos).expect("edited");
         assert!(

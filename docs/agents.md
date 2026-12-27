@@ -557,7 +557,9 @@ termos agent install gemini
 ```
 
 Or open **◆ Menu → AI agents → Claude Code** (or Codex CLI, Gemini CLI):
-when it is not installed, its window offers to install it.
+when it is not installed, its window offers to install it. Google's
+Antigravity CLI is there too, with a few things to know first:
+[Antigravity CLI](#antigravity-cli).
 
 - **What you get:** each vendor's own program. Claude Code comes from
   Anthropic's release site, Codex CLI from OpenAI's GitHub releases, Gemini
@@ -571,20 +573,20 @@ when it is not installed, its window offers to install it.
   publishes (Claude Code's release manifest; GitHub's digest for the Codex
   and Gemini CLI files). A mismatch installs nothing.
 - **Where:** `~/.local/share/termos/agents/` (Windows:
-  `%LOCALAPPDATA%\termos\data\agents`), with `claude`, `codex` and `gemini` in
-  TermOS's own `bin` folder, which comes first on `PATH` in every TermOS
-  window.
+  `%LOCALAPPDATA%\termos\data\agents`), with `claude`, `codex`, `gemini` and
+  `agy` in TermOS's own `bin` folder, which comes first on `PATH` in every
+  TermOS window.
 - **A given version:** `termos agent install claude@2.1.90`.
-- **Needs `curl`** (and `tar` for Codex), which Linux, macOS, Windows 10
+- **Needs `curl`** (and `tar` for Codex and Antigravity CLI), which Linux, macOS, Windows 10
   and later, and TermOS's bare-metal images have.
 
 ```bash
 termos agent status          # versions, and whether the MCP server is registered
-termos agent update          # both, or `termos agent update codex`
+termos agent update          # all it installed, or `termos agent update codex`
 termos agent remove codex    # your sign-in and settings stay in ~/.codex
 ```
 
-**◆ Menu → AI agents → Update Claude Code and Codex** does the same as
+**◆ Menu → AI agents → Update the coding CLIs** does the same as
 `termos agent update`. Claude Code's own updater is off for TermOS's copy, so
 its updates go through the same check. (Windows opened before you first
 installed it get that setting the next time TermOS starts.)
@@ -599,6 +601,88 @@ use the server anyway:
 [agents]
 codex-daemon = true
 ```
+
+### Antigravity CLI
+
+Google's coding agent for personal Google accounts, `agy`. TermOS installs it
+and opens it. What happens in it is up to you: you sign in, and you type.
+
+```bash
+termos agent install antigravity
+```
+
+**Before it installs it, TermOS tells you this, once, and asks:**
+
+- **Google decides who may use it.** [Its terms](https://antigravity.google/terms)
+  (point 6) allow running the unchanged program inside another one. Even so,
+  some people report that Google closed Antigravity for them. Google says that
+  the rest of the Google account is not touched, and that you can appeal.
+- **Google's staff may read what you write there,** unless you switch "Enable
+  Telemetry" off: the program asks at its first start, and `/config` has it
+  later. Some of it Google uses either way. Models of other companies can need
+  it switched on.
+- **Who installs it accepts Google's terms.** They say so at their head.
+
+Only `y` installs it. For scripts there is `--yes`.
+
+**What TermOS does for it:**
+
+- **Opens it:** from ◆ Menu → AI agents, the [start page](ai-start.md), as a
+  [worktree's](worktrees.md) agent, with `agent.external antigravity`, or with
+  `agy` in any TermOS window.
+- **Adds its own MCP server** (`agy mcp add`) and [skills](skills.md). Google's
+  command writes `~/.gemini/config/mcp_config.json` anew, without comments you
+  may have there.
+- **Shows how it stands** in the [list of agents](center.md) and on the tabs. It
+  says so itself; TermOS adds no hooks.
+- **Updates it** with `termos agent update`. Its own updater is off for the copy
+  that TermOS installed. One you installed yourself is used as it is.
+
+**What it leaves to you:**
+
+- **Every message.** What the start page, a new worktree or a review would give
+  an agent as its first message is put on the clipboard, and TermOS says which
+  key pastes it. What you send to one that is open ("Ask an agent", a review, a
+  saved command) is pasted there, and you press Enter.
+- **Nobody else types there:** not another agent through TermOS's tools, and not
+  a script with `tos` or `termos msg`. They are told why. That holds for its
+  window, and for a shell in which you started it. Nor can they have your keys
+  go to several panes with it among them; you can (`C-b S`).
+- **The sign-in.** `agy` asks for it at its first start.
+  `termos account sign-in antigravity default` runs `agy login`, and
+  `termos account status antigravity` asks `agy login --status` (both need
+  version 1.5.28 or newer). TermOS never reads the sign-in. With an API key
+  instead of an account Google's command says that you are not signed in.
+- **One account.** Google's program keeps one sign-in for each user of the
+  computer, together with Antigravity's editor and app. So there are no
+  [accounts](accounts.md) to add or to switch, and no key.
+- **Going on after a [restore](sessions.md).** The window comes back empty;
+  `/resume` in it brings the conversation back.
+
+TermOS never starts it for work of its own: it is no backend of the
+[harness](harness.md). Its limits and tokens are not in the usage window, its
+conversations not in [the days](review.md#what-agents-did-each-day), and its
+turns cannot be [taken back](undo.md).
+
+**Good to know:**
+
+- On Linux it needs glibc in its usual place: there is none for Alpine, NixOS
+  and TermOS's own images.
+- It is large: about 130 MB to load on Linux, and 380 MB on the disk.
+- The download is checked against the SHA-512 in Google's list of the release.
+  That list is on the same server, and Google signs neither.
+- TermOS takes the newest release there. That can be a day ahead of what
+  Google's own updater offers. `termos agent install antigravity@1.6.4` takes
+  that one.
+- Antigravity's editor brings an `agy` of its own, which opens the editor.
+  TermOS passes over it. Once the CLI is installed, `agy` in a TermOS window is
+  the CLI.
+- Another agent can start `agy -p` in a shell of its own, which Google's terms
+  allow. TermOS does not hinder that; a rule in that agent's settings can.
+  What it types into a shell right behind `agy`, before the program is there,
+  is not held back either.
+- **Not tried by us:** signing in, and a conversation. TermOS's tests have no
+  Google account.
 
 ### Allow and Deny from one place
 
@@ -666,7 +750,8 @@ so they can work with your desktop:
   can be typed into its window through TermOS's control socket: not by
   another agent's tools, and not by a script with `tos` or `termos msg`. And
   only your own key or click answers one in the
-  [command center](center.md#the-list-of-agents).
+  [command center](center.md#the-list-of-agents). Into
+  [Antigravity CLI](#antigravity-cli) nothing is typed that way at any time.
 - **TermOS's own rules,** on top:
 
   ```toml
@@ -785,6 +870,7 @@ command-line agent in a floating terminal window, in the focused pane's folder:
 | `claude` | Claude Code (`claude`) |
 | `codex` | Codex CLI (`codex`) |
 | `gemini` | Gemini CLI (`gemini`) |
+| `antigravity` | [Antigravity CLI](#antigravity-cli) (`agy`) |
 | `aider` | aider |
 | `opencode` | opencode |
 

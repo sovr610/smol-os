@@ -504,7 +504,7 @@ pub(crate) fn unregister(account: &Account) -> anyhow::Result<bool> {
 /// Registers the hooks with `account` unless they are there, quietly:
 /// for agent windows started before this TermOS had hooks (D-116).
 pub(crate) fn ensure(config: &termos_core::config::Config, account: &Account) {
-    if !config.agents.hooks.register {
+    if !config.agents.hooks.register || account.tool.by_hand() {
         return;
     }
     match register(account) {
@@ -530,7 +530,7 @@ pub(crate) fn refresh(paths: &Paths, config: &termos_core::config::Config) {
         return;
     };
     let is_another = |p: &std::path::PathBuf| *p != termos && p.exists();
-    for account in Tool::ALL.iter().flat_map(|t| all.list(*t)) {
+    for account in Tool::WITH_ACCOUNTS.iter().flat_map(|t| all.list(*t)) {
         let has = file_of(&account).and_then(|f| read(&f).ok());
         let programs = has.map(|text| ca::hook_programs(&text)).unwrap_or_default();
         if programs.is_empty() || programs.iter().any(is_another) {
@@ -551,8 +551,12 @@ pub(crate) fn command(paths: &Paths, remove: bool, name: Option<&str>) -> anyhow
             Tool::from_name(n)
                 .with_context(|| format!("no coding CLI named {n} (claude, codex or gemini)"))?,
         ],
-        None => Tool::ALL.to_vec(),
+        None => Tool::WITH_ACCOUNTS.to_vec(),
     };
+    if tools.iter().any(|t| t.by_hand()) {
+        say("Antigravity CLI tells TermOS itself how it stands: it needs no hooks");
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut failed = false;
     for tool in tools {
         for account in accounts(paths)?.list(tool) {

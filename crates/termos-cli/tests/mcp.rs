@@ -368,7 +368,10 @@ fn registers_with_claude_code_and_codex() {
     .expect("write");
     let codex = bin.path().join("codex");
     std::fs::write(&codex, "#!/bin/sh\nexit 0\n").expect("write");
-    for p in [&claude, &codex] {
+    // Never the machine's own.
+    let agy = bin.path().join("agy");
+    std::fs::write(&agy, "#!/bin/sh\nexit 0\n").expect("write");
+    for p in [&claude, &codex, &agy] {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     }
     let codex_home = bin.path().join("codex-home");

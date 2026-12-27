@@ -9,6 +9,7 @@
 //! - a writer that delivers input, so a child that stops reading can never
 //!   block the desktop.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
@@ -404,6 +405,16 @@ impl PtyPane {
         proc_comm(self.foreground_pid()?)
     }
 
+    /// The names of the foreground program and of those it runs in the
+    /// foreground: behind `sh -c`, or a program that starts another and waits,
+    /// [`PtyPane::foreground_name`] says nothing of that one. What one that
+    /// `ends` names has started is its own affair, and left out. (Looks at all
+    /// processes: not while drawing.)
+    pub fn programs_in_front(&self, ends: impl Fn(&str) -> bool) -> Vec<String> {
+        let leader = self.foreground_pid();
+        leader.map_or_else(Vec::new, |l| in_front(&processes(), l, &ends))
+    }
+
     /// Working directory of the foreground program, now: the user may have
     /// typed `cd` a moment ago. (Asked for when something is opened, not
     /// while drawing.)
@@ -509,6 +520,74 @@ impl Drop for PtyPane {
     }
 }
 
+/// A process, as far as it matters for who has a terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Process {
+    pid: u32,
+    parent: u32,
+    /// Its process group; Windows has none: 0.
+    group: u32,
+    name: String,
+}
+
+/// [`PtyPane::programs_in_front`]: those in the group of `leader`, and on
+/// Windows those below it.
+fn in_front(all: &[Process], leader: u32, ends: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let by_pid: HashMap<u32, &Process> = all.iter().map(|p| (p.pid, p)).collect();
+    // A leader can have ended: its group keeps its number.
+    let group = by_pid.get(&leader).map_or(leader, |l| l.group);
+    let is_there = |p: &&Process| {
+        let mut at = *p;
+        // Windows gives numbers anew: parents can go round in a circle.
+        for _ in 0..64 {
+            if at.pid == leader {
+                return true;
+            }
+            match by_pid.get(&at.parent) {
+                Some(up) if up.group == group && ends(&up.name) => return false,
+                Some(up) if up.group == group => at = up,
+                // The shell's: a pipeline has its first program as leader.
+                _ => return group != 0,
+            }
+        }
+        false
+    };
+    let there = all.iter().filter(|p| p.group == group).filter(is_there);
+    there.map(|p| p.name.clone()).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn processes() -> Vec<Process> {
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok())
+        .filter_map(|e| std::fs::read(e.path().join("stat")).ok())
+        .filter_map(|stat| parse_stat(&String::from_utf8_lossy(&stat)))
+        .collect()
+}
+
+/// `/proc/PID/stat`: `PID (NAME) STATE PARENT GROUP …`. The name can hold
+/// anything.
+#[cfg(target_os = "linux")]
+fn parse_stat(stat: &str) -> Option<Process> {
+    let (pid, rest) = stat.split_once(" (")?;
+    let (name, rest) = rest.rsplit_once(") ")?;
+    let mut numbers = rest.split(' ').skip(1).map(str::parse);
+    Some(Process {
+        pid: pid.parse().ok()?,
+        parent: numbers.next()?.ok()?,
+        group: numbers.next()?.ok()?,
+        name: name.to_owned(),
+    })
+}
+
+#[cfg(any(target_os = "macos", windows))]
+use os::processes;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn processes() -> Vec<Process> {
+    Vec::new()
+}
+
 #[cfg(target_os = "linux")]
 fn proc_comm(pid: u32) -> Option<String> {
     let read = |path: &str| {
@@ -563,6 +642,8 @@ fn proc_cwd(_pid: u32) -> Option<PathBuf> {
 #[cfg(any(target_os = "macos", windows))]
 mod os {
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
 
     use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -580,14 +661,60 @@ mod os {
             .with_cwd(UpdateKind::Always)
     }
 
-    fn foreground(pid: u32, p: &Process) -> Foreground {
+    /// Its name, without `.exe`.
+    fn name(p: &Process) -> String {
         let name = p.name().to_string_lossy();
-        let name = match name.len().checked_sub(4) {
+        match name.len().checked_sub(4) {
             Some(i) if name.is_char_boundary(i) && name[i..].eq_ignore_ascii_case(".exe") => {
                 name[..i].to_owned()
             }
             _ => name.into_owned(),
+        }
+    }
+
+    /// Every process of this computer, as it was a quarter of a second ago at
+    /// most: a look takes time here, and what is sent into a pane needs a few.
+    pub(super) fn processes() -> Arc<[super::Process]> {
+        static LAST: Mutex<Option<(Instant, Arc<[super::Process]>)>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*last {
+            Some((at, all)) if at.elapsed() < Duration::from_millis(250) => Arc::clone(all),
+            _ => {
+                let all: Arc<[super::Process]> = look().into();
+                *last = Some((Instant::now(), Arc::clone(&all)));
+                all
+            }
+        }
+    }
+
+    fn look() -> Vec<super::Process> {
+        #[cfg(target_os = "macos")]
+        let group = |pid: u32| {
+            let pid = rustix::process::Pid::from_raw(i32::try_from(pid).ok()?);
+            let group = rustix::process::getpgid(Some(pid?)).ok()?;
+            u32::try_from(group.as_raw_nonzero().get()).ok()
         };
+        #[cfg(windows)]
+        let group = |_| Some(0);
+        let Ok(mut sys) = System::new() else {
+            return Vec::new();
+        };
+        let what = ProcessRefreshKind::nothing();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
+        let all = sys.processes().iter();
+        all.filter_map(|(pid, p)| {
+            Some(super::Process {
+                pid: pid.as_u32(),
+                parent: p.parent().map_or(0, Pid::as_u32),
+                group: group(pid.as_u32())?,
+                name: name(p),
+            })
+        })
+        .collect()
+    }
+
+    fn foreground(pid: u32, p: &Process) -> Foreground {
+        let name = name(p);
         let argv: Vec<String> = p
             .cmd()
             .iter()
@@ -682,6 +809,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// All in a table: no process is started, so it holds for every system.
+    #[test]
+    fn who_is_in_front_is_told_from_who_started_whom() {
+        let on = |table: &[(u32, u32, u32, &str)], leader| -> Vec<String> {
+            let all: Vec<Process> = table
+                .iter()
+                .map(|&(pid, parent, group, name)| Process {
+                    pid,
+                    parent,
+                    group,
+                    name: name.to_owned(),
+                })
+                .collect();
+            in_front(&all, leader, &|n| n == "agent")
+        };
+        let shell = (10, 1, 10, "bash");
+        // What the shell left in the background is not in front.
+        let at_prompt = [shell, (20, 10, 20, "cli"), (99, 1, 99, "other")];
+        assert_eq!(on(&at_prompt, 10), ["bash"]);
+        let by_script = [shell, (30, 10, 30, "sh"), (31, 30, 30, "cli")];
+        assert_eq!(on(&by_script, 30), ["sh", "cli"]);
+        // `cat notes | cli`: beside the leader, and still there after it.
+        let piped = [shell, (31, 10, 30, "cli"), (30, 10, 30, "cat")];
+        assert_eq!(on(&piped, 30), ["cli", "cat"]);
+        assert_eq!(on(&piped[..2], 30), ["cli"]);
+        let agents = [
+            shell,
+            (30, 10, 30, "agent"),
+            (31, 30, 30, "sh"),
+            (32, 31, 30, "cli"),
+        ];
+        assert_eq!(on(&agents, 30), ["agent"], "the rest is the agent's");
+        // Windows: the shell is all that is known of who is in front.
+        let windows = [
+            (10, 1, 0, "pwsh"),
+            (20, 10, 0, "cli"),
+            (21, 20, 0, "termos"),
+            (99, 1, 0, "other"),
+            // Their parents have ended, and one's number is there again.
+            (70, 71, 0, "round"),
+            (71, 70, 0, "round"),
+        ];
+        assert_eq!(on(&windows, 10), ["pwsh", "cli", "termos"]);
+        assert!(on(&windows, 11).is_empty(), "it has just ended");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_can_hold_anything() {
+        let p = parse_stat("7 (a) b (c) S 3 5 3 34816 5 4194304 96").expect("read");
+        assert_eq!(
+            (p.pid, p.parent, p.group, p.name.as_str()),
+            (7, 3, 5, "a) b (c")
+        );
+        for bad in ["", "7 (a", "x (a) S 3 5", "7 (a) S 3"] {
+            assert_eq!(parse_stat(bad), None, "{bad}");
+        }
+        let me = std::process::id();
+        assert!(processes().iter().any(|p| p.pid == me));
     }
 
     #[cfg(unix)]

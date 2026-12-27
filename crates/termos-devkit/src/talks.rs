@@ -150,7 +150,7 @@ pub fn homes(
     home: Option<&Path>,
 ) -> Vec<Home> {
     let mut out: Vec<Home> = Vec::new();
-    for tool in Tool::ALL {
+    for tool in Tool::WITH_ACCOUNTS {
         let accounts = match all {
             Some(a) => a.list(tool),
             None => vec![Account {
@@ -167,8 +167,9 @@ pub fn homes(
             .collect();
         // In a window of another account the CLI's variable names that one's
         // folder: `default` is then where it is without.
-        let without = |k: &str| (k != Account::variable(tool)).then(|| get(k)).flatten();
-        let moved = get(Account::variable(tool)).is_some_and(|v| !v.is_empty())
+        let variable = Account::variable(tool);
+        let without = |k: &str| (Some(k) != variable).then(|| get(k)).flatten();
+        let moved = variable.and_then(get).is_some_and(|v| !v.is_empty())
             && !accounts
                 .iter()
                 .filter(|a| a.is_default())
@@ -199,7 +200,7 @@ pub fn homes(
                     Tool::Claude => top(d, "projects"),
                     Tool::Gemini => top(d, "tmp"),
                     // Its archive is a folder of its own.
-                    Tool::Codex => d.to_owned(),
+                    Tool::Codex | Tool::Antigravity => d.to_owned(),
                 };
                 let same = |d: &Path| same_folder(d, &dir) || logs(d) == logs(&dir);
                 if !out.iter().any(|h| h.tool == tool && same(&h.dir)) {
@@ -239,6 +240,7 @@ fn list_within(homes: &[Home], range: Range, caps: &Caps) -> Found {
             Tool::Claude => reader.claude(home),
             Tool::Codex => reader.codex(home),
             Tool::Gemini => reader.gemini(home),
+            Tool::Antigravity => {}
         }
     }
     let mut talks = joined(reader.seen);
@@ -1341,7 +1343,7 @@ pub fn fuzz(tool: u8, text: &str) {
         until: i64::MAX,
         newest: i64::MAX,
     };
-    let tool = Tool::ALL[usize::from(tool) % Tool::ALL.len()];
+    let tool = Tool::WITH_ACCOUNTS[usize::from(tool) % Tool::WITH_ACCOUNTS.len()];
     let home = Home {
         tool,
         account: DEFAULT.to_owned(),
@@ -1387,6 +1389,7 @@ pub fn fuzz(tool: u8, text: &str) {
             }
             seen.extend(log.finish(&home, Some(text)));
         }
+        Tool::Antigravity => {}
     }
     let title = title(text);
     assert!(title.chars().count() <= TITLE && !title.contains(char::is_control));

@@ -56,6 +56,7 @@ use crate::whichkey;
 
 mod ask;
 mod attend;
+mod by_hand;
 mod find;
 mod instead;
 mod kept;
@@ -150,7 +151,7 @@ pub struct Pane {
 /// What runs in an agent CLI's window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentWindow {
-    /// `claude`, `codex`, `gemini`, …
+    /// `claude`, `codex`, `gemini`, `antigravity`, …
     pub preset: String,
     /// Its account, for CLIs that have them.
     pub account: Option<String>,
@@ -1048,7 +1049,7 @@ impl Desktop {
             .filter(|p| p.ended().is_none())
             .map(|p| match &p.kind {
                 PaneKind::Term { vt, pty } => {
-                    let argv = pty.foreground_command();
+                    let argv = by_hand::command_to_repeat(pty);
                     let program = argv
                         .as_ref()
                         .and_then(|a| a.first())
@@ -1972,7 +1973,8 @@ impl Desktop {
     }
 
     /// An agent CLI as the account in use, in a tiled pane in `cwd` (a
-    /// worktree's first pane).
+    /// worktree's first pane), with `prompt` as its first message; where only
+    /// the user types, that is for them to paste.
     fn spawn_agent_pane(
         &mut self,
         preset: &str,
@@ -1999,6 +2001,9 @@ impl Desktop {
                 preset: preset.to_owned(),
                 account,
             });
+        }
+        if let Some(text) = prompt.filter(|_| by_hand::is_by_hand(preset)) {
+            self.leave_to_user(text);
         }
         Ok(id)
     }
@@ -2095,8 +2100,11 @@ impl Desktop {
             pane: panes,
         };
         self.build_workspace(&spec, &layout.path, &layout.name, Some(first));
+        let left = prompt.is_some() && layout.agent.as_deref().is_some_and(by_hand::is_by_hand);
         if let Some(note) = layout.note {
-            self.notify(Level::Warn, note);
+            // The status line has only what is said last.
+            let on_clipboard = left.then(|| format!("{}; ", self.on_clipboard()));
+            self.notify(Level::Warn, on_clipboard.unwrap_or_default() + &note);
         }
     }
 
@@ -2113,6 +2121,14 @@ impl Desktop {
             );
             return;
         };
+        if by_hand::is_by_hand(&agent.preset) {
+            // It would only close and open again, without its conversation.
+            self.notify(
+                Level::Error,
+                "Antigravity CLI has one account: there is no other to go on with",
+            );
+            return;
+        }
         if !self
             .agent_accounts()
             .iter()

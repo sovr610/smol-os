@@ -98,10 +98,15 @@ pub(crate) enum AgentCmd {
     },
     /// The external agent presets (Claude Code, Codex CLI, …).
     Presets,
-    /// Install Claude Code or Codex CLI: the vendor's own program, checked
-    /// against its published SHA-256 (`claude`, `codex`, `claude@2.1.90`).
+    /// Install a coding CLI: the vendor's own program, checked against the
+    /// sum it publishes (`claude`, `codex`, `gemini`, `antigravity`,
+    /// `claude@2.1.90`).
     Install {
         name: String,
+        /// Install Antigravity CLI without asking: you know what TermOS says
+        /// before it does (docs/agents.md).
+        #[arg(long)]
+        yes: bool,
         /// Wait for Enter when it ends (TermOS's windows).
         #[arg(long)]
         wait: bool,
@@ -109,6 +114,9 @@ pub(crate) enum AgentCmd {
     /// Update what TermOS installed (or only the one named).
     Update {
         name: Option<String>,
+        /// As with `install`, for one that is not here yet.
+        #[arg(long)]
+        yes: bool,
         /// Wait for Enter when it ends (TermOS's windows).
         #[arg(long)]
         wait: bool,
@@ -116,7 +124,7 @@ pub(crate) enum AgentCmd {
     /// Remove one TermOS installed (your sign-in and settings stay).
     #[command(alias = "rm")]
     Remove { name: String },
-    /// Which Claude Code and Codex CLI TermOS installed.
+    /// Which coding CLIs TermOS installed.
     Status,
     /// Claude Code's status line command: keeps the plan limits it passes
     /// (for the usage app), then shows your own status line or a short one.
@@ -892,20 +900,23 @@ pub(crate) fn agent_command(
                     "not sandboxed"
                 };
                 println!(
-                    "{:<10} {:<14} `{}` ({sandbox})",
+                    "{:<12} {:<16} `{}` ({sandbox})",
                     p.name,
                     p.description,
                     p.command.join(" ")
                 );
             }
         }
-        AgentCmd::Install { name, wait } => {
-            return pause(*wait, crate::coding_agents::install(paths, &config, name));
-        }
-        AgentCmd::Update { name, wait } => {
+        AgentCmd::Install { name, yes, wait } => {
             return pause(
                 *wait,
-                crate::coding_agents::update(paths, &config, name.as_deref()),
+                crate::coding_agents::install(paths, &config, name, *yes),
+            );
+        }
+        AgentCmd::Update { name, yes, wait } => {
+            return pause(
+                *wait,
+                crate::coding_agents::update(paths, &config, name.as_deref(), *yes),
             );
         }
         AgentCmd::Remove { name } => return crate::coding_agents::remove(paths, name),

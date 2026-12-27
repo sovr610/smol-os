@@ -66,8 +66,10 @@ named after it:
 
 - **Left:** the agent, in the worktree, as the account in use
   ([accounts.md](accounts.md)). `[worktrees] agent` picks it: `auto` (the
-  first of Claude Code, Codex and Gemini CLI that is installed), one of
-  them, `termos` (TermOS's own agent) or `none`.
+  first of Claude Code, Codex, Gemini CLI and Antigravity CLI that is
+  installed), one of them, `termos` (TermOS's own agent) or `none`. With
+  Antigravity CLI the task is on the clipboard: [only you type
+  there](agents.md#antigravity-cli).
 - **Right:** a shell, and below it each of your project's servers, typed
   into a shell so you can run it again after it stops.
 - **Every pane you open in the worktree's folder** gets its environment:
@@ -203,7 +205,7 @@ root = "~/worktrees"          # where they go (default: TermOS's data folder)
 branch-prefix = "termos/"
 port-range = [20000, 29999]   # handed out in blocks
 ports = 10                    # per worktree
-agent = "auto"                # auto | claude | codex | gemini | termos | none
+agent = "auto"                # auto | claude | codex | gemini | antigravity | termos | none
 archive-merged = true         # archive (and delete the branch) after a merge
 ```
 

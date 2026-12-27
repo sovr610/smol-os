@@ -15,6 +15,8 @@
 //!   is remembered of them (D-140);
 //! - [`accounts`], [`cli_agents`], [`conversations`]: Claude Code and
 //!   Codex CLI, their accounts and conversations (D-095, D-097);
+//! - [`antigravity`]: Google's Antigravity CLI, which only the user drives
+//!   (D-156);
 //! - [`talks`]: what those conversations were about, by title and folder,
 //!   read from the CLIs' logs when asked;
 //! - [`skills`]: TermOS's skills for the coding CLIs (D-098);
@@ -35,6 +37,7 @@
 //! - [`check_words`]: what is said of a project's [`checks`] (D-141).
 
 pub mod accounts;
+pub mod antigravity;
 pub mod changes;
 pub mod check;
 pub mod check_words;

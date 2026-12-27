@@ -1222,7 +1222,7 @@ undo-days = 7                 # for so many days, also when undo is switched off
 # [agents.mcp.files]
 # command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
 # External CLI agents in terminal windows (built in: claude, codex, gemini,
-# aider, opencode). sandbox = true confines them to the workspace.
+# antigravity, aider, opencode). sandbox = true confines them to the workspace.
 # [agents.external.claude]
 # command = ["claude"]
 # sandbox = true
@@ -1266,7 +1266,7 @@ undo-days = 7                 # for so many days, also when undo is switched off
 # branch-prefix = "termos/"
 # port-range = [20000, 29999]   # handed out in blocks
 # ports = 10                    # per worktree: PORT, TERMOS_PORT_0 ... _9
-# agent = "auto"                # auto | claude | codex | gemini | termos | none
+# agent = "auto"                # auto | claude | codex | gemini | antigravity | termos | none
 # archive-merged = true         # remove the folder and branch after a merge
 
 # TermOS's skills, which teach Claude Code, Codex and the other coding CLIs

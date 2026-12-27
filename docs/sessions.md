@@ -123,6 +123,9 @@ Restore session main saved at 14:02? (y/n)
   - Claude Code, Codex and Gemini CLI come back in their panes, in the
     same account and folder, continuing their conversation
     ([attention.md](attention.md#agents-come-back-after-a-restore)).
+    Antigravity CLI's window comes back without it: `/resume` there brings it
+    back. With `agy` on `restore-programs` one that you typed into a shell comes
+    back in the same way.
 - **`n`:** the saved sessions are kept. Restore them later with `termos restore`
   or the palette command "Restore saved sessions". `termos ls` shows them.
 
