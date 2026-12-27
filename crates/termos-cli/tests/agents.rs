@@ -171,7 +171,10 @@ fn an_agent_session_leaves_no_key_behind() {
     // A key right after it came forward could be meant for something else.
     std::thread::sleep(termos_core::agents::Calm::TIME);
     t.send(b"y");
-    t.wait_for("the answer", T, |s| s.contains("All done here."));
+    // On Windows the first command opens the toolchains on PATH to the
+    // sandbox, file by file: about a minute for Rust's on a slow computer.
+    let first = if cfg!(windows) { 6 * T } else { T };
+    t.wait_for("the answer", first, |s| s.contains("All done here."));
 
     // The audit log verifies, through the CLI.
     let out = env.run(&["audit", "verify"]);

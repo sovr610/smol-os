@@ -119,8 +119,10 @@ def on_a_terminal(args, answer, limit, env):
 
     seen, typed, sent = b"", None, False
     quiet = acted = time.monotonic()
-    # The questions at the first start, and the key that says yes to each.
-    questions = {"Trustthisfolder": b"\r", "Hooksneedreview": b"2"}
+    # What it shows at the first start, and the key for each. A number only
+    # selects what gives trust; Enter confirms it.
+    questions = {"Trustthisfolder": b"\r", "Hooksneedreview": b"2",
+                 "›2.Trustallandcontinue": b"\r"}
     end = time.monotonic() + limit
     try:
         while time.monotonic() < end:
@@ -165,7 +167,7 @@ def on_a_terminal(args, answer, limit, env):
             else:
                 # Once more when it has not taken it: it was not ready. What is
                 # there of it goes first.
-                typed = len(seen)
+                typed = len(seen) if typed is None else typed
                 os.write(fd, b"\x15Say hello.")
         return False, plain(seen)
     finally:
