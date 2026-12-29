@@ -151,6 +151,35 @@ fn a_sandbox_that_does_not_start_checks_nothing() {
     assert!(!f.top().join("ran").exists());
 }
 
+/// A socket that it was to hide has gone just now: the check itself runs all
+/// the same, once, and what is said of it is its own.
+#[cfg(unix)]
+#[test]
+fn a_socket_that_goes_does_not_fail_a_check() {
+    let f = Fixture::new();
+    let tries = f.dir.path().join("tries");
+    let script = |fails: u32| {
+        format!(
+            "case \"$*\" in *its-check*) echo x >> '{0}'; [ $(wc -l < '{0}') -gt {fails} ] || {{ echo \"bwrap: Can't mkdir parents for /a/s: Read-only file system\" >&2; exit 1; }}; echo not ok 1; exit 1;; esac",
+            tries.display()
+        )
+    };
+    let ran = |fails| {
+        let done = f.run(&["its-check"], &stand_in(&f, &script(fails)));
+        let times = std::fs::read_to_string(&tries)
+            .expect("tries")
+            .lines()
+            .count();
+        std::fs::remove_file(&tries).expect("rm");
+        (done, times)
+    };
+    let (done, times) = ran(2);
+    assert_eq!(done[0].outcome, Outcome::Failed, "{done:?}");
+    assert_eq!((done[0].tail.join(" "), times), ("not ok 1".into(), 3));
+    // Not for ever.
+    assert_eq!(ran(9).1, 3);
+}
+
 /// A `bwrap` that is this script.
 #[cfg(unix)]
 fn stand_in(f: &Fixture, script: &str) -> Policy {

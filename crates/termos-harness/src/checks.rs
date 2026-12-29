@@ -317,11 +317,12 @@ struct One {
 }
 
 /// Runs the step itself, and before and after it the look whether the
-/// sandbox starts, twice at most.
+/// sandbox starts. More than one of each: a socket that is hidden can go, with
+/// its folder, before bubblewrap comes to it, and then nothing has run.
 #[derive(Default)]
 struct Runners {
     before: [Runner; 2],
-    step: Runner,
+    step: [Runner; 3],
     after: [Runner; 2],
 }
 
@@ -346,7 +347,7 @@ impl One {
     async fn run(self, stop: &mut watch::Receiver<bool>) -> Done {
         let step = self.step.clone();
         let all = Runners::default();
-        let each = all.before.iter().chain(&all.after).chain([&all.step]);
+        let each = all.before.iter().chain(&all.after).chain(&all.step);
         let held = Held(each.map(Runner::stopper).collect());
         let mut work = tokio::task::spawn_blocking(move || self.work(all));
         loop {
@@ -369,23 +370,12 @@ impl One {
             let why = format!("{}: {}", checks::NO_FOLDER, self.step.dir.display());
             return Done::not_run(&self.step, &why);
         }
-        let mut env = self.env(&cwd);
+        let env = self.env(&cwd);
         if !self.known
             && let Some(early) = self.does_not_start(runners.before, &cwd, &env)
         {
             return ended_early(&self.step, early);
         }
-        let argv = match &*self.way {
-            Way::No(why) => return Done::not_run(&self.step, why),
-            Way::Bare => None,
-            Way::Sandbox(caps) => match self.wrapped(caps, &cwd, &self.step.command) {
-                Ok((argv, more)) => {
-                    env.extend(more);
-                    Some(argv)
-                }
-                Err(why) => return Done::not_run(&self.step, &why),
-            },
-        };
         let logs = RunLogs::new(&self.policy.state_dir);
         let printed = RefCell::new(Printed::default());
         let live = |stream: Stream, line: &[u8]| {
@@ -395,17 +385,40 @@ impl One {
             }
         };
         let start = Instant::now();
-        let ran = runners.step.run(&Run {
-            command: &self.step.command,
-            argv: argv.as_deref(),
-            dir: &cwd,
-            env: &env,
-            limit: self.policy.limit,
-            data_dir: self.policy.data_dir.as_deref(),
-            logs: &logs,
-            tail: self.policy.tail,
-            live: Some(&live),
-        });
+        let mut tries = runners.step.into_iter();
+        let (ran, sandboxed) = loop {
+            let mut env = env.clone();
+            let argv = match &*self.way {
+                Way::No(why) => return Done::not_run(&self.step, why),
+                Way::Bare => None,
+                Way::Sandbox(caps) => match self.wrapped(caps, &cwd, &self.step.command) {
+                    Ok((argv, more)) => {
+                        env.extend(more);
+                        Some(argv)
+                    }
+                    Err(why) => return Done::not_run(&self.step, &why),
+                },
+            };
+            let Some(runner) = tries.next() else {
+                return Done::not_run(&self.step, "the sandbox does not start");
+            };
+            let ran = runner.run(&Run {
+                command: &self.step.command,
+                argv: argv.as_deref(),
+                dir: &cwd,
+                env: &env,
+                limit: self.policy.limit,
+                data_dir: self.policy.data_dir.as_deref(),
+                logs: &logs,
+                tail: self.policy.tail,
+                live: Some(&live),
+            });
+            let again = argv.is_some() && tries.len() > 0 && ran.end == End::Exited(Some(1));
+            if !(again && printed.borrow().not_begun()) {
+                break (ran, argv.is_some());
+            }
+            printed.take();
+        };
         let seconds = start.elapsed().as_secs_f64();
         let printed = printed.into_inner();
         // The same in every checkout.
@@ -440,7 +453,7 @@ impl One {
             tail: ran.output.tail,
             log: ran.output.id,
             seconds,
-            sandboxed: argv.is_some(),
+            sandboxed,
             print,
             ..Done::not_run(&self.step, "")
         }
@@ -519,8 +532,6 @@ impl One {
             Ok(d) => d,
             Err(e) => return failed(format!("no temporary folder: {e}")),
         };
-        // Once more when it fails: a socket that is hidden can go, with its
-        // folder, before bubblewrap comes to it.
         for (runner, last) in runners.into_iter().zip([false, true]) {
             let (argv, more) = match self.wrapped(caps, cwd, "exit 0") {
                 Ok(all) => all,
@@ -704,6 +715,13 @@ impl Printed {
 
     fn text(&self) -> String {
         self.of.concat()
+    }
+
+    /// One line of bubblewrap's, and nothing else: it did not start the
+    /// command. (Or that prints just this; then it runs again.)
+    fn not_begun(&self) -> bool {
+        let text = self.text();
+        text.starts_with("bwrap: Can't ") && text.lines().count() == 1
     }
 }
 
