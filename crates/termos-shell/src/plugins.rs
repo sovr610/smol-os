@@ -12,6 +12,9 @@
 //! D-166): at the session's socket it could ask for anything. Of the
 //! environment it gets no keys but those its manifest names in `env`.
 //!
+//! On Windows each runs in a container of its own (D-170). The sandbox's
+//! helper says how that went before the plugin begins ([`Said`]).
+//!
 //! Plugin windows are in-process [`App`]s whose content the plugin draws
 //! remotely ([`PluginWindow`]); their input goes back to the plugin as
 //! notifications. A plugin that exits is not restarted (v1); the user is
@@ -27,6 +30,7 @@ use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect as TuiRect;
 use serde::Deserialize;
 use termos_core::app::{App, AppEffect, tui_style};
+use termos_core::container::{self, Said};
 use termos_core::ids::PaneId;
 use termos_core::input::{KeyEvent, MouseEvent, MouseKind};
 use termos_core::secret_env::secret_env_names;
@@ -84,9 +88,15 @@ pub struct PluginSandbox {
     /// The `termos` binary, for `termos sandbox run`.
     pub termos: PathBuf,
     /// How well it holds here. It starts programs, so it is asked once, on a
-    /// thread that may wait.
-    pub holds: fn(&Path) -> Holds,
+    /// thread that may wait. `None`: the helper says it for each plugin.
+    pub holds: Option<fn(&Path) -> Holds>,
+    pub take_back: Option<TakeBack>,
 }
+
+/// Takes back what plugins were given that are not enabled any more: from
+/// those with a folder in the first, unless the second says that they are. It
+/// may take a while.
+pub type TakeBack = fn(&Path, &dyn Fn(&str) -> bool) -> io::Result<usize>;
 
 /// How well plugins are held; else why not.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,13 +188,26 @@ fn kept_from(set: impl Iterator<Item = String>, named: &[String]) -> Vec<String>
 }
 
 /// Writes what a plugin says on stderr into the log; gives the last line.
-async fn log_stderr(from: Option<tokio::process::ChildStderr>, plugin: String) -> String {
+/// `helper` hears what the sandbox's helper says before the plugin begins.
+async fn log_stderr(
+    from: Option<tokio::process::ChildStderr>,
+    plugin: String,
+    mut helper: Option<impl Fn(Said)>,
+) -> String {
     let mut last = String::new();
     let Some(from) = from else {
         return last;
     };
     let mut lines = tokio::io::BufReader::new(from).lines();
     while let Ok(Some(line)) = lines.next_line().await {
+        if let Some(said) = helper.as_ref().and(Said::parse(&line)) {
+            let begins = !matches!(said, Said::Opens(_));
+            helper.iter().for_each(|h| h(said.clone()));
+            if begins {
+                // From here on it is the plugin that speaks.
+                helper = None;
+            }
+        }
         tracing::info!(plugin = %plugin, "{line}");
         last = line;
     }
@@ -197,6 +220,48 @@ async fn not_begun(log: tokio::task::JoinHandle<String>) -> bool {
     const SOON: std::time::Duration = std::time::Duration::from_secs(1);
     let last = tokio::time::timeout(SOON, log).await;
     matches!(last, Ok(Ok(line)) if line.starts_with("bwrap: "))
+}
+
+/// A plugin's process. On Windows with all that it starts, as `termos sandbox
+/// run` is not the plugin itself there.
+struct Running {
+    child: tokio::process::Child,
+    #[cfg(windows)]
+    job: Option<termos_core::job::Job>,
+}
+
+impl Running {
+    #[cfg(not(windows))]
+    fn start(cmd: &mut tokio::process::Command) -> io::Result<Self> {
+        Ok(Self {
+            child: cmd.spawn()?,
+        })
+    }
+
+    #[cfg(windows)]
+    fn start(cmd: &mut tokio::process::Command) -> io::Result<Self> {
+        let child = cmd
+            .creation_flags(termos_core::job::CREATE_SUSPENDED)
+            .spawn()?;
+        // Dropped on an error, the child is killed.
+        let (process, pid) = child
+            .raw_handle()
+            .zip(child.id())
+            .ok_or_else(|| io::Error::other("it exited before it started"))?;
+        let job = termos_core::job::Job::start(process, pid)?;
+        if let Some(Err(e)) = job.as_ref().map(termos_core::job::Job::ends_with_us) {
+            tracing::warn!("a plugin can outlive this server: {e}");
+        }
+        Ok(Self { child, job })
+    }
+
+    async fn stop(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = self.child.kill().await;
+    }
 }
 
 /// The per-launch token a plugin proves its identity with. Never printed.
@@ -320,6 +385,12 @@ pub(crate) enum HostEvent {
     },
     /// How well the sandbox holds that they were started in.
     Holds(Holds),
+    /// What the helper says of one of them.
+    Helper {
+        plugin: String,
+        generation: u64,
+        said: Said,
+    },
 }
 
 /// What a plugin window shows (shared between the window and the host).
@@ -442,6 +513,8 @@ pub(crate) struct PluginState {
     gate: Option<Gate>,
     /// It was started in the sandbox, however well that holds.
     pub(crate) sandboxed: bool,
+    /// How well, where that is known for each.
+    pub(crate) holds: Option<Holds>,
     /// The connection: its id and the lines to send.
     pub(crate) conn: Option<(u64, mpsc::UnboundedSender<String>)>,
     pub(crate) status: Option<Cells>,
@@ -490,10 +563,14 @@ pub(crate) struct PluginHost {
     sandbox: Option<PluginSandbox>,
     /// It was asked how well the sandbox holds, and the answer.
     asked: bool,
+    /// What plugins had that are off the list was looked for.
+    tidied: bool,
     pub(crate) holds: Option<Holds>,
     pub(crate) plugins: BTreeMap<String, PluginState>,
     /// Plugins that could not start; tried again only after a reload.
     failed: BTreeSet<String>,
+    /// Those on the list. Shared with who takes back what others were given.
+    enabled: Arc<Mutex<BTreeSet<String>>>,
     next_generation: u64,
     next_conn: u64,
     events: mpsc::UnboundedSender<HostEvent>,
@@ -517,9 +594,11 @@ impl PluginHost {
             data: None,
             sandbox: None,
             asked: false,
+            tidied: false,
             holds: None,
             plugins: BTreeMap::new(),
             failed: BTreeSet::new(),
+            enabled: Arc::default(),
             next_generation: 1,
             next_conn: 1,
             events,
@@ -545,13 +624,32 @@ impl PluginHost {
 
     /// Asks once how well the sandbox holds; [`HostEvent::Holds`] says it.
     fn ask_how_it_holds(&mut self, sandbox: &PluginSandbox) {
+        let Some(holds) = sandbox.holds else { return };
         if std::mem::replace(&mut self.asked, true) {
             return;
         }
-        let (sandbox, events) = (sandbox.clone(), self.events.clone());
+        let (termos, events) = (sandbox.termos.clone(), self.events.clone());
         tokio::task::spawn_blocking(move || {
-            let _ = events.send(HostEvent::Holds((sandbox.holds)(&sandbox.termos)));
+            let _ = events.send(HostEvent::Holds(holds(&termos)));
         });
+    }
+
+    /// What takes back what plugins were given that are off the list by the
+    /// time it runs.
+    fn takes_back(&self) -> Option<impl Fn() + Send + 'static> {
+        let take_back = self.sandbox.as_ref()?.take_back?;
+        let (root, enabled) = (self.data.clone()?, Arc::clone(&self.enabled));
+        Some(move || {
+            let still = |name: &str| {
+                let all = enabled.lock().unwrap_or_else(PoisonError::into_inner);
+                all.contains(name)
+            };
+            match take_back(&root, &still) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("took {n} folders back from plugins that are off"),
+                Err(e) => tracing::warn!("cannot take back what plugins were given: {e}"),
+            }
+        })
     }
 
     /// Starts plugins newly enabled and stops those no longer enabled.
@@ -564,6 +662,9 @@ impl PluginHost {
         }
         let mut problems = Vec::new();
         let mut closed = Vec::new();
+        // Before any starts: what it is given now is not taken back.
+        *self.enabled.lock().unwrap_or_else(PoisonError::into_inner) =
+            enabled.iter().cloned().collect();
         let gone: Vec<String> = self
             .plugins
             .keys()
@@ -584,6 +685,12 @@ impl PluginHost {
             }
             return (problems, closed);
         };
+        // One can be off the list since the last server. Those that stop now
+        // do it themselves, when they have ended.
+        if let Some(tidy) = self.takes_back().filter(|_| !self.tidied) {
+            self.tidied = true;
+            tokio::task::spawn_blocking(tidy);
+        }
         let wanted: BTreeSet<&String> = enabled.iter().collect();
         for name in wanted {
             if self.plugins.contains_key(name) || self.failed.contains(name) {
@@ -621,12 +728,20 @@ impl PluginHost {
             }
             None => None,
         };
-        let gate = gates
-            .open(Guest::Plugin(name.to_owned()))
-            .map_err(|e| format!("no endpoint for it: {e}"))?;
-        let socket = &gate.endpoint;
         let sandbox = self.sandbox.clone();
         let sandboxed = sandbox.is_some() && own.is_some();
+        // Its pipe is open to its container, which the helper makes later.
+        let container = own.as_deref().filter(|_| sandboxed);
+        let container = container.and_then(container::for_plugin).and_then(|c| {
+            container::sid(&c).unwrap_or_else(|e| {
+                tracing::warn!("plugin {name}: {e}");
+                None
+            })
+        });
+        let gate = gates
+            .open(Guest::Plugin(name.to_owned()), container.as_ref())
+            .map_err(|e| format!("no endpoint for it: {e}"))?;
+        let socket = &gate.endpoint;
         let mut cmd = match (sandbox, &own) {
             // The agent sandbox (D-064): the plugin's own data folder is
             // its workspace, its gate stays reachable, and the environment
@@ -634,7 +749,7 @@ impl PluginHost {
             (Some(sandbox), Some(own)) => {
                 self.ask_how_it_holds(&sandbox);
                 let mut c = tokio::process::Command::new(&sandbox.termos);
-                c.args(["sandbox", "run", "--keep-env", "--workspace"])
+                c.args(["sandbox", "run", "--plugin", "--keep-env", "--workspace"])
                     .arg(own)
                     .arg("--keep")
                     .arg(socket);
@@ -673,32 +788,46 @@ impl PluginHost {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd
-            .spawn()
+        let mut running = Running::start(&mut cmd)
             .map_err(|e| format!("cannot run {}: {e}", manifest.exec[0]))?;
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let events = self.events.clone();
         let plugin = name.to_owned();
+        let says = {
+            let (events, plugin) = (events.clone(), plugin.clone());
+            move |said| {
+                let _ = events.send(HostEvent::Helper {
+                    plugin: plugin.clone(),
+                    generation,
+                    said,
+                });
+            }
+        };
+        let tidy = self.takes_back();
         tokio::spawn(async move {
             // The sandbox does not start when a socket that it is to hide has
             // gone just now: it is asked for again, with those that are there.
             let mut tries = if sandboxed { 3 } else { 1 };
             let status = loop {
                 tries -= 1;
-                let said = child.stderr.take();
-                let log = tokio::spawn(log_stderr(said, plugin.clone()));
+                let said = running.child.stderr.take();
+                let helper = sandboxed.then(|| says.clone());
+                let log = tokio::spawn(log_stderr(said, plugin.clone(), helper));
                 let status = tokio::select! {
-                    status = child.wait() => status,
+                    status = running.child.wait() => status,
                     _ = &mut stop_rx => {
-                        let _ = child.kill().await;
+                        running.stop().await;
+                        if let Some(tidy) = tidy {
+                            tokio::task::spawn_blocking(tidy);
+                        }
                         return;
                     }
                 };
                 let failed = matches!(&status, Ok(s) if s.code() == Some(1));
                 if tries > 0 && failed && not_begun(log).await {
-                    match cmd.spawn() {
-                        Ok(c) => {
-                            child = c;
+                    match Running::start(&mut cmd) {
+                        Ok(r) => {
+                            running = r;
                             continue;
                         }
                         Err(e) => break e.to_string(),
@@ -725,6 +854,7 @@ impl PluginHost {
             stop: Some(stop_tx),
             gate: Some(gate),
             sandboxed,
+            holds: None,
             conn: None,
             status: None,
             commands: BTreeMap::new(),

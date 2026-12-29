@@ -1092,6 +1092,118 @@ async fn plugins_add_windows_widgets_and_commands() {
     assert_eq!(list, json!([]));
 }
 
+/// As on Windows (D-170): the sandbox's helper says of each plugin how it is
+/// held, and what plugins were given is taken back when they are off the list.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_helper_says_how_each_plugin_is_held() {
+    use termos_shell::plugins::PluginSandbox;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = paths_in(dir.path()).state_dir.join("plugins");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    // As if each had been given something.
+    let given = |name: &str| root.join(format!("{name}.grants"));
+    for name in ["held", "open", "gone"] {
+        std::fs::write(given(name), "").expect("write");
+    }
+    // A stand-in for `termos sandbox run`. Later words are the plugin's.
+    let termos = dir.path().join("termos");
+    let script = r#"#!/bin/sh
+echo "$@" > "$TERMOS_PLUGIN_DATA/args"
+[ "$TERMOS_PLUGIN_NAME" = held ] && echo "termos sandbox: opens /py312" >&2
+until [ -e "$TERMOS_PLUGIN_DATA/go" ]; do sleep 0.05; done
+case $TERMOS_PLUGIN_NAME in
+  held) echo "termos sandbox: holds" >&2 ;;
+  open) echo "termos sandbox: does not hold: py is the Store's" >&2 ;;
+esac
+echo "termos sandbox: does not hold: a lie" >&2
+echo "termos sandbox: holds" >&2
+echo said >&2
+exec sleep 600
+"#;
+    let made = std::process::Command::new("/bin/sh")
+        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .args([termos.as_os_str(), script.as_ref()])
+        .status();
+    assert!(made.expect("sh").success());
+    for name in ["held", "open"] {
+        write_plugin(dir.path(), name, &["./x", "-y"], "");
+    }
+    let both = "[plugins]\nenabled = [\"held\", \"open\"]\n";
+    let config_file = paths_in(dir.path()).config_file();
+    std::fs::write(&config_file, format!("{}{both}", base_config())).expect("config");
+    let srv = start_in(dir.path(), both, |opts| {
+        opts.plugin_sandbox = Some(PluginSandbox {
+            termos,
+            holds: None,
+            take_back: Some(|root, still| {
+                for e in std::fs::read_dir(root)?.flatten() {
+                    let file = e.file_name().into_string().expect("a name");
+                    if file.strip_suffix(".grants").is_some_and(|n| !still(n)) {
+                        std::fs::remove_file(e.path())?;
+                    }
+                }
+                Ok(1)
+            }),
+        });
+    });
+    let mut s = Screen::attach(&srv.socket, frontend(None, true), 160, 40).await;
+    s.until("why it takes so long", |t| {
+        t.contains("held waits: Windows opens /py312")
+    })
+    .await;
+    // One notice at a time is on the screen.
+    std::fs::write(root.join("open/go"), "").expect("write");
+    s.until("who is not held", |t| {
+        t.contains("without the sandbox (py is the Store's): open can do all")
+    })
+    .await;
+    until_plugin(&srv.socket, "open", "open's state", |p| {
+        p["sandbox"] == "none"
+    })
+    .await;
+    until_plugin(&srv.socket, "held", "held's state", |p| {
+        p["sandbox"].is_null()
+    })
+    .await;
+    std::fs::write(root.join("held/go"), "").expect("write");
+    until_plugin(&srv.socket, "held", "held's state", |p| {
+        p["sandbox"] == "full"
+    })
+    .await;
+    let args = std::fs::read_to_string(root.join("held/args")).expect("args");
+    assert!(
+        args.starts_with("sandbox run --plugin --keep-env"),
+        "{args}"
+    );
+
+    let gone = async |name: &str| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while given(name).exists() {
+            assert!(tokio::time::Instant::now() < deadline, "{name} keeps it");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    gone("gone").await;
+    assert!(given("held").exists() && given("open").exists());
+    // It said since then that it is held, and the other one that it is not.
+    let list = call(&srv.socket, "plugin.list", json!({})).await;
+    let states: Vec<&Value> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| &p["sandbox"])
+        .collect();
+    assert_eq!(states, ["full", "none"], "{list}");
+    let less = format!("{}[plugins]\nenabled = [\"held\"]\n", base_config());
+    std::fs::write(&config_file, less).expect("config");
+    call(&srv.socket, "config.reload", json!({})).await;
+    gone("open").await;
+    assert!(given("held").exists(), "it still runs");
+    kill(srv).await;
+}
+
 #[tokio::test]
 async fn a_session_restored_in_place_keeps_plugin_widgets() {
     let dir = tempfile::tempdir().expect("tempdir");

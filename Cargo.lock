@@ -5819,6 +5819,7 @@ dependencies = [
  "termos-harness",
  "termos-hw",
  "termos-models",
+ "termos-plugin",
  "termos-render",
  "termos-shell",
  "termos-term",

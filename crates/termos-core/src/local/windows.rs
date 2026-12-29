@@ -2,7 +2,8 @@
 //! Windows named pipes (DECISIONS.md D-036).
 //!
 //! - Every pipe instance carries a protected DACL that grants access to the
-//!   current user's SID only, and rejects remote clients.
+//!   current user's SID only, and rejects remote clients. A plugin's own pipe
+//!   also lets in that plugin's AppContainer, to read and write (D-170).
 //! - The first instance is created with `first_pipe_instance`, so a second
 //!   server on the same name is refused ("already running").
 //! - The server checks the SID of each client's process; the client checks
@@ -23,6 +24,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
+
+use crate::container::Sid;
 
 pub(super) type Peer = String;
 pub(super) type Read = ReadHalf<Pipe>;
@@ -119,9 +122,9 @@ fn create(
 }
 
 impl Listener {
-    pub(super) fn bind(path: &Path) -> io::Result<Self> {
+    pub(super) fn bind(path: &Path, container: Option<&Sid>) -> io::Result<Self> {
         let name = path.as_os_str().to_owned();
-        let descriptor = security::Descriptor::current_user_only()?;
+        let descriptor = security::Descriptor::for_user_and(container)?;
         let next = create(&name, &descriptor, true).map_err(|e| {
             if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
                 io::Error::new(
@@ -233,6 +236,7 @@ mod security {
     use std::os::windows::ffi::OsStrExt as _;
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle, RawHandle};
 
+    use crate::container::{Sid, pipe_access};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
@@ -265,10 +269,10 @@ mod security {
     unsafe impl Sync for Descriptor {}
 
     impl Descriptor {
-        /// Full access for the current user's SID, nothing for anyone else
-        /// (protected: no inherited entries).
-        pub(super) fn current_user_only() -> io::Result<Self> {
-            let sddl = format!("D:P(A;;GA;;;{})", current_user_sid()?);
+        /// Full access for the current user's SID, talking for `container`,
+        /// nothing for anyone else (protected: no inherited entries).
+        pub(super) fn for_user_and(container: Option<&Sid>) -> io::Result<Self> {
+            let sddl = pipe_access(&current_user_sid()?, container);
             let sddl = wide(OsStr::new(&sddl));
             let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
             // SAFETY: `sddl` is a NUL-terminated UTF-16 string that lives for

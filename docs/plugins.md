@@ -243,14 +243,50 @@ no more: it can read your files, and reach the session's socket and through it
 all of TermOS. With neither it can do all that you can. TermOS tells you so when it
 starts the first one.
 
-`[plugins] sandbox = false` turns the sandbox off. On macOS and Windows plugins run
+### On Windows
+
+Each plugin runs in an **AppContainer** of its own, Windows's own app sandbox:
+
+- It reads its own directory, what Windows lets every app read (the system,
+  Program Files) and the folder of the program that runs it, such as Python's.
+  Nothing else of your files, nor another plugin's.
+- It writes only `%TERMOS_PLUGIN_DATA%` (`%LOCALAPPDATA%\termos\plugins\<name>`)
+  and a temporary folder.
+- It reaches its own endpoint, not the session's.
+- With `network = true` it reaches the internet, but no devices in your own
+  network and no servers on this computer. Without it, nothing.
+- When it stops, all that it has started stops too.
+
+**The first start takes longer.** Windows opens a folder by changing the permissions
+of every file in it: several seconds for Python's. TermOS says so, and does it
+once. When you take the plugin off the list, TermOS takes them back.
+`termos sandbox reset` takes back all that plugins and agents have; stop TermOS
+first (`termos kill-server`), as plugins at work lose their files.
+
+What works, and what does not:
+
+| | |
+| --- | --- |
+| Programs (`.exe`) | work |
+| Python | works, also `asyncio` and `subprocess`. `asyncio`'s own subprocesses and `multiprocessing` do not. Packages must be in Python's folder or in a virtual environment: those of `pip install --user` are not readable. |
+| node | works, but cannot start other programs. TermOS starts it with `--preserve-symlinks --preserve-symlinks-main`, without which it does not begin there. `node_modules` made of links, as pnpm makes them, may not be found. |
+| Stand-ins such as mise's and pyenv's | may not work: name the real program in `exec` |
+
+**Where it cannot be had,** the plugin runs without a sandbox, as before, and TermOS
+says why: Python from the Microsoft Store, a folder of another user's, a system that
+allows no containers. `plugin.list` then says `none`. A plugin that ends at once in
+its container leaves the reason in the server log.
+
+### Without it
+
+`[plugins] sandbox = false` turns the sandbox off. On macOS plugins run
 without one. `TERMOS_PLUGIN_DATA` is set (and the folder made) either
 way.
 
 ## Security
 
-- Plugins run as you. On Linux, where `plugin.list` says `full`, the sandbox
-  keeps them to their own folder, away from the network and from TermOS's control
+- Plugins run as you. On Linux and Windows, where `plugin.list` says `full`, the
+  sandbox keeps them to their own folder, away from the network and from TermOS's control
   API. Elsewhere they can do what you can: also open panes and type into them, by
   way of the session's socket. Enable only plugins you trust.
 - The manifest's permissions limit what a plugin can do *in TermOS* through its

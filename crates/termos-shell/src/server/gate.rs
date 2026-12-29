@@ -17,6 +17,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use termos_core::config::agents::TermosMcpConfig;
+use termos_core::container::Sid;
 use termos_core::redact::Redactor;
 use termos_core::runs::LineMask;
 use tokio::task::{JoinHandle, JoinSet};
@@ -120,8 +121,9 @@ impl Gates {
         }
     }
 
-    /// Opens a gate for `guest`. Must be called in the server's runtime.
-    pub(crate) fn open(&self, guest: Guest) -> io::Result<Gate> {
+    /// Opens a gate for `guest`, who may be in `container` (Windows). Must be
+    /// called in the server's runtime.
+    pub(crate) fn open(&self, guest: Guest, container: Option<&Sid>) -> io::Result<Gate> {
         // Of all servers in this process: tests have several.
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -129,7 +131,7 @@ impl Gates {
         // With `-S` nobody has made it yet.
         #[cfg(unix)]
         termos_core::paths::ensure_private_dir(&self.paths.runtime_dir)?;
-        let listener = LocalListener::bind(&endpoint).map_err(|e| {
+        let listener = LocalListener::bind_for(&endpoint, container).map_err(|e| {
             // It can be longer than a socket's path may be.
             io::Error::new(e.kind(), format!("{}: {e}", endpoint.display()))
         })?;

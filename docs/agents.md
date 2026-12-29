@@ -573,7 +573,9 @@ sandbox:
   and, of your own files, only the workspace, `write-paths`, and the
   toolchains on your `PATH` inside your profile (`~/.cargo`, mise's data and
   similar, and `~/.rustup`), read-only; the rest of your profile, keys
-  included, is out of reach;
+  included, is out of reach. So is the key for crates.io that lies in `~/.cargo`
+  (`credentials.toml`): TermOS gives the things around it one by one, and what is
+  new in `~/.cargo` with the next command;
 - they write only the workspace and `write-paths`, and not its `.git`;
 - there is no network unless the call asked for it and you agreed;
 - `termos sandbox run --read DIR` gives another folder, read-only;
@@ -585,7 +587,7 @@ Windows grants a folder by rewriting the permissions of every file in it, so
 the first command in a big workspace or toolchain takes a while. TermOS keeps
 each grant afterwards; it is for TermOS's own container only, so nothing else
 gains access. `termos sandbox reset` takes every grant back and deletes the
-container.
+container. [Plugins](plugins.md#on-windows) have containers of their own.
 
 Commands run on a pseudo-terminal, so colours and progress bars look as they do
 in a pane; the window shows the output as it comes, the model gets it as plain

@@ -1765,13 +1765,20 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
     if config_error.is_none() {
         undo_cmd::clean_soon(&paths.state_dir, config.agents.undo_days);
     }
-    // Plugins run in the same sandbox, through `termos sandbox run` (D-064).
-    // Only Linux has one; elsewhere a wrapper would add nothing (and on
-    // Windows it could not replace itself with the plugin).
-    if cfg!(target_os = "linux") {
-        opts.plugin_sandbox = std::env::current_exe()
-            .ok()
-            .map(|termos| PluginSandbox { termos, holds });
+    // Plugins run in the same sandbox, through `termos sandbox run` (D-064),
+    // on Windows each in a container of its own (D-170). macOS has none.
+    if cfg!(any(target_os = "linux", windows)) {
+        #[cfg(windows)]
+        let take_back: Option<termos_shell::plugins::TakeBack> =
+            Some(termos_ai::sandbox::take_back_from_plugins);
+        #[cfg(not(windows))]
+        let take_back = None;
+        opts.plugin_sandbox = std::env::current_exe().ok().map(|termos| PluginSandbox {
+            termos,
+            // On Windows it can differ from one plugin to the next.
+            holds: (!cfg!(windows)).then_some(holds),
+            take_back,
+        });
     }
     let mut server = Server::new(opts, config);
     if let Some(e) = config_error {

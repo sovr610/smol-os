@@ -87,6 +87,10 @@ tempfile.workspace = true
 vt100.workspace = true
 rmcp.workspace = true
 
+# Its container's test is a plugin itself (D-170).
+[target.'cfg(windows)'.dev-dependencies]
+termos-plugin.workspace = true
+
 # Debian and Ubuntu (`cargo deb --no-build`, D-126): the release's binary,
 # the shell completions and the man page, which the release job makes into
 # target/assets first.

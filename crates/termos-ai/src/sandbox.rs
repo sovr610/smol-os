@@ -24,7 +24,8 @@
 //!
 //! On Windows the helper runs the command in an **AppContainer**
 //! ([`appcontainer`], D-108): the workspace writable, toolchains readable,
-//! the rest of the user's profile out of reach, no network unless asked.
+//! the rest of the user's profile out of reach, no network unless asked. Each
+//! plugin has a container of its own ([`plugin`], D-170).
 //!
 //! Without any of these (macOS, old kernels), commands run as they are
 //! and every one asks, with a warning.
@@ -46,6 +47,9 @@ mod bwrap;
 mod filter;
 #[cfg(target_os = "linux")]
 mod init;
+// Only Windows starts one so; what it is given is decided, and tested, anywhere.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod plugin;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -54,6 +58,10 @@ use std::sync::OnceLock;
 use termos_core::config::agents::SandboxMode;
 use termos_core::programs;
 pub use termos_core::secret_env::{is_secret_env, secret_env_names};
+
+pub use plugin::Plugin;
+#[cfg(windows)]
+pub use plugin::run as run_plugin;
 
 use crate::policy::{Confinement, canonical};
 
@@ -332,7 +340,8 @@ pub struct Spec {
     /// AppContainer needs saying so; elsewhere everything not hidden is
     /// readable.
     pub readable: Vec<PathBuf>,
-    /// Made empty inside the sandbox (folders) or `/dev/null` (files).
+    /// Made empty inside the sandbox (folders) or `/dev/null` (files). In the
+    /// AppContainer: not granted with the toolchain it lies in.
     pub hidden: Vec<PathBuf>,
     /// Hide also the Unix sockets that other programs listen on when the
     /// command starts: they are reachable whatever its network is.
@@ -795,6 +804,7 @@ pub fn private_from_clis(
 pub fn helper_main(args: &[String]) -> i32 {
     let mut writable = Vec::new();
     let mut readable = Vec::new();
+    let mut hidden = Vec::new();
     let mut protect: Vec<(PathBuf, bool)> = Vec::new();
     let mut net = false;
     let mut probe = false;
@@ -828,6 +838,13 @@ pub fn helper_main(args: &[String]) -> i32 {
                 i += 1;
                 if let Some(p) = args.get(i) {
                     readable.push(PathBuf::from(p));
+                }
+            }
+            // Windows only: elsewhere bubblewrap puts something over them.
+            "--hide" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    hidden.push(PathBuf::from(p));
                 }
             }
             // Windows only: elsewhere bubblewrap mounts them read-only.
@@ -864,12 +881,13 @@ pub fn helper_main(args: &[String]) -> i32 {
     {
         // Windows has no /tmp to replace: the container has its own.
         let _ = (tmp, scopes_only, tell);
-        windows_main(probe, &writable, &readable, &protect, net, keep_env, rest)
+        let readable = (&readable[..], &hidden[..]);
+        windows_main(probe, &writable, readable, &protect, net, keep_env, rest)
     }
     #[cfg(not(windows))]
     {
         // Everything not hidden is readable outside Windows.
-        let _ = (readable, protect);
+        let _ = (readable, hidden, protect);
         if scopes_only && !probe {
             return scoped_main(tell, rest);
         }
@@ -940,13 +958,13 @@ fn scoped_main(tell: bool, rest: &[String]) -> i32 {
 fn windows_main(
     probe: bool,
     writable: &[PathBuf],
-    readable: &[PathBuf],
+    (readable, hidden): (&[PathBuf], &[PathBuf]),
     protect: &[(PathBuf, bool)],
     net: bool,
     keep_env: bool,
     argv: &[String],
 ) -> i32 {
-    use appcontainer::{Access, Grant};
+    use appcontainer::{Access, Container, Grant, Place, Run};
 
     let state = termos_core::paths::Paths::detect().state_dir;
     if probe {
@@ -983,27 +1001,22 @@ fn windows_main(
     // The program itself, when named by its path (only the file).
     let program = Path::new(&argv[0]);
     let own = (program.is_absolute() && program.is_file()).then(|| program.to_path_buf());
-    for p in readable.iter().cloned().chain(toolchains).chain(own) {
-        wanted.push(Grant {
-            access: Access::Read,
-            path: p,
-        });
+    for p in readable.iter().chain(&toolchains).chain(&own) {
+        appcontainer::read_around(p, hidden, &mut wanted);
     }
-    let temp = appcontainer::temp(&state);
-    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-        .filter(|(k, _)| keep_env || !k.to_str().is_some_and(is_secret_env))
-        .filter(|(k, _)| {
-            !temp.is_some()
-                || !k.to_str().is_some_and(|k| {
-                    k.eq_ignore_ascii_case("TEMP") || k.eq_ignore_ascii_case("TMP")
-                })
+    let ran = Container::make(Place::agents(&state)).and_then(|c| {
+        c.grant(&wanted, false, &|_| {})?;
+        let env = c.variables(&|k| keep_env || !is_secret_env(k));
+        c.run(&Run {
+            argv,
+            folder: &std::env::current_dir()?,
+            unprotect: &unprotect,
+            net,
+            env: &env,
+            begins: &|| {},
         })
-        .collect();
-    if let Some(t) = &temp {
-        env.push(("TEMP".into(), t.clone().into_os_string()));
-        env.push(("TMP".into(), t.clone().into_os_string()));
-    }
-    match appcontainer::run(&state, argv, &wanted, &unprotect, net, &env) {
+    });
+    match ran {
         // Exit codes are 32-bit on Windows; the helper passes them on.
         Ok(code) => code as i32,
         Err(e) => {
@@ -1014,11 +1027,48 @@ fn windows_main(
 }
 
 /// `termos sandbox reset` (Windows): takes back every folder TermOS gave
-/// its AppContainer and deletes the container (D-108). Returns how many
-/// grants were taken back.
+/// its AppContainers and deletes them (D-108, D-170). Returns how many
+/// grants were taken back. `plugins`: the folder with the plugins' own.
 #[cfg(windows)]
-pub fn reset(state_dir: &Path) -> std::io::Result<usize> {
-    appcontainer::reset(state_dir)
+pub fn reset(state_dir: &Path, plugins: &Path) -> std::io::Result<usize> {
+    let agents = appcontainer::Place::agents(state_dir);
+    // Both, whatever comes of the first.
+    let agents = appcontainer::take_back(&agents, &|| false);
+    let plugins = from_plugins(plugins, &|_, _| false);
+    Ok(agents? + plugins?)
+}
+
+/// The same for the containers of plugins that are not needed any more: not
+/// where `still` says so of the name, nor what a plugin of another server runs
+/// with.
+#[cfg(windows)]
+pub fn take_back_from_plugins(
+    plugins: &Path,
+    still: &dyn Fn(&str) -> bool,
+) -> std::io::Result<usize> {
+    from_plugins(plugins, &|name, place| {
+        still(name) || appcontainer::is_in_use(place)
+    })
+}
+
+/// `still` is asked while nobody else can grant anything.
+#[cfg(windows)]
+fn from_plugins(
+    plugins: &Path,
+    still: &dyn Fn(&str, &appcontainer::Place) -> bool,
+) -> std::io::Result<usize> {
+    let (mut all, mut failed) = (0, None);
+    for data in appcontainer::plugins_with_grants(plugins) {
+        let name = data.file_name().unwrap_or_default().to_string_lossy();
+        let Some(place) = appcontainer::Place::plugin(&data) else {
+            continue;
+        };
+        match appcontainer::take_back(&place, &|| still(&name, &place)) {
+            Ok(n) => all += n,
+            Err(e) => failed = Some(e),
+        }
+    }
+    failed.map_or(Ok(all), Err)
 }
 
 #[cfg(not(windows))]

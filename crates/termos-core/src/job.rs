@@ -14,7 +14,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
@@ -60,6 +62,29 @@ impl Job {
         Ok(job)
     }
 
+    /// Lets nothing in the job outlive it: all of it is stopped when `self` is
+    /// dropped, and when this process ends, however that happens.
+    #[allow(unsafe_code)]
+    pub fn ends_with_us(&self) -> io::Result<()> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+        // SAFETY: the job is open while `self` lives; a structure of the size
+        // given.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle(self.0),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                u32::try_from(size).expect("a small struct"),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Stops every process in the job.
     #[allow(unsafe_code)]
     pub fn terminate(&self) {
@@ -72,7 +97,7 @@ impl Drop for Job {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         // SAFETY: the handle came from CreateJobObjectW and is closed once.
-        // The job has no kill-on-close limit: closing it stops nothing.
+        // Without `ends_with_us` closing it stops nothing.
         unsafe { CloseHandle(handle(self.0)) };
     }
 }
@@ -136,7 +161,7 @@ mod tests {
     /// Runs `outer.cmd`, which starts `inner.cmd` in the background and
     /// exits; `inner.cmd` writes a file after a few seconds. Stopping the
     /// job stops `inner.cmd` too, so the file never appears.
-    fn background_survives(stop: bool) -> bool {
+    fn background_survives(stop: Option<fn(Job)>) -> bool {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("outer.cmd"),
@@ -157,9 +182,9 @@ mod tests {
             .expect("runs")
             .expect("a job");
         let _ = child.wait();
-        if stop {
+        if let Some(stop) = stop {
             std::thread::sleep(Duration::from_millis(500));
-            job.terminate();
+            stop(job);
         }
         std::thread::sleep(Duration::from_secs(8));
         dir.path().join("marker.txt").exists()
@@ -168,12 +193,19 @@ mod tests {
     #[test]
     fn stopping_the_job_stops_what_the_program_started() {
         assert!(
-            background_survives(false),
+            background_survives(None),
             "the background script should finish when nothing stops it"
         );
         assert!(
-            !background_survives(true),
+            !background_survives(Some(|job| job.terminate())),
             "the background script outlived the job"
+        );
+        assert!(
+            !background_survives(Some(|job| {
+                job.ends_with_us().expect("a limit");
+                drop(job);
+            })),
+            "the background script outlived the job's last handle"
         );
     }
 }

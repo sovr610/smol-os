@@ -40,6 +40,7 @@ pub mod cast;
 pub mod clipboard;
 pub mod config;
 pub mod config_edit;
+pub mod container;
 pub mod for_models;
 pub mod git;
 pub mod ids;

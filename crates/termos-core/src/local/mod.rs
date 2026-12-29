@@ -21,6 +21,8 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::container::Sid;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -43,8 +45,21 @@ impl LocalListener {
     /// with [`io::ErrorKind::AddrInUse`]. Must be called inside a tokio
     /// runtime.
     pub fn bind(endpoint: &Path) -> io::Result<Self> {
+        Self::bind_for(endpoint, None)
+    }
+
+    /// The same for the current user's programs in `container`, too. They are
+    /// shut out otherwise (Windows; nobody else has containers).
+    pub fn bind_for(endpoint: &Path, container: Option<&Sid>) -> io::Result<Self> {
+        #[cfg(windows)]
+        let inner = sys::Listener::bind(endpoint, container)?;
+        #[cfg(not(windows))]
+        let inner = {
+            let _ = container;
+            sys::Listener::bind(endpoint)?
+        };
         Ok(Self {
-            inner: sys::Listener::bind(endpoint)?,
+            inner,
             endpoint: endpoint.to_owned(),
         })
     }

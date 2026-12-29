@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use termos_core::agents::{Act, Agents, Answer, Question, QuestionId, Row};
 use termos_core::config::{Config, RestorePolicy};
+use termos_core::container::Said;
 use termos_core::ids::{ClientId, PaneId, PaneIds};
 use termos_core::input::KeyEvent;
 use termos_core::local::{self, LocalListener, LocalRead, LocalStream, LocalWrite, PeerId};
@@ -47,8 +48,8 @@ use crate::images::ShownImage;
 use crate::notify::Level;
 use crate::permission::{Ask as Permission, Background};
 use crate::plugins::{
-    Cells, HostEvent, PluginHost, PluginSandbox, PluginView, PluginWindow, SharedView, to_cells,
-    truncate_cells, valid_command,
+    Cells, Holds, HostEvent, PluginHost, PluginSandbox, PluginView, PluginWindow, SharedView,
+    to_cells, truncate_cells, valid_command,
 };
 use crate::snapshot::{self, SessionSnapshot};
 use gate::{Admitted, Gate, Gates, Guest, Task};
@@ -1386,13 +1387,14 @@ impl Server {
         let gates = gates.ok_or_else(|| RpcError::not_found("this server has no socket"))?;
         let pane = PaneId(p.pane);
         let key = self.session_with(None, Some(p.pane))?;
+        let guest = Guest::Window(gate::Window {
+            pane,
+            cli: p.cli,
+            account: p.account,
+            folder: p.folder.clone(),
+        });
         let gate = gates
-            .open(Guest::Window(gate::Window {
-                pane,
-                cli: p.cli,
-                account: p.account,
-                folder: p.folder.clone(),
-            }))
+            .open(guest, None)
             .map_err(|e| RpcError::new(codes::INTERNAL_ERROR, e.to_string()))?;
         let program = InBox {
             gate: gate.n,
@@ -1551,6 +1553,37 @@ impl Server {
                 self.plugins.holds = Some(holds);
                 if let Some(text) = notice {
                     tracing::warn!("{text}");
+                    self.post_everywhere(Level::Warn, &text);
+                }
+                return;
+            }
+            HostEvent::Helper {
+                plugin,
+                generation,
+                said,
+            } => {
+                let mut all = self.plugins.plugins.iter_mut();
+                let Some((_, st)) =
+                    all.find(|(n, st)| **n == plugin && st.generation == generation)
+                else {
+                    return;
+                };
+                let holds = match said {
+                    Said::Opens(folder) => {
+                        self.post_everywhere(
+                            Level::Info,
+                            &format!(
+                                "plugin {plugin} waits: Windows opens {folder} to its sandbox. That can take minutes, once."
+                            ),
+                        );
+                        return;
+                    }
+                    Said::Held => Holds::Full,
+                    Said::NotHeld(why) => Holds::No(why),
+                };
+                let notice = holds.notice(&[&plugin]);
+                st.holds = Some(holds);
+                if let Some(text) = notice {
                     self.post_everywhere(Level::Warn, &text);
                 }
                 return;
@@ -2520,7 +2553,7 @@ impl Server {
                             "connected": st.conn.is_some(),
                             // `null` until TermOS knows.
                             "sandbox": if st.sandboxed {
-                                self.plugins.holds.as_ref().map(crate::plugins::Holds::word)
+                                st.holds.as_ref().or(self.plugins.holds.as_ref()).map(Holds::word)
                             } else {
                                 Some("none")
                             },

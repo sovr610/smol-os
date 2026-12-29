@@ -252,6 +252,10 @@ pub(crate) enum SandboxCmd {
         /// Also hidden (made empty).
         #[arg(long = "hide", value_name = "PATH")]
         hide: Vec<PathBuf>,
+        /// As a plugin, whose own folder is the workspace: on Windows in a
+        /// container for it alone, with what its program needs.
+        #[arg(long, hide = true, requires = "workspace")]
+        plugin: bool,
         /// Kept reachable although under a hidden folder (a socket).
         #[arg(long = "keep", value_name = "PATH")]
         keep: Vec<PathBuf>,
@@ -269,8 +273,8 @@ pub(crate) enum SandboxCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
-    /// Windows: take back every folder given to the agents' AppContainer
-    /// and delete it (grants are kept between commands otherwise).
+    /// Windows: take back every folder given to the AppContainers of agents
+    /// and plugins and delete them (grants are kept otherwise).
     Reset,
 }
 
@@ -1426,12 +1430,39 @@ pub(crate) fn sandbox_command(
     if let SandboxCmd::Reset = action {
         #[cfg(windows)]
         {
-            let n = sandbox::reset(&paths.state_dir).context("cannot reset the sandbox")?;
-            println!("took back {n} folders and deleted the agents' AppContainer");
+            let plugins = paths.state_dir.join("plugins");
+            let n =
+                sandbox::reset(&paths.state_dir, &plugins).context("cannot reset the sandbox")?;
+            println!("took back {n} folders and deleted the AppContainers of agents and plugins");
         }
         #[cfg(not(windows))]
         println!("nothing to reset: the sandbox here keeps no grants");
         return Ok(ExitCode::SUCCESS);
+    }
+    #[cfg(windows)]
+    if let SandboxCmd::Run {
+        plugin: true,
+        workspace: Some(data),
+        net,
+        hide,
+        command,
+        ..
+    } = action
+    {
+        // The server starts it where it is installed.
+        let folder = std::env::current_dir()?;
+        let config = Config::load(config_path).unwrap_or_default();
+        let recordings = config.record.folder(config_path);
+        let mut hidden = sandbox::hidden(paths, home().as_deref(), recordings.as_deref());
+        hidden.extend(hide.iter().cloned());
+        let code = sandbox::run_plugin(&sandbox::Plugin {
+            data,
+            folder: &folder,
+            hidden: &hidden,
+            net: *net,
+            argv: command,
+        });
+        return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
     }
     let helper = std::env::current_exe().ok();
     let caps = sandbox::probe_now(helper.as_deref());
@@ -1463,6 +1494,7 @@ pub(crate) fn sandbox_command(
             write,
             read,
             hide,
+            plugin: _,
             keep,
             keep_env,
             git,
