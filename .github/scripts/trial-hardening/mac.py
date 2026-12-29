@@ -955,23 +955,54 @@ def times(t):
         )
 
 
-PORTS = """
-tell() { echo "--- $1"; }
-tell "netstat: headings and what listens"; /usr/sbin/netstat -anp tcp | grep -E 'Proto|LISTEN' | head -8
-tell "lsof"; /usr/sbin/lsof -nP -iTCP -sTCP:LISTEN | head -8
+# The kernel's own lists, as netstat gets them: how much comes, and whether the
+# port of argv[1] is in there (in the order of the network).
+KERNEL = """
+import ctypes, sys, time
+c = ctypes.CDLL(None, use_errno=True)
+port = int(sys.argv[1]).to_bytes(2, "big")
+for name in ("net.inet.tcp.pcblist", "net.inet.tcp.pcblist64", "net.inet.tcp.pcblist_n"):
+    size = ctypes.c_size_t(0); start = time.time()
+    first = c.sysctlbyname(name.encode(), None, ctypes.byref(size), None, 0)
+    asked = size.value; size = ctypes.c_size_t(asked + 65536)
+    data = ctypes.create_string_buffer(size.value)
+    done = c.sysctlbyname(name.encode(), data, ctypes.byref(size), None, 0)
+    error = ctypes.get_errno() if done or first else 0
+    print(name, "first", first, "asked", asked, "done", done, "errno", error, "got", size.value,
+          "has it", port in data.raw[:size.value], f"{(time.time() - start) * 1000:.1f} ms")
 """
+
+# The same by way of the programs that have the sockets (libproc, as lsof).
+SOURCES = [
+    "/usr/sbin/netstat -anp tcp",
+    "/usr/sbin/netstat -an -f inet",
+    "/usr/sbin/netstat -anv -p tcp",
+    "/usr/sbin/netstat -anL",
+    "/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN",
+    "/usr/bin/nettop -L 1 -m tcp -n -x",
+]
 
 
 def closed_ports(t):
     """`localhost` for a check, but not a server that ran before."""
-    print(run(["/bin/sh", "-c", PORTS], 60, t.work, t.env).said)
+    kernel = t.outside / "kernel.py"
+    kernel.write_text(KERNEL)
+    with listener(socket.AF_INET, ("127.0.0.1", 0)) as (_, port):
+        for source in SOURCES:
+            for _ in range(3):
+                out = run(["/bin/sh", "-c", source], 30, t.work, t.env)
+                lines = [line for line in out.said.splitlines() if str(port) in line]
+                t.detail(f"{source}: exit {out.code}, {out.seconds:.2f} s, "
+                         f"{len(out.said.splitlines())} lines, first {out.said[:80]!r}")
+                has = "YES" if any("LISTEN" in x or "listen" in x.lower() for x in lines) else "NO"
+                t.answer(f"`{source}` names a server on 127.0.0.1", f"{has} {lines[:1]}")
+        for _ in range(3):
+            out = run([sys.executable, str(kernel), str(port)], 30, t.work, t.env)
+            t.answer("the kernel's lists", " | ".join(out.said.splitlines()))
     python = shutil.which("python3", path=t.env["PATH"]) or sys.executable
     connect = t.outside / "connect.py"
     connect.write_text(CONNECT)
     with listener(socket.AF_INET, ("127.0.0.1", 0)) as (_, port):
-        said = run(["/usr/sbin/netstat", "-anp", "tcp"], 60, t.work, t.env).said
-        lines = [line for line in said.splitlines() if str(port) in line]
-        t.answer("netstat names a server on 127.0.0.1", f"{'YES' if lines else 'NO'} {lines}")
         for how, rule in {
             "localhost:PORT": f'(deny network-outbound (remote ip "localhost:{port}"))',
             "*:PORT": f'(deny network-outbound (remote ip "*:{port}"))',
