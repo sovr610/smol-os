@@ -296,9 +296,13 @@ fn network(r: &mut Rules, w: &Wanted) {
             r.allow("network-outbound (remote ip \"localhost:*\")");
             // Some start programs for whoever comes from this Mac: a
             // database, a notebook, a virtual machine with the user's files.
+            //
+            // Without the message that `deny` gives: with the same one as the
+            // refusal of all else, macOS 15 and 26 pass over these (tried on
+            // GitHub's machines; 27 does not).
             for port in &w.closed {
-                r.deny(&format!(
-                    "network-outbound (remote ip \"localhost:{port}\")"
+                r.lines.push(format!(
+                    "(deny network-outbound (remote ip \"localhost:{port}\"))"
                 ));
             }
         }

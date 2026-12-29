@@ -534,6 +534,18 @@ fn closed_here(root: &std::path::Path, port: u16) -> String {
         lines.iter().cloned().partition(|l| !closes(l));
     last.extend(own);
     out += &format!("the refusal last: {}\n", reached(&last, &argv));
+    for how in [
+        "",
+        " (with message \"termos\")",
+        " (with message \"another\")",
+    ] {
+        let mut other = lines.clone();
+        other.retain(|l| !closes(l));
+        other.push(format!(
+            "(deny network-outbound (remote ip \"localhost:{port}\"){how})"
+        ));
+        out += &format!("refused with {how:?}: {}\n", reached(&other, &argv));
+    }
     let end = argv.iter().position(|a| a == "--").expect("an end");
     let direct = [&argv[..=end], &inner[..]].concat();
     out += &format!("without the helper: {}\n", reached(&lines, &direct));
