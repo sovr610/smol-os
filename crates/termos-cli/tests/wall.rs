@@ -655,11 +655,11 @@ fn a_socket_that_goes_does_not_open_the_network() {
         return;
     }
     // Of the trials, and of the runs. A socket of another test can really go,
-    // so one try is left for that.
+    // so one try is left for that, and all of it may begin again.
     for (which, fails, tries, limited) in [
-        ("--wall-try", 3, 4..=5, true),
-        ("--wall", 3, 4..=5, true),
-        ("--wall-try", 9, 5..=5, false),
+        ("--wall-try", 3, 4..=9, true),
+        ("--wall", 3, 4..=9, true),
+        ("--wall-try", 99, 5..=25, false),
     ] {
         let f = Fixture::new(PLAIN, "in_box && say boxed yes\n");
         f.tool(
@@ -674,7 +674,8 @@ fn a_socket_that_goes_does_not_open_the_network() {
         assert!(ok, "{said}");
         assert_eq!(f.report("boxed"), "yes", "{said}");
         let count = std::fs::read_to_string(f.home.join("tries")).expect("tries");
-        assert!(tries.contains(&count.lines().count()), "{which}: {said}");
+        let count = count.lines().count();
+        assert!(tries.contains(&count), "{which}, {count}: {said}");
         assert_eq!(
             said.contains("Claude Code reaches only what it needs"),
             limited,

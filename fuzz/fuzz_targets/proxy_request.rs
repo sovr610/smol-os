@@ -5,7 +5,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use termos_ai::wall::request::{LONGEST, Request, Through, answer, parse};
+use termos_ai::wall::request::{LONGEST, MOST_LINES, Request, Through, answer, parse};
 
 fuzz_target!(|data: &[u8]| {
     let whole = parse(data);
@@ -19,7 +19,9 @@ fuzz_target!(|data: &[u8]| {
         assert!(data[..len].ends_with(b"\r\n\r\n"));
         if let Request::Plain(p) = request {
             let next = p.head(Some(Through { sign_in: None }));
-            if next.len() < LONGEST {
+            // With the lines of ours it can be more than we take ourselves.
+            let lines = next.iter().filter(|b| **b == b'\n').count();
+            if next.len() < LONGEST && lines <= MOST_LINES {
                 let Ok(Some((Request::Plain(again), all))) = parse(&next) else {
                     panic!("it reads as something else");
                 };

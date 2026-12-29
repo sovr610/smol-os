@@ -11,7 +11,7 @@ use termos_core::hosts::Target;
 
 /// The longest head, and the most lines in it.
 pub const LONGEST: usize = 16 * 1024;
-const MOST_LINES: usize = 100;
+pub const MOST_LINES: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {

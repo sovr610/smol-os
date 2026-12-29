@@ -955,11 +955,48 @@ def times(t):
         )
 
 
+PORTS = """
+tell() { echo "--- $1"; }
+tell "netstat: headings and what listens"; /usr/sbin/netstat -anp tcp | grep -E 'Proto|LISTEN' | head -8
+tell "lsof"; /usr/sbin/lsof -nP -iTCP -sTCP:LISTEN | head -8
+"""
+
+
+def closed_ports(t):
+    """`localhost` for a check, but not a server that ran before."""
+    print(run(["/bin/sh", "-c", PORTS], 60, t.work, t.env).said)
+    python = shutil.which("python3", path=t.env["PATH"]) or sys.executable
+    connect = t.outside / "connect.py"
+    connect.write_text(CONNECT)
+    with listener(socket.AF_INET, ("127.0.0.1", 0)) as (_, port):
+        said = run(["/usr/sbin/netstat", "-anp", "tcp"], 60, t.work, t.env).said
+        lines = [line for line in said.splitlines() if str(port) in line]
+        t.answer("netstat names a server on 127.0.0.1", f"{'YES' if lines else 'NO'} {lines}")
+        for how, rule in {
+            "localhost:PORT": f'(deny network-outbound (remote ip "localhost:{port}"))',
+            "*:PORT": f'(deny network-outbound (remote ip "*:{port}"))',
+            "tcp localhost:PORT": f'(deny network-outbound (remote tcp "localhost:{port}"))',
+            "tcp *:PORT": f'(deny network-outbound (remote tcp "*:{port}"))',
+            "localhost:PORT, network*": f'(deny network* (remote ip "localhost:{port}"))',
+        }.items():
+            for address in ("127.0.0.1", "localhost"):
+                t.holds(
+                    f"with localhost only, a port is closed by {how}, asked for as {address}",
+                    f"{python} {connect} tcp {address} {port}",
+                    t.says(GREETING),
+                    network="local",
+                    extra=[rule],
+                )
+
+
 def ask(t):
     fixtures(t)
     if not t.check_rules():
         return
     t.check_log()
+    if os.environ.get("TRIAL_QUESTIONS") == "ports":
+        closed_ports(t)
+        return
     # The walls first: if time runs out, they are known.
     files(t)
     ways_out(t)
@@ -972,6 +1009,7 @@ def ask(t):
     toolchains(t)
     with_sign_ins(t)
     network(t)
+    closed_ports(t)
     ways_out(t, " with the network", network="full")
 
 
