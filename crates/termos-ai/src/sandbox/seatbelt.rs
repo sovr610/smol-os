@@ -468,61 +468,88 @@ const ANY: u16 = 49152;
 /// it; it is let go at once, and nobody is spoken to.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn listening() -> std::io::Result<Vec<u16>> {
-    use std::net::{Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    let until = Instant::now() + Duration::from_secs(20);
     let mut found = Vec::new();
     for port in 1..=u16::MAX {
-        // Every address: so one that a program has on a single one counts.
-        let four = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
-        let six = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0);
-        if !(is_taken(four.into())? || is_taken(six.into())?) {
-            continue;
-        }
         // Up there most are ends of connections, and a test's own server can
         // get such a number as soon as that one is over.
-        if port < ANY || answers(port) {
+        if patient(until, || is_taken(port))? && (port < ANY || patient(until, || answers(port))?) {
             found.push(port);
         }
     }
     Ok(found)
 }
 
+/// macOS takes back what a socket had only after a while, and has none left
+/// meanwhile: tried on macOS 15 and 27.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn is_taken(at: SocketAddr) -> std::io::Result<bool> {
+fn patient<T>(
+    until: Instant,
+    mut once: impl FnMut() -> rustix::io::Result<T>,
+) -> std::io::Result<T> {
     use rustix::io::Errno;
-    use rustix::net::{AddressFamily, SocketType, bind, socket};
-    let family = match at {
-        SocketAddr::V4(_) => AddressFamily::INET,
-        SocketAddr::V6(_) => AddressFamily::INET6,
-    };
-    // Not by std: that one may share a port (`SO_REUSEADDR`).
-    let s = match socket(family, SocketType::STREAM, None) {
-        // A computer without IPv6.
-        Err(Errno::AFNOSUPPORT) => return Ok(false),
-        s => s?,
-    };
-    match bind(&s, &at) {
-        Ok(()) | Err(Errno::ADDRNOTAVAIL) => Ok(false),
-        // The second: only the system's own programs may have it.
-        Err(Errno::ADDRINUSE | Errno::ACCESS) => Ok(true),
-        Err(e) => Err(e.into()),
+    loop {
+        match once() {
+            Err(Errno::NOBUFS | Errno::NOMEM | Errno::MFILE | Errno::NFILE)
+                if Instant::now() < until =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done => return Ok(done?),
+        }
     }
 }
 
-/// Whether a server answers at `port` on this computer.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn answers(port: u16) -> bool {
+fn is_taken(port: u16) -> rustix::io::Result<bool> {
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketType, bind, socket, sockopt};
+    use std::net::Ipv6Addr;
+    // Every address of both kinds: so a port that a program has on a single
+    // one counts. Not by std, which may share a port (`SO_REUSEADDR`).
+    let (s, at) = match socket(AddressFamily::INET6, SocketType::STREAM, None) {
+        Ok(s) => {
+            sockopt::set_ipv6_v6only(&s, false)?;
+            (s, SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
+        }
+        // A computer without IPv6.
+        Err(Errno::AFNOSUPPORT) => (
+            socket(AddressFamily::INET, SocketType::STREAM, None)?,
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+        ),
+        Err(e) => return Err(e),
+    };
+    match bind(&s, &at) {
+        Ok(()) => Ok(false),
+        // The second: only the system's own programs may have it.
+        Err(Errno::ADDRINUSE | Errno::ACCESS) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a server is at `port` on this computer. Only a clear no is one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn answers(port: u16) -> rustix::io::Result<bool> {
+    use rustix::io::Errno;
     let at = [
         SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
     ];
-    // One that does not answer in time is there all the same.
-    at.iter().any(|a| {
-        match TcpStream::connect_timeout(a, Duration::from_millis(200)) {
-            // Else it is ourselves: both ends got the same number.
-            Ok(s) => s.local_addr().ok() != s.peer_addr().ok(),
-            Err(e) => e.kind() == ErrorKind::TimedOut,
+    for a in at {
+        match TcpStream::connect_timeout(&a, Duration::from_millis(200)) {
+            // Both ends got the same number: that is ourselves.
+            Ok(s) if s.local_addr().ok() == s.peer_addr().ok() => {}
+            Ok(_) => return Ok(true),
+            Err(e) => match Errno::from_io_error(&e) {
+                Some(Errno::CONNREFUSED | Errno::ADDRNOTAVAIL | Errno::AFNOSUPPORT) => {}
+                Some(e @ (Errno::NOBUFS | Errno::NOMEM | Errno::MFILE | Errno::NFILE)) => {
+                    return Err(e);
+                }
+                _ => return Ok(true),
+            },
         }
-    })
+    }
+    Ok(false)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1203,6 +1230,24 @@ mod tests {
         assert!(line.contains(&"-DWRITE_1=/a b".to_owned()), "{line:?}");
         assert_eq!(line.last().map(String::as_str), Some("--"));
         assert_eq!(text("a\"\\"), r#""a\"\\""#);
+    }
+
+    /// macOS has no socket left for a moment; an error that stays is one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_moment_without_sockets_is_waited_for() {
+        use rustix::io::Errno;
+        let soon = || Instant::now() + Duration::from_millis(500);
+        let mut left = 3;
+        let went = patient(soon(), || {
+            left -= 1;
+            if left > 0 { Err(Errno::NOBUFS) } else { Ok(7) }
+        });
+        assert_eq!(went.expect("in the end"), 7);
+        let other = patient(soon(), || Err::<(), _>(Errno::PERM));
+        assert_eq!(other.expect_err("no").kind(), ErrorKind::PermissionDenied);
+        let never = patient(soon(), || Err::<(), _>(Errno::NOBUFS));
+        assert!(never.is_err());
     }
 
     /// Of every kind of address, below and above; not the ends of a connection,

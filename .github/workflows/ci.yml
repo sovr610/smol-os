@@ -158,7 +158,7 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       - name: The rules
-        run: cargo test --locked -p termos-ai --lib sandbox
+        run: cargo test --locked -p termos-ai --lib sandbox -- --nocapture
       # What a question found out is on stdout, also when all went well.
       - name: The ways out, and what must work
         run: cargo test --locked -p termos-cli --no-fail-fast --test seatbelt --test check --test agents -- --nocapture
