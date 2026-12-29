@@ -1020,37 +1020,20 @@ def closed_ports(t):
     python = shutil.which("python3", path=t.env["PATH"]) or sys.executable
     several = t.outside / "several.py"
     several.write_text(SEVERAL)
-    with listener(socket.AF_INET, ("127.0.0.1", 0)) as (_, port):
-        one = f'(remote ip "localhost:{port}")'
-        others = " ".join(f'(remote ip "localhost:{p}")' for p in (22, 5432, 8888, 49152))
-        named = '(with message "termos")'
-        rules = {
-            "a refusal": [f"(deny network-outbound {one})"],
-            "a refusal with a message": [f"(deny network-outbound {one} {named})"],
-            "a refusal among others": [
-                *(f'(deny network-outbound (remote ip "localhost:{p}"))' for p in (22, 5432)),
-                f"(deny network-outbound {one})",
-                '(deny network-outbound (remote ip "localhost:8888"))',
-            ],
-            "one refusal of several": [f"(deny network-outbound {others} {one})"],
-            "an exception": [
-                "(deny network-outbound (remote ip))",
-                '(allow network-outbound (require-all (remote ip "localhost:*") '
-                f"(require-not {one})))",
-            ],
-            "an exception of several": [
-                "(deny network-outbound (remote ip))",
-                '(allow network-outbound (require-all (remote ip "localhost:*") '
-                f"(require-not (require-any {others} {one}))))",
-            ],
-        }
-        # Each alone, after a server of the program's own, and before one.
-        for how, extra in rules.items():
-            for order in (f"{port}", f"own {port}", f"own own {port}", f"{port} own {port}"):
-                line = ["/bin/sh", "-c", f"{python} {several} {order}"]
-                out, _ = t.inside(line, 20, network="local", extra=extra)
-                t.answer(f"{how}, asked for {order.replace(str(port), 'closed')}",
-                         ", ".join(out.said.split("\n")))
+    # Of every kind of number: the first trials all got 49163 or 49164.
+    ports = [80 + 8000, 127 + 256 * 12, 128 + 256 * 12, 3000, 5432, 8888, 49163, 49297]
+    ports += [49303, 49446, 50000, 53850, 53998, 60000, 65407, 65408, 65534]
+    for wanted in ports:
+        try:
+            server = listener(socket.AF_INET, ("127.0.0.1", wanted))
+            with server as (_, port):
+                for form in ("localhost:{}", "*:{}"):
+                    extra = [f'(deny network-outbound (remote ip "{form.format(port)}"))']
+                    line = ["/bin/sh", "-c", f"{python} {several} {port}"]
+                    out, _ = t.inside(line, 20, network="local", extra=extra)
+                    t.answer(f"port {port} ({port:#06x}) closed as {form.format('N')}", out.said)
+        except OSError as e:
+            t.answer(f"port {wanted}", f"not tried: {e}")
 
 
 def ask(t):

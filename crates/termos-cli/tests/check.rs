@@ -481,11 +481,12 @@ class T(unittest.TestCase):
     std::fs::write(root.join("test_net.py"), script).expect("write");
     std::fs::write(root.join("requirements.txt"), "").expect("write");
     let out = env.run_in(&root, &["check"]);
-    let mut said = text(&out);
+    let said = text(&out);
     #[cfg(target_os = "macos")]
-    if code(&out) != Some(0) {
-        said += &closed_here(&root, port);
-    }
+    let said = match code(&out) {
+        Some(0) => said,
+        _ => said + &closed_here(&root, port),
+    };
     assert_eq!(code(&out), Some(0), "{said}");
     assert!(said.contains("Ran 4 tests"), "{said}");
     assert!(said.contains("in the sandbox"), "{said}");
