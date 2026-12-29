@@ -117,7 +117,7 @@ jobs:
       models: ${{ steps.plan.outputs.models }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: The jobs of the tasks
@@ -139,7 +139,7 @@ jobs:
           cat "$GITHUB_OUTPUT"
       - name: The tasks are in order
         run: python3 "$TRIAL/check.py"
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       - name: Codex's own base prompt in place of ours
         if: inputs.prompt == 'its own'
         env:
@@ -151,7 +151,7 @@ jobs:
           wc -c crates/termos-devkit/src/codex_local/prompt.md
       - name: Build
         run: cargo build --locked -p termos-cli
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: termos-for-the-trial
           path: target/debug/termos
@@ -164,16 +164,16 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Codex and llama.cpp, installed by TermOS
-        uses: ./.github/scripts/trial-codex
+        uses: $/.github/scripts/trial-codex
         with:
           codex: ${{ inputs.codex }}
       - name: What Codex sends
         run: python3 "$TRIAL/record.py"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: trial-1-record
@@ -186,11 +186,11 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Codex and llama.cpp, installed by TermOS
-        uses: ./.github/scripts/trial-codex
+        uses: $/.github/scripts/trial-codex
         with:
           codex: ${{ inputs.codex }}
       - name: A stand-in for the model
@@ -202,7 +202,7 @@ jobs:
         run: |
           read -ra models <<< "$SMALL"
           python3 "$TRIAL/codex_local.py" "${models[@]}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: trial-2-through
@@ -219,18 +219,18 @@ jobs:
       matrix:
         model: ${{ fromJSON(needs.build.outputs.models) }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Codex and llama.cpp, installed by TermOS
-        uses: ./.github/scripts/trial-codex
+        uses: $/.github/scripts/trial-codex
         with:
           codex: ${{ inputs.codex }}
       - name: The model of the tasks
         env:
           MODEL: ${{ matrix.model }}
         run: python3 "$TRIAL/codex_local.py" "$MODEL"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: trial-2-real-${{ strategy.job-index }}
@@ -246,11 +246,11 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Codex and llama.cpp, installed by TermOS
-        uses: ./.github/scripts/trial-codex
+        uses: $/.github/scripts/trial-codex
         with:
           codex: ${{ inputs.codex }}
       - name: The tasks, by Codex and by TermOS's agent
@@ -263,7 +263,7 @@ jobs:
           # every run needs all of its time are the last ones left out.
           TRIAL_JOB_MINUTES: "90"
         run: python3 "$TRIAL/compare.py" "$MODEL" "$RUN" "$PART" "$PARTS"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: trial-3-${{ matrix.name }}-${{ matrix.run }}-${{ matrix.part }}
@@ -276,10 +276,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: trial-*
           path: ${{ runner.temp }}/all
@@ -289,7 +289,7 @@ jobs:
           python3 "$TRIAL/report.py" "$RUNNER_TEMP/all" "$RUNNER_TEMP/page/all.jsonl" \
             > "$RUNNER_TEMP/page/page.md"
           cat "$RUNNER_TEMP/page/page.md" | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trial-codex-local
           path: ${{ runner.temp }}/page

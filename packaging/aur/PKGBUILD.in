@@ -1,6 +1,6 @@
 # The AUR package `termos-bin` (D-126): the release's Linux build. The
 # `packages` workflow fills in the version and checksums and pushes it,
-# with its .SRCINFO, to the AUR.
+# with its .SRCINFO, to the AUR. A change here belongs in SRCINFO.in too.
 pkgname=termos-bin
 pkgver=@VERSION@
 pkgrel=1

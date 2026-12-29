@@ -1,0 +1,30 @@
+# Trial T2 of M12d: what an AppContainer for a plugin can and cannot do. Not part
+# of the product: a workspace of its own, built on the runner only.
+[package]
+name = "trial-appcontainer"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[target.'cfg(windows)'.dependencies]
+# The product's server for its pipes, so that the trial meets the same one.
+tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "sync", "time"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

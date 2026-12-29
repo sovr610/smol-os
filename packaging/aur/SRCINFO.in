@@ -1,0 +1,19 @@
+pkgbase = termos-bin
+	pkgdesc = Terminal-first desktop: windows, AI agents and local models in any terminal
+	pkgver = @VERSION@
+	pkgrel = 1
+	url = https://github.com/sovr610/smol-os
+	arch = x86_64
+	arch = aarch64
+	license = GPL-3.0-or-later
+	depends = glibc
+	optdepends = bubblewrap: the sandbox for agents commands
+	optdepends = git: worktrees and the Git window
+	provides = termos
+	conflicts = termos
+	source_x86_64 = https://github.com/sovr610/smol-os/releases/download/v@VERSION@/termos-@VERSION@-linux-x86_64.tar.gz
+	sha256sums_x86_64 = @SHA_LINUX_X86_64@
+	source_aarch64 = https://github.com/sovr610/smol-os/releases/download/v@VERSION@/termos-@VERSION@-linux-aarch64.tar.gz
+	sha256sums_aarch64 = @SHA_LINUX_AARCH64@
+
+pkgname = termos-bin

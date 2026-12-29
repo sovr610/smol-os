@@ -6,13 +6,28 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    # Bad releases are mostly found within days. Security updates do not wait.
+    cooldown:
+      default-days: 7
     groups:
       cargo:
         patterns: ["*"]
+  # It changes the commit and the version behind it together (D-165).
   - package-ecosystem: github-actions
-    directory: /
+    # `/` is the workflows and nothing else: `cargo xtask check-todos` wants
+    # the folder of each action of our own here.
+    directories:
+      - /
+      - /.github/scripts/trial-codex
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 7
+    # Each rebase is a push that rehearses the release again.
+    rebase-strategy: disabled
     groups:
       github-actions:
         patterns: ["*"]
+        # Its v2 turns every warning of the compiler into an error, and
+        # macOS's linker warns: on its own, so that it holds up nothing else.
+        exclude-patterns: ["actions-rust-lang/*"]

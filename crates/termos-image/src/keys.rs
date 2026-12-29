@@ -3,7 +3,9 @@
 //!
 //! Release builds use the owner's: `TERMOS_RAUC_KEYRING` (the CA images
 //! trust), `TERMOS_RAUC_CERT` and `TERMOS_RAUC_KEY` (the code-signing
-//! certificate and its key), paths CI writes from its secrets. Without them
+//! certificate and its key), as paths. The release workflow gives the CA
+//! alone, with a throwaway signer: `sign-bundles.sh` signs with the owner's
+//! key afterwards, where nothing of Buildroot ran (D-165). Without them
 //! a development CA and signing certificate are made with `openssl` in
 //! `target/image/keys/`, never committed; images built with them accept
 //! only bundles they signed.

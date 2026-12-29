@@ -1,0 +1,151 @@
+name: "Trial: sandboxes on macOS and Windows"
+
+# What M12d's sandboxes on macOS (Seatbelt) and for plugins on Windows (an
+# AppContainer for each) rest on, tried on GitHub's machines before they are
+# built (docs: the scripts in `.github/scripts/trial-hardening`):
+#
+# - "macOS": do shells, git, cargo, node, python, clang and others work under
+#   our rules (`seatbelt.py`), does what must fail fail, what do npm and cargo do
+#   with a sign-in they cannot read, what does a second sandbox do inside ours.
+#   What does not work is tried again with what the system's log says it was
+#   refused, so that one run says how the rules are to be mended.
+# - "Windows": does a program in a container open our pipe and no other, do
+#   Python and node start in it, who reaches whom on 127.0.0.1, does a job end
+#   all of it, how long do the grants take. A second pass asks the same as an
+#   ordinary user, since the runner's own is an administrator.
+# - "The trial itself": whether it judges rightly, against stand-ins on Linux.
+#
+# Every answer is a line `== RESULT system / question: YES|NO|text`, and in the
+# summary of the run. YES is always what we hope for, but a NO is an answer too
+# and the job is green. A red job means that the trial itself is broken
+# (`== BROKEN`).
+#
+# Nothing here signs in, and nothing of the product is built. The scripts write
+# made-up sign-ins into the runner's home folder: do not run them at home.
+
+on:
+  workflow_dispatch:
+    inputs:
+      systems:
+        description: "Which systems"
+        type: choice
+        options: [both, mac, windows]
+        default: both
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trial-hardening-${{ github.ref }}-${{ inputs.systems }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  PYTHONUNBUFFERED: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+
+jobs:
+  check:
+    name: The trial itself
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bubblewrap, for the stand-in
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy bubblewrap zsh
+          # Ubuntu 24.04 lets no program make namespaces for itself otherwise.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Does the trial on macOS judge rightly
+        run: python3 .github/scripts/trial-hardening/test_mac.py
+      - name: And the one on Windows
+        working-directory: .github/scripts/trial-hardening/windows
+        run: cargo +stable test --locked
+
+  mac:
+    name: ${{ matrix.runner }}
+    if: inputs.systems != 'windows'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS 15, 26 and 27: `xcode-27` is the only one with the last.
+        runner: [macos-15, macos-latest, xcode-27]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Which macOS
+        run: sw_vers
+      - name: Ask
+        env:
+          TRIAL_SYSTEM: ${{ matrix.runner }}
+        run: python3 .github/scripts/trial-hardening/mac.py
+
+  windows:
+    name: windows-latest
+    if: inputs.systems != 'mac'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: .github/scripts/trial-hardening/windows
+    env:
+      # The program runs in a container that sees no runtime of Visual C++.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: cargo +stable build --locked
+      - name: Ask
+        run: .\target\debug\trial-appcontainer.exe ask --system windows-latest
+      - name: Ask as an ordinary user
+        if: "!cancelled()"
+        run: |
+          $system = 'windows-latest, ordinary user'
+          $user = 'trial-user'
+          # For this machine only, which is gone after the job.
+          $password = ConvertTo-SecureString "$(New-Guid)-aA1" -AsPlainText -Force
+          New-LocalUser $user -Password $password | Out-Null
+          Add-LocalGroupMember -Group Users -Member $user
+          New-Item -ItemType Directory C:\trial | Out-Null
+          Copy-Item target\debug\trial-appcontainer.exe C:\trial\trial.exe
+          icacls C:\trial /grant "${user}:(OI)(CI)F" | Out-Null
+          $how = @{
+            FilePath               = 'C:\trial\trial.exe'
+            ArgumentList           = "ask --system `"$system`" --in C:\trial --short"
+            Credential             = [pscredential]::new($user, $password)
+            LoadUserProfile        = $true
+            WorkingDirectory       = 'C:\trial'
+            RedirectStandardOutput = 'C:\trial\out.txt'
+            RedirectStandardError  = 'C:\trial\err.txt'
+            PassThru               = $true
+          }
+          try {
+            $p = Start-Process @how
+            $null = $p.Handle # Else its exit code is lost.
+          } catch {
+            Write-Host "== RESULT $system / everything: not tried: this user cannot start a program here ($_)"
+            exit 0
+          }
+          $done = $p.WaitForExit(360000)
+          if (-not $done) { $p.Kill($true) }
+          Get-Content C:\trial\out.txt, C:\trial\err.txt
+          if (-not $done) {
+            Write-Host "== BROKEN $system / everything: it took longer than 6 minutes"
+            exit 1
+          }
+          if (-not (Select-String -Quiet -Path C:\trial\out.txt -Pattern '^== ')) {
+            Write-Host "== RESULT $system / everything: not tried: it said nothing (exit $($p.ExitCode))"
+            exit 0
+          }
+          exit $p.ExitCode

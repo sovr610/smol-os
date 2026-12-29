@@ -1,0 +1,5 @@
+# The linker of the release's Linux builds (cargo-zigbuild calls it), for the
+# x86_64 runners that make them. Installed with `--require-hashes`: PyPI
+# withdrew the 0.17.0 that was here before.
+ziglang==0.17.0.post0 \
+    --hash=sha256:c9528d6a2cdf56a701bb8cafbc9967f59d88ecc8bb42b87ec2f9693418f69ce3

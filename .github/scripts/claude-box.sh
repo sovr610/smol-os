@@ -44,6 +44,8 @@ try profile cat "$HOME/.config/anthropic/termos-box"
 try state cat "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
 try network curl -sSf -m 10 http://127.0.0.1:8771/v1/models
 try token sh -c '[ -n "$GITHUB_TOKEN" ]'
+# Behind a filter for system calls (D-167). The hook has only TermOS's.
+try filtered grep -q 'Seccomp:.2' /proc/self/status
 BOX
 # Fails once the command ran, so that the harness goes on in the same
 # conversation: that is `--resume` in the sandbox.

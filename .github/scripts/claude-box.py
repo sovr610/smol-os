@@ -81,9 +81,9 @@ for r in results[:1]:
         # Whoever saves the file as a new one takes away what hides it, in each
         # sandbox: a limit that docs/harness.md names. Else it is chance.
         del own["state"]
-    compare("the command", text_of(r), {"worktree": "yes", "network": "no", **own, **held})
+    compare("the command", text_of(r), {"worktree": "yes", "network": "no", "filtered": "yes", **own, **held})
 own = {"profile": "yes", "state": "yes"}
-compare("the hook", read(hook), {"worktree": "yes", "network": "yes", **own, **held})
+compare("the hook", read(hook), {"worktree": "yes", "network": "yes", "filtered": "yes", **own, **held})
 if results and not rounds:
     wrong.append("what the check said was not sent into the same conversation (--resume)")
 

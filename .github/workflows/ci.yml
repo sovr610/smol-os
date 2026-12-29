@@ -23,17 +23,21 @@ jobs:
     # A hang must not hold a runner for the default six hours.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Reads rust-toolchain.toml (pinned 1.97.0 + rustfmt/clippy), enables the
       # Swatinem cache and sets RUSTFLAGS=-D warnings.
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       - name: rustfmt
         run: cargo fmt --all --check
-      - name: Work markers, ROADMAP sync, SPDX headers
+      - name: Work markers, ROADMAP sync, SPDX headers, pinned actions
         run: cargo xtask check-todos
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-deny
+          # Never from somewhere that the action has no checksum for.
+          fallback: none
       - name: cargo-deny (licenses, advisories, bans, sources)
         run: cargo deny check
       # Windows-only code is type-checked here too, so most Windows
@@ -67,8 +71,10 @@ jobs:
           - name: windows-x86_64
             os: windows-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       # The agent sandbox (D-061): bubblewrap, and user namespaces, which
       # Ubuntu 24.04 restricts through AppArmor by default. The sandbox
       # tests then fail instead of skipping when it does not work.
@@ -143,20 +149,23 @@ jobs:
           - aarch64-unknown-linux-musl
           - x86_64-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           target: ${{ matrix.target }}
       # cargo-zigbuild uses zig as the cross linker; `python3 -m ziglang` is
       # one of the locations it probes.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install zig
-        run: python3 -m pip install ziglang==0.17.0
-      - uses: taiki-e/install-action@v2
+        run: python3 -m pip install --require-hashes -r .github/requirements/zig.txt
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-zigbuild
+          fallback: none
       # The .2.31 suffix pins the glibc floor of the produced binary; musl
       # builds are static.
       - name: Build termos
@@ -179,7 +188,7 @@ jobs:
           ./.github/scripts/buildinfo.sh "${{ matrix.target }} ($needs)" > "dist/$name/BUILDINFO.txt"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           echo "name=$name" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.package.outputs.name }}
           path: dist/${{ steps.package.outputs.name }}.tar.gz
@@ -208,8 +217,10 @@ jobs:
           - arch: aarch64-musl
             os: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: termos-*-linux-${{ matrix.arch }}
           path: dist
@@ -230,8 +241,10 @@ jobs:
     # A hang must not hold a runner for the default six hours.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       - name: Build termos
         run: cargo build --release --locked -p termos-cli
       - name: Package test build
@@ -246,7 +259,7 @@ jobs:
           TERMOS_BIN="dist/$name/termos" ./.github/scripts/daemon-smoke.sh
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           echo "name=$name" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.package.outputs.name }}
           path: dist/${{ steps.package.outputs.name }}.tar.gz
@@ -260,8 +273,10 @@ jobs:
     # A hang must not hold a runner for the default six hours.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       # The setup action sets RUSTFLAGS, which overrides .cargo/config.toml's
       # target rustflags: link the C runtime statically here explicitly, so
       # the build runs without the Visual C++ redistributable.
@@ -283,7 +298,7 @@ jobs:
           echo "name=$name" >> "$GITHUB_OUTPUT"
       # upload-artifact zips the directory: the download is a .zip holding
       # termos.exe, the ConPTY beside it and BUILDINFO.txt.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.package.outputs.name }}
           path: dist/${{ steps.package.outputs.name }}
@@ -296,19 +311,21 @@ jobs:
     # A hang must not hold a runner for the default six hours.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # cargo-fuzz needs nightly; the pinned stable toolchain is overridden
       # with `+nightly` only for this job.
       - name: Install nightly
         run: rustup toolchain install nightly --profile minimal
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-fuzz
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
-      # The prebuilt cargo-fuzz is a musl binary and would default to the
-      # musl target, which the sanitizer cannot use; pin the gnu target.
+      # From its source, by the lock file in it: the action that installs the
+      # other tools has no checksum for it. After the cache, which keeps it.
+      - name: cargo-fuzz
+        run: cargo install --locked cargo-fuzz@0.13.2
+      # The sanitizer cannot use the musl target.
       - name: Run fuzz targets
         working-directory: fuzz
         run: |
@@ -335,8 +352,10 @@ jobs:
     # A hang must not hold a runner for the default six hours.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       - name: Latency, idle CPU, memory, flood throughput
         run: cargo xtask perf 30
 
@@ -347,8 +366,10 @@ jobs:
     # A hang must not hold a runner for the default six hours.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           target: x86_64-unknown-linux-musl
       - name: musl's C compiler
@@ -382,8 +403,10 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       - name: bubblewrap, uidmap, subordinate IDs, user namespaces
         run: |
           sudo apt-get update -qq
@@ -400,8 +423,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           target: wasm32-wasip2
       # The tests normally use the build kept in tests/fixtures; here they
@@ -428,8 +453,10 @@ jobs:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       # What the names in termos-models/src/llama.rs must match: one file
       # each in the release TermOS pins (llama::VERSION), with the SHA-256
       # sum mise checks a download against.

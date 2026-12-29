@@ -34,7 +34,9 @@ file for your system:
 | `termos-<version>-windows-x86_64.zip` | Windows 10 1809 or newer, Windows 11 |
 
 Check a download against the release's `SHA256SUMS`, and, if you like,
-where it was built: `gh attestation verify <file> --repo sovr610/smol-os`.
+where it was built: `gh attestation verify <file> --repo sovr610/smol-os
+--signer-workflow sovr610/smol-os/.github/workflows/release.yml
+--source-ref refs/tags/v<version>`.
 Then unpack it and run `termos`. The programs are not code-signed for macOS
 or Windows yet; see [below](#test-builds) for opening them anyway.
 

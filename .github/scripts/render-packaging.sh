@@ -2,8 +2,9 @@
 # Fills packaging/*/*.in with a release's version and checksums (D-126).
 # Usage: render-packaging.sh VERSION SHA256SUMS OUT_DIR
 # Writes OUT_DIR/homebrew/termos.rb, OUT_DIR/scoop/termos.json,
-# OUT_DIR/winget/*.yaml and OUT_DIR/aur/PKGBUILD. Fails if a checksum the
-# packages need is not in SHA256SUMS.
+# OUT_DIR/winget/*.yaml, and OUT_DIR/aur/PKGBUILD with SRCINFO (.SRCINFO in
+# the AUR; uploaded artifacts leave files with a dot out). Fails if a
+# checksum the packages need is not in SHA256SUMS.
 set -eu
 V=$1
 SUMS=$2
@@ -50,4 +51,5 @@ for f in "$P"/winget/*.yaml.in; do
 	fill "$f" "$OUT/winget/$b"
 done
 fill "$P/aur/PKGBUILD.in" "$OUT/aur/PKGBUILD"
+fill "$P/aur/SRCINFO.in" "$OUT/aur/SRCINFO"
 echo "render-packaging: TermOS $V's packages are in $OUT"

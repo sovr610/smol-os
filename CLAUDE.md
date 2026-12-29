@@ -30,7 +30,7 @@ Dependency direction is fixed in ARCHITECTURE.md §4. Never add an edge that poi
 ## Commands
 - `cargo xtask ci`: fmt check, clippy `-D warnings`, tests, clippy for the Windows and macOS targets, repo checks and cargo-deny. **Must pass before every commit.** Install the targets once with `rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin`; without one, its check is skipped (CI still runs it).
 - `cargo xtask todos --write`: regenerate the ROADMAP open-work table after adding or removing work markers.
-- `cargo xtask check-todos`: work-marker format, ROADMAP sync, SPDX headers and merges that nobody finished.
+- `cargo xtask check-todos`: work-marker format, ROADMAP sync, SPDX headers, merges that nobody finished, and GitHub Actions that are not named by their full commit.
 - `cargo run -p termos-cli -- <args>`: run `termos`. With no arguments it starts the desktop, which needs a real terminal.
 - `cargo xtask perf [SECS] [--target T]`: performance budgets on a release build (Linux), with SECS seconds of idle measurement (default 60); `--target x86_64-unknown-linux-musl` measures the static musl build (D-079; needs `musl-tools`).
 - `termos lang check <lang>`: one language from install to the DAP handshake (D-056). It downloads mise and the language's tools, so CI runs it (`.github/workflows/languages.yml`, run on demand with workflow_dispatch); local tests use a stand-in mise through `TERMOS_MISE`.

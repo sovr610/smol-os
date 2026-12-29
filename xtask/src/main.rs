@@ -3,7 +3,8 @@
 //!
 //! Commands:
 //! - `ci`          — everything CI checks: fmt, clippy, tests, repo checks, cargo-deny.
-//! - `check-todos` — repo checks only: work-marker format, ROADMAP sync, SPDX headers.
+//! - `check-todos` — repo checks only: work-marker format, ROADMAP sync, SPDX
+//!   headers, and that workflows name actions by their full commit.
 //! - `todos`       — print the open work markers as the ROADMAP table
 //!   (`--write` updates ROADMAP.md in place).
 //! - `perf [secs]`  — performance budgets on an optimized build (Linux):
@@ -14,6 +15,7 @@
 //!   their QEMU boot test (Linux; see termos-image, D-074 to D-076).
 
 mod markers;
+mod pins;
 mod repo;
 mod spdx;
 
@@ -28,7 +30,8 @@ Usage: cargo xtask <command>
 
 Commands:
   ci              Run fmt, clippy, tests, check-todos and cargo-deny (as CI does)
-  check-todos     Check work-marker format, ROADMAP.md sync and SPDX headers
+  check-todos     Check work-marker format, ROADMAP.md sync, SPDX headers and
+                  that workflows name actions by their full commit
   todos [--write] Print the open-work table; --write updates ROADMAP.md
   perf [SECS] [--target T]
                   Check the performance budgets on a release build (Linux);
@@ -180,7 +183,7 @@ fn target_installed(target: &str) -> bool {
     })
 }
 
-/// Work-marker format and ROADMAP sync, plus SPDX headers.
+/// Work-marker format and ROADMAP sync, SPDX headers, and pinned actions.
 fn check_repo() -> Result<()> {
     let root = repo::root();
     let files = repo::files(&root)?;
@@ -208,6 +211,7 @@ fn check_repo() -> Result<()> {
     }
 
     problems.extend(spdx::check_files(&root, &files)?);
+    problems.extend(pins::check_files(&root, &files)?);
 
     if problems.is_empty() {
         println!(
