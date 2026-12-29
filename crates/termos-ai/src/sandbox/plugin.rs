@@ -339,7 +339,9 @@ mod tests {
             };
             let mut g = given(&p, program, &d.at("me"));
             let words = g.argv.split_off(1);
-            assert_eq!(g.argv, [program.display().to_string()]);
+            // Paths: Windows may write one with `\\`.
+            assert_eq!(g.argv.len(), 1);
+            assert_eq!(Path::new(&g.argv[0]), program);
             assert_eq!(
                 g.own,
                 [

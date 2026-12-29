@@ -841,9 +841,35 @@ pub fn remove(data_dir: &Path, tool: Tool) -> io::Result<bool> {
     let root = dir(data_dir, tool);
     let had = root.exists();
     if had {
-        std::fs::remove_dir_all(&root)?;
+        gone(&root, 25)?;
     }
     Ok(had)
+}
+
+/// Removes `dir`. Windows keeps a program's file for a moment after it has
+/// ended, and while a virus scanner looks at it: tried again, `tries` times,
+/// 200 ms apart.
+fn gone(dir: &Path, tries: usize) -> io::Result<()> {
+    /// `ERROR_ACCESS_DENIED` and `ERROR_SHARING_VIOLATION`.
+    const IN_USE: [Option<i32>; 2] = [Some(5), Some(32)];
+    for left in (0..tries).rev() {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if cfg!(windows) && IN_USE.contains(&e.raw_os_error()) => {
+                if left == 0 {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "{} is still in use ({e}): close its windows, then try again",
+                            dir.display()
+                        ),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            done => return done,
+        }
+    }
+    Ok(())
 }
 
 /// The command lines that register `termos mcp serve` with `tool`, run
@@ -2415,5 +2441,31 @@ mod tests {
         // Codex and Gemini CLI know no such form.
         let codex = with_hooks(Tool::Codex, "", termos, args).expect("adds");
         assert!(!codex.contains("\"args\""));
+    }
+
+    /// Windows does not remove a file that somebody has open. This one is let
+    /// go after a moment, as a program's is that has just ended.
+    #[cfg(windows)]
+    #[test]
+    fn what_was_in_use_until_now_is_removed() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = dir(data.path(), Tool::Antigravity);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let file = root.join("agy.exe");
+        std::fs::write(&file, "x").expect("write");
+        let open = |f: &Path| {
+            let mut o = std::fs::OpenOptions::new();
+            o.read(true).share_mode(0).open(f).expect("open")
+        };
+        let held = open(&file);
+        let e = gone(&root, 2).expect_err("in use");
+        assert!(e.to_string().contains("still in use"), "{e}");
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(held);
+        });
+        assert!(remove(data.path(), Tool::Antigravity).expect("removed"));
+        assert!(!root.exists());
     }
 }

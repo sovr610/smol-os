@@ -215,10 +215,15 @@ pub(crate) fn read_around(folder: &Path, hidden: &[PathBuf], out: &mut Vec<Grant
         .collect();
     entries.sort();
     for e in entries {
-        let name = small(&e);
+        // The names, not the paths: a hidden one is often written with `/`.
+        let name = |p: &Path| small(Path::new(p.file_name().unwrap_or_default()));
+        let its = name(&e);
         // An editor's copy has the same in it: `credentials.toml~`.
         let is_hidden = inside.iter().any(|h| {
-            h.parent() == Some(&here) && name.to_string_lossy().starts_with(&*h.to_string_lossy())
+            let named = its
+                .to_string_lossy()
+                .starts_with(&*name(h).to_string_lossy());
+            h.parent() == Some(&here) && named
         });
         if !is_hidden {
             read_around(&e, hidden, out);

@@ -179,6 +179,8 @@ fn list(p: &Path) -> String {
     let line = format!("(Get-Acl -LiteralPath '{}').Sddl", p.display());
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &line])
+        // That of a newer PowerShell, which CI runs in, is not for this one.
+        .env_remove("PSModulePath")
         .output()
         .expect("PowerShell");
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();

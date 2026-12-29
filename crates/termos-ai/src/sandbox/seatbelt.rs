@@ -233,7 +233,6 @@ fn programs(r: &mut Rules) {
     r.allow("process-exec");
     r.allow("process-fork");
     r.allow("signal (target same-sandbox)");
-    r.allow("process-info* (target same-sandbox)");
     r.allow(&format!(
         "sysctl-read {} {}",
         all("sysctl-name", SYSCTLS),
@@ -329,8 +328,10 @@ enum Kind {
 /// What holds whatever was allowed before.
 fn held(r: &mut Rules, w: &Wanted) {
     // `default` has not these in it. A program's variables, which can have
-    // keys, are read this way.
-    r.deny("process-info* (target others)");
+    // keys, are read this way. All, and then its own again: `(target others)`
+    // leaves out the programs of the same process group.
+    r.deny("process-info*");
+    r.allow("process-info* (target same-sandbox)");
     r.deny("mach-lookup (xpc-service-name-prefix \"\")");
 
     let of = |all: &[PathBuf], kind: Kind| -> Vec<(PathBuf, Kind)> {
@@ -671,8 +672,16 @@ fn why_nothing(code: Option<i32>, said: &str) -> Option<String> {
 fn judge(found: &str) -> Result<(), String> {
     let has = |word: &str, what: &str| found.lines().any(|l| l == format!("{word} {what}"));
     for (what, words) in WALLS {
-        if !has("refused", what) {
+        if has("open", what) {
             return Err(format!("it lets {words}"));
+        }
+        if !has("refused", what) {
+            let end = format!(" {what}");
+            let came = found.lines().find_map(|l| l.strip_suffix(&end));
+            let came = came.unwrap_or("nothing was said");
+            return Err(format!(
+                "TermOS cannot tell whether it lets {words}: {came}"
+            ));
         }
     }
     for (what, words) in WORKS {
@@ -909,9 +918,16 @@ mod tests {
                 let at = r.lines.iter().rposition(|l| l.contains(what));
                 at.unwrap_or_else(|| panic!("{what}: {:#?}", r.lines))
             };
-            let last_allowed = at("(allow ");
+            // But for what is the command's own.
+            let own = at("(allow process-info* (target same-sandbox))");
+            assert_eq!(at("(deny process-info*"), own - 1);
+            let last_allowed = r.lines[..own]
+                .iter()
+                .rposition(|l| l.starts_with("(allow "));
+            let last_allowed = last_allowed.expect("something is allowed");
+            assert!(!r.lines[own + 1..].iter().any(|l| l.starts_with("(allow ")));
             for what in [
-                "(deny process-info* (target others)",
+                "(deny process-info*",
                 "(deny file-read* file-write* (subpath",
                 "(deny system-fcntl",
                 "(deny file-ioctl (ioctl-command 2147578994)",
@@ -962,10 +978,13 @@ mod tests {
         assert_eq!(judge(&found("", "")), Ok(()));
         for (what, words) in WALLS {
             // An error that is no refusal is no wall.
-            for word in ["open", "(Connection refused)", "works"] {
-                let why = judge(&found(what, word)).expect_err(what);
-                assert_eq!(why, format!("it lets {words}"));
-            }
+            let why = judge(&found(what, "open")).expect_err(what);
+            assert_eq!(why, format!("it lets {words}"));
+            let why = judge(&found(what, "(Connection refused)")).expect_err(what);
+            assert_eq!(
+                why,
+                format!("TermOS cannot tell whether it lets {words}: (Connection refused)")
+            );
         }
         for (what, _) in WORKS {
             let why = judge(&found(what, "(no)")).expect_err(what);
@@ -996,8 +1015,8 @@ mod tests {
             found,
             "open write\nopen read\nopen connect\nrefused variables\nworks folder\nworks temporary\nworks program\n"
         );
-        drop(listener);
-        let found = tries(&dir.path().join("gone"), dir.path(), port, &|| Ok(()));
+        // Nobody listens at port 1; the one from before could be another test's.
+        let found = tries(&dir.path().join("gone"), dir.path(), 1, &|| Ok(()));
         // No other error is taken for a wall.
         for no in ["refused ", "works folder", "open write", "open connect"] {
             assert!(!found.lines().any(|l| l.starts_with(no)), "{no}: {found}");
