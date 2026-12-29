@@ -108,7 +108,7 @@ run in, with one difference: they have a network of their own.
   and checks of the home folder itself do not run.
 - **Network:** a test can start a server and connect to it on `127.0.0.1`. It
   finds only itself there: not the internet, not the servers on your computer,
-  and not Docker.
+  and not Docker. ([macOS](#on-macos) has only one `127.0.0.1`.)
 - **Nothing stays:** what they started ends with them.
 - **Profilers** (`perf`, `rr`), containers and other sandboxes
   [do not work in it](agents.md#the-sandbox). A check that needs one needs
@@ -132,7 +132,21 @@ other one's test program, and a broken test passes. Where git does not ignore
 
 **Gradle** reads the dependencies and the Gradle versions you have downloaded.
 
-**On Windows** the sandbox is an AppContainer:
+### On macOS
+
+The sandbox is [Seatbelt](agents.md#on-macos). It differs in this:
+
+- **The servers on your Mac are in reach,** on `localhost` and by the Mac's own address
+  in the network: a test that empties the database it finds there empties yours. TermOS says so when it runs them. The
+  internet is not in reach, nor are Docker and what else listens on a Unix socket;
+  a test that makes a Unix socket of its own fails.
+- **There is no `/tmp` of their own.** `$TMPDIR` is a folder of the project's for
+  this, and it stays for the next run.
+- **What a test starts and lets go of** can go on after it, in the sandbox.
+
+### On Windows
+
+The sandbox is an AppContainer:
 
 - It has no network of its own, so tests that start a server fail there.
 - It does not reach what Gradle, Maven and .NET keep in your user folder
@@ -141,9 +155,10 @@ other one's test program, and a broken test passes. Where git does not ignore
 
 ## Without a sandbox
 
-macOS has none for this. On Linux it needs bubblewrap, and a system that lets it
+On Linux the sandbox needs bubblewrap, and a system that lets it
 start ([agents.md](agents.md#the-sandbox)). Landlock alone is not enough, as it
-hides nothing. TermOS then asks once for each project:
+hides nothing. On macOS there is none where TermOS runs in a sandbox itself, or where
+a new macOS does not keep to the rules any more. TermOS then asks once for each project:
 
 ```
 There is no sandbox here: bubblewrap is not installed.

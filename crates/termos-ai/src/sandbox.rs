@@ -27,14 +27,19 @@
 //! the rest of the user's profile out of reach, no network unless asked. Each
 //! plugin has a container of its own ([`plugin`], D-170).
 //!
-//! Without any of these (macOS, old kernels), commands run as they are
-//! and every one asks, with a warning.
+//! On macOS a command runs under **Seatbelt** ([`seatbelt`], D-169): writes
+//! only in its folders and a temporary one, keys and credentials out of
+//! reach, no network unless asked.
+//!
+//! Without any of these (old kernels), commands run as they are and every one
+//! asks, with a warning.
 //!
 //! An agent CLI as a whole, which makes sandboxes of its own, is wrapped by
 //! [`around`].
 //!
 //! [`build`] decides what is hidden, writable and read-only, and hands over to
-//! the file of the sandbox that is there: [`bwrap`] or [`appcontainer`].
+//! the file of the sandbox that is there: [`bwrap`], [`seatbelt`] or
+//! [`appcontainer`].
 
 // Only Windows makes and grants a container; the line for the helper is made,
 // and tested, anywhere.
@@ -50,6 +55,7 @@ mod init;
 // Only Windows starts one so; what it is given is decided, and tested, anywhere.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod plugin;
+mod seatbelt;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -70,7 +76,8 @@ use crate::policy::{Confinement, canonical};
 pub struct Capabilities {
     /// A working bubblewrap.
     pub bwrap: Option<PathBuf>,
-    /// There is a bubblewrap, but it does not start here: what it said.
+    /// There is a bubblewrap, but it does not start here: what it said. On
+    /// macOS why Seatbelt is not used.
     pub refused: Option<String>,
     /// bubblewrap can put `/dev/null` in front of a socket: before 0.5.0 it
     /// could not, and did not start at all when asked to.
@@ -78,6 +85,9 @@ pub struct Capabilities {
     pub landlock: Landlock,
     /// Windows: the helper can run commands in an AppContainer.
     pub appcontainer: bool,
+    /// macOS: `sandbox-exec` starts commands, and what must be refused in it
+    /// is.
+    pub seatbelt: bool,
 }
 
 /// How much Landlock the kernel enforces.
@@ -98,6 +108,7 @@ impl Capabilities {
             masks: false,
             landlock: Landlock::None,
             appcontainer: false,
+            seatbelt: false,
         }
     }
 
@@ -106,7 +117,7 @@ impl Capabilities {
         match (mode, &self.bwrap, self.landlock) {
             (SandboxMode::Off, _, _) => Confinement::None,
             (_, Some(_), _) => Confinement::Full,
-            _ if self.appcontainer => Confinement::Full,
+            _ if self.appcontainer || self.seatbelt => Confinement::Full,
             (_, None, Landlock::Full | Landlock::Partial) => Confinement::Partial,
             (_, None, Landlock::None) => Confinement::None,
         }
@@ -120,12 +131,18 @@ impl Capabilities {
         if self.appcontainer {
             return "sandbox: AppContainer".into();
         }
+        if self.seatbelt {
+            return "sandbox: Seatbelt".into();
+        }
         let old = if self.masks {
             ""
         } else {
             "; bubblewrap older than 0.5.0 cannot hide sockets, such as Docker's"
         };
         let missing = match &self.refused {
+            Some(why) if cfg!(target_os = "macos") => {
+                format!("Seatbelt does not work here: {why}")
+            }
             Some(why) => format!("bubblewrap does not start here: {why}"),
             None => "no bubblewrap".into(),
         };
@@ -159,6 +176,9 @@ impl Capabilities {
             return None;
         }
         Some(match &self.refused {
+            Some(why) if cfg!(target_os = "macos") => {
+                format!("Seatbelt, macOS's sandbox, does not work here: {why}")
+            }
             Some(why) => {
                 let hint = hint(&|f| std::fs::read_to_string(f).ok());
                 let hint = hint.map(|h| format!(" ({h})")).unwrap_or_default();
@@ -200,7 +220,19 @@ pub fn probe_now(helper: Option<&Path>) -> Capabilities {
             ..Capabilities::none()
         };
     }
-    // macOS runs agent commands confirm-only by design (ARCHITECTURE.md §11).
+    // macOS: the helper tries the rules out.
+    if cfg!(target_os = "macos") {
+        let tried = match helper {
+            Some(_) => seatbelt_in(&says(helper, "--probe").unwrap_or_default()),
+            None => Err("its helper, the `termos` program, is missing".into()),
+        };
+        tracing::info!("sandbox probe: Seatbelt {tried:?}");
+        return Capabilities {
+            seatbelt: tried.is_ok(),
+            refused: tried.err(),
+            ..Capabilities::none()
+        };
+    }
     if !cfg!(target_os = "linux") {
         return Capabilities::none();
     }
@@ -225,7 +257,7 @@ pub fn probe_now(helper: Option<&Path>) -> Capabilities {
         refused,
         masks,
         landlock,
-        appcontainer: false,
+        ..Capabilities::none()
     }
 }
 
@@ -280,6 +312,18 @@ fn appcontainer_in(said: &str) -> bool {
     first_known(said, known).unwrap_or(false)
 }
 
+fn seatbelt_in(said: &str) -> Result<(), String> {
+    // `yes`, or `no` with the reason in brackets.
+    let known = |l: &str| match l.strip_prefix("seatbelt: ")? {
+        "yes" => Some(Ok(())),
+        no => {
+            let why = no.strip_prefix("no (")?.strip_suffix(')')?;
+            Some(Err(why.to_owned()))
+        }
+    };
+    first_known(said, known).unwrap_or_else(|| Err("the helper does not say".into()))
+}
+
 /// Whether `bwrap` can make its namespaces here, and with `mask` also
 /// whether it can put a file in front of something that is no regular one
 /// (a device stands in for a socket); else what it says.
@@ -317,7 +361,8 @@ pub enum Network {
     /// One of its own, with only itself in it: its servers and clients find
     /// each other on 127.0.0.1, and nothing else is there, neither the
     /// internet nor the servers of this computer. Only bubblewrap can give
-    /// it; elsewhere it is as [`Network::None`].
+    /// it. On macOS it is the computer's own `localhost`, others' servers
+    /// included; elsewhere it is as [`Network::None`].
     Local,
     /// The computer's.
     Full,
@@ -340,11 +385,13 @@ pub struct Spec {
     /// AppContainer needs saying so; elsewhere everything not hidden is
     /// readable.
     pub readable: Vec<PathBuf>,
-    /// Made empty inside the sandbox (folders) or `/dev/null` (files). In the
-    /// AppContainer: not granted with the toolchain it lies in.
+    /// Made empty inside the sandbox (folders) or `/dev/null` (files); on
+    /// macOS an error to look at, and in the AppContainer not granted with the
+    /// toolchain it lies in.
     pub hidden: Vec<PathBuf>,
     /// Hide also the Unix sockets that other programs listen on when the
-    /// command starts: they are reachable whatever its network is.
+    /// command starts: they are reachable whatever its network is. (macOS
+    /// refuses all but those that `writable` names.)
     pub hide_sockets: bool,
     pub network: Network,
     /// Where the command starts.
@@ -423,6 +470,25 @@ pub fn wrap(
     build(spec, &[], None, caps, mode, helper, argv)
 }
 
+/// [`wrap`], with the sockets `keep` in reach, though in a hidden folder. An
+/// error when one is not there.
+pub fn wrap_keeping(
+    spec: &Spec,
+    keep: &[PathBuf],
+    caps: &Capabilities,
+    mode: SandboxMode,
+    helper: Option<&Path>,
+    argv: &[String],
+) -> Result<Vec<String>, SandboxError> {
+    let bind = |p: &PathBuf| around::Bind {
+        from: p.clone(),
+        to: p.clone(),
+        write: true,
+    };
+    let binds: Vec<around::Bind> = keep.iter().map(bind).collect();
+    build(spec, &binds, None, caps, mode, helper, argv)
+}
+
 /// [`wrap`], with `binds` in it. `cli`: `argv` is an agent CLI that makes
 /// sandboxes of its own ([`around::wrap_cli`]).
 ///
@@ -440,9 +506,12 @@ pub(crate) fn build(
     if argv.is_empty() {
         return Err(SandboxError("nothing to run".into()));
     }
-    if mode == SandboxMode::Required && caps.bwrap.is_none() && !caps.appcontainer {
+    let there = caps.bwrap.is_some() || caps.appcontainer || caps.seatbelt;
+    if mode == SandboxMode::Required && !there {
         return Err(SandboxError(if cfg!(windows) {
             "the profile requires the sandbox, and the AppContainer is not available here".into()
+        } else if cfg!(target_os = "macos") {
+            "the profile requires the sandbox, and Seatbelt is not available here".into()
         } else {
             "the profile requires the sandbox, and bubblewrap is not available here".into()
         }));
@@ -479,9 +548,10 @@ pub(crate) fn build(
         helper,
         argv,
     };
+    if caps.seatbelt {
+        return seatbelt::command_line(&job);
+    }
     let inner = helper_line(&job, caps.bwrap.is_some())?;
-    // macOS has no sandbox here yet. Its file belongs beside `bwrap.rs`: it
-    // gets the same `job`, and puts its own program in front of `inner`.
     match &caps.bwrap {
         Some(bwrap) => bwrap::command_line(bwrap, caps.masks, &job, inner),
         None => Ok(inner),
@@ -628,9 +698,8 @@ pub fn hidden(
 
 /// The files and folders in the home folder that hold sign-ins and keys.
 pub fn credentials(home: Option<&Path>) -> Vec<PathBuf> {
-    let all = crate::policy::SENSITIVE_IN_HOME.iter();
     home.iter()
-        .flat_map(|h| all.clone().map(move |s| h.join(s)))
+        .flat_map(|h| crate::policy::sensitive_in_home().map(move |s| h.join(s)))
         .collect()
 }
 
@@ -812,6 +881,11 @@ pub fn helper_main(args: &[String]) -> i32 {
     let (mut scopes_only, mut tell) = (false, false);
     let mut tmp: Option<PathBuf> = None;
     let mut rest: &[String] = &[];
+    // Only what `--probe` starts asks this.
+    #[cfg(target_os = "macos")]
+    if args.first().is_some_and(|a| a == seatbelt::TRIES) {
+        return seatbelt::inside(&args[1..]);
+    }
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -905,6 +979,14 @@ fn unix_main(
     tmp: Option<&Path>,
     rest: &[String],
 ) -> i32 {
+    #[cfg(target_os = "macos")]
+    if probe {
+        match seatbelt::probe() {
+            Ok(()) => println!("seatbelt: yes"),
+            Err(why) => println!("seatbelt: no ({why})"),
+        }
+        return 0;
+    }
     let status = landlock::restrict(writable, net);
     if probe {
         println!(
@@ -1078,8 +1160,14 @@ fn command(argv: &[String], drop_env: &[String], tmp: Option<&Path>) -> Command 
     for k in drop_env {
         cmd.env_remove(k);
     }
-    if let Some(t) = tmp {
-        cmd.env("TMPDIR", t);
+    match tmp {
+        Some(t) if cfg!(target_os = "macos") => {
+            cmd.envs(seatbelt::variables(t));
+        }
+        Some(t) => {
+            cmd.env("TMPDIR", t);
+        }
+        None => {}
     }
     cmd
 }
@@ -1329,7 +1417,7 @@ mod tests {
             refused: None,
             masks: true,
             landlock: Landlock::Full,
-            appcontainer: false,
+            ..Capabilities::none()
         };
         let line = wrap(
             &spec(dir.path()),
@@ -1380,7 +1468,7 @@ mod tests {
             refused: None,
             masks: false,
             landlock: Landlock::Full,
-            appcontainer: false,
+            ..Capabilities::none()
         };
         assert_eq!(ll.confinement(SandboxMode::Auto), Confinement::Partial);
     }
@@ -1409,6 +1497,16 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(appcontainer_in(said), there, "{said:?}");
+        }
+        for (said, tried) in [
+            ("seatbelt: yes\n", Ok(())),
+            ("news: 1\nseatbelt: yes\nplugins: yes\n", Ok(())),
+            ("seatbelt: no (a (b))\n", Err("a (b)")),
+            ("seatbelt: perhaps\n", Err("the helper does not say")),
+            ("landlock: full\n", Err("the helper does not say")),
+            ("", Err("the helper does not say")),
+        ] {
+            assert_eq!(seatbelt_in(said), tried.map_err(str::to_owned), "{said:?}");
         }
     }
 
@@ -1450,7 +1548,7 @@ mod tests {
             refused: None,
             masks: true,
             landlock: Landlock::Full,
-            appcontainer: false,
+            ..Capabilities::none()
         }
     }
 

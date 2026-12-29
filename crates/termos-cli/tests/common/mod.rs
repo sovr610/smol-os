@@ -70,6 +70,8 @@ pub struct Env {
     dir: tempfile::TempDir,
     /// More environment for every `termos` this runs.
     extra: Vec<(&'static str, PathBuf)>,
+    /// A program, with its options, that starts every `termos`.
+    around: Vec<String>,
 }
 
 impl Env {
@@ -105,7 +107,42 @@ impl Env {
             ),
         )
         .expect("config");
-        Arc::new(Self { dir, extra })
+        let around = Vec::new();
+        Arc::new(Self { dir, extra, around })
+    }
+
+    /// Like [`Env::with_vars`], where TermOS finds no sandbox, whatever this
+    /// system has. Linux: a bubblewrap in `bin` that does not start, as with
+    /// Ubuntu's AppArmor rules. macOS: `termos` is in a sandbox already, which
+    /// refuses nothing but another one.
+    #[cfg(unix)]
+    pub fn without_sandbox(
+        bin: &Path,
+        extra_config: &str,
+        mut extra: Vec<(&'static str, PathBuf)>,
+    ) -> Arc<Self> {
+        write_script(
+            &bin.join("bwrap"),
+            "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n",
+        );
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let all = std::iter::once(bin.to_owned()).chain(std::env::split_paths(&path));
+        let path = std::env::join_paths(all).expect("PATH");
+        extra.push(("PATH", path.into()));
+        let mut env = Self::with_vars(extra_config, extra);
+        if cfg!(target_os = "macos") {
+            let around = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)"];
+            Arc::get_mut(&mut env).expect("not shared yet").around =
+                around.map(str::to_owned).to_vec();
+        }
+        env
+    }
+
+    /// The program that `termos ARGS` starts here, and what comes before ARGS.
+    fn program(&self) -> Vec<String> {
+        let mut all = self.around.clone();
+        all.push(env!("CARGO_BIN_EXE_termos").to_owned());
+        all
     }
 
     pub fn path(&self) -> &Path {
@@ -168,8 +205,10 @@ impl Env {
 
     /// `termos ARGS` in `dir` in this environment, to start.
     pub fn command_in(&self, dir: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_termos"));
-        cmd.args(args)
+        let program = self.program();
+        let mut cmd = Command::new(&program[0]);
+        cmd.args(&program[1..])
+            .args(args)
             .current_dir(dir)
             .env_remove("TERMOS")
             .env_remove("TERMOS_PANE")
@@ -238,7 +277,9 @@ impl Termos {
                 pixel_height: 0,
             })
             .expect("openpty");
-        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_termos"));
+        let program = env.program();
+        let mut cmd = CommandBuilder::new(&program[0]);
+        cmd.args(&program[1..]);
         cmd.args(args);
         cmd.env_remove("TERMOS");
         cmd.env_remove("TMUX");

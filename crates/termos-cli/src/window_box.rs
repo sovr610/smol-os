@@ -12,7 +12,8 @@
 //! - **What others at work keep** in the CLI's folder is out of sight: scripts
 //!   and programs that one outside runs, and the sockets it listens on.
 //!
-//! Only Linux has a sandbox for a whole CLI that these belong to.
+//! Linux and macOS have a sandbox for a whole CLI that these belong to. On
+//! macOS it is not for Claude Code and Codex ([`holds_itself`]).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -52,7 +53,7 @@ pub(crate) fn shows_what_runs_outside(program: &str, args: &[String]) -> bool {
 /// Whether there is a sandbox around `preset`'s window here that these belong
 /// to.
 fn is_boxed(preset: &Preset, caps: &Capabilities) -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(target_os = "linux", target_os = "macos"))
         && preset.sandbox
         && caps.confinement(SandboxMode::Auto) != Confinement::None
 }
@@ -209,7 +210,7 @@ impl Around {
                 here: w.here.to_owned(),
                 process: (me, began),
                 gate: out.gate().map(Path::to_owned),
-                deep: w.caps.bwrap.is_none(),
+                deep: w.caps.bwrap.is_none() && !w.caps.seatbelt,
                 files: Vec::new(),
             };
             r.looks(&compared);
@@ -237,19 +238,7 @@ impl Around {
     /// stood there.
     pub(crate) fn say(&self, w: &Window<'_>) {
         let (line, less) = said(w, !self.kept.is_empty(), !self.kept_of_termos.is_empty());
-        println!("termos: {line}");
-        let Some((socket, session)) = crate::inside_termos().filter(|_| less) else {
-            return;
-        };
-        let t = crate::Target {
-            socket,
-            name: String::new(),
-            session: None,
-        };
-        let notice = json!({ "text": line, "level": "warn", "session": session });
-        if let Err(e) = crate::call_within(&t, "notify.send", Some(notice), ANSWER) {
-            tracing::warn!("{line} (the session was not told: {e:#})");
-        }
+        tell(&line, less);
     }
 
     /// Gives the program its way to TermOS.
@@ -274,6 +263,61 @@ impl Around {
             let _ = std::fs::remove_file(file);
         }
     }
+}
+
+/// Says `line` in the window, and with `less` also in the session.
+pub(crate) fn tell(line: &str, less: bool) {
+    println!("termos: {line}");
+    let Some((socket, session)) = crate::inside_termos().filter(|_| less) else {
+        return;
+    };
+    let t = crate::Target {
+        socket,
+        name: String::new(),
+        session: None,
+    };
+    let notice = json!({ "text": line, "level": "warn", "session": session });
+    if let Err(e) = crate::call_within(&t, "notify.send", Some(notice), ANSWER) {
+        tracing::warn!("{line} (the session was not told: {e:#})");
+    }
+}
+
+/// Makes `preset`, whose `sandbox = true` macOS cannot give it
+/// ([`termos_ai::external::keeps_its_own`]), start with `tool`'s own sandbox.
+/// Returns what the user is told: that one holds less.
+pub(crate) fn holds_itself(preset: &mut Preset, tool: Tool, args: &[String]) -> String {
+    preset.sandbox = false;
+    let who = &preset.description;
+    let given = || preset.command.iter().skip(1).chain(args);
+    let mut line = format!(
+        "{who} is not in TermOS's sandbox: macOS starts no sandbox inside another, and {who} has one of its own."
+    );
+    let is_off = |a: &String| {
+        a == "--yolo"
+            || a == "--dangerously-bypass-approvals-and-sandbox"
+            || a.contains("danger-full-access")
+    };
+    let sets = |a: &String| a == "--settings" || a.starts_with("--settings=");
+    if given().any(is_off) {
+        line += " Its options switch that off, too: nothing holds it.";
+    } else {
+        line += " That one holds the commands it runs, not its own reading and writing, its hooks and its servers.";
+        // By itself Claude Code has it switched off, and Codex has it on. What
+        // another program takes nobody knows.
+        let program = Path::new(&preset.command[0]).file_stem();
+        let is_claude = tool == Tool::Claude && program.is_some_and(|p| p == tool.name());
+        if is_claude && !given().any(sets) {
+            let on = json!({"sandbox": {"enabled": true, "failIfUnavailable": true}});
+            let on = ["--settings".to_owned(), on.to_string()];
+            preset.command.splice(1..1, on);
+        } else {
+            line += " Whether it is on is up to the settings.";
+        }
+    }
+    if !preset.network {
+        line += " `network = false` does not count here.";
+    }
+    line
 }
 
 /// Starts what `line` makes, with what `set` gives it, and waits for its end.
@@ -454,6 +498,16 @@ fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
 /// When the process `pid` began, in the kernel's own count: a number is given
 /// again. `None`: it is not there, or the system does not say.
 fn began(pid: u32) -> Option<u64> {
+    if cfg!(target_os = "macos") {
+        // Its date and time, to the second.
+        let mut ps = std::process::Command::new("/bin/ps");
+        ps.args(["-o", "lstart=", "-p", &pid.to_string()]);
+        let out = ps.env("LC_ALL", "C").env("TZ", "UTC").output().ok()?;
+        let said = out.stdout.trim_ascii();
+        // Some number for these words, always the same one.
+        let one = |n: u64, b: &u8| n.wrapping_mul(131).wrapping_add(u64::from(*b));
+        return (!said.is_empty()).then(|| said.iter().fold(7, one));
+    }
     if !cfg!(target_os = "linux") {
         return None;
     }
@@ -464,7 +518,8 @@ fn began(pid: u32) -> Option<u64> {
 }
 
 /// Whether some process still has the endpoint `gate` mounted: only those in
-/// the window's own sandbox do. Its first process has it to the end.
+/// the window's own sandbox do. Its first process has it to the end. (On macOS
+/// nobody can tell, and what the window leaves running can write later.)
 fn is_somebody_in(gate: &Path) -> bool {
     let Some(gate) = gate.to_str() else {
         return false;
@@ -616,6 +671,57 @@ mod tests {
         );
     }
 
+    /// Claude Code and Codex on macOS.
+    #[test]
+    fn a_cli_with_its_own_sandbox_starts_with_that_one() {
+        let start = |name: &str, tool, more: &[&str], args: &[&str]| {
+            let mut p = preset(name);
+            p.description = tool_title(tool);
+            p.command = vec![format!("/opt/bin/{name}")];
+            p.command.extend(more.iter().map(|a| (*a).to_owned()));
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let line = holds_itself(&mut p, tool, &args);
+            assert!(!p.sandbox);
+            // Never called ours.
+            assert!(
+                line.contains(" is not in TermOS's sandbox: macOS "),
+                "{line}"
+            );
+            (p, line)
+        };
+        fn tool_title(tool: Tool) -> String {
+            tool.title().to_owned()
+        }
+        let (p, line) = start("claude", Tool::Claude, &["--plugin-dir=x"], &["fix it"]);
+        assert_eq!(
+            p.command,
+            [
+                "/opt/bin/claude",
+                "--settings",
+                r#"{"sandbox":{"enabled":true,"failIfUnavailable":true}}"#,
+                "--plugin-dir=x"
+            ]
+        );
+        assert!(line.ends_with("its hooks and its servers."), "{line}");
+        // The user's own settings stay the ones that count, and we do not
+        // know the options of another program.
+        let (p, line) = start("claude", Tool::Claude, &[], &["--settings", "x.json"]);
+        assert_eq!(p.command, ["/opt/bin/claude"]);
+        assert!(line.contains("up to the settings"), "{line}");
+        let (p, line) = start("my-claude", Tool::Claude, &[], &[]);
+        assert_eq!(p.command, ["/opt/bin/my-claude"]);
+        assert!(line.contains("up to the settings"), "{line}");
+        // Codex has it on by itself, and a wider one than the user's must not
+        // come from here.
+        let (p, line) = start("codex", Tool::Codex, &["--search"], &[]);
+        assert_eq!(p.command, ["/opt/bin/codex", "--search"]);
+        assert!(line.contains("up to the settings"), "{line}");
+        for off in [&["--yolo"][..], &["-s", "danger-full-access"]] {
+            let (_, line) = start("codex", Tool::Codex, off, &[]);
+            assert!(line.contains("nothing holds it"), "{line}");
+        }
+    }
+
     #[test]
     fn a_record_is_compared_once_and_only_when_its_process_is_gone() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -653,15 +759,16 @@ mod tests {
         std::fs::write(own.join("hooks.json"), "{}").expect("write");
         assert!(ended(&paths, Some("../boxes/1-1")).is_empty());
         let killed = ended(&paths, None);
-        // Only Linux says when a process began, and only there are windows
-        // held.
-        let gone = if cfg!(target_os = "linux") { 1 } else { 2 };
+        // Windows does not say when a process began, and no windows are held
+        // there.
+        let says = cfg!(any(target_os = "linux", target_os = "macos"));
+        let gone = if says { 1 } else { 2 };
         assert_eq!(killed.len(), gone, "{killed:?}");
         assert!(
             killed[0].contains("Codex CLI was in the sandbox: `hooks.json` in "),
             "{killed:?}"
         );
-        if cfg!(target_os = "linux") {
+        if says {
             assert_eq!(ended(&paths, Some("1-1")).len(), 1);
         }
         assert!(ended(&paths, Some("1-1")).is_empty(), "once");

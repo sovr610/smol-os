@@ -1506,11 +1506,14 @@ fn keep_std_handles_to_ourselves() {
 
 /// How well the sandbox holds plugins here.
 fn holds(termos: &Path) -> Holds {
+    holds_with(termos_ai::sandbox::probe(Some(termos)))
+}
+
+fn holds_with(caps: &termos_ai::sandbox::Capabilities) -> Holds {
     use termos_ai::policy::Confinement;
-    let caps = termos_ai::sandbox::probe(Some(termos));
     let why = caps.missing().unwrap_or_default();
     match caps.confinement(termos_core::config::agents::SandboxMode::Auto) {
-        Confinement::Full if caps.masks => Holds::Full,
+        Confinement::Full if caps.masks || caps.seatbelt => Holds::Full,
         Confinement::Full => Holds::Partly("bubblewrap is older than 0.5.0".into()),
         Confinement::Partial => Holds::Partly(why),
         Confinement::None => Holds::No(why),
@@ -1766,8 +1769,8 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
         undo_cmd::clean_soon(&paths.state_dir, config.agents.undo_days);
     }
     // Plugins run in the same sandbox, through `termos sandbox run` (D-064),
-    // on Windows each in a container of its own (D-170). macOS has none.
-    if cfg!(any(target_os = "linux", windows)) {
+    // on Windows each in a container of its own (D-170).
+    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         #[cfg(windows)]
         let take_back: Option<termos_shell::plugins::TakeBack> =
             Some(termos_ai::sandbox::take_back_from_plugins);
@@ -1862,6 +1865,22 @@ fn config_command(action: &ConfigCmd, active: &Path) -> anyhow::Result<ExitCode>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn how_well_plugins_are_held() {
+        use termos_ai::sandbox::Capabilities;
+        let seatbelt = Capabilities {
+            seatbelt: true,
+            ..Capabilities::none()
+        };
+        assert_eq!(holds_with(&seatbelt), Holds::Full);
+        let old = Capabilities {
+            bwrap: Some("/usr/bin/bwrap".into()),
+            ..Capabilities::none()
+        };
+        assert!(matches!(holds_with(&old), Holds::Partly(_)));
+        assert!(matches!(holds_with(&Capabilities::none()), Holds::No(_)));
+    }
 
     #[test]
     fn the_command_line_parses() {

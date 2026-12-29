@@ -227,7 +227,7 @@ mod tests {
             refused: None,
             masks: true,
             landlock: Landlock::Full,
-            appcontainer: false,
+            ..Capabilities::none()
         }
     }
 

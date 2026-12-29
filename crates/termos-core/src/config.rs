@@ -1161,7 +1161,7 @@ index = "https://raw.githubusercontent.com/sovr610/termos-gallery/main/index.jso
 
 [plugins]
 enabled = []             # plugin directory names under ~/.config/termos/plugins
-sandbox = true           # in the agent sandbox where there is one (Linux)
+sandbox = true           # in the agent sandbox where there is one (Linux, macOS)
 
 [center]
 # The command center's history: AI usage, tool calls and the machine's load.

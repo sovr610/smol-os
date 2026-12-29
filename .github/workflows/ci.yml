@@ -114,6 +114,10 @@ jobs:
           # The AppContainer sandbox (D-108): its tests fail rather than
           # skip when it does not work.
           echo "TERMOS_REQUIRE_SANDBOX=1" >> "$GITHUB_ENV"
+      # Seatbelt (D-169) is there on every macOS, so its tests must not skip.
+      - name: The sandbox must work (macOS)
+        if: runner.os == 'macOS'
+        run: echo "TERMOS_REQUIRE_SANDBOX=1" >> "$GITHUB_ENV"
       # --no-fail-fast: one run shows every failing test binary, which
       # matters most on the platform nobody tests locally.
       - name: test
@@ -133,6 +137,31 @@ jobs:
         run: |
           cargo build --locked -p termos-cli
           TERMOS_BIN=target/debug/termos ./.github/scripts/daemon-smoke.sh
+
+  # The sandbox on the other versions of macOS that are in use (D-169): Apple
+  # documents nothing of it, so each may read its rules in another way.
+  # `macos-latest` has all the tests.
+  seatbelt:
+    name: Sandbox (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    # A hang must not hold a runner for the default six hours.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, xcode-27]
+    env:
+      TERMOS_REQUIRE_SANDBOX: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      - name: The rules
+        run: cargo test --locked -p termos-ai --lib sandbox
+      # What a question found out is on stdout, also when all went well.
+      - name: The ways out, and what must work
+        run: cargo test --locked -p termos-cli --no-fail-fast --test seatbelt --test check --test agents -- --nocapture
 
   cross:
     name: Cross-build (${{ matrix.target }})

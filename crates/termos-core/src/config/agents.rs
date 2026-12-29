@@ -465,11 +465,12 @@ impl Default for ToolRules {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SandboxMode {
-    /// bubblewrap and Landlock where they work; with less, say so and ask
+    /// The system's sandbox where it works (bubblewrap and Landlock, Seatbelt,
+    /// an AppContainer); with less, say so and ask
     /// before every command.
     #[default]
     Auto,
-    /// Refuse to run commands without bubblewrap and Landlock.
+    /// Refuse to run commands without a whole one.
     Required,
     /// Run commands without a sandbox (they still follow the rules).
     Off,

@@ -1005,15 +1005,22 @@ async fn wait_for<T>(
 fn system_prompt(
     workspace: &std::path::Path,
     sandbox_line: &str,
+    seatbelt: bool,
     profile: &ProfileConfig,
 ) -> String {
+    // macOS has no `/tmp` for one command alone.
+    let tmp = if seatbelt {
+        "temporary files go into $TMPDIR (not /tmp)"
+    } else {
+        "/tmp is private"
+    };
     let mut s = format!(
         "You are an AI agent in TermOS, a terminal desktop, working on the user's project.\n\
          Workspace: {}. Relative paths start there. System: {} ({}).\n\
          Look before you change anything; keep changes small and say briefly what you did.\n\
          Every tool call goes through TermOS's permission engine, and the user may approve or refuse it. \
          If a call is refused, do not try to get around the refusal; ask the user instead.\n\
-         Commands run in a sandbox ({sandbox_line}): the workspace is writable, /tmp is private, and there is \
+         Commands run in a sandbox ({sandbox_line}): the workspace is writable, {tmp}, and there is \
          no network unless you set network=true on run_command, which the user must approve.",
         workspace.display(),
         std::env::consts::OS,
@@ -1026,6 +1033,13 @@ fn system_prompt(
         s.push_str(
             " Profilers that count hardware events (perf, rr), containers and other sandboxes do not \
              work there, whatever their error message suggests: do not change system settings for them.",
+        );
+    }
+    if seatbelt {
+        s.push_str(
+            " Without the network no server there can be reached, not on 127.0.0.1 either. What is refused \
+             says \"Operation not permitted\": files outside the workspace, Unix sockets, the keychain, ps, \
+             and other sandboxes (`swift build` needs --disable-sandbox).",
         );
     }
     if let Some(extra) = profile
@@ -1263,7 +1277,9 @@ impl Session {
             shared.error(p.clone());
         }
         let workspace = policy.workspace.clone();
-        let mut system = system_prompt(&workspace, &sandbox_line, &profile);
+        let seatbelt =
+            caps.seatbelt && profile.sandbox != termos_core::config::agents::SandboxMode::Off;
+        let mut system = system_prompt(&workspace, &sandbox_line, seatbelt, &profile);
         match &launch.headless {
             Headless::Off => {}
             Headless::ReadOnly => system.push_str(HEADLESS_NOTE),
@@ -2576,10 +2592,15 @@ mod tests {
                 sandbox,
                 ..ProfileConfig::default()
             };
-            system_prompt(std::path::Path::new("/ws"), "a line", &profile)
+            system_prompt(std::path::Path::new("/ws"), "a line", false, &profile)
                 .contains("do not change system settings")
         };
         assert_eq!(said(SandboxMode::Auto), cfg!(target_os = "linux"));
         assert!(!said(SandboxMode::Off));
+        let ws = std::path::Path::new("/ws");
+        let on = |seatbelt| system_prompt(ws, "a line", seatbelt, &ProfileConfig::default());
+        assert!(on(false).contains("/tmp is private") && !on(false).contains("$TMPDIR"));
+        assert!(on(true).contains("$TMPDIR (not /tmp)") && !on(true).contains("is private"));
+        assert!(on(true).contains("--disable-sandbox"));
     }
 }

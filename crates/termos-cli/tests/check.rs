@@ -25,27 +25,20 @@ fn project(env: &common::Env, lint: &str, test: &str) -> PathBuf {
     root
 }
 
-/// Where bubblewrap is there but does not start, as with Ubuntu's AppArmor
-/// rules, whatever this system has.
+/// Where no sandbox starts, whatever this system has.
 fn without_sandbox() -> (tempfile::TempDir, Arc<common::Env>) {
     let bin = tempfile::tempdir().expect("tempdir");
-    common::write_script(
-        &bin.path().join("bwrap"),
-        "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n",
-    );
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let all = std::iter::once(bin.path().to_owned()).chain(std::env::split_paths(&path));
-    let path = std::env::join_paths(all).expect("PATH");
-    let env = common::Env::with_vars("", vec![("PATH", path.into())]);
+    let env = common::Env::without_sandbox(bin.path(), "", Vec::new());
     (bin, env)
 }
 
-/// Whether bubblewrap works here; a test that needs it ends without.
-#[cfg(target_os = "linux")]
-fn has_bubblewrap(env: &common::Env) -> bool {
+/// Whether the sandbox works here; a test that needs it ends without.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn has_sandbox(env: &common::Env) -> bool {
     let out = env.run(&["sandbox", "status"]);
     let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let there = line.starts_with("sandbox: bubblewrap");
+    let there = ["sandbox: bubblewrap", "sandbox: Seatbelt"];
+    let there = there.iter().any(|s| line.starts_with(s));
     // CI sets this where it is installed, so a broken sandbox cannot pass as
     // an absent one.
     assert!(
@@ -78,8 +71,13 @@ fn nothing_runs_without_a_sandbox_and_a_yes() {
     let said = text(&out);
     assert_eq!(code(&out), Some(3), "{said}");
     assert!(!ran(), "{said}");
-    if cfg!(target_os = "linux") {
-        assert!(said.contains("uid map: Permission denied"), "{said}");
+    let why = if cfg!(target_os = "macos") {
+        "TermOS runs in a sandbox itself"
+    } else {
+        "uid map: Permission denied"
+    };
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert!(said.contains(why), "{said}");
     }
     assert!(said.contains("test did not run: no sandbox here"), "{said}");
     let data = env.paths().data_dir;
@@ -311,7 +309,7 @@ fn a_projects_file_cannot_write_on_the_terminal() {
 #[test]
 fn a_sandbox_that_lies_in_the_project_is_not_used() {
     let real = common::Env::new("");
-    if !has_bubblewrap(&real) {
+    if !has_sandbox(&real) {
         return;
     }
     let root = project(&real, "true", "echo 'not ok 1'; exit 1");
@@ -401,13 +399,13 @@ fn a_request_to_end_stops_everything() {
 
 /// Some keep their whole home folder in git. The checks of a project in it
 /// may not change what is beside it, and read no key.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_home_folder_in_git_is_no_checkout() {
     // Not below `/tmp`, which is another one in the sandbox.
     let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     let env = common::Env::with_vars("", vec![("HOME", home.path().to_owned())]);
-    if !has_bubblewrap(&env) {
+    if !has_sandbox(&env) {
         return;
     }
     termos_devkit::worktrees::git(home.path(), &["init", "-q"]).expect("git");
@@ -435,14 +433,15 @@ fn a_home_folder_in_git_is_no_checkout() {
 }
 
 /// The sandbox, with its helper: a test finds its own server, and nothing
-/// else on this computer or beyond; it reads no sign-in.
-#[cfg(target_os = "linux")]
+/// else on this computer or beyond; it reads no sign-in. (macOS has only one
+/// `127.0.0.1`: there it finds the others' servers too, and is told so.)
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_test_has_a_network_of_its_own() {
     // Not below `/tmp`, which is another one in the sandbox.
     let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     let env = common::Env::with_vars("", vec![("HOME", home.path().to_owned())]);
-    if !has_bubblewrap(&env) {
+    if !has_sandbox(&env) {
         return;
     }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -464,6 +463,8 @@ class T(unittest.TestCase):
             self.assertEqual(c.recv(2), b"hi")
         t.join()
     def test_this_computers(self):
+        if {shared}:
+            return socket.create_connection(("127.0.0.1", {port}), 5).close()
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", {port}), 5)
     def test_a_unix_socket(self):
@@ -474,6 +475,11 @@ class T(unittest.TestCase):
             open("{home}/.codex/auth.json")
         self.assertEqual(open("{home}/notes").read(), "canary")
 "#,
+        shared = if cfg!(target_os = "macos") {
+            "True"
+        } else {
+            "False"
+        },
         socket = socket.display(),
         home = home.path().display(),
     );
@@ -486,6 +492,8 @@ class T(unittest.TestCase):
     assert_eq!(code(&out), Some(0), "{said}");
     assert!(said.contains("Ran 4 tests"), "{said}");
     assert!(said.contains("in the sandbox"), "{said}");
+    let told = said.contains("the servers on this Mac");
+    assert_eq!(told, cfg!(target_os = "macos"), "{said}");
 }
 
 /// `x` in the review window runs them in a window of their own, a second
@@ -495,7 +503,7 @@ class T(unittest.TestCase):
 #[test]
 fn the_review_window_runs_the_checks_and_shows_what_came_of_them() {
     let env = common::Env::new("");
-    if !has_bubblewrap(&env) {
+    if !has_sandbox(&env) {
         return;
     }
     let root = project(&env, "true", "while [ ! -e go ]; do sleep 0.05; done");
@@ -569,7 +577,7 @@ fn the_review_window_runs_the_checks_and_shows_what_came_of_them() {
 #[test]
 fn termos_itself_can_lie_where_the_sandbox_hides_everything() {
     let env = common::Env::new("");
-    if !has_bubblewrap(&env) {
+    if !has_sandbox(&env) {
         return;
     }
     let root = project(&env, "true", "true");

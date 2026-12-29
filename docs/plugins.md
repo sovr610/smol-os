@@ -225,8 +225,9 @@ The test suite runs a fuller version:
 
 ## The sandbox
 
-On Linux, plugins run in the same sandbox as agents' commands (see
-[agents.md](agents.md#the-sandbox)), when bubblewrap or Landlock is available:
+On Linux and macOS, plugins run in the same sandbox as agents' commands (see
+[agents.md](agents.md#the-sandbox)); on Linux when bubblewrap or Landlock is
+available:
 
 - The system is read-only. The only folders a plugin can write are its own,
   `$TERMOS_PLUGIN_DATA` (`~/.local/state/termos/plugins/<name>/`), and a
@@ -235,13 +236,17 @@ On Linux, plugins run in the same sandbox as agents' commands (see
   the sockets of other programs are hidden; only the plugin's own endpoint is
   left reachable.
 - There is no network unless the manifest asks for it (`network = true`).
-- Some calls to the system's kernel are refused, such as those for containers,
-  profilers and unusual sockets ([the list](agents.md#the-sandbox)).
+- On Linux some calls to the system's kernel are refused, such as those for
+  containers, profilers and unusual sockets ([the list](agents.md#the-sandbox)).
+- On macOS every Unix socket but the plugin's own endpoint is refused, also one that
+  it makes itself, and so are servers on `127.0.0.1` without `network`. Where
+  something is refused, it says "Operation not permitted". What a plugin starts can go
+  on after it has ended, in the sandbox.
 
 **Without bubblewrap** Landlock alone keeps a plugin from writing elsewhere, and
 no more: it can read your files, and reach the session's socket and through it
-all of TermOS. With neither it can do all that you can. TermOS tells you so when it
-starts the first one.
+all of TermOS. With neither, and where macOS's sandbox does not work, it can do all
+that you can. TermOS tells you so when it starts the first one.
 
 ### On Windows
 
@@ -279,13 +284,13 @@ its container leaves the reason in the server log.
 
 ### Without it
 
-`[plugins] sandbox = false` turns the sandbox off. On macOS plugins run
+`[plugins] sandbox = false` turns the sandbox off: plugins then run
 without one. `TERMOS_PLUGIN_DATA` is set (and the folder made) either
 way.
 
 ## Security
 
-- Plugins run as you. On Linux and Windows, where `plugin.list` says `full`, the
+- Plugins run as you. Where `plugin.list` says `full`, the
   sandbox keeps them to their own folder, away from the network and from TermOS's control
   API. Elsewhere they can do what you can: also open panes and type into them, by
   way of the session's socket. Enable only plugins you trust.

@@ -120,13 +120,21 @@ fn without_a_sandbox_nothing_runs_unless_the_user_said_so() {
         }),
         ..f.policy()
     };
+    // Its helper is not there.
+    let seatbelt = Policy {
+        caps: Some(Capabilities {
+            seatbelt: true,
+            ..Capabilities::none()
+        }),
+        ..f.policy()
+    };
     // Trust in the project's own commands is another answer.
     let data = f.dir.path().join("data");
     std::fs::write(f.top().join("termos.toml"), "[tasks]\ntest = \"x\"\n").expect("write");
     trust::check(Some(&data), &f.top())
         .save(&data, true)
         .expect("save");
-    for policy in [f.bare(), landlock] {
+    for policy in [f.bare(), landlock, seatbelt] {
         let done = f.run(&[command, command], &policy);
         assert_eq!(done.len(), 2);
         assert!(why(&done[0]).contains("not said yes"), "{done:?}");

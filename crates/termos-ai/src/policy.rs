@@ -103,7 +103,7 @@ fn approval_key(action: &Action) -> String {
 /// How well commands are confined, from [`crate::sandbox`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confinement {
-    /// bubblewrap and Landlock: the rules apply.
+    /// bubblewrap, Seatbelt or an AppContainer: the rules apply.
     Full,
     /// Something less: every command asks.
     Partial,
@@ -163,6 +163,39 @@ pub const SENSITIVE_IN_HOME: &[&str] = &[
     ".gradle/gradle.properties",
 ];
 
+/// The same that only macOS has: keychains, what the system's own programs and
+/// browsers keep, and the sockets of virtual machines with Docker in them.
+const SENSITIVE_ON_MACOS: &[&str] = &[
+    "Library/Keychains",
+    "Library/Cookies",
+    "Library/HTTPStorages",
+    "Library/Messages",
+    "Library/Mail",
+    "Library/Safari",
+    "Library/Containers",
+    "Library/Group Containers",
+    "Library/Application Support/Arc",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/Claude",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Vivaldi",
+    ".colima",
+    ".orbstack/run",
+    ".rd",
+];
+
+/// What holds sign-ins and keys on this system, below the home folder.
+pub fn sensitive_in_home() -> impl Iterator<Item = &'static str> {
+    let more = cfg!(target_os = "macos").then_some(SENSITIVE_ON_MACOS);
+    SENSITIVE_IN_HOME
+        .iter()
+        .chain(more.into_iter().flatten())
+        .copied()
+}
+
 impl Policy {
     /// Resolves `profile` for `workspace`. `home` expands `~` and places
     /// the sensitive folders; `forbidden` are files tools never touch.
@@ -196,12 +229,7 @@ impl Policy {
             sandbox: profile.sandbox,
             forbidden: forbidden.iter().map(|p| canonical(p)).collect(),
             sensitive: home
-                .map(|h| {
-                    SENSITIVE_IN_HOME
-                        .iter()
-                        .map(|s| canonical(&h.join(s)))
-                        .collect()
-                })
+                .map(|h| sensitive_in_home().map(|s| canonical(&h.join(s))).collect())
                 .unwrap_or_default(),
             confinement,
         }

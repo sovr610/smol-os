@@ -1209,10 +1209,13 @@ fn external_command(
         let profiles = crate::harness_cmd::anthropic_profiles(home.as_deref());
         preset.write_paths.extend(profiles);
     }
-    let preset = &preset;
     let here = std::env::current_dir()?;
     let helper = std::env::current_exe().ok();
     let caps = sandbox::probe_now(helper.as_deref());
+    if let Some(tool) = tool.filter(|t| preset.sandbox && external::keeps_its_own(t.name())) {
+        window_box::tell(&window_box::holds_itself(&mut preset, tool, args), true);
+    }
+    let preset = &preset;
     let recordings = config.record.folder(config_path);
     let private = sandbox::private_from_clis(paths, recordings.as_deref(), own.as_deref());
     if preset.sandbox {
@@ -1522,9 +1525,12 @@ pub(crate) fn sandbox_command(
                 keep_env: *keep_env,
                 git_writable: *git,
             };
+            // bubblewrap gets these below.
+            let kept: &[PathBuf] = if caps.seatbelt { keep } else { &[] };
             let line = || {
-                sandbox::wrap(
+                sandbox::wrap_keeping(
                     &spec,
+                    kept,
                     &caps,
                     termos_core::config::agents::SandboxMode::Auto,
                     helper.as_deref(),
@@ -1547,8 +1553,8 @@ pub(crate) fn sandbox_command(
                 ));
             }
             let mut argv = line()?;
-            // Paths to keep reachable inside hidden folders (the session
-            // socket for sandboxed plugins): bound again after the hiding.
+            // Paths to keep reachable inside hidden folders (a plugin's own
+            // endpoint): bound again after the hiding.
             if caps.bwrap.is_some() && !keep.is_empty() {
                 let at = argv
                     .iter()

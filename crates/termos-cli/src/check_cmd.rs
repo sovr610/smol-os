@@ -347,6 +347,9 @@ fn introduce(
         return;
     }
     say.line("termos: in the sandbox: they write in this checkout only, and have no internet");
+    if caps.seatbelt {
+        say.line("termos: they can use the servers on this Mac (localhost), such as a database");
+    }
     if first {
         say.line(
             "termos: they can change files here that git ignores too (a .env, a local database)",

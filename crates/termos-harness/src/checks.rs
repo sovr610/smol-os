@@ -196,8 +196,8 @@ enum Way {
 
 /// Whether checks can run in a sandbox with what there is here, or why not.
 fn lacks(caps: &Capabilities, helper: Option<&Path>) -> Option<String> {
-    // On Windows the helper is the sandbox.
-    if caps.appcontainer && helper.is_none() {
+    // On Windows the helper is the sandbox, on macOS it begins in it.
+    if (caps.appcontainer || caps.seatbelt) && helper.is_none() {
         return Some("its helper, the `termos` program, is missing".into());
     }
     (caps.confinement(SandboxMode::Auto) != Confinement::Full)

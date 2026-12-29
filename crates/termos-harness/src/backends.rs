@@ -483,7 +483,8 @@ fn api_sandbox(api: &ApiContext) -> Result<(), String> {
         .get(API_PROFILE)
         .map(|p| p.sandbox)
         .unwrap_or_default();
-    match termos_ai::sandbox::probe(api.helper.as_deref()).confinement(mode) {
+    let caps = termos_ai::sandbox::probe(api.helper.as_deref());
+    match caps.confinement(mode) {
         Confinement::Full => Ok(()),
         _ if mode == SandboxMode::Off => {
             Err(format!("[agents.profiles.{API_PROFILE}] sandbox is off"))
@@ -491,7 +492,10 @@ fn api_sandbox(api: &ApiContext) -> Result<(), String> {
         Confinement::Partial => {
             Err("bubblewrap does not work here, and Landlock alone hides nothing".into())
         }
-        Confinement::None => Err("TermOS has no sandbox on this system".into()),
+        Confinement::None => Err(match &caps.refused {
+            Some(_) => caps.missing().unwrap_or_default(),
+            None => "TermOS has no sandbox on this system".into(),
+        }),
     }
 }
 

@@ -1,0 +1,46 @@
+---
+source: crates/termos-ai/src/sandbox/seatbelt.rs
+expression: "shown(&Wanted\n{\n    writable: paths(&[\"/Users/me/proj\", \"/private/var/folders/x/T/tmp\"]),\n    hidden: paths(&[\"/Users/me/.ssh\", \"/Users/me/.netrc\"]), protected:\n    paths(&[\"/Users/me/proj/.git\"]), ..Wanted::default()\n})"
+---
+(version 1)
+(deny default (with message "termos"))
+(allow process-exec)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read (sysctl-name "hw.activecpu") (sysctl-name "hw.busfrequency_compat") (sysctl-name "hw.byteorder") (sysctl-name "hw.cacheconfig") (sysctl-name "hw.cachelinesize_compat") (sysctl-name "hw.cpufamily") (sysctl-name "hw.cpufrequency") (sysctl-name "hw.cpufrequency_compat") (sysctl-name "hw.cputype") (sysctl-name "hw.l1dcachesize_compat") (sysctl-name "hw.l1icachesize_compat") (sysctl-name "hw.l2cachesize_compat") (sysctl-name "hw.l3cachesize_compat") (sysctl-name "hw.logicalcpu") (sysctl-name "hw.logicalcpu_max") (sysctl-name "hw.machine") (sysctl-name "hw.memsize") (sysctl-name "hw.model") (sysctl-name "hw.ncpu") (sysctl-name "hw.nperflevels") (sysctl-name "hw.packages") (sysctl-name "hw.pagesize") (sysctl-name "hw.pagesize_compat") (sysctl-name "hw.physicalcpu") (sysctl-name "hw.physicalcpu_max") (sysctl-name "hw.tbfrequency_compat") (sysctl-name "hw.vectorunit") (sysctl-name "kern.argmax") (sysctl-name "kern.hostname") (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.maxproc") (sysctl-name "kern.ngroups") (sysctl-name "kern.osproductversion") (sysctl-name "kern.osrelease") (sysctl-name "kern.ostype") (sysctl-name "kern.osvariant_status") (sysctl-name "kern.osversion") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.sysv.semmns") (sysctl-name "kern.usrstack64") (sysctl-name "kern.version") (sysctl-name "machdep.cpu.brand_string") (sysctl-name "sysctl.proc_cputype") (sysctl-name "vm.loadavg") (sysctl-name "security.mac.lockdown_mode_state") (sysctl-name "kern.bootargs") (sysctl-name "kern.iossupportversion") (sysctl-name-prefix "hw.optional.arm") (sysctl-name-prefix "hw.perflevel") (sysctl-name-prefix "kern.proc.pgrp.") (sysctl-name-prefix "kern.proc.pid.") (sysctl-name-prefix "net.routetable.") (sysctl-name-prefix "sysctl.oidfmt."))
+(allow sysctl-write (sysctl-name "kern.grade_cputype"))
+(allow iokit-open (iokit-registry-entry-class "RootDomainUserClient"))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.PowerManagement.control") (global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.cfprefsd.agent") (global-name "com.apple.FSEvents"))
+(allow ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs."))
+(allow user-preference-read)
+(allow ipc-posix-sem)
+(allow ipc-posix-shm-read-data ipc-posix-shm-write-create ipc-posix-shm-write-unlink (ipc-posix-name-regex #"^/__KMP_REGISTERED_LIB_[0-9]+$"))
+(allow file-read*)
+(allow file-write-data (require-all (path "/dev/null") (vnode-type CHARACTER-DEVICE)))
+(allow file-write-data (literal "/dev/zero"))
+(allow file-read* file-write-data file-ioctl (literal "/dev/dtracehelper"))
+(allow pseudo-tty)
+(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))
+(allow file-read* file-write-data file-ioctl (literal "/dev/tty"))
+(deny file-read-data (regex #"^/dev/ttys[0-9]+") (with message "termos"))
+(allow file-read* file-write* (require-all (regex #"^/dev/ttys[0-9]+") (extension "com.apple.sandbox.pty")))
+(allow file-ioctl (regex #"^/dev/ttys[0-9]+"))
+(allow file-write* (subpath (param "WRITE_0")))
+(allow file-write* (subpath (param "WRITE_1")))
+(deny process-info* (target others) (with message "termos"))
+(deny mach-lookup (xpc-service-name-prefix "") (with message "termos"))
+(deny file-read* file-write* (subpath (param "HIDDEN_2")) (with message "termos"))
+(deny file-read* file-write* (subpath (param "HIDDEN_3")) (with message "termos"))
+(deny file-write* (subpath (param "PROTECTED_4")) (with message "termos"))
+(deny file-write-unlink (literal (param "PROTECTED_4")) (with message "termos"))
+(deny file-write-unlink (literal (param "WRITE_0")) (with message "termos"))
+(deny file-write-unlink (literal (param "WRITE_1")) (with message "termos"))
+(deny system-fcntl (fcntl-command 80 110) (with message "termos"))
+(deny file-ioctl (ioctl-command 2147578994) (with message "termos"))
+
+WRITE_0 = /Users/me/proj
+WRITE_1 = /private/var/folders/x/T/tmp
+HIDDEN_2 = /Users/me/.ssh
+HIDDEN_3 = /Users/me/.netrc
+PROTECTED_4 = /Users/me/proj/.git

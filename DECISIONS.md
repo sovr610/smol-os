@@ -2404,6 +2404,24 @@ rewrite history.
 - **Alternatives:** seccompiler (one answer for each filter, ends every 32-bit program, does not know x32); libseccomp (a C library for each target, which cargo-deny does not see); a list of what is allowed, as Docker has (breaks more, and needs care with each kernel); `bwrap --seccomp` (covers process 1, too, but needs a descriptor through the PTY code, and does nothing where bubblewrap is missing); the helper as process 1 everywhere (a second `termos` in memory for each command, with no gain where Landlock guards it); a switch for profilers (who needs them runs them in a pane, or sets the profile's `sandbox = "off"`).
 - **Known limits:** No wall by itself: a fault in an ordinary call stays in reach, and around a CLI user namespaces do, too. perf, flamegraphs, rr, containers and nested bubblewrap do not work in commands, nor does Chromium's own sandbox. Nor do SCTP, or programs that ask the kernel how well the clock is kept (`adjtimex`). Most 32-bit programs with glibc or Go have no sockets, not even Unix ones. Before Linux 4.8 a debugger can change a call after the filter has looked at it. Only `status` says that a kernel has no filters. Refused calls leave no line in the kernel's log. The list needs a look when kernels grow. aarch64 was read in the kernel's source and compiled; its first run is CI's.
 
+## D-169: M12d: Seatbelt is the sandbox on macOS
+- **Status:** Accepted · 2026-12-29 · carries out D-163 ("yes, fewer questions"); supersedes the part of D-061 that has every command ask on macOS; builds on D-166 (gates) and D-131 (`.git` read-only)
+- **Context:** On macOS every command asked. Apple's `sandbox-exec` is marked as deprecated and its rules are documented nowhere, yet Codex, Claude Code, Bazel and Apple's own Swift package manager rest on it. Nobody here has a Mac.
+- **Decision:**
+  - **A trial came first:** `trial-hardening.yml` asked 137 questions on macOS 15, 26 and 27. All three gave the same answers. It stays, for new versions.
+  - **Everything is refused that a rule does not name.** Reads are allowed but for what is hidden. What must hold comes last, as the later rule wins.
+  - **What the trial changed:**
+    - Another program's variables could be read, keys too: `default` does not cover `process-info*`, so that is refused by itself.
+    - zsh and clang get their temporary folders by variables.
+    - `FSEvents` is let in, or Node.js watches nothing.
+  - **One temporary folder for each workspace,** kept between commands: macOS has no `/tmp` for one command alone. Services that would name the user's own are refused, since `mktemp` prefers that one.
+  - **A probe at each start decides.** Whole only when a write outside, a hidden file, a connection and another program's variables are all refused, and ordinary work succeeds. Else every command asks, and TermOS says why.
+  - **Unix sockets are refused, with the network too,** but for a gate and those that `write-paths` names.
+  - **Checks use the Mac's `localhost`:** Seatbelt has no private one. TermOS says so when they run.
+  - **Claude Code and Codex windows keep their own sandbox:** macOS starts none inside another. TermOS says that its own is not around them, and switches Claude Code's on.
+- **Alternatives:** the App Sandbox (no way to the project and the toolchains); a virtual machine (no Mac programs); Endpoint Security (needs Apple's leave); allowing by default and refusing what is known to be bad (the way out by Launch Services is known); letting `ps` out of the sandbox (it then shows other programs' variables).
+- **Known limits:** Apple may end or change it. `ps`, `sudo`, `swift build` without `--disable-sandbox`, Homebrew, and Unix sockets of one's own (Python's `Manager`) do not work, nor servers on `127.0.0.1` without the network. A check reaches the servers on this Mac, also by its address in the network. Names of files that change in hidden folders can be learned, and other programs' temporary files read. What a command leaves running goes on, inside. No allowed hosts on macOS.
+
 ## D-170: M12d: plugins on Windows each run in an AppContainer
 - **Status:** Accepted · 2026-12-29 · amends D-108 (plugins had no sandbox on Windows; what agents' grants cover), D-064 and D-166 (who may open a gate)
 - **Context:** On Windows a plugin could do all that the user can. An AppContainer opens a pipe only if the pipe's list names it, and nobody had shown that with ours. A trial on GitHub's Windows machine, as an administrator and as an ordinary user, did: a container that may read and write (`0x12019b`) talks to our server and cannot make an instance of the pipe; with `GA` or `GRGW` it can pose as the server. And agents' commands could read the key for crates.io: `~/.cargo` was granted whole.

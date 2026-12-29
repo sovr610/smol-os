@@ -1,0 +1,24 @@
+---
+source: crates/termos-ai/src/sandbox/seatbelt.rs
+expression: "format!(\"# local\\n{}\\n\\n# full\\n{}\\n\\n# one socket\\n{}\",\npart(Network::Local, &[]), part(Network::Full, &[]),\npart(Network::None, &[\"/r/gate/1-1.sock\"]),)"
+---
+# local
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))
+(allow mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration") (global-name "com.apple.SystemConfiguration.configd"))
+
+# full
+(allow network-outbound)
+(allow network-inbound)
+(allow network-bind)
+(deny network-outbound (remote unix-socket) (with message "termos"))
+(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))
+(allow mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration") (global-name "com.apple.SystemConfiguration.configd"))
+(allow mach-lookup (global-name "com.apple.networkd") (global-name "com.apple.ocspd") (global-name "com.apple.trustd.agent"))
+
+# one socket
+(allow system-socket (socket-domain AF_UNIX))
+(allow network-outbound (remote unix-socket (subpath (param "SOCKET_0"))))

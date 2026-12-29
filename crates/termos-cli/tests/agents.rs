@@ -564,7 +564,7 @@ fn audit_verify_finds_tampering() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_sandbox_confines_writes_and_the_network() {
     let env = Env::new("");
@@ -638,13 +638,14 @@ fn the_sandbox_confines_writes_and_the_network() {
 
 /// A command in the sandbox cannot make the repository run programs for
 /// the git that TermOS and the user run outside it (D-131).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_sandbox_keeps_the_repository_read_only() {
     let env = Env::new("");
     let status = env.run(&["sandbox", "status"]);
     let line = String::from_utf8_lossy(&status.stdout).trim().to_owned();
-    if !line.starts_with("sandbox: bubblewrap") {
+    let whole = ["sandbox: bubblewrap", "sandbox: Seatbelt"];
+    if !whole.iter().any(|s| line.starts_with(s)) {
         assert!(
             std::env::var("TERMOS_REQUIRE_SANDBOX").is_err(),
             "the sandbox is required here but: {line}"
@@ -904,7 +905,7 @@ fn the_appcontainer_confines_writes_reads_and_the_network() {
     assert!(said.contains("took back"), "{said}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn plugins_run_in_the_sandbox() {
     let env = Env::new("[plugins]\nenabled = [\"hello\", \"probe\"]\n");

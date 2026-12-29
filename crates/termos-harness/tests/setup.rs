@@ -338,7 +338,10 @@ fn a_folder_that_a_setup_wrote_down_is_not_what_is_tested() {
     assert!(v.tasks[0].failing() && v.failing(), "{:#?}", v.tasks[0].log);
     // In a folder it stays as it is, but the sandbox hides where it leads.
     if termos_harness::checks::no_sandbox(None, None).is_some() {
-        assert!(std::env::var("TERMOS_REQUIRE_SANDBOX").is_err());
+        // macOS's needs the `termos` program, which is not there for these
+        // tests: those of termos-cli have it.
+        let must = std::env::var("TERMOS_REQUIRE_SANDBOX").is_ok();
+        assert!(!must || cfg!(target_os = "macos"));
         return;
     }
     let mut f = project("build/config.mk");

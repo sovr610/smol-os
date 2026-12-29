@@ -460,7 +460,8 @@ of an MCP server. Of those it sees the start. They are kept with
 
 ## The sandbox
 
-On Linux, `run_command` runs under **bubblewrap**:
+On Linux, `run_command` runs under **bubblewrap** ([macOS](#on-macos) and
+[Windows](#on-windows) have their own):
 
 - new mount, PID, IPC and network namespaces;
 - the whole system read-only; the workspace and `write-paths` read-write; a
@@ -561,12 +562,48 @@ of yours can make user namespaces, as on most other distributions.
 
 Without bubblewrap, Landlock alone still confines writes and blocks TCP, but
 reads are not hidden and UDP is not blocked, so every command asks. Without
-either (macOS, kernels before 5.13) commands run as they are and every one
+either (kernels before 5.13) commands run as they are and every one
 asks, with a warning in the window. `sandbox = "required"` refuses to run
 commands without a sandbox; `sandbox = "off"` runs them unconfined (they still
 ask as the profile says).
 
-On **Windows**, commands run in an **AppContainer**, Windows's own app
+### On macOS
+
+Commands run under **Seatbelt**, macOS's own sandbox. There is nothing to install.
+`termos sandbox status` says `sandbox: Seatbelt`. A command:
+
+- writes only in the workspace, `write-paths` and a temporary folder that TermOS makes
+  for the workspace (`$TMPDIR`), and not in `.git`. **`/tmp` is not writable:** a
+  script that names it instead of using `$TMPDIR` or `mktemp` fails;
+- does not see the folders and files [above](#the-sandbox), your keychains, cookies,
+  mail and messages, and what browsers keep. Unlike on Linux it is told "Operation not
+  permitted" instead of finding them empty;
+- has no network unless the call asked for it and you agreed. Without it servers on
+  `127.0.0.1` do not work either, not even its own;
+- reaches no Unix socket: no ssh-agent, Docker or tmux. With the network that stays so.
+  Python's `multiprocessing.Manager` needs one, and does not work;
+- does not get at your other programs: it cannot read their variables, type into their
+  terminals or have them start something (`open`, `osascript`, `launchctl`).
+
+| In the sandbox | What happens |
+| --- | --- |
+| `ps`, `sudo` and other programs with rights of their own | they do not start |
+| `swift build`, Homebrew, Bazel, Nix | they make a sandbox themselves, and macOS starts none inside another. Give `swift build` `--disable-sandbox` |
+| the keychain | closed: `git` finds no password in it |
+
+TermOS tries at each start whether this holds: a write outside, a hidden file, a
+connection and the variables of another program must all be refused. Apple promises
+nothing for this sandbox and may change it. Where one gets through, or where TermOS runs in a
+sandbox itself, `termos sandbox status` says why there is none, and every command asks.
+
+**What it does not hide:** the names of files that change elsewhere, also in hidden
+folders (development servers need the service that tells of them); and what other
+programs leave in the folders for temporary files, where you can read it yourself.
+What a command leaves running goes on after it, in the sandbox.
+
+### On Windows
+
+Commands run in an **AppContainer**, Windows's own app
 sandbox:
 
 - they read what Windows lets every app read (the system, Program Files)
@@ -633,7 +670,9 @@ mcp-servers = ["files", "tracker", "other"]
 ```
 
 Only servers the profile lists start, when a session starts, and they stop
-with it. Local servers run in the sandbox, like commands. Their tools appear
+with it. Local servers run in the sandbox, like commands. On macOS that refuses
+Unix sockets: name the one that a server needs, such as a database's, in its
+`write-paths`. Their tools appear
 to the model as `mcp__<server>__<tool>` and follow the `mcp` rule.
 
 The tools go to the model with every request. A server with many of them can take a
@@ -1136,7 +1175,9 @@ description = "My agent"
 
 ### In the sandbox
 
-With `sandbox = true`, on Linux, the CLI keeps its environment (its own keys) and:
+With `sandbox = true`, on Linux and macOS, the CLI keeps its environment (its own keys)
+and what follows holds. [On macOS](#windows-on-macos) this is not for Claude Code and
+Codex. The CLI:
 
 - **can write** the project's folder, its own settings folder and `write-paths`;
 - **does not see** your other credentials and accounts, nor what TermOS keeps of
@@ -1210,7 +1251,8 @@ written again, such as `~/.claude/settings.json`.
 - **Without bubblewrap** (Ubuntu since 24.04 does not let it start, see
   [above](#the-sandbox)) the window starts all the same, with Landlock alone, and says so
   in the session: the CLI cannot change other files then, but it can read your keys and
-  control TermOS. With neither, and on macOS, it runs without a sandbox and says that.
+  control TermOS. With neither, and where macOS's sandbox does not work, it runs without
+  one and says that.
 
 **More about it:**
 
@@ -1223,6 +1265,31 @@ written again, such as `~/.claude/settings.json`.
   from inside (Landlock) for files, with which it could not start. When it cannot
   start in there at all, the window says so. What is read-only is no wall then, as a
   program inside can move it aside. TermOS notices it when the window has ended.
+
+### Windows on macOS
+
+**Claude Code and Codex are not in TermOS's sandbox there.** They make one themselves
+for the commands they run, and macOS starts none inside another: in ours they could run
+nothing. With `sandbox = true` the window says so, also in the session, and starts them
+with their own:
+
+- **Claude Code** gets its sandbox switched on for this window (`sandbox.enabled`),
+  unless you give it `--settings` yourself. Its own settings say the rest.
+- **Codex** has its own on by itself. TermOS changes nothing in it.
+
+Such a sandbox holds the commands that the CLI runs, not the CLI: its hooks and MCP
+servers, and what it reads and writes itself, are as without one. It can control TermOS,
+and `network = false` does not count.
+
+**The other CLIs** (Gemini CLI, Antigravity CLI, aider, opencode and your own) are in
+TermOS's, as on Linux, with these differences:
+
+- a sandbox that Gemini CLI makes itself does not start in there. Leave it off;
+- a sign-in that is kept in the keychain is out of reach. Give a key in a variable, or
+  use the window without the sandbox;
+- a socket that `write-paths` names is let in, but not one in a folder that it names;
+- what the CLI leaves running when its window closes goes on, in the sandbox, and can
+  still write in its folders. TermOS compares the files when the window has ended.
 
 ## Limits
 
@@ -1242,7 +1309,6 @@ written again, such as `~/.claude/settings.json`.
   skill is in the project: the sandbox there does not see it.
 - A server that speaks MCP's older versions over HTTP, and sends nothing while it
   waits for your answer, is given up after five minutes. The question goes with it.
-- On macOS commands are confirm-only (no sandbox).
 - On Windows `cmd`'s `del` is refused in the sandbox. `rmdir` and
   PowerShell's `[IO.File]::Delete` work.
 - Where `.git` is a link, a sandboxed command can replace the link; what it

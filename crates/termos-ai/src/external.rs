@@ -138,6 +138,17 @@ pub fn own_paths(program: &str) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// Whether TermOS's sandbox is not for the window of the CLI `program` on this
+/// system. macOS starts no sandbox inside another, and Claude Code and Codex
+/// make one for the commands they run: in ours they could run none.
+pub fn keeps_its_own(program: &str) -> bool {
+    cfg!(target_os = "macos") && has_its_own(program)
+}
+
+fn has_its_own(program: &str) -> bool {
+    matches!(program, "claude" | "codex")
+}
+
 /// Where an agent runs, and what the sandbox does there.
 #[derive(Debug, Clone, Copy)]
 pub struct Place<'a> {
@@ -215,9 +226,10 @@ pub fn command_line(
         to: to.clone(),
         write: false,
     };
-    // Only a mount takes something away. An AppContainer has nothing that it
-    // was not given, and would be given these.
-    let kept = place.kept.iter().filter(|_| caps.bwrap.is_some());
+    // Only a mount or a rule takes something away. An AppContainer has nothing
+    // that it was not given, and would be given these.
+    let takes_away = caps.bwrap.is_some() || caps.seatbelt;
+    let kept = place.kept.iter().filter(|_| takes_away);
     let binds: Vec<Bind> = place
         .shared
         .iter()
@@ -290,6 +302,16 @@ mod tests {
             assert_eq!(programs_in(Some(&run), path), [link]);
         }
         assert!(programs_in(None, path).is_empty());
+    }
+
+    /// The others have none that is on by itself, so ours is for them.
+    #[test]
+    fn who_has_a_sandbox_of_its_own() {
+        let own: Vec<&str> = BUILTIN.iter().map(|b| b.0).collect();
+        let own: Vec<&str> = own.into_iter().filter(|p| has_its_own(p)).collect();
+        assert_eq!(own, ["claude", "codex"]);
+        assert_eq!(keeps_its_own("codex"), cfg!(target_os = "macos"));
+        assert!(!keeps_its_own("aider"));
     }
 
     #[test]
@@ -498,5 +520,83 @@ mod tests {
         std::fs::remove_file(&gate).expect("rm");
         let helper = Some(Path::new("/usr/bin/termos"));
         assert!(command_line(&preset(&["own"]), &[], place, &caps, helper).is_err());
+    }
+
+    /// The same on macOS, by rules: only what is named, and the endpoint, is in
+    /// reach, and what runs later is not written.
+    #[cfg(unix)]
+    #[test]
+    fn a_window_on_macos_has_the_same_places() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let top = crate::policy::canonical(dir.path());
+        for d in ["run/gate", "own/skills", "proj"] {
+            std::fs::create_dir_all(top.join(d)).expect("mkdir");
+        }
+        // Short names: macOS takes 104 bytes.
+        let sockets = ["run/p", "run/b", "run/gate/1"];
+        let _open = sockets.map(|s| std::os::unix::net::UnixListener::bind(top.join(s)));
+        let caps = sandbox::Capabilities {
+            seatbelt: true,
+            ..sandbox::Capabilities::none()
+        };
+        let preset = Preset {
+            name: "aider".into(),
+            command: vec!["/usr/bin/aider".into()],
+            description: String::new(),
+            sandbox: true,
+            network: true,
+            write_paths: vec![top.join("own"), top.join("run/p")],
+            install: None,
+        };
+        let gate = top.join("run/gate/1");
+        let place = Place {
+            workspace: &top.join("proj"),
+            home: Some(&top),
+            private: &[top.join("run")],
+            shared: &[],
+            gate: Some(&gate),
+            kept: &[top.join("own/skills")],
+            out_of_sight: &[],
+            nested: false,
+        };
+        let helper = Some(Path::new("/usr/bin/termos"));
+        let line = command_line(&preset, &[], place, &caps, helper).expect("line");
+        // With each path in the place of its name.
+        let mut rules = line[2].clone();
+        for (name, path) in line
+            .iter()
+            .filter_map(|a| a.strip_prefix("-D")?.split_once('='))
+        {
+            rules = rules.replace(&format!("(param \"{name}\")"), path);
+        }
+        let at =
+            |rule: &str, what: &str| rules.find(&format!("({rule} {}))", top.join(what).display()));
+        let reach = "allow network-outbound (remote unix-socket (subpath";
+        let closed = rules.find("(deny network-outbound (remote unix-socket)");
+        for s in ["run/p", "run/gate/1"] {
+            let open = rules.find(&format!("({reach} {})))", top.join(s).display()));
+            assert!(closed.is_some() && closed < open, "{s}: {rules}");
+        }
+        assert!(!rules.contains(&top.join("run/b").display().to_string()));
+        let hidden = rules.find(&format!(
+            "(deny file-read* file-write* (subpath {}) ",
+            top.join("run").display()
+        ));
+        assert!(hidden.is_some() && hidden < at("allow file-read* (subpath", "run/p"));
+        let own = at("allow file-write* (subpath", "own");
+        let kept = rules.find(&format!(
+            "(deny file-write* (subpath {}) ",
+            top.join("own/skills").display()
+        ));
+        assert!(own.is_some() && own < kept, "{rules}");
+        // Its own keys stay with it.
+        assert!(line.contains(&"--keep-env".to_owned()));
+        assert_eq!(line.last().map(String::as_str), Some("/usr/bin/aider"));
+        // Without its gate it does not start.
+        std::fs::remove_file(&gate).expect("rm");
+        assert!(command_line(&preset, &[], place, &caps, helper).is_err());
+        // The one folder that is made for it, outside of this test's.
+        let tmp = line.iter().position(|a| a == "--tmp").expect("--tmp");
+        std::fs::remove_dir(&line[tmp + 1]).expect("its temporary folder");
     }
 }

@@ -187,7 +187,7 @@ mod tests {
             refused: None,
             masks: true,
             landlock: Landlock::None,
-            appcontainer: false,
+            ..Capabilities::none()
         };
         let argv = |workspace: &Path| {
             let spec = Spec {

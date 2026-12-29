@@ -325,15 +325,7 @@ fn planned(work: &str, files: &[(&str, &str)]) -> Planned {
         ),
     );
     // No sandbox works here, on every system.
-    script(
-        &bin.path().join("bwrap"),
-        "echo 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n",
-    );
-    let path = std::env::join_paths(std::iter::once(bin.path().to_owned()).chain(
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-    ))
-    .expect("PATH");
-    let env = common::Env::with_vars("", vec![("PATH", path.into())]);
+    let env = common::Env::without_sandbox(bin.path(), "", Vec::new());
     let project = env.path().join("project");
     std::fs::create_dir_all(&project).expect("project");
     for (name, text) in files {
