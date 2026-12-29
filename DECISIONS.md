@@ -2495,6 +2495,15 @@ rewrite history.
 - **Alternatives:** starting Codex without the user's settings (their model, servers and answers are in the same file); putting changed files back (they can be the user's own change); asking in the harness's window (it often runs without one); `"required"` by itself (Ubuntu 24.04 would have no Claude Code in plans); no limit for the number of sockets (bubblewrap takes 9000 arguments).
 - **Known limits:** Whoever changes a CLI's settings outside while its window is in the sandbox has to say so. The first start in a process can still go without for a disk that is full already. With a bubblewrap older than 0.5.0 commands and checks reach Docker's socket. A host that a CLI asks for only after an answer does not show in CI.
 
+## D-173: M12d: what the real CLIs' windows showed on GitHub's machines
+- **Status:** Accepted · 2026-12-29 · amends D-171 (what Claude Code asks for by itself); updates the known limits of D-168 and D-171 ("not run with the real ones yet")
+- **Context:** `agents.yml` started the real Claude Code 2.1.352, Codex 0.180.0 and Gemini CLI in windows behind the wall for the first time, without an account and with a stand-in for a company's proxy that refuses everything.
+- **Decision:**
+  - **Claude Code, too, looks for new plugins on `github.com` at its start.** The question says so now, as for Codex. It stays a question: anybody can put data there. No other host came that the lists do not know.
+  - **Claude Code and Codex start and draw their window** with every new address refused or waiting for an answer.
+  - **Gemini CLI did not start in that trial, and the trial called it started:** its message about an untrusted folder has a word that was taken for its first screen. The trial now trusts the folder, takes away `CI`, and counts a window whose program "ended at once" as not started.
+- **Known limits:** Nobody was signed in: work with an account, and a sign-in that is renewed behind the wall, were not seen. What a CLI asks for only after an answer does not show.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

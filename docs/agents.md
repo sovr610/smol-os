@@ -1356,10 +1356,10 @@ is its end: `github.com.evil.example` belongs to `evil.example`. A name with `xn
 it stands for other letters, which can look like those of a name you know. When in
 doubt, say No. Only that one thing fails, and the CLI is told that you said no.
 
-**What comes by itself:** Codex looks for new plugins on `github.com` at each start, and
-Gemini CLI for a newer version on `registry.npmjs.org`. The question says so. Both work
-without. Claude Code brings no question of its own, but each site that it reads for
-you is one.
+**What comes by itself:** Claude Code and Codex look for new plugins on `github.com` at
+each start, and Gemini CLI for a newer version on `registry.npmjs.org`. The question says
+so. All of them work without. Each site that Claude Code reads for you is a question,
+too.
 
 - **You have time.** The program waits ten seconds. After that it hears that you were
   asked, and that it can try again after your answer. The question stays. Many programs

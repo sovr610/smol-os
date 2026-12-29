@@ -83,7 +83,9 @@ class Trial:
         os.makedirs(self.project)
         proxy = f"http://127.0.0.1:{self.proxy.at.getsockname()[1]}"
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith(("XDG_", "TERMOS", "CLAUDE", "ANTHROPIC", "CODEX", "GEMINI", "GITHUB_"))}
+                    if not k.startswith(("XDG_", "TERMOS", "CLAUDE", "ANTHROPIC", "CODEX", "GEMINI", "GITHUB_"))
+                    # With it Gemini CLI takes nobody to be there, and ends.
+                    and k != "CI"}
         self.env.update(HOME=self.home, SHELL="/bin/sh", TERM="xterm-256color")
         for name in ("http_proxy", "https_proxy", "all_proxy"):
             self.env[name] = self.env[name.upper()] = proxy
@@ -140,6 +142,7 @@ trust_level = "trusted"
 """)
         elif self.cli == "gemini":
             self.write(".gemini/settings.json", json.dumps({"security": {"auth": {"selectedType": "gemini-api-key"}}}))
+            self.write(".gemini/trustedFolders.json", json.dumps({self.project: "TRUST_FOLDER"}))
             self.env["GEMINI_API_KEY"] = "fixture-key"
 
     def termos(self, *args):
@@ -158,7 +161,9 @@ trust_level = "trusted"
             lines = self.msg("pane.read", pane=pane, lines=200)["lines"]
         except (RuntimeError, KeyError) as e:
             return f"(its window is gone: {e})", True
-        return "\n".join(line.rstrip() for line in lines).strip(), False
+        text = "\n".join(line.rstrip() for line in lines).strip()
+        # TermOS keeps such a window open, so that its words can be read.
+        return text, "ended at once" in text
 
     def look(self):
         code, said = self.termos("new", "-d")

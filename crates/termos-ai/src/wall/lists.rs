@@ -37,7 +37,8 @@ pub const CLAUDE: List = List {
         "api.github.com",
         "raw.githubusercontent.com",
     ],
-    at_start: &[],
+    // Seen at 2.1.352 on GitHub's machines (window-wall.py): its marketplace.
+    at_start: &[("github.com", "new plugins")],
 };
 
 /// From Codex's source at 0.180.0, read on 2026-12-28; its maker has no list.
@@ -131,7 +132,9 @@ mod tests {
         assert!(CLAUDE.is_quiet(&to("api.github.com", 443)));
         assert!(CODEX.is_quiet(&to("o1.ingest.us.sentry.io", 443)));
         assert!(!CODEX.is_quiet(&to("xingest.us.sentry.io", 443)));
-        assert!(CODEX.looks_for(&to("github.com", 443)).is_some());
+        for list in [CLAUDE, CODEX] {
+            assert!(list.looks_for(&to("github.com", 443)).is_some());
+        }
         assert_eq!(CODEX.looks_for(&to("github.com", 22)), None);
         assert_eq!(CODEX.looks_for(&to("x.github.com", 443)), None);
         assert!(!NOTHING.needs(&to("api.openai.com", 443)));
