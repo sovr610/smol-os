@@ -21,11 +21,11 @@
 mod left;
 pub mod network;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use secrecy::{ExposeSecret as _, SecretSlice};
 use serde_json::Value;
@@ -43,6 +43,7 @@ use termos_devkit::worktrees::canonical;
 use crate::backends::{Attempt, Program};
 use crate::claude_sandbox::{self, Seen};
 use crate::events::one_line;
+use crate::own_code::{self, Part, Record};
 use network::{Limits, Of, TASKS};
 
 /// What the box needs to know besides the program and the task.
@@ -127,7 +128,6 @@ pub struct Boxed {
     /// What serves its network, until it is started.
     wall: Option<(Endpoint, Rules)>,
     kept: Kept,
-    /// Before the folder that it is about.
     left: left::Run,
     /// The copy of `.claude.json`, which goes with this.
     _state: tempfile::TempDir,
@@ -173,7 +173,6 @@ impl Boxed {
 #[derive(Debug)]
 pub struct Window {
     left: left::Run,
-    /// After what is about it.
     dir: tempfile::TempDir,
 }
 
@@ -187,8 +186,11 @@ impl Window {
         // Unlike a task's, a window has the real one.
         let state = around.state_file.as_deref();
         files.extend(state.and_then(|f| state_at(f, &account).ok()));
-        let left = left::Run::begin(&around.paths, dir.path(), &files);
-        let left = left.map_err(|e| format!("it cannot be written down how it began: {e}"))?;
+        let left = left::Run::begin(&around.paths, &files);
+        // The next window is another process.
+        if let Some(e) = &left.unwritten {
+            return Err(format!("it cannot be written down how it began: {e}"));
+        }
         Ok(Self { left, dir })
     }
 
@@ -199,7 +201,9 @@ impl Window {
 
     /// It has ended: the names of the files that count no more.
     pub fn over(self) -> Vec<String> {
-        self.left.settle().iter().map(|f| name(f)).collect()
+        let mut out: Vec<String> = self.left.settle().iter().map(|f| name(f)).collect();
+        out.sort();
+        out
     }
 }
 
@@ -221,31 +225,73 @@ pub fn for_a_window(
 
 /// A box for `a`, or why there is none. `nested`: Claude Code's own sandbox is
 /// to work in it. Starts programs, so not on a thread that must not wait.
-pub fn make(a: &Attempt, p: &Program, nested: bool) -> Result<Boxed, String> {
+pub fn make(a: &Attempt, p: &Program, nested: bool) -> Result<Boxed, NoBox> {
+    let not = NoBox::from;
     let around = p.around.as_ref().ok_or(NOT_HERE)?;
     let project = canonical(&a.project);
-    let caps = ready(p, around, Some(&project), a.trusted)?;
+    let caps = ready(p, around, Some(&project), a.trusted).map_err(not)?;
     if let Some(why) = not_starting(p) {
-        return Err(why);
+        return Err(not(why));
     }
+    // From here on it is not the system or the settings.
+    make_it(a, p, around, &project, &caps, nested).map_err(|no| NoBox {
+        stays: no.stays.or(has_worked(p).map(|_| WORKED_BEFORE)),
+        ..no
+    })
+}
+
+/// Why there is no box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoBox {
+    pub why: String,
+    /// Why Claude Code is not run without it either: an agent can have seen to
+    /// it that there is none.
+    pub stays: Option<&'static str>,
+}
+
+impl From<&str> for NoBox {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
+    }
+}
+
+impl From<String> for NoBox {
+    fn from(why: String) -> Self {
+        Self { why, stays: None }
+    }
+}
+
+const WORKED_BEFORE: &str =
+    "it has worked before, and an agent can have seen to it that it does not now";
+const CAN_BE_AN_AGENTS: &str = "an agent can have opened them";
+/// Of a box of which each start failed for something else that was hidden.
+pub(crate) const GONE_EACH_TIME: &str = "each time something that it hides went just then, and an agent can do that. Run the task again";
+
+fn make_it(
+    a: &Attempt,
+    p: &Program,
+    around: &Around,
+    project: &Path,
+    caps: &Capabilities,
+    nested: bool,
+) -> Result<Boxed, NoBox> {
     let account = p.config_dir.as_deref().ok_or(NO_ACCOUNT)?;
     if !account.exists() {
         // Claude Code makes it when it first runs, but not from inside.
         let made = termos_core::paths::ensure_private_dir(account);
         made.map_err(|e| format!("{} cannot be made: {e}", account.display()))?;
     }
-    let folders = Folders::of(p, around, &project, a.writes, &a.claude_sandbox.writable)?;
+    let folders = Folders::of(p, around, project, a.writes, &a.claude_sandbox.writable)?;
     let state = copy_state(around, &folders.account)?;
-    let kept = Kept::of(p, around, a.writes.then_some(project.as_path()), &state);
+    let kept = Kept::of(p, around, a.writes.then_some(project), &state);
     let mut in_reach: Vec<PathBuf> = SETTINGS.iter().map(|n| folders.account.join(n)).collect();
     in_reach.extend(state.in_reach.then(|| state.at.clone()));
-    let left = left::Run::begin(&around.paths, state.dir.path(), &in_reach);
-    let left = left.map_err(|e| format!("it cannot be written down how it began: {e}"))?;
+    let left = left::Run::begin(&around.paths, &in_reach);
     let start = |network: &Network| {
-        let line = || folders.command(p, around, &caps, Some(&state), network);
+        let line = || folders.command(p, around, caps, Some(&state), network);
         starting(p, nested, &line)
     };
-    let made = walled(a, p, &project, &state);
+    let made = walled(a, p, project, &state);
     let (argv, wall, mut notes) = match made {
         Ok(None) => (start(&Network::Full)?, None, Vec::new()),
         Ok(Some((endpoint, limits))) => match start(&endpoint.network()) {
@@ -254,13 +300,17 @@ pub fn make(a: &Attempt, p: &Program, nested: bool) -> Result<Boxed, String> {
                 notes.extend(limits.notes);
                 (argv, Some((endpoint, limits.rules)), notes)
             }
-            Err(why) => (
+            Err(no) if no.stays.is_some() => return Err(no),
+            // Then an agent can have seen to that, too.
+            Err(no) if has_worked(p) == Some(true) => return Err(no),
+            Err(NoBox { why, .. }) => (
                 without_wall(a, &why, &start)?,
                 None,
                 vec![network::open(&why)],
             ),
         },
-        Err(why) => (
+        Err(no) if no.stays.is_some() => return Err(no),
+        Err(NoBox { why, .. }) => (
             without_wall(a, &why, &start)?,
             None,
             vec![network::open(&why)],
@@ -301,7 +351,7 @@ fn walled(
     p: &Program,
     project: &Path,
     state: &State,
-) -> Result<Option<(Endpoint, network::Limits)>, String> {
+) -> Result<Option<(Endpoint, network::Limits)>, NoBox> {
     let mode = a.claude_box.network;
     if mode == ClaudeNetwork::Open {
         return Ok(None);
@@ -311,7 +361,11 @@ fn walled(
     let hosts = &a.claude_sandbox.hosts;
     let limits = network::limits(&TASKS, mode_of(mode), hosts, &settings, &servers, project)?;
     let endpoint = Endpoint::bind(state.dir.path(), &limits.rules.doors);
-    let endpoint = endpoint.map_err(|e| format!("no way out of the sandbox can be made: {e}"))?;
+    let endpoint = endpoint.map_err(|e| NoBox {
+        why: format!("no way out of the sandbox can be made: {e}"),
+        // The settings can change; this is something else.
+        stays: (has_worked(p) == Some(true)).then_some(WORKED_BEFORE),
+    })?;
     Ok(Some((endpoint, limits)))
 }
 
@@ -320,12 +374,12 @@ fn walled(
 fn without_wall(
     a: &Attempt,
     why: &str,
-    start: &dyn Fn(&Network) -> Result<Vec<String>, String>,
-) -> Result<Vec<String>, String> {
+    start: &dyn Fn(&Network) -> Result<Vec<String>, NoBox>,
+) -> Result<Vec<String>, NoBox> {
     let argv = start(&Network::Full)?;
     let must = a.claude_box.mode == SandboxMode::Required;
     if must && a.claude_box.network == ClaudeNetwork::Listed {
-        return Err(cannot_limit(why));
+        return Err(cannot_limit(why).into());
     }
     Ok(argv)
 }
@@ -369,7 +423,7 @@ pub fn describe(h: &HarnessConfig, p: &Program, project: &Path) -> String {
         let folders = Folders::of(p, around, &project, true, &h.claude_writable)?;
         let start = |network: &Network| {
             let line = || folders.command(p, around, &caps, None, network);
-            starting(p, nested, &line)
+            starting(p, nested, &line).map_err(|no| no.why)
         };
         if h.claude_network == ClaudeNetwork::Open {
             start(&Network::Full)?;
@@ -691,29 +745,25 @@ pub(crate) fn give_up(p: &Program, why: &str) {
     }
 }
 
-/// Accounts in which something that runs outside, too, changed during a run,
-/// and what: until TermOS starts again.
-static CHANGED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
-
 /// Why this Claude Code is not run without the box, though `auto` would let
 /// it: an agent can have changed its hooks, and made them end the next one
 /// early so that it is started again outside.
 pub(crate) fn only_inside(p: &Program) -> Option<String> {
     let account = canonical(p.config_dir.as_deref()?);
-    let known = CHANGED.lock().ok()?;
-    let changed = known.iter().find(|(a, _)| *a == account);
-    let changed = changed.map(|(_, names)| names.clone());
-    drop(known);
-    let names = changed.or_else(|| {
-        let mut settings = ClaudeSettings::of(p, None, Path::new(MANAGED));
-        let state = state_text(p.around.as_ref()?, &account);
-        state.map(|(at, text)| settings.of_state(&at, &text));
-        let names: Vec<_> = settings.passed.iter().map(|n| format!("`{n}`")).collect();
-        (!names.is_empty()).then(|| names.join(", "))
-    })?;
-    Some(format!(
-        "{names} in its account's folder changed during a run, and would count outside. Look at it; if it is right, `claude-box = \"off\"` under [harness] lets Claude Code run without"
-    ))
+    let around = p.around.as_ref()?;
+    let mut names = own_code::changed(&around.paths.state_dir, &account);
+    let mut settings = ClaudeSettings::of(p, None, Path::new(MANAGED));
+    let state = state_text(around, &account);
+    state.map(|(at, text)| settings.of_state(&at, &text));
+    names.extend(settings.passed.iter().map(|n| format!("`{n}`")));
+    names.sort();
+    names.dedup();
+    (!names.is_empty()).then(|| own_code::not_outside(&names))
+}
+
+/// The user has looked at what changed in the accounts' settings: it counts.
+pub(crate) fn settings_are_right(paths: &Paths) -> std::io::Result<()> {
+    left::right(paths)
 }
 
 /// Where Claude Code works, and what for.
@@ -983,8 +1033,12 @@ fn copy_state(around: &Around, account: &Path) -> Result<State, String> {
 pub fn own_folder(paths: &Paths) -> Result<tempfile::TempDir, String> {
     let all = sandbox::state_copies(paths);
     let make = || {
+        // It too: in `/tmp` it can be another user's, who could put any folder
+        // in the place of ours.
+        termos_core::paths::ensure_private_dir(&paths.runtime_dir)?;
         termos_core::paths::ensure_private_dir(&all)?;
-        sweep(paths, &all);
+        sweep(&all);
+        left::sweep(paths);
         let dir = tempfile::Builder::new()
             .prefix(&format!("{}-", std::process::id()))
             .tempdir_in(&all)?;
@@ -1056,7 +1110,7 @@ fn private_file(file: &Path, text: &[u8]) -> std::io::Result<()> {
 
 /// Removes the copies of a TermOS that was killed: the name of each begins with
 /// the id of the process that made it.
-fn sweep(paths: &Paths, dir: &Path) {
+fn sweep(dir: &Path) {
     if !cfg!(target_os = "linux") {
         // Nobody could tell which one that is; and there are none.
         return;
@@ -1067,10 +1121,28 @@ fn sweep(paths: &Paths, dir: &Path) {
         let of = name.to_str().and_then(|n| n.split('-').next());
         let of = of.and_then(|n| n.parse::<u32>().ok());
         if of.is_some_and(|id| !Path::new("/proc").join(id.to_string()).exists()) {
-            left::settle(paths, &e.path());
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+}
+
+/// Accounts of which a Claude Code has worked in a box in this process, and
+/// whether with a wall.
+static WORKED: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+
+/// A run of `p` began in its box.
+pub(crate) fn worked(p: &Program, walled: bool) {
+    if let (Some(account), Ok(mut all)) = (&p.config_dir, WORKED.lock()) {
+        *all.entry(canonical(account)).or_default() |= walled;
+    }
+}
+
+/// Whether a box of this account's has worked before, and then whether one with
+/// a wall. When none can be made now, an agent can have done that: by filling
+/// the disk, for example.
+fn has_worked(p: &Program) -> Option<bool> {
+    let account = canonical(p.config_dir.as_deref()?);
+    WORKED.lock().ok()?.get(&account).copied()
 }
 
 /// The command line that `line` makes, once a box started with it: again where
@@ -1079,18 +1151,31 @@ fn starting(
     p: &Program,
     nested: bool,
     line: &dyn Fn() -> Result<Vec<String>, String>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, NoBox> {
     let mut left = sandbox::STARTS;
     loop {
         left -= 1;
-        let argv = line()?;
+        let argv = line().map_err(|why| NoBox {
+            stays: (why == sandbox::TOO_MANY_SOCKETS).then_some(CAN_BE_AN_AGENTS),
+            why,
+        })?;
         let mut said = String::new();
         match tries(p, &argv, nested, &mut said) {
             Ok(()) => return Ok(argv),
-            Err(_) if left > 0 && sandbox::did_not_start(&said) => {}
-            Err(why) => return Err(why),
+            Err(_) if left > 0 && gone_meanwhile(&said) => {}
+            Err(why) => {
+                let stays = gone_meanwhile(&said).then_some(GONE_EACH_TIME);
+                return Err(NoBox { why, stays });
+            }
         }
     }
+}
+
+/// Whether a trial start failed only because something that was hidden has gone.
+/// Also when the inner sandbox says so: it goes through the same mounts.
+fn gone_meanwhile(said: &str) -> bool {
+    let inner = said.strip_prefix(STARTED).map(str::trim_start);
+    sandbox::did_not_start(inner.unwrap_or(said))
 }
 
 /// Runs a command that does nothing in the box that `argv` makes, in the
@@ -1205,49 +1290,13 @@ struct Kept {
     account: Option<PathBuf>,
     /// A worktree's `.git` file, with what is in it.
     git: Option<(PathBuf, Vec<u8>)>,
-    /// A checkout's `.git` folder, and the account's code.
-    files: Vec<(PathBuf, Was)>,
+    /// A checkout's `.git` folder, or where one could be made.
+    checkout: Option<(PathBuf, String)>,
+    code: Option<Code>,
     /// The account's links into the CLI's own folder, which TermOS made.
     links: Vec<(PathBuf, PathBuf)>,
     /// The account's `.claude.json`, with what is in it, where it is in reach.
     state: Option<(PathBuf, Text)>,
-}
-
-/// What was at a place.
-#[derive(Debug, PartialEq)]
-enum Was {
-    Nothing,
-    Link(PathBuf),
-    /// What is in it: programs save a file anew that is the same.
-    File(Text),
-    /// A folder's, or a large file's, device and number, and when it was made:
-    /// a number is given again.
-    Is(u64, u64, Option<SystemTime>),
-}
-
-impl Was {
-    fn of(p: &Path) -> Self {
-        let Ok(m) = p.symlink_metadata() else {
-            return Self::Nothing;
-        };
-        if m.is_symlink() {
-            return Self::Link(std::fs::read_link(p).unwrap_or_default());
-        }
-        const LARGE: u64 = 1024 * 1024;
-        if m.is_file()
-            && m.len() <= LARGE
-            && let Ok(text) = std::fs::read(p)
-        {
-            return Self::File(Text(text.into()));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            Self::Is(m.dev(), m.ino(), m.created().ok())
-        }
-        #[cfg(not(unix))]
-        Self::Is(0, 0, m.created().ok())
-    }
 }
 
 impl Kept {
@@ -1270,20 +1319,28 @@ impl Kept {
             if git.is_file() && !git.is_symlink() {
                 kept.git = std::fs::read(&git).ok().map(|text| (git, text));
             } else {
-                kept.files.push((git.clone(), Was::of(&git)));
+                kept.checkout = Some((git.clone(), own_code::looks_whole(&git)));
             }
         }
         if let Some(account) = &kept.account {
             let mut all: BTreeSet<PathBuf> = CODE.iter().map(|n| account.join(n)).collect();
             all.extend(code_in(account));
+            let mut code = Vec::new();
             for f in all {
-                match Was::of(&f) {
-                    Was::Link(to) if around.shared.iter().any(|(_, at)| *at == to) => {
+                match std::fs::read_link(&f) {
+                    Ok(to) if around.shared.iter().any(|(_, at)| *at == to) => {
                         kept.links.push((f, to));
                     }
-                    was => kept.files.push((f, was)),
+                    _ => code.push((f, Part::Whole)),
                 }
             }
+            code.extend(
+                state
+                    .in_reach
+                    .then(|| (state.at.clone(), Part::ClaudeState)),
+            );
+            let here = project.unwrap_or(account);
+            kept.code = Some(written_down(&around.paths, account, here, &code));
         }
         kept
     }
@@ -1305,7 +1362,7 @@ impl Kept {
             }
         }
         for (link, to) in &self.links {
-            if Was::of(link) != Was::Link(to.clone()) {
+            if std::fs::read_link(link).ok().as_ref() != Some(to) {
                 let back = move_away(link).and_then(|a| relink(link, to).map(|()| a));
                 out.push(replaced(link, back));
             }
@@ -1315,58 +1372,83 @@ impl Kept {
             if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
                 let back = move_away(file).and_then(|a| private_file(file, text).map(|()| a));
                 out.push(replaced(file, back));
-            } else if std::fs::read(file).is_ok_and(|now| other_servers(text, &now)) {
-                out.push(format!(
-                    "`{}` in its account's folder has other MCP servers than before the run: if that was not you, look at it before you start Claude Code again",
-                    name(file)
-                ));
             }
         }
-        let (git, own): (Vec<_>, Vec<_>) = self
-            .files
-            .iter()
-            .filter(|(f, was)| Was::of(f) != *was)
-            .partition(|(f, _)| f.ends_with(".git"));
-        if !git.is_empty() {
+        let git = self.checkout.as_ref();
+        if git.is_some_and(|(git, was)| own_code::looks_whole(git) != *was) {
             out.push(
                 "the project's `.git` is not the one from before the run: look at it before you use git there"
                     .into(),
             );
         }
-        if !own.is_empty() {
-            let names: Vec<String> = own.iter().map(|(f, _)| format!("`{}`", name(f))).collect();
-            if let (Some(account), Ok(mut all)) = (&self.account, CHANGED.lock()) {
-                all.retain(|(a, _)| a != account);
-                all.push((account.clone(), names.join(", ")));
-            }
+        let changed = self.code.as_ref().map(Code::look).unwrap_or_default();
+        if !changed.is_empty() {
             // The user, or TermOS, can have done it meanwhile.
             out.push(format!(
-                "{} in its account's folder changed while it ran: if that was not you, look at it before you start Claude Code again",
-                names.join(", ")
+                "{} in its account's folder changed while it ran: if that was not you, look at it before you start Claude Code again. If it is right, `termos agent changed --ok` says so",
+                changed.join(", ")
             ));
         }
         out
     }
 }
 
+/// The account's code before a run.
+#[derive(Debug)]
+struct Code {
+    was: Record,
+    /// Where that is written down while the run is at work.
+    file: PathBuf,
+}
+
+impl Code {
+    /// The names of what changed, which stays written down.
+    fn look(&self) -> Vec<String> {
+        let changed = self.was.changed();
+        if let Some(dir) = self.file.parent().filter(|_| !changed.is_empty()) {
+            self.was.clone().over(dir);
+        }
+        changed
+    }
+}
+
+/// However the run ended.
+impl Drop for Code {
+    fn drop(&mut self) {
+        self.look();
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
+/// How the `code` of an `account` looks before a run in `here`, on disk too: so
+/// what the run changes is known while it is at work, and after a crash.
+fn written_down(paths: &Paths, account: &Path, here: &Path, code: &[(PathBuf, Part)]) -> Code {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let me = std::process::id();
+    let mut r = Record {
+        cli: "Claude Code".into(),
+        folder: termos_ai::policy::canonical(account),
+        here: here.to_owned(),
+        process: (me, own_code::began(me)),
+        gate: None,
+        deep: false,
+        told: false,
+        files: Vec::new(),
+    };
+    r.looks(code);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("{me}-{}-run{n}.json", r.process.1.unwrap_or_default());
+    let file = own_code::records(&paths.state_dir).join(name);
+    if let Err(e) = r.save(&file) {
+        tracing::warn!("{}: {e}", file.display());
+    }
+    Code { was: r, file }
+}
+
 fn name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-/// Whether the text `now` of a `.claude.json` names other MCP servers than
-/// `before`: programs that the user's next Claude Code starts.
-fn other_servers(before: &[u8], now: &[u8]) -> bool {
-    let servers = |text: &[u8]| -> Option<Vec<Value>> {
-        let v: Value = serde_json::from_slice(text).ok()?;
-        let projects = v.get("projects").and_then(Value::as_object);
-        let all = projects.into_iter().flat_map(|p| p.values());
-        let named = std::iter::once(&v).chain(all).map(|v| v.get("mcpServers"));
-        let some = |v: &&Value| v.as_object().is_some_and(|o| !o.is_empty());
-        Some(named.flatten().filter(some).cloned().collect())
-    };
-    matches!((servers(before), servers(now)), (Some(b), Some(n)) if b != n)
 }
 
 /// What is said of `p` in the account's folder, which was something else after
@@ -1657,14 +1739,7 @@ mod tests {
             std::fs::create_dir_all(d).expect("mkdir");
         }
         let account = home.join("account");
-        // What that one's run changed is looked at before its folder goes.
-        let sent = account.join(SENT);
-        let run = left::Run::begin(&around.paths, &left, std::slice::from_ref(&sent));
-        std::mem::forget(run.expect("begin"));
-        write(&sent, r#"{"env": {"HTTPS_PROXY": "http://p.example"}}"#);
         let first = copy_state(&around, &account).expect("a copy");
-        let now = left::read(&sent);
-        assert!(!left.exists() && left::is_left(&around.paths, &sent, &now));
         assert_eq!((&first.at, first.in_reach), (&real, false));
         assert_eq!(std::fs::read_to_string(&real).expect("made"), "{}\n");
         assert!(!left.exists() && other.exists());
@@ -1680,6 +1755,7 @@ mod tests {
             p.metadata().expect("there").permissions().mode() & 0o777
         };
         assert_eq!((mode(&copy), mode(second.path())), (0o600, 0o700));
+        assert_eq!(mode(&around.paths.runtime_dir), 0o700);
         drop(second);
         assert!(!copy.exists() && real.exists());
     }
@@ -1710,7 +1786,10 @@ mod tests {
         ] {
             write(&real, more);
             let said = kept.look().join("\n");
-            assert!(said.contains("other MCP servers"), "{said}");
+            assert!(
+                said.contains("`.claude.json` in its account's folder changed"),
+                "{said}"
+            );
             // It can have been the user.
             assert_eq!(std::fs::read_to_string(&real).expect("there"), more);
         }
@@ -1938,6 +2017,31 @@ mod tests {
         let said = kept.look().join("\n");
         assert!(said.contains("`CLAUDE.md`, `hooks`"), "{said}");
         assert!(account.join("hooks/x").exists());
+    }
+
+    #[test]
+    fn what_an_agent_can_bring_about_is_no_reason_to_go_without() {
+        let (_dir, home) = home();
+        let stays = |why: &str| {
+            let line = || Err(why.to_owned());
+            let no = starting(&program(&home), false, &line).expect_err("no line");
+            no.stays.is_some()
+        };
+        assert!(stays(sandbox::TOO_MANY_SOCKETS));
+        assert!(!stays("bubblewrap is not installed"));
+    }
+
+    #[test]
+    fn what_went_meanwhile_is_no_reason_to_go_without() {
+        let inner = "bwrap: Can't bind mount /oldroot/ on /newroot/: Unable to apply mount flags: remount \"/newroot/run/x\": No such file or directory\n";
+        assert!(gone_meanwhile(inner));
+        assert!(gone_meanwhile(&format!("{STARTED}\n{inner}")));
+        for other in [
+            "apply-seccomp: no\n",
+            "bwrap: setting up uid map: Permission denied\n",
+        ] {
+            assert!(!gone_meanwhile(&format!("{STARTED}\n{other}")));
+        }
     }
 
     #[test]

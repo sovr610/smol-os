@@ -16,6 +16,7 @@ use clap::Subcommand;
 use termos_ai::agent::SecretSlot;
 use termos_ai::secrets::SecretStore;
 use termos_core::config::Config;
+use termos_core::config::agents::SandboxMode;
 use termos_core::config::harness::{BackendKind, TaskKind};
 use termos_core::paths::Paths;
 use termos_core::trust::visible;
@@ -116,7 +117,12 @@ impl Programs for ShimPrograms {
             self.claude_folders(l.account.as_ref())
                 .map_err(|e| format!("{e:#}"))?
         } else {
-            (None, Vec::new())
+            let (get, home) = (&crate::coding_agents::env, crate::coding_agents::home());
+            let dir = match &l.account {
+                Some(a) => a.home(get, home.as_deref()),
+                None => accounts::default_home(tool, get, home.as_deref()),
+            };
+            (dir, Vec::new())
         };
         let around = (tool == Tool::Claude)
             .then(|| self.around(l.account.as_ref()))
@@ -129,6 +135,7 @@ impl Programs for ShimPrograms {
             account: l.account.map(|a| a.name),
             version,
             config_dir,
+            state_dir: Some(self.paths.state_dir.clone()),
             hide,
             around,
         })
@@ -928,7 +935,10 @@ impl route::Availability for LiveNow<'_> {
     fn unavailable(&self, b: &route::Backend) -> Option<String> {
         match b.kind {
             BackendKind::Claude | BackendKind::Codex => {
-                self.ctx.programs.cli(b.kind, b.account.as_deref()).err()
+                let program = self.ctx.programs.cli(b.kind, b.account.as_deref());
+                let boxed = b.kind == BackendKind::Claude
+                    && self.ctx.config.harness.claude_box != SandboxMode::Off;
+                program.map_or_else(Some, |p| p.not_outside().filter(|_| !boxed))
             }
             BackendKind::Api => {
                 let p = b.provider.as_deref().unwrap_or(&b.name);

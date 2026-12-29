@@ -15,6 +15,8 @@
 //! - [`checks`]: running the project's checks in the sandbox (D-140);
 //! - [`claude_sandbox`]: the sandbox Claude Code runs a task's commands in;
 //! - [`claude_box`]: TermOS's own around all of Claude Code (D-159);
+//! - [`own_code`]: what in a CLI's folder runs later, and whether a program in
+//!   the sandbox changed it (D-166);
 //! - [`runner`]: the [`runner::Harness`]: planning, approval and the run;
 //! - [`app`]: its window.
 
@@ -24,6 +26,7 @@ pub mod checks;
 pub mod claude_box;
 pub mod claude_sandbox;
 pub mod events;
+pub mod own_code;
 pub mod plan;
 pub mod route;
 pub mod runner;

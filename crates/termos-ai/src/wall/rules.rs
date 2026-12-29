@@ -165,6 +165,11 @@ impl Found {
         !(self.refused.is_empty() && self.inward.is_empty() && self.never.is_empty())
     }
 
+    /// How many hosts were refused.
+    fn told(&self) -> usize {
+        self.refused.len() + self.quiet.len() + self.inward.len() + self.never.len()
+    }
+
     fn room(&self) -> bool {
         let kept = self.refused.len() + self.inward.len() + self.never.len() + self.reached.len();
         kept < MOST
@@ -175,6 +180,9 @@ impl Seen {
     pub(super) fn refused(&self, to: &Target, why: No) {
         let Ok(mut f) = self.0.lock() else { return };
         let name = to.to_string();
+        let before = f.told();
+        // A name can be made to carry anything.
+        let line = termos_core::redact::title(&name);
         match why {
             // There are only a few.
             No::Quiet => {
@@ -198,6 +206,10 @@ impl Seen {
                     f.never.push((name, ip));
                 }
             }
+        }
+        // Each once: many programs show only "403".
+        if f.told() > before {
+            tracing::info!("the network of a sandbox: refused {line}");
         }
     }
 

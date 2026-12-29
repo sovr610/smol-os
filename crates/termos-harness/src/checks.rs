@@ -29,7 +29,7 @@ use termos_ai::policy::Confinement;
 use termos_ai::sandbox::{self, Capabilities, Network, STARTS, Spec};
 use termos_ai::tools::shell_command;
 use termos_core::config::agents::SandboxMode;
-use termos_core::paths::Paths;
+use termos_core::paths::{Paths, home};
 use termos_core::runs::{RunLogs, Stream};
 use termos_devkit::checks::{self, Done, Outcome, Step, TAIL};
 use termos_devkit::run::{End, Run, Runner, Stopper};
@@ -683,12 +683,6 @@ fn link_gradles(own: &Path, private: &Path) {
             }
         }
     }
-}
-
-fn home() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
 }
 
 /// Its whole output, each stream by itself: lines of one get in between

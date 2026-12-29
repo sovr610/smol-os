@@ -13,8 +13,6 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use termos_core::paths::{Paths, ensure_private_dir};
 
-use crate::window_box::write_private;
-
 /// The most that are written down of what was only reached: a program can make
 /// up any number.
 const MOST_REACHED: usize = 500;
@@ -82,7 +80,41 @@ pub(crate) fn project(here: &Path, home: Option<&Path>) -> PathBuf {
     let top = termos_core::project::repository(&here);
     let home = home.map(termos_ai::policy::canonical);
     let top = top.filter(|t| !home.is_some_and(|h| h.starts_with(t)));
-    top.map_or(here, |t| termos_devkit::worktrees::main_checkout(&t))
+    // Windows has two ways to write one.
+    top.map_or(here, |t| {
+        termos_ai::policy::canonical(&termos_devkit::worktrees::main_checkout(&t))
+    })
+}
+
+/// A folder that stays the same one, whatever is put in its place meanwhile
+/// (Linux; the walls are nowhere else).
+#[derive(Debug, Clone)]
+pub(crate) struct Held {
+    /// The way to it, for as long as this is kept.
+    pub(crate) at: PathBuf,
+    _open: Option<Arc<std::fs::File>>,
+}
+
+impl Held {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open(dir: &Path) -> io::Result<Self> {
+        use std::os::fd::AsRawFd as _;
+        let open = std::fs::File::open(dir)?;
+        Ok(Self {
+            // The dot: the folder itself, not the link to it.
+            at: format!("/proc/self/fd/{}/.", open.as_raw_fd()).into(),
+            _open: Some(Arc::new(open)),
+        })
+    }
+
+    /// Windows opens no folder like a file.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn open(dir: &Path) -> io::Result<Self> {
+        Ok(Self {
+            at: dir.to_owned(),
+            _open: None,
+        })
+    }
 }
 
 /// The file.
@@ -90,7 +122,7 @@ pub(crate) fn project(here: &Path, home: Option<&Path>) -> PathBuf {
 pub(crate) struct Known {
     dir: PathBuf,
     /// Keeps [`Known::held`]'s folder open.
-    _held: Option<Arc<std::fs::File>>,
+    _held: Option<Held>,
 }
 
 impl Known {
@@ -104,22 +136,14 @@ impl Known {
     /// For a window, before its program begins: that one may be able to move
     /// the folder aside (it is somewhere below the home folder) and to put
     /// another one there. This goes on with the one that is there now.
-    #[cfg(target_os = "linux")]
     pub(crate) fn held(paths: &Paths) -> io::Result<Self> {
-        use std::os::fd::AsRawFd as _;
         let dir = termos_ai::sandbox::answers_about_hosts(paths);
         ensure_private_dir(&dir)?;
-        let held = std::fs::File::open(&dir)?;
+        let held = Held::open(&dir)?;
         Ok(Self {
-            // The dot: the folder itself, not the link to it.
-            dir: format!("/proc/self/fd/{}/.", held.as_raw_fd()).into(),
-            _held: Some(Arc::new(held)),
+            dir: held.at.clone(),
+            _held: Some(held),
         })
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn held(paths: &Paths) -> io::Result<Self> {
-        Ok(Self::of(paths))
     }
 
     fn file(&self) -> PathBuf {
@@ -179,6 +203,19 @@ impl Known {
         write_private(&new, &format!("{:#}\n", Value::from(all)))?;
         std::fs::rename(new, self.file())
     }
+}
+
+/// Writes `text` to `file` for the user alone.
+fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut how = std::fs::OpenOptions::new();
+    how.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        how.mode(0o600);
+    }
+    how.open(file)?.write_all(text.as_bytes())
 }
 
 #[cfg(test)]

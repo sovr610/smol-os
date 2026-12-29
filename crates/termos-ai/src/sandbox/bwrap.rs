@@ -4,7 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Job, Network, SandboxError, around, listening_sockets};
+use super::{
+    Job, MOST_SOCKETS, Network, SandboxError, TOO_MANY_SOCKETS, around, listening_sockets,
+};
 use crate::policy::canonical;
 
 /// Root's rights go with the sandbox: started by root, a command in it could
@@ -64,7 +66,7 @@ pub(super) fn command_line(
     ] {
         v.push(a.into());
     }
-    let home = std::env::var_os("HOME").map(|h| canonical(Path::new(&h)));
+    let home = termos_core::paths::home().map(|h| canonical(&h));
     // Not through a link: inside, bubblewrap can make no folder below one.
     let writable: Vec<PathBuf> = job.writable.iter().map(|w| canonical(w)).collect();
     // In a folder without git `termos_core::programs` cannot tell. (With all of the
@@ -85,7 +87,7 @@ pub(super) fn command_line(
             let below = |all: &[PathBuf]| all.iter().any(|d| s.starts_with(d));
             !covered && !below(&spec.hidden) && !below(&writable)
         });
-        there
+        not_too_many(there)?
     } else {
         Vec::new()
     };
@@ -174,6 +176,14 @@ pub(super) fn command_line(
     Ok(v)
 }
 
+/// `sockets`, if all of them can be hidden: none is left out without a word.
+fn not_too_many(sockets: Vec<PathBuf>) -> Result<Vec<PathBuf>, SandboxError> {
+    if sockets.len() > MOST_SOCKETS {
+        return Err(SandboxError(TOO_MANY_SOCKETS.into()));
+    }
+    Ok(sockets)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use termos_core::config::agents::SandboxMode;
@@ -246,6 +256,14 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// A program in another sandbox can listen on any number of them.
+    #[test]
+    fn no_socket_is_left_in_sight_without_a_word() {
+        let sockets = |n: usize| (0..n).map(|i| format!("/s/{i}").into()).collect();
+        assert_eq!(not_too_many(sockets(2000)).map(|s| s.len()), Ok(2000));
+        assert!(not_too_many(sockets(2001)).is_err());
     }
 
     /// What makes the sandbox runs outside of it. With a virtual environment

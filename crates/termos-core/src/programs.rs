@@ -17,9 +17,7 @@ fn real(p: &Path) -> PathBuf {
 }
 
 fn home() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let home = std::env::var_os(name).filter(|h| !h.is_empty())?;
-    Some(real(Path::new(&home)))
+    Some(real(&crate::paths::home()?))
 }
 
 /// Homebrew's own folder on Apple's computers is a git checkout too, with

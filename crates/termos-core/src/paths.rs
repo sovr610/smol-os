@@ -76,6 +76,36 @@ fn defaults(get: &dyn Fn(&str) -> Option<String>) -> Defaults {
     }
 }
 
+/// The user's home folder: as its variable says, else as the system does. What
+/// a service starts can be without the variable, and what the sandbox hides is
+/// looked for there.
+pub fn home() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let named = std::env::var_os(name).filter(|h| !h.is_empty());
+    named.map(PathBuf::from).or_else(users_home)
+}
+
+/// The home folder that the system has for this user, whatever the variable
+/// says; `None` where it does not say so in a file.
+pub fn users_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let all = std::fs::read("/etc/passwd").ok()?;
+        home_in(&String::from_utf8_lossy(&all), current_uid())
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// `name:x:UID:GID:comment:HOME:shell`
+#[cfg(unix)]
+fn home_in(passwd: &str, uid: u32) -> Option<PathBuf> {
+    let uid = uid.to_string();
+    let mut all = passwd.lines().map(|l| l.split(':'));
+    let home = all.find_map(|mut l| (l.nth(2)? == uid).then(|| l.nth(2))?)?;
+    Some(home.into()).filter(|h: &PathBuf| h.is_absolute())
+}
+
 impl Paths {
     /// Resolves paths using `get` to read environment variables. Relative
     /// XDG values are ignored, as the spec requires.
@@ -96,7 +126,10 @@ impl Paths {
 
     /// Paths from the real environment.
     pub fn detect() -> Self {
-        Self::from_env(|k| std::env::var(k).ok())
+        Self::from_env(|k| match std::env::var(k).ok() {
+            None if k == "HOME" => home()?.into_os_string().into_string().ok(),
+            v => v,
+        })
     }
 
     pub fn config_file(&self) -> PathBuf {
@@ -329,6 +362,17 @@ mod tests {
             p.sessions_dir("default"),
             PathBuf::from("/home/u/.local/state/termos/sessions/default")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_system_knows_the_home_folder_too() {
+        let passwd = "root:x:0:0:root:/root:/bin/sh\nhalf:x:7\nme:x:1000:1000:A, B:/home/me:/bin/zsh\nno:x:9:9::nowhere:";
+        assert_eq!(home_in(passwd, 1000), Some("/home/me".into()));
+        assert_eq!(home_in(passwd, 0), Some("/root".into()));
+        for uid in [7, 9, 100] {
+            assert_eq!(home_in(passwd, uid), None);
+        }
     }
 
     #[cfg(unix)]

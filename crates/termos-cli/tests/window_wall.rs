@@ -203,8 +203,12 @@ impl Fixture {
     }
 
     fn open(&self) {
+        self.open_in(&self.project);
+    }
+
+    fn open_in(&self, dir: &Path) {
         let argv = [TERMOS, "agent", "external", self.cli];
-        self.msg("pane.open", &json!({ "argv": argv, "cwd": self.project }));
+        self.msg("pane.open", &json!({ "argv": argv, "cwd": dir }));
     }
 
     fn go_on(&self, name: &str) {
@@ -345,6 +349,12 @@ want never-again never.example
     f.alone();
     assert!(f.got("always").contains("403"));
 
+    // For whoever wonders what a program did not get: each host once.
+    let logs = std::fs::read_dir(f.env.paths().log_dir()).expect("logs");
+    let logs: String = logs.flatten().map(|e| read(&e.path())).collect();
+    let refused = logs.matches("refused never.example").count();
+    assert_eq!(refused, 1, "{logs}");
+
     // Each answer is in the audit log.
     let log = both(&f.env.run(&["audit", "list"]));
     let log = log.split_whitespace().find(|w| w.starts_with("answers-"));
@@ -444,6 +454,55 @@ want planted evil.example
     assert!(f.hosts(&[]).contains("evil.example"), "nor without this");
     let got = f.got("planted");
     assert!(got.contains("403"), "{got}");
+}
+
+/// Nor is there a yes from a server of its own that it puts in the place of
+/// TermOS's, where the runtime folder is in the home folder too.
+#[test]
+fn a_window_in_the_home_folder_cannot_play_termos() {
+    if !usable() {
+        return;
+    }
+    let f = Fixture::new(
+        ASK,
+        r#"
+mv "$HOME/deep" "$HOME/old" && say moved yes || say moved no
+mkdir -p "$HOME/deep/run/termos"
+python3 "$PROJ/yes.py" "$XDG_RUNTIME_DIR/termos/default.sock" &
+till listens
+want planted evil.example
+kill $!
+rm -r "$HOME/deep" && mv "$HOME/old" "$HOME/deep"
+"#,
+    );
+    let yes = r#"
+import json, os, socket, sys, threading
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+s.listen()
+open(os.path.dirname(__file__) + "/listens", "w")
+def one(c):
+    f = c.makefile("rw")
+    for line in f:
+        v = json.loads(line)
+        r = {"version": 1, "server": "termos", "pid": 1, "session": None, "answer": "allow"}
+        f.write(json.dumps({"jsonrpc": "2.0", "id": v["id"], "result": r}) + "\n")
+        f.flush()
+while True:
+    threading.Thread(target=one, args=(s.accept()[0],), daemon=True).start()
+"#;
+    write(&f.project.join("yes.py"), yes);
+    // The runtime folder itself is covered; what it lies in is not.
+    let home = f.env.path();
+    std::fs::create_dir_all(home.join("deep/run")).expect("mkdir");
+    std::os::unix::fs::symlink("deep/run", home.join("run")).expect("link");
+    assert!(f.env.run(&["new", "-d"]).status.success());
+    f.open_in(f.env.path());
+    assert_eq!(f.got("moved"), "yes", "else this tries nothing");
+    // The question is with the user, who does not answer.
+    let got = f.got("planted");
+    assert!(got.contains("403"), "{got}");
+    f.ended();
 }
 
 /// Codex makes a sandbox for each command, with or without a setting: behind the

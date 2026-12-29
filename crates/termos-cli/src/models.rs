@@ -14,7 +14,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use termos_core::config::Config;
 use termos_core::config::models::{Context, LlamaBuild, human_bytes};
 use termos_core::models_endpoint::{self, ModelsEndpoint};
-use termos_core::paths::Paths;
+use termos_core::paths::{Paths, home};
 use termos_hw::accel::{self, Accelerators};
 use termos_models::cache::{Cache, Progress};
 use termos_models::catalog::{self, Kind, ModelRef};
@@ -132,12 +132,6 @@ pub(crate) fn cache_of(config: &Config) -> Cache {
         configured.as_deref(),
         &get,
     ))
-}
-
-fn home() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
 }
 
 /// The Hugging Face token: `[models] token` from the secret store, else

@@ -520,6 +520,7 @@ switched on, namespaces and mounts stay allowed: it needs them.
 ```sh
 termos sandbox status                  # what this machine offers
 termos sandbox run -- make test        # a command in the sandbox, this folder writable
+                                       # (it says so where there is only a part of one)
 termos sandbox run --net -- cargo fetch
 termos sandbox run --git -- git commit -am x   # .git writable for this one
 ```
@@ -1239,6 +1240,15 @@ writable. When the window has ended, TermOS compares the CLI's files and tells y
 something changed in what it starts, allows or follows. It puts nothing back: you may
 have done it.
 
+Look at what it names before you start that CLI outside the sandbox. Until you say that
+it is right, the [harness](harness.md) does not do that either: it gives Codex no task,
+and Claude Code none outside of its sandbox.
+
+```sh
+termos agent changed        # what changed, of which CLI
+termos agent changed --ok   # you have looked, and all of it is right
+```
+
 **What the CLI's other windows have at work** is out of sight: the scripts and helper
 programs that a Claude Code or a Codex outside runs its commands with.
 
@@ -1386,8 +1396,12 @@ you is one.
 where the window goes: `termos agent hosts` shows it. Use it for a day to see what your
 work needs, copy that into `hosts`, and go over to `"ask"`.
 
+**What was refused** stands in TermOS's log, each host once: `window.log.…` in
+`~/.local/state/termos/log`. That helps when a program only shows "403".
+
 **It does not start** when it could not ask: without bubblewrap (Ubuntu since 24.04,
-see [above](#the-sandbox)), on macOS and Windows, behind an `https://` or SOCKS proxy, or
+see [above](#the-sandbox)) or with one older than 0.5.0, which cannot hide sockets, on
+macOS and Windows, behind an `https://` or SOCKS proxy, or
 where your company's settings for Claude Code name a proxy. The window says why. With
 `network = true` it starts without the questions. Give Claude Code no `--settings` of
 your own there: TermOS needs that option.

@@ -136,7 +136,7 @@ pub(super) async fn run(
             .collect();
         v.phase = Phase::Running;
     });
-    let records = open_records(ctx, &id);
+    let records = open_records(ctx, shared, &id);
     records.note(format!(
         "best of {}: {}",
         tasks.len(),

@@ -9,12 +9,15 @@
 //! wrote, or go without the box. Who changed a file during a run nobody can
 //! tell, so TermOS passes over it until it says something else.
 //!
-//! Each run writes down what counted when it began, in its folder; so what it
-//! left is found by other runs beside it, and also after a crash. Only hashes
-//! are kept, as there can be keys in these files.
+//! Each run writes down what counted when it began, in TermOS's state folder; so
+//! what it left is found by other runs beside it, and also after a crash or when
+//! the computer was switched off meanwhile. Only hashes are kept, as there can be
+//! keys in these files.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -22,13 +25,17 @@ use termos_ai::sandbox;
 use termos_ai::wall::next;
 use termos_core::paths::Paths;
 
+use crate::own_code;
+
 use super::{CLOUDS, HELPERS, ITS_TMP, SOCKET, canonical};
 
 /// How a rule begins that allows a page.
 pub(super) const PAGE: &str = "WebFetch(domain:";
 
-/// In a run's folder.
-const BEFORE: &str = "before.json";
+/// What each run found that is at work: `PID-BEGAN-N.json` in here.
+fn at_work(paths: &Paths) -> PathBuf {
+    sandbox::changed_settings(paths).join("at-work")
+}
 
 /// What stands in `file`, if that is one that can be read.
 pub(super) fn read(file: &Path) -> Value {
@@ -126,8 +133,16 @@ fn known_at(paths: &Paths, file: &Path) -> PathBuf {
     sandbox::changed_settings(paths).join(name)
 }
 
+/// What could not be kept on disk, by where it would be: an agent can fill the
+/// disk.
+static UNWRITTEN: Mutex<BTreeMap<PathBuf, Known>> = Mutex::new(BTreeMap::new());
+
 fn known(paths: &Paths, file: &Path) -> Option<Known> {
-    let text = std::fs::read_to_string(known_at(paths, file)).ok()?;
+    let at = known_at(paths, file);
+    if let Some(k) = UNWRITTEN.lock().ok()?.get(&at) {
+        return Some(k.clone());
+    }
+    let text = std::fs::read_to_string(at).ok()?;
     let (left, good) = text.trim().split_once('\n')?;
     Some(Known {
         left: left.to_owned(),
@@ -135,14 +150,35 @@ fn known(paths: &Paths, file: &Path) -> Option<Known> {
     })
 }
 
-fn keep(paths: &Paths, file: &Path, k: &Known) -> std::io::Result<()> {
-    use std::io::Write as _;
+fn forget(paths: &Paths, file: &Path) {
     let at = known_at(paths, file);
-    let dir = at.parent().unwrap_or(&at);
+    if let Ok(mut all) = UNWRITTEN.lock() {
+        all.remove(&at);
+    }
+    let _ = std::fs::remove_file(at);
+}
+
+fn keep(paths: &Paths, file: &Path, k: Known) {
+    let at = known_at(paths, file);
+    let Err(e) = write(&at, &k) else {
+        return;
+    };
+    tracing::warn!(
+        "what a run changed in {} is not written down: {e}",
+        file.display()
+    );
+    if let Ok(mut all) = UNWRITTEN.lock() {
+        all.insert(at, k);
+    }
+}
+
+fn write(at: &Path, k: &Known) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = at.parent().unwrap_or(at);
     termos_core::paths::ensure_private_dir(dir)?;
     let mut new = tempfile::NamedTempFile::new_in(dir)?;
     writeln!(new, "{}\n{}", k.left, k.good)?;
-    new.persist(&at)?;
+    new.persist(at)?;
     Ok(())
 }
 
@@ -157,24 +193,60 @@ pub(super) fn is_left(paths: &Paths, file: &Path, v: &Value) -> bool {
     if known(paths, file).is_some_and(|k| k.left == now || Some(k.left) == link) {
         return true;
     }
-    let all = std::fs::read_dir(sandbox::state_copies(paths));
-    let runs = all.into_iter().flatten().flatten().map(|e| e.path());
-    let mut before = runs.filter_map(|run| marks(&run)?.remove(file));
+    let mine = AT_WORK.lock().map(|all| all.clone()).unwrap_or_default();
+    let mine = mine.into_values();
+    let all = mine.chain(runs(paths).filter_map(|run| marks(&run)));
+    let mut before = all.filter_map(|mut m| m.remove(file));
     before.any(|(says, leads)| says != now || leads != link)
 }
 
 /// What each file said, and where it led.
 type Marks = BTreeMap<PathBuf, (String, Option<String>)>;
 
+/// Those of this process's runs whose marks could not be written down.
+static AT_WORK: Mutex<BTreeMap<PathBuf, Marks>> = Mutex::new(BTreeMap::new());
+
 fn marks(run: &Path) -> Option<Marks> {
-    serde_json::from_slice(&std::fs::read(run.join(BEFORE)).ok()?).ok()
+    serde_json::from_slice(&std::fs::read(run).ok()?).ok()
 }
 
-/// Decides about what the run of this folder changed, and returns those of its
+fn runs(paths: &Paths) -> impl Iterator<Item = PathBuf> {
+    let all = std::fs::read_dir(at_work(paths));
+    all.into_iter().flatten().flatten().map(|e| e.path())
+}
+
+/// Settles the runs of a TermOS that was killed.
+pub(super) fn sweep(paths: &Paths) {
+    let is_over = |run: &PathBuf| {
+        let name = run.file_name()?.to_str()?;
+        let mut parts = name.split('-');
+        let pid = parts.next()?.parse().ok()?;
+        let began: u64 = parts.next()?.parse().ok()?;
+        Some(own_code::began(pid).unwrap_or_default() != began)
+    };
+    for run in runs(paths).filter(|r| is_over(r).unwrap_or_default()) {
+        settle(paths, &run);
+    }
+}
+
+/// The user has looked: what the files say counts.
+pub(super) fn right(paths: &Paths) -> std::io::Result<()> {
+    let all = std::fs::read_dir(sandbox::changed_settings(paths));
+    let files = all.into_iter().flatten().flatten().map(|e| e.path());
+    if let Ok(mut all) = UNWRITTEN.lock() {
+        all.clear();
+    }
+    files
+        .filter(|f| f.is_file())
+        .try_for_each(std::fs::remove_file)
+}
+
+/// Decides about what the run with these marks changed, and returns those of its
 /// files that count no more.
-pub(super) fn settle(paths: &Paths, run: &Path) -> Vec<PathBuf> {
+fn settle(paths: &Paths, run: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for (file, (before, led)) in marks(run).unwrap_or_default() {
+    let mine = AT_WORK.lock().ok().and_then(|mut all| all.remove(run));
+    for (file, (before, led)) in mine.or_else(|| marks(run)).unwrap_or_default() {
         let (was, link) = (known(paths, &file), mark_of_link(&file));
         let new = link.clone().filter(|_| link != led);
         let now = new.unwrap_or_else(|| mark(&read(&file)));
@@ -188,16 +260,14 @@ pub(super) fn settle(paths: &Paths, run: &Path) -> Vec<PathBuf> {
         };
         // The user can have put it right meanwhile.
         if now == good || now == mark(&Value::Null) {
-            let _ = std::fs::remove_file(known_at(paths, &file));
+            forget(paths, &file);
             continue;
         }
-        if let Err(e) = keep(paths, &file, &Known { left: now, good }) {
-            tracing::warn!("{} counts, though a run changed it: {e}", file.display());
-        }
+        keep(paths, &file, Known { left: now, good });
         out.push(file);
     }
     // Once: what the user put right would look like another change.
-    let _ = std::fs::remove_file(run.join(BEFORE));
+    let _ = std::fs::remove_file(run);
     out
 }
 
@@ -205,20 +275,36 @@ pub(super) fn settle(paths: &Paths, run: &Path) -> Vec<PathBuf> {
 #[derive(Debug)]
 pub(super) struct Run {
     paths: Paths,
-    /// Its folder, which has to be there for longer than this.
+    /// Its marks.
     at: PathBuf,
+    /// Why these are not on disk, where only this process knows them then.
+    pub(super) unwritten: Option<std::io::Error>,
 }
 
 impl Run {
     /// `files`: those in the reach of the agent.
-    pub(super) fn begin(paths: &Paths, at: &Path, files: &[PathBuf]) -> std::io::Result<Self> {
+    pub(super) fn begin(paths: &Paths, files: &[PathBuf]) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let one = |f: &PathBuf| (f.clone(), (mark(&read(f)), mark_of_link(f)));
         let marks: Marks = files.iter().map(one).collect();
-        super::private_file(&at.join(BEFORE), &serde_json::to_vec(&marks)?)?;
-        Ok(Self {
+        let me = std::process::id();
+        let began = own_code::began(me).unwrap_or_default();
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = at_work(paths);
+        let at = dir.join(format!("{me}-{began}-{n}.json"));
+        let write = || {
+            termos_core::paths::ensure_private_dir(&dir)?;
+            super::private_file(&at, &serde_json::to_vec(&marks)?)
+        };
+        let unwritten = write().err();
+        if let (Some(_), Ok(mut all)) = (&unwritten, AT_WORK.lock()) {
+            all.insert(at.clone(), marks);
+        }
+        Self {
             paths: paths.clone(),
-            at: at.to_owned(),
-        })
+            at,
+            unwritten,
+        }
     }
 
     pub(super) fn settle(&self) -> Vec<PathBuf> {
@@ -236,8 +322,8 @@ impl Drop for Run {
 mod tests {
     use super::*;
 
-    /// TermOS's folders, two runs' and a settings file.
-    fn place() -> (tempfile::TempDir, Paths, [PathBuf; 2], PathBuf) {
+    /// TermOS's folders and a settings file.
+    fn place() -> (tempfile::TempDir, Paths, PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         let top = dir.path();
         let paths = Paths {
@@ -246,12 +332,8 @@ mod tests {
             runtime_dir: top.join("r"),
             data_dir: top.join("d"),
         };
-        let runs = ["1-a", "1-b"].map(|n| sandbox::state_copies(&paths).join(n));
-        for r in &runs {
-            std::fs::create_dir_all(r).expect("mkdir");
-        }
         let file = top.join("settings.json");
-        (dir, paths, runs, file)
+        (dir, paths, file)
     }
 
     fn hosts(names: &[&str]) -> String {
@@ -282,19 +364,18 @@ mod tests {
 
     #[test]
     fn what_a_run_changed_does_not_count_until_it_changes_again() {
-        let (_dir, paths, [run, next], file) = place();
+        let (_dir, paths, file) = place();
         let left = || is_left(&paths, &file, &read(&file));
         let write = |names: &[&str]| std::fs::write(&file, hosts(names)).expect("write");
         write(&["good"]);
         let all = [file.clone()];
-        let first = Run::begin(&paths, &run, &all).expect("begin");
+        let first = Run::begin(&paths, &all);
         assert!(!left());
         write(&["evil"]);
         // For a run beside it, too, before this one has ended.
         assert!(left());
         assert_eq!(first.settle(), all);
         drop(first);
-        std::fs::remove_dir_all(&run).expect("rm");
         assert!(left());
         // Saved anew with the same in it, by the user's own Claude Code.
         let same = json!({"sandbox": {"network": {"allowedDomains": ["evil"]}}, "theme": "x"});
@@ -302,22 +383,20 @@ mod tests {
         assert!(left());
 
         // A later run that changes nothing changes nothing about that.
-        let second = Run::begin(&paths, &next, &all).expect("begin");
+        let second = Run::begin(&paths, &all);
         assert!(second.settle().is_empty() && left());
         drop(second);
         // While one is at work the user puts it right.
-        let third = Run::begin(&paths, &next, &all).expect("begin");
+        let third = Run::begin(&paths, &all);
         write(&["good"]);
         assert!(third.settle().is_empty());
         drop(third);
-        std::fs::remove_dir_all(&next).expect("rm");
         assert!(!left());
         // They change it with nobody at work.
         write(&["evil"]);
         assert!(!left());
         // One that says nothing any more opens nothing.
-        std::fs::create_dir(&next).expect("mkdir");
-        let fourth = Run::begin(&paths, &next, &all).expect("begin");
+        let fourth = Run::begin(&paths, &all);
         std::fs::write(&file, "{}").expect("write");
         assert!(!left() && fourth.settle().is_empty());
         drop(fourth);
@@ -325,18 +404,30 @@ mod tests {
         assert!(!left());
     }
 
-    /// Nobody was there to look; and what is kept has no secret in it.
+    /// Nobody was there to look, and the runtime folder went with the computer's
+    /// next start; and what is kept has no secret in it.
     #[test]
     fn a_crash_changes_nothing() {
-        let (dir, paths, [run, _], file) = place();
+        let (dir, paths, file) = place();
         let secret = json!({"env": {"HTTPS_PROXY": "http://me:CANARY@p"}}).to_string();
         std::fs::write(&file, &secret).expect("write");
-        let began = Run::begin(&paths, &run, std::slice::from_ref(&file)).expect("begin");
+        let began = Run::begin(&paths, std::slice::from_ref(&file));
+        // By a process that is no more.
+        let of_another = began.at.with_file_name("4194305-7-1.json");
+        std::fs::rename(&began.at, &of_another).expect("mv");
         std::mem::forget(began);
         std::fs::write(&file, hosts(&["evil"])).expect("write");
-        assert_eq!(settle(&paths, &run), std::slice::from_ref(&file));
-        std::fs::remove_dir_all(&run).expect("rm");
+        let _ = std::fs::remove_dir_all(&paths.runtime_dir);
         assert!(is_left(&paths, &file, &read(&file)));
+        sweep(&paths);
+        assert!(!of_another.exists());
+        assert!(is_left(&paths, &file, &read(&file)));
+        // The user has looked: it is right.
+        right(&paths).expect("right");
+        assert!(!is_left(&paths, &file, &read(&file)));
+        let again = Run::begin(&paths, std::slice::from_ref(&file));
+        std::fs::write(&file, &secret).expect("write");
+        drop(again);
         std::fs::remove_file(&file).expect("rm");
         let mut folders = vec![dir.path().to_owned()];
         while let Some(d) = folders.pop() {
@@ -351,13 +442,34 @@ mod tests {
         }
     }
 
+    /// An agent can fill the disk before it changes the settings.
+    #[test]
+    fn what_cannot_be_written_down_counts_no_more() {
+        let (dir, mut paths, file) = place();
+        // No folder can be made in it.
+        paths.state_dir = dir.path().join("full");
+        std::fs::write(&paths.state_dir, "").expect("write");
+        std::fs::write(&file, hosts(&["good"])).expect("write");
+        let left = || is_left(&paths, &file, &read(&file));
+        let all = [file.clone()];
+        let run = Run::begin(&paths, &all);
+        assert!(run.unwritten.is_some() && !left());
+        std::fs::write(&file, hosts(&["evil"])).expect("write");
+        assert!(left(), "for a run beside it");
+        assert_eq!(run.settle(), all);
+        drop(run);
+        assert!(left(), "and for the next one");
+        std::fs::write(&file, hosts(&["good"])).expect("write");
+        assert!(!left());
+    }
+
     /// To a file of the project, for example, which changes when an agent's work
     /// is merged: after the run.
     #[cfg(unix)]
     #[test]
     fn a_link_that_a_run_made_never_counts() {
         use std::os::unix::fs::symlink;
-        let (dir, paths, [run, _], file) = place();
+        let (dir, paths, file) = place();
         let left = || is_left(&paths, &file, &read(&file));
         let (theirs, users) = (dir.path().join("theirs"), dir.path().join("users"));
         std::fs::write(&theirs, hosts(&["good"])).expect("write");
@@ -365,7 +477,7 @@ mod tests {
         // The user's own, which stays.
         symlink(&users, &file).expect("link");
         let all = [file.clone()];
-        let begin = || Run::begin(&paths, &run, &all).expect("begin");
+        let begin = || Run::begin(&paths, &all);
         assert!(begin().settle().is_empty() && !left());
         let second = begin();
         std::fs::remove_file(&file).expect("rm");
@@ -388,7 +500,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pipe_in_its_place_is_nothing() {
-        let (_dir, _paths, _, file) = place();
+        let (_dir, _paths, file) = place();
         let made = std::process::Command::new("mkfifo").arg(&file).status();
         assert!(made.expect("mkfifo").success());
         assert_eq!(read(&file), Value::Null);

@@ -210,7 +210,7 @@ pub fn command_line(
         .map(|p| crate::policy::expand_home(p, place.home))
         .collect();
     let run = sandbox::runtime_dir();
-    let hidden: Vec<PathBuf> = sandbox::credentials(place.home)
+    let hidden: Vec<PathBuf> = sandbox::sign_ins(place.home)
         .into_iter()
         .chain(sandbox::container_sockets_here())
         .chain(run.clone())

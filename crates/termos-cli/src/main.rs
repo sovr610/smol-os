@@ -1730,9 +1730,7 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
     }
     // Agent windows and audit logs (termos-ai), which the shell opens
     // without depending on it (ARCHITECTURE.md §4).
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
+    let home = termos_core::paths::home();
     // The command center's history (D-093), shared with the agent sessions;
     // the machine's load goes into it every minute (D-092). The list of
     // agents is the server's, for its panes, and these windows'.

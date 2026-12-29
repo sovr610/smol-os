@@ -46,6 +46,7 @@ use tokio::sync::watch;
 use crate::claude_box::{self, Around, Boxed};
 use crate::claude_sandbox::{self, How};
 use crate::events::{self, Event, Failure, Tokens};
+use crate::own_code;
 use crate::route::Choice;
 
 /// How to start a CLI as an account.
@@ -63,15 +64,29 @@ pub struct Program {
     pub account: Option<String>,
     /// Its version, where TermOS knows it without asking (its own install).
     pub version: Option<String>,
-    /// Claude Code: the account's folder, for what its `settings.json` does
-    /// to the sandbox. Without it, that is not known.
+    /// The account's folder: for what Claude Code's `settings.json` does to the
+    /// sandbox, and for what a program in the sandbox changed there. Without
+    /// it, that is not known.
     pub config_dir: Option<PathBuf>,
+    /// TermOS's state folder, where it is written down what changed
+    /// ([`own_code`]).
+    pub state_dir: Option<PathBuf>,
     /// Claude Code: folders with other sign-ins, to be hidden from its
     /// commands ([`claude_sandbox::other_sign_ins`]).
     pub hide: Vec<PathBuf>,
     /// Claude Code: what TermOS's sandbox around it needs to know. `None`:
     /// there is none for it.
     pub around: Option<Around>,
+}
+
+impl Program {
+    /// Why it is not started outside of TermOS's sandbox where nobody watches: a
+    /// program in the sandbox changed what it starts or allows.
+    pub fn not_outside(&self) -> Option<String> {
+        let (state, folder) = (self.state_dir.as_ref()?, self.config_dir.as_ref()?);
+        let changed = own_code::changed(state, folder);
+        (!changed.is_empty()).then(|| own_code::not_outside(&changed))
+    }
 }
 
 /// Where the CLIs are: the `termos` binary finds them through its shims'
@@ -641,7 +656,8 @@ async fn boxed(
     let (a2, p2) = (a.clone(), p.clone());
     let made = aside(move || claude_box::make(&a2, &p2, nested)).await;
     let no_start = |why: &str| format!("the sandbox does not start again: {why}");
-    match made.and_then(|m| m) {
+    let made = made.unwrap_or_else(|why| Err(why.into()));
+    match made {
         Ok(b) if refused.any_refused() && !b.has_wall() => {
             let why = no_start(&b.notes.join("; "));
             Err(not_without(&why, &were_refused(refused)))
@@ -653,8 +669,12 @@ async fn boxed(
             }
             Ok(Some(b))
         }
-        Err(why) if a.claude_box.mode == SandboxMode::Required => Err(claude_box::required(&why)),
-        Err(why) => {
+        Err(no) if a.claude_box.mode == SandboxMode::Required => Err(claude_box::required(&no.why)),
+        Err(claude_box::NoBox {
+            why,
+            stays: Some(stays),
+        }) => Err(not_without(&no_start(&why), stays)),
+        Err(claude_box::NoBox { why, .. }) => {
             if let Some(stays) = stays(refused, p).await {
                 return Err(not_without(&no_start(&why), &stays));
             }
@@ -774,6 +794,7 @@ async fn with_cli(
             stop.clone(),
         )
         .await;
+        let walled = wall.is_some();
         let found = wall.map(|w| w.found()).unwrap_or_default();
         claude_box::network::afterwards(&found)
             .into_iter()
@@ -810,7 +831,9 @@ async fn with_cli(
                 *failed += 1;
                 continue;
             }
-            if let Some(text) = cannot(&why) {
+            let text = cannot(&why);
+            let text = text.or(gone.then(|| not_without(&why, claude_box::GONE_EACH_TIME)));
+            if let Some(text) = text {
                 ran.out.text = text;
                 break ran;
             }
@@ -830,6 +853,9 @@ async fn with_cli(
             note(claude_box::without(&why));
             in_box = InBox::Tell(why);
             continue;
+        }
+        if is_boxed && ran.began {
+            claude_box::worked(program, walled);
         }
         if ran.began
             && let InBox::Tell(why) = &in_box

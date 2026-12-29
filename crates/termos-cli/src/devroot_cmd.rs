@@ -95,10 +95,7 @@ pub(crate) fn devroot_command(action: &DevrootCmd, paths: &Paths) -> anyhow::Res
 }
 
 fn home() -> anyhow::Result<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("no home folder (HOME is not set)"))
+    termos_core::paths::home().ok_or_else(|| anyhow!("no home folder (HOME is not set)"))
 }
 
 /// The bubblewrap way's programs and the IDs it maps.

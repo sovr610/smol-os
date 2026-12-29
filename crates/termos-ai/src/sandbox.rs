@@ -657,7 +657,10 @@ fn helper_line(job: &Job<'_>, boxed: bool) -> Result<Vec<String>, SandboxError> 
         v.extend(["--write".into(), "/tmp".into()]);
     } else {
         // The system's /tmp is shared: a private folder instead.
-        let tmp = private_tmp().map_err(|e| SandboxError(format!("no temporary folder: {e}")))?;
+        let tmp = temporary(&std::env::temp_dir(), &job.spec.workspace);
+        let tmp = tmp
+            .or_else(|_| private_tmp())
+            .map_err(|e| SandboxError(format!("no temporary folder: {e}")))?;
         v.extend(["--tmp".into(), tmp.display().to_string()]);
     }
     // Landlock knows no difference between this computer and the rest: a
@@ -690,8 +693,24 @@ pub fn as_trial(line: &mut [String]) {
     }
 }
 
-/// A fresh folder, readable only by us, for a sandboxed command's
-/// temporary files when the system's `/tmp` is shared.
+/// The folder in `all` for the temporary files of commands in `workspace`,
+/// where they cannot have a `/tmp` of their own (macOS, and Landlock alone). It
+/// is the same one each time: a new one for each command would stay behind, and
+/// clang keeps what it has made of macOS's headers there, seconds for each
+/// command else. The system takes away what nobody used for some days.
+fn temporary(all: &Path, workspace: &Path) -> std::io::Result<PathBuf> {
+    use sha2::Digest as _;
+    let at = canonical(workspace);
+    let digest = sha2::Sha256::digest(at.as_os_str().as_encoded_bytes());
+    let name: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let dir = canonical(all).join(format!("termos-sandbox-{name}"));
+    // An error where somebody else made it, or put a link there.
+    termos_core::paths::ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// A fresh folder, readable only by us, for what must not find anything of
+/// another one.
 fn private_tmp() -> std::io::Result<PathBuf> {
     let mut rnd = [0u8; 6];
     getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -711,8 +730,27 @@ pub fn hidden(
     home: Option<&Path>,
     record_dir: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut out = credentials(home);
-    // Where the programs' own variables put them.
+    let mut out = sign_ins(home);
+    out.extend(runtime_dir());
+    out.push(paths.runtime_dir.clone());
+    out.extend(private_folders(paths, record_dir));
+    out.push(crate::secrets::file_path(&paths.data_dir));
+    out.extend(container_sockets_here());
+    out
+}
+
+/// What holds sign-ins and keys: in the home folder, and where the programs'
+/// own variables put it.
+pub fn sign_ins(home: Option<&Path>) -> Vec<PathBuf> {
+    let of_home = |h: &Path| {
+        crate::policy::sensitive_in_home()
+            .map(|s| h.join(s))
+            .collect()
+    };
+    let mut out: Vec<PathBuf> = home.map(of_home).unwrap_or_default();
+    // Whoever starts TermOS with another home folder has keys in their own.
+    let own = termos_core::paths::users_home().filter(|h| Some(h.as_path()) != home);
+    out.extend(own.as_deref().map(of_home).unwrap_or_default());
     for (name, inside) in [
         ("CARGO_HOME", "credentials.toml"),
         ("CARGO_HOME", "credentials"),
@@ -740,19 +778,7 @@ pub fn hidden(
             });
         }
     }
-    out.extend(runtime_dir());
-    out.push(paths.runtime_dir.clone());
-    out.extend(private_folders(paths, record_dir));
-    out.push(crate::secrets::file_path(&paths.data_dir));
-    out.extend(container_sockets_here());
     out
-}
-
-/// The files and folders in the home folder that hold sign-ins and keys.
-pub fn credentials(home: Option<&Path>) -> Vec<PathBuf> {
-    home.iter()
-        .flat_map(|h| crate::policy::sensitive_in_home().map(move |s| h.join(s)))
-        .collect()
 }
 
 /// The sockets of Docker, Podman and containerd, by name: whoever may use
@@ -800,6 +826,14 @@ pub fn did_not_start(output: &str) -> bool {
     output.starts_with("bwrap: Can't ") && output.trim_end().lines().count() == 1
 }
 
+/// The most sockets that are hidden: each is one mount more, and bubblewrap
+/// takes 9000 arguments. With more there is no sandbox: a program in another one
+/// could listen on so many that others stay in sight.
+const MOST_SOCKETS: usize = 2000;
+
+/// How it is said that there are more.
+pub const TOO_MANY_SOCKETS: &str = "more sockets are open on this computer than it can hide";
+
 /// The Unix sockets that programs on this computer listen on and the user
 /// may write to, so connect to; but for those a program with `network` may
 /// ask for names ([`answers_names`]). For a wall's doorway the folder of all of
@@ -836,12 +870,13 @@ pub fn listening_sockets(network: &Network) -> Vec<PathBuf> {
 }
 
 /// The folder of the doorways where `socket` is one of them
-/// (`…/claude-box/RUN/wall`), else itself.
+/// (`…/claude-box/RUN/wall`, of a window `…/claude-box/RUN/N/wall`), else
+/// itself.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn or_all_doorways(socket: PathBuf) -> PathBuf {
     let is = socket.ends_with(crate::wall::DOORWAY);
-    let all = socket.ancestors().nth(2);
-    match all.filter(|d| is && d.ends_with(COPIES)) {
+    let mut above = socket.ancestors().skip(2).take(2);
+    match above.find(|d| is && d.ends_with(COPIES)) {
         Some(all) => all.to_owned(),
         None => socket,
     }
@@ -865,8 +900,6 @@ fn answers_names(socket: &Path, network: &Network) -> bool {
 pub fn parse_listening(text: &str) -> Vec<PathBuf> {
     /// `__SO_ACCEPTCON`
     const LISTENS: u32 = 0x1_0000;
-    /// Each is one mount more.
-    const MOST: usize = 500;
     let mut out: Vec<PathBuf> = Vec::new();
     for line in text.lines().skip(1) {
         let mut rest = line;
@@ -880,9 +913,6 @@ pub fn parse_listening(text: &str) -> Vec<PathBuf> {
         let path = PathBuf::from(rest);
         if listens && rest.starts_with('/') && !out.contains(&path) {
             out.push(path);
-            if out.len() == MOST {
-                break;
-            }
         }
     }
     out
@@ -938,12 +968,15 @@ pub fn private_from_clis(
         // Comments and logs of other projects' pull requests, and who is
         // signed in where.
         paths.state_dir.join("follows"),
+        // What plugins keep, their keys too.
+        paths.state_dir.join("plugins"),
         crate::mcp::tokens::folder(&paths.state_dir),
         state_copies(paths),
         // Who can write there says where it goes on the network, and which
         // changes to its settings count.
         answers_about_hosts(paths),
         changed_settings(paths),
+        crate::secrets::file_path(&paths.data_dir),
     ];
     out.extend(record_dir.map(Path::to_owned));
     // `accounts/CLI/NAME`
@@ -1493,6 +1526,21 @@ mod tests {
         assert_eq!((with(Some("0\n")), with(None)), (None, None));
     }
 
+    /// Also where TermOS was started with another home folder, or none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_users_own_keys_are_hidden_whatever_the_variable_says() {
+        let Some(own) = termos_core::paths::users_home() else {
+            return;
+        };
+        for home in [None, Some(Path::new("/elsewhere")), Some(own.as_path())] {
+            let all = sign_ins(home);
+            let ssh = all.iter().filter(|p| **p == own.join(".ssh"));
+            assert_eq!(ssh.count(), 1, "{home:?}");
+        }
+        assert!(sign_ins(Some(Path::new("/elsewhere"))).contains(&"/elsewhere/.ssh".into()));
+    }
+
     /// What TermOS keeps about the user (D-135).
     #[test]
     fn agents_do_not_see_what_termos_keeps() {
@@ -1523,6 +1571,7 @@ mod tests {
             "/h/rec/a",
             "/s/follows/a",
             "/s/mcp/a",
+            "/s/plugins/clock/key",
             "/r/claude-box/1-a/state.json",
         ] {
             assert!(hidden(Path::new(p)), "{p}: {cli:?}");
@@ -1881,6 +1930,10 @@ nonsense
             (
                 "/run/user/1/termos/claude-box/wall",
                 "/run/user/1/termos/claude-box/wall",
+            ),
+            (
+                "/run/user/1/termos/claude-box/7-a/0/wall",
+                "/run/user/1/termos/claude-box",
             ),
             ("/home/me/x/y/wall", "/home/me/x/y/wall"),
             ("/run/user/1/bus", "/run/user/1/bus"),

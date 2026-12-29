@@ -14,7 +14,8 @@ use termos_ai::secrets::{Backend, SecretError, SecretStore};
 use termos_ai::{audit, external, history, sandbox};
 use termos_core::config::Config;
 use termos_core::config::agents::AgentNetwork;
-use termos_core::paths::Paths;
+use termos_core::paths::{Paths, home};
+use termos_devkit::accounts::Account;
 use termos_devkit::cli_agents::Tool;
 
 use crate::codex_local;
@@ -160,6 +161,14 @@ pub(crate) enum AgentCmd {
         /// Take a host out again, for every project and CLI.
         #[arg(long, value_name = "HOST")]
         forget: Option<String>,
+    },
+    /// What changed in the folders of agent CLIs while one was in the sandbox:
+    /// hooks, servers, rules. Until you say that it is right, the harness does
+    /// not run such a CLI outside of the sandbox.
+    Changed {
+        /// You have looked, and all of it is right.
+        #[arg(long)]
+        ok: bool,
     },
     /// Run an external agent preset here (what `agent.external` opens).
     External {
@@ -485,12 +494,6 @@ fn ask_command(
     Ok(ExitCode::SUCCESS)
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-}
-
 /// `termos agent days`: what the agents did on `day` and the days before
 /// it, as text or JSON.
 fn days_command(
@@ -514,9 +517,7 @@ fn days_command(
     };
     let count = count.unwrap_or(if day == "today" { 2 } else { 1 }).max(1);
     let first = last.saturating_sub((i32::from(count) - 1).days());
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
+    let home = home();
     let tz = jiff::tz::TimeZone::system();
     let found = termos_center::days::read(
         &termos_center::days::Place {
@@ -1003,6 +1004,7 @@ pub(crate) fn agent_command(
             let known = window_wall::known::Known::of(paths);
             print!("{}", hosts_command(&known, &config, forget.as_deref())?);
         }
+        AgentCmd::Changed { ok } => print!("{}", window_box::changed_command(paths, *ok)?),
         AgentCmd::Event { .. } => {}
         AgentCmd::External {
             account,
@@ -1174,7 +1176,8 @@ fn external_command(
     if preset.sandbox && window_box::shows_what_runs_outside(&program, args) {
         preset.sandbox = false;
         preset.network = AgentNetwork::Open;
-        println!("termos: {}", window_box::RUNS_OUTSIDE);
+        // Also in the session: the window's program covers it at once.
+        window_box::tell(window_box::RUNS_OUTSIDE, true);
     }
     // Codex on a model on this computer (D-160).
     let is_here = |model: &str| {
@@ -1271,21 +1274,32 @@ fn external_command(
     let account = chosen.as_ref().and_then(|l| l.account.as_ref());
     let own = account.and_then(|a| a.dir.clone());
     let home = home();
-    if own.is_some() {
-        // The default account's folder is another one's, also where the config
-        // names it for that one's windows. What else the user named counts.
-        let real = |p: &PathBuf| termos_ai::policy::expand_home(p, home.as_deref());
-        let default: Vec<PathBuf> = external::own_paths(&program).iter().map(real).collect();
-        preset.write_paths.retain(|p| !default.contains(&real(p)));
-    }
-    // Its conversations and a renewed sign-in are kept there.
-    preset.write_paths.extend(own.clone());
     // Also by its whole path, or behind another program by the preset's name:
     // its settings are run all the same.
     let file = Path::new(&program).file_stem().and_then(|f| f.to_str());
     let tool = file
         .and_then(Tool::from_name)
         .or_else(|| Tool::from_name(name));
+    let get = &crate::coding_agents::env;
+    let elsewhere = tool.filter(|t| {
+        let named = Account::variable(*t).and_then(get);
+        own.is_none() && named.is_some_and(|v| !v.is_empty())
+    });
+    if own.is_some() || elsewhere.is_some() {
+        // The default account's folder is another one's, also where the config
+        // names it for that one's windows. What else the user named counts.
+        let real = |p: &PathBuf| termos_ai::policy::expand_home(p, home.as_deref());
+        let default: Vec<PathBuf> = external::own_paths(&program).iter().map(real).collect();
+        let before = preset.write_paths.len();
+        preset.write_paths.retain(|p| !default.contains(&real(p)));
+        // Or a variable of the user's puts it elsewhere.
+        if let Some(t) = elsewhere.filter(|_| preset.write_paths.len() < before) {
+            let there = termos_devkit::accounts::default_home(t, get, home.as_deref());
+            preset.write_paths.extend(there);
+        }
+    }
+    // Its conversations and a renewed sign-in are kept there.
+    preset.write_paths.extend(own.clone());
     let claude = tool == Some(Tool::Claude);
     if claude {
         // Sign-ins of the Console, renewed there.
@@ -1294,6 +1308,10 @@ fn external_command(
     }
     let here = std::env::current_dir()?;
     let helper = std::env::current_exe().ok();
+    if preset.sandbox {
+        // What goes wrong besides: the window is the program's.
+        let _ = termos_core::log::init_file_logging(&paths.log_dir(), "window");
+    }
     let caps = sandbox::probe_now(helper.as_deref());
     let watched = preset.network.is_watched();
     let terminal = std::io::stdin().is_terminal();
@@ -1320,7 +1338,6 @@ fn external_command(
             }
         }
     }
-    let get = &crate::coding_agents::env;
     let shared = account
         .map(|a| a.shared(get, home.as_deref()))
         .unwrap_or_default();
@@ -1499,7 +1516,15 @@ fn external_command(
     let since = Instant::now();
     // Only where sockets are hidden can one of them go meanwhile.
     let boxed = preset.sandbox && caps.bwrap.is_some() && caps.masks;
-    let ended = window_box::run(&line, &set, boxed)?;
+    let ended = match window_box::run(&line, &set, boxed) {
+        Ok(ended) => ended,
+        // Its window would be gone before anybody could read why.
+        Err(e) if watched => {
+            let why = window_wall::cannot(preset, &format!("{e:#}"));
+            return pause(terminal, Err(anyhow::anyhow!(why)));
+        }
+        Err(e) => return pause(terminal, Err(e)),
+    };
     around.over();
     let changed = settings.map(termos_harness::claude_box::Window::over);
     let changed = changed.filter(|c| !c.is_empty()).map(|c| c.join("` and `"));
@@ -1553,19 +1578,25 @@ fn nests(
         nested: true,
         ..place
     };
-    let mut argv = external::command_line(&probe, &[], place, caps, helper)?;
-    sandbox::as_trial(&mut argv);
-    let mut cmd = std::process::Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
-    let limit = std::time::Duration::from_secs(10);
-    match termos_devkit::cli_agents::output_within(cmd, limit) {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => {
-            let said = String::from_utf8_lossy(&o.stderr);
-            let line = said.lines().map(str::trim).find(|l| !l.is_empty());
-            Err(line.map_or_else(|| o.status.to_string(), str::to_owned))
+    let mut left = sandbox::STARTS;
+    loop {
+        left -= 1;
+        // Each time anew: what it hides can have gone meanwhile.
+        let mut argv = external::command_line(&probe, &[], place, caps, helper)?;
+        sandbox::as_trial(&mut argv);
+        let mut cmd = std::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        let limit = std::time::Duration::from_secs(10);
+        let out = termos_devkit::cli_agents::output_within(cmd, limit);
+        let out = out.map_err(|e| e.to_string())?;
+        let said = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() {
+            return Ok(());
         }
-        Err(e) => Err(e.to_string()),
+        if left == 0 || !sandbox::did_not_start(&said) {
+            let line = said.lines().map(str::trim).find(|l| !l.is_empty());
+            return Err(line.map_or_else(|| out.status.to_string(), str::to_owned));
+        }
     }
 }
 
@@ -1704,13 +1735,19 @@ pub(crate) fn sandbox_command(
             write,
             read,
             hide,
-            plugin: _,
+            plugin,
             keep,
             keep_env,
             git,
             workspace,
             command,
         } => {
+            use termos_core::config::agents::SandboxMode;
+            let whole = caps.confinement(SandboxMode::Auto);
+            if !plugin && whole != termos_ai::policy::Confinement::Full {
+                // Of plugins the server tells the user.
+                eprintln!("termos: {}", caps.describe(SandboxMode::Auto));
+            }
             let here = std::env::current_dir()?;
             let workspace = workspace.clone().unwrap_or_else(|| here.clone());
             let home = home();

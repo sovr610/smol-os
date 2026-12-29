@@ -29,7 +29,10 @@ name: Agent CLIs
 # D-113) the harness gives the plan a branch and each edit a worktree of
 # its own: the CLIs work there. On Linux Claude Code then runs in TermOS's
 # sandbox with its own inside (M14g, D-159; claude-box.sh): a command, and a
-# hook of the user's, try to write and read elsewhere.
+# hook of the user's, try to write and read elsewhere. Then the window of each
+# CLI starts behind TermOS's wall (M12d, D-171; window-wall.py), once with every
+# address written down and once with nobody to say yes: the log shows which hosts
+# each asks for. A stand-in for a company's proxy refuses them all.
 # No account and no API key: nothing here signs in. Runs when the
 # installer, the MCP server or the skills change, nightly (the vendors
 # release often) and on demand.
@@ -59,6 +62,10 @@ on:
       - ".github/scripts/codex-window.py"
       - ".github/scripts/claude-box.sh"
       - ".github/scripts/claude-box.py"
+      - ".github/scripts/window-wall.py"
+      - "crates/termos-cli/src/window_box.rs"
+      - "crates/termos-cli/src/window_wall.rs"
+      - "crates/termos-cli/src/window_wall/**"
       - "crates/termos-ai/src/sandbox.rs"
       - "crates/termos-ai/src/sandbox/**"
       - "crates/termos-ai/src/wall/**"
@@ -96,7 +103,7 @@ jobs:
   install:
     name: ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -397,6 +404,20 @@ jobs:
           if grep -q "mcp_servers.termos" "$CODEX_HOME/config.toml"; then
             echo "still registered"; exit 1
           fi
+      # The windows of the real CLIs in the sandbox, behind the wall (D-171).
+      # Nothing of theirs reaches a server. Also when a step before it failed:
+      # what it finds out is about something else.
+      - name: Windows that ask before each new address
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux' }}
+        env:
+          DISABLE_AUTOUPDATER: "1"
+        run: |
+          termos=target/debug/termos
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          for cli in claude codex gemini; do $termos agent install "$cli"; done
+          python3 .github/scripts/window-wall.py "$termos" "$RUNNER_TEMP/windows" claude codex gemini
       # Google's program, last and by itself: a change there must not hide what
       # the others do, nor the other way round. Nobody signs in. Each failure
       # says what TermOS relies on that is no longer so.

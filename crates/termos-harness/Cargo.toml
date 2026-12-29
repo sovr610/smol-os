@@ -30,6 +30,7 @@ termos-devkit.workspace = true
 termos-render.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 unicode-width.workspace = true
 

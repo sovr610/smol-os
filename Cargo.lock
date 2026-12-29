@@ -5911,6 +5911,7 @@ dependencies = [
  "termos-render",
  "thiserror 2.0.21",
  "tokio",
+ "toml 1.1.8+spec-1.1.0",
  "tracing",
  "unicode-width",
 ]

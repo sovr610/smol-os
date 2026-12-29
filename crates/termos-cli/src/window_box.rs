@@ -15,9 +15,11 @@
 //! Linux and macOS have a sandbox for a whole CLI that these belong to. On
 //! macOS it is not for Claude Code and Codex ([`holds_itself`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use serde_json::{Value, json};
 use termos_ai::external::Preset;
 use termos_ai::policy::{Confinement, canonical, expand_home};
@@ -27,10 +29,7 @@ use termos_core::paths::{Paths, ensure_private_dir};
 use termos_core::transport::{ConnectError, Control};
 use termos_core::wire::codes;
 use termos_devkit::cli_agents::Tool;
-
-mod own_code;
-
-use own_code::Record;
+use termos_harness::own_code::{self, Record, began};
 
 /// How long the server may take to open a gate.
 const ANSWER: Duration = Duration::from_secs(5);
@@ -119,7 +118,7 @@ impl Around {
             return out;
         }
         let server = crate::inside_termos();
-        let boxes = boxes(w.paths);
+        let boxes = own_code::records(&w.paths.state_dir);
         for dir in [&boxes, &w.paths.runtime_dir] {
             // What is not there cannot be hidden, and can come later.
             if let Err(e) = ensure_private_dir(dir) {
@@ -211,11 +210,12 @@ impl Around {
                 process: (me, began),
                 gate: out.gate().map(Path::to_owned),
                 deep: w.caps.bwrap.is_none() && !w.caps.seatbelt,
+                told: false,
                 files: Vec::new(),
             };
             r.looks(&compared);
             let file = boxes.join(format!("{id}.json"));
-            if let Err(e) = write_private(&file, &r.to_text()) {
+            if let Err(e) = r.save(&file) {
                 tracing::warn!("{}: {e}", file.display());
             }
             out.record = Some((file, r));
@@ -259,7 +259,7 @@ impl Around {
             return;
         }
         if let Some((file, r)) = self.record {
-            if let Some(news) = r.compare() {
+            if let Some(news) = file.parent().and_then(|dir| r.over(dir)) {
                 eprintln!("termos: {news}");
             }
             let _ = std::fs::remove_file(file);
@@ -419,11 +419,6 @@ fn about_the_network(preset: &Preset, way: Way) -> &'static str {
     }
 }
 
-/// Where the records are.
-fn boxes(paths: &Paths) -> PathBuf {
-    paths.state_dir.join("boxes")
-}
-
 /// How well `w` is held, and whether that is less than all of it. `kept`,
 /// `ours`: something of the CLI's or of TermOS's is read-only.
 fn said(w: &Window<'_>, kept: bool, ours: bool) -> (String, bool) {
@@ -515,41 +510,6 @@ fn at_work(tool: Tool, folder: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Writes `text` to `file` for the user alone.
-pub(crate) fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut how = std::fs::OpenOptions::new();
-    how.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        how.mode(0o600);
-    }
-    how.open(file)?.write_all(text.as_bytes())
-}
-
-/// When the process `pid` began, in the kernel's own count: a number is given
-/// again. `None`: it is not there, or the system does not say.
-fn began(pid: u32) -> Option<u64> {
-    if cfg!(target_os = "macos") {
-        // Its date and time, to the second.
-        let mut ps = std::process::Command::new("/bin/ps");
-        ps.args(["-o", "lstart=", "-p", &pid.to_string()]);
-        let out = ps.env("LC_ALL", "C").env("TZ", "UTC").output().ok()?;
-        let said = out.stdout.trim_ascii();
-        // Some number for these words, always the same one.
-        let one = |n: u64, b: &u8| n.wrapping_mul(131).wrapping_add(u64::from(*b));
-        return (!said.is_empty()).then(|| said.iter().fold(7, one));
-    }
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // After the name, which can have anything in it; the 22nd field.
-    let (_, rest) = stat.rsplit_once(')')?;
-    rest.split_whitespace().nth(19)?.parse().ok()
-}
-
 /// Whether some process still has the endpoint `gate` mounted: only those in
 /// the window's own sandbox do. Its first process has it to the end. (On macOS
 /// nobody can tell, and what the window leaves running can write later.)
@@ -578,24 +538,20 @@ pub(crate) fn ended(paths: &Paths, id: Option<&str>) -> Vec<String> {
     /// Longer than the kernel takes to end what is left of a window that was
     /// closed.
     const LAST: Duration = Duration::from_secs(5);
-    let dir = boxes(paths);
-    let files: Vec<PathBuf> = match id {
-        // It is a name of ours, or none.
-        Some(id) if id.bytes().all(|b| b.is_ascii_digit() || b == b'-') => {
-            vec![dir.join(format!("{id}.json"))]
-        }
-        Some(_) => Vec::new(),
-        None => {
-            let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
-            all.map(|e| e.path()).collect()
-        }
-    };
+    let dir = own_code::records(&paths.state_dir);
+    let mut all = own_code::all(&dir);
+    if let Some(id) = id {
+        all.retain(|(f, _)| f.file_stem().is_some_and(|n| n == id));
+    }
     let mut out = Vec::new();
-    for file in files {
-        let text = std::fs::read_to_string(&file);
-        let Some(r) = text.ok().and_then(|t| Record::from_text(&t)) else {
+    for (file, r) in all {
+        if r.told {
+            // As it was: there is nothing to look at any more.
+            if r.changed().is_empty() {
+                let _ = std::fs::remove_file(&file);
+            }
             continue;
-        };
+        }
         let (pid, since) = r.process;
         let lives = || since.is_some() && began(pid) == since;
         if id.is_none() && lives() {
@@ -607,10 +563,45 @@ pub(crate) fn ended(paths: &Paths, id: Option<&str>) -> Vec<String> {
         while r.gate.as_deref().is_some_and(is_somebody_in) && start.elapsed() < LAST {
             std::thread::sleep(Duration::from_millis(10));
         }
-        out.extend(r.compare());
+        out.extend(r.over(&dir));
         let _ = std::fs::remove_file(&file);
     }
     out
+}
+
+/// `termos agent changed [--ok]`.
+pub(crate) fn changed_command(paths: &Paths, ok: bool) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
+    let mut all: BTreeMap<(String, PathBuf, bool), BTreeSet<String>> = BTreeMap::new();
+    for (_, r) in own_code::all(&own_code::records(&paths.state_dir)) {
+        let names = r.changed();
+        if !names.is_empty() {
+            let its = all.entry((r.cli, r.folder, r.told)).or_default();
+            its.extend(names);
+        }
+    }
+    if ok {
+        own_code::right(paths).context("cannot write that down")?;
+    }
+    let mut out = String::new();
+    if all.is_empty() {
+        out.push_str(
+            "Nothing that agent CLIs run or follow changed while one was in the sandbox.\n",
+        );
+    }
+    for ((cli, folder, over), names) in all {
+        let names = names.into_iter().collect::<Vec<_>>().join(", ");
+        write!(out, "{cli}: {names} in {}", folder.display())?;
+        out.push_str(match (over, ok) {
+            (true, true) => ". It is right, you say.\n",
+            (true, false) => "\n",
+            (false, _) => " (it is still in the sandbox: look again when it has ended)\n",
+        });
+    }
+    if !ok && !out.starts_with("Nothing") {
+        out.push_str("If all of it is right: termos agent changed --ok\n");
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -793,9 +784,9 @@ mod tests {
             runtime_dir: dir.path().join("r"),
             data_dir: dir.path().join("d"),
         };
-        let own = dir.path().join("own");
+        let own = canonical(dir.path()).join("own");
         std::fs::create_dir_all(&own).expect("mkdir");
-        std::fs::create_dir_all(boxes(&paths)).expect("mkdir");
+        let boxes = own_code::records(&paths.state_dir);
         let write = |id: &str, process: (u32, Option<u64>)| {
             let mut r = Record {
                 cli: "Codex CLI".into(),
@@ -804,6 +795,7 @@ mod tests {
                 process,
                 gate: None,
                 deep: false,
+                told: false,
                 files: Vec::new(),
             };
             let at = own_code::Where {
@@ -813,7 +805,7 @@ mod tests {
                 here: dir.path(),
             };
             r.looks(&own_code::of(Tool::Codex, at).compared);
-            write_private(&boxes(&paths).join(format!("{id}.json")), &r.to_text()).expect("write");
+            r.save(&boxes.join(format!("{id}.json"))).expect("write");
         };
         let me = std::process::id();
         write("1-1", (me, began(me)));
@@ -834,6 +826,33 @@ mod tests {
             assert_eq!(ended(&paths, Some("1-1")).len(), 1);
         }
         assert!(ended(&paths, Some("1-1")).is_empty(), "once");
-        assert_eq!(std::fs::read_dir(boxes(&paths)).expect("dir").count(), 0);
+
+        // It stays written down, also when a later window changes nothing, until
+        // it is again what it was or the user says that it is right.
+        let changed = || own_code::changed(&paths.state_dir, &own);
+        write("3-3", (u32::MAX, Some(1)));
+        assert!(ended(&paths, None).is_empty());
+        assert_eq!(changed(), ["`hooks.json`"]);
+        let said = changed_command(&paths, false).expect("said");
+        assert!(said.contains("Codex CLI: `hooks.json` in "), "{said}");
+        std::fs::remove_file(own.join("hooks.json")).expect("rm");
+        assert!(changed().is_empty() && own_code::all(&boxes).len() == 1);
+        ended(&paths, None);
+        assert!(own_code::all(&boxes).is_empty());
+
+        // What it was before the first change that nobody has looked at.
+        for text in ["a", "b"] {
+            write("4-4", (u32::MAX, Some(1)));
+            std::fs::write(own.join("hooks.json"), text).expect("write");
+            assert_eq!(ended(&paths, None).len(), 1);
+        }
+        assert_eq!((changed().len(), own_code::all(&boxes).len()), (1, 1));
+        changed_command(&paths, true).expect("said");
+        assert!(changed().is_empty());
+        // One that is still at work is not over.
+        write("5-5", (me, began(me)));
+        std::fs::write(own.join("hooks.json"), "c").expect("write");
+        changed_command(&paths, true).expect("said");
+        assert_eq!(changed(), ["`hooks.json`"]);
     }
 }

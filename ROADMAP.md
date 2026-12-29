@@ -1175,7 +1175,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 - [x] A network allowlist on Linux: for the harness's Claude Code by itself (D-168), for Claude Code, Codex and Gemini CLI windows when switched on, with a question for each new address (D-171).
 - [x] Plugins sandboxed on Windows, each in an AppContainer of its own (D-170).
 - [x] GitHub Actions pinned by commit, kept current by Dependabot; the release's rehearsal without the right to write, signing on a machine of its own (D-165). The owner's settings: [releasing.md](docs/releasing.md#protections-on-github-once).
-- [ ] All parts attacked together.
+- [x] All parts attacked together (D-172), and what the user is told checked on every system: [sandbox.md](docs/sandbox.md).
 
 ---
 

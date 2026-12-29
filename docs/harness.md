@@ -444,9 +444,20 @@ task's log how it ran.
   as it also keeps the commands from the network and your sign-in;
 - Claude Code did not begin in it. The task then starts once more without, and this
   Claude Code gets no such sandbox until TermOS starts again. A task that began is
-  never run twice for this. Nor is one that was refused an address, or whose
-  account's settings, hooks or skills changed during an earlier run: outside, that
-  would count. Such a task fails, and says why.
+  never run twice for this.
+
+**It is not left out,** and the task fails and says why, when an agent can have brought
+that about:
+
+- the run was refused an address;
+- the account's settings, hooks, servers or skills changed during an earlier run or in a
+  [window in the sandbox](agents.md#in-the-sandbox): outside, that would count. Look at
+  what the log names. `termos agent changed --ok` says that it is right. Until then Codex
+  gets no task either when its own files changed so: nothing of TermOS's is around it;
+- it, or the limit of its network, worked before since TermOS started, and now it cannot
+  be made: for a full disk, say;
+- each of five starts failed for a socket that had just gone, or more sockets are open
+  than it can hide (2000).
 
 **What hooks, servers and tools can miss in it:**
 

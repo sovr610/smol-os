@@ -37,7 +37,7 @@ use termos_harness::backends::Program;
 use termos_harness::claude_box::{self, network};
 use tokio::sync::watch;
 
-use known::{Entry, How, Known};
+use known::{Entry, Held, How, Known};
 
 /// How long a connection waits for the user. cargo gives up after 30 s, pip
 /// after 15.
@@ -76,6 +76,9 @@ pub(crate) fn refused(
         let why = caps.missing();
         let why = why.unwrap_or_else(|| "bubblewrap is not installed".into());
         format!("TermOS's sandbox does not work here: {why}")
+    } else if !caps.masks {
+        // Whoever reaches Docker's can start something that has the network.
+        "bubblewrap is older than 0.5.0 and cannot hide sockets, such as Docker's".into()
     } else if is_claude(preset, tool)
         && given.any(|a| a == "--settings" || a.starts_with("--settings="))
     {
@@ -152,8 +155,12 @@ impl Walls {
         } else {
             let desk = w.gate.and_then(|gate| {
                 let (socket, session) = crate::inside_termos()?;
+                // The program could put a server of its own at that place, which
+                // says yes: this goes on with the one that is there now.
+                let dir = Held::open(socket.parent()?).ok()?;
                 Some(Arc::new(Server {
-                    socket,
+                    socket: dir.at.join(socket.file_name()?),
+                    _dir: dir,
                     session,
                     gate: gate.to_owned(),
                 }) as Arc<dyn Desk>)
@@ -323,6 +330,8 @@ trait Desk: Send + Sync {
 /// The server whose window this is.
 struct Server {
     socket: PathBuf,
+    /// The socket's folder, as it was before the program began.
+    _dir: Held,
     session: String,
     gate: PathBuf,
 }
@@ -792,6 +801,12 @@ mod tests {
         assert_eq!(refused(&caps, &["fix it"]), None);
         let why = refused(&caps, &["--settings=x.json"]).expect("a reason");
         assert!(why.contains("you give it yourself"), "{why}");
+        let old = Capabilities {
+            masks: false,
+            ..caps.clone()
+        };
+        let why = refused(&old, &[]).expect("a reason");
+        assert!(why.contains("older than 0.5.0"), "{why}");
         let less = Capabilities {
             bwrap: None,
             ..caps

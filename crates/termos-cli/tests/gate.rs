@@ -324,6 +324,51 @@ done
     }
 }
 
+/// Keys are hidden also where a variable of the user's puts them, but for the
+/// CLI's own folder.
+#[test]
+fn keys_are_hidden_where_variables_put_them() {
+    if !usable() {
+        return;
+    }
+    let f = Fixture::new(
+        "codex",
+        "",
+        r#"
+for k in config/gh/hosts.yml cargo/credentials.toml claude/.credentials.json npm/rc data/termos/secrets.age .ssh/id; do
+  try "$k" grep -q KEY "$HOME/$k"
+done
+try own grep -q KEY "$CODEX_HOME/auth.json"
+w write "$CODEX_HOME/made"
+w usual "$HOME/.codex/made"
+"#,
+    );
+    let home = f.env.path().to_owned();
+    let hidden = [
+        "config/gh/hosts.yml",
+        "cargo/credentials.toml",
+        "claude/.credentials.json",
+        "npm/rc",
+        "data/termos/secrets.age",
+        ".ssh/id",
+    ];
+    for file in hidden.iter().chain(&["codex/auth.json", ".codex/x"]) {
+        write(&home.join(file), "KEY");
+    }
+    let mut c = f.alone();
+    c.env("CARGO_HOME", home.join("cargo"))
+        .env("CLAUDE_CONFIG_DIR", home.join("claude"))
+        .env("NPM_CONFIG_USERCONFIG", home.join("npm/rc"))
+        .env("CODEX_HOME", home.join("codex"));
+    let said = both(&c.output().expect("termos"));
+    for file in hidden {
+        assert_eq!(f.tried(file), "no", "{file}: {said}");
+    }
+    for (what, answer) in [("own", "yes"), ("write", "yes"), ("usual", "no")] {
+        assert_eq!(f.tried(what), answer, "{what}: {said}");
+    }
+}
+
 #[test]
 fn hooks_and_mcp_work_through_the_gate() {
     if !usable() {
@@ -614,6 +659,18 @@ fn without_bubblewrap_the_window_says_so() {
         (&told["text"], &told["level"]),
         (&json!(words), &json!("warn"))
     );
+    // So does a command that is started by hand; and all of them have one
+    // temporary folder, as nobody takes one away.
+    let tmp = f.env.path().join("tmp");
+    std::fs::create_dir(&tmp).expect("mkdir");
+    for _ in 0..2 {
+        let mut c = f
+            .env
+            .command_in(&f.project, &["sandbox", "run", "--", "true"]);
+        let said = both(&c.env("TMPDIR", &tmp).output().expect("termos"));
+        assert!(said.contains("Landlock only"), "{said}");
+    }
+    assert_eq!(std::fs::read_dir(&tmp).expect("tmp").count(), 1);
 }
 
 /// After a restart the window comes back in the sandbox, in its own folder,
@@ -997,7 +1054,8 @@ while :; do sleep 0.1; done
         s.contains("in the sandbox: `config.toml`")
     });
     let boxes = f.env.paths().state_dir.join("boxes");
-    assert_eq!(std::fs::read_dir(boxes).expect("there").count(), 0, "once");
+    let all = termos_harness::own_code::all(&boxes);
+    assert!(all.iter().all(|(_, r)| r.told) && all.len() == 1, "once");
 }
 
 /// The server that was to look was killed itself: the next one does.
@@ -1081,7 +1139,16 @@ fn a_window_of_a_background_session_says_that_it_is_outside() {
         &f.project,
         &["agent", "external", "claude", "attach", "ab12"],
     );
+    let socket = f.env.path().join("new.sock");
+    let asked = stand_in_server(&socket, false);
+    c.env("TERMOS", format!("{},77,$1", socket.display()))
+        .env("TERMOS_PANE", "%1");
     let out = c.stdin(Stdio::null()).output().expect("termos");
+    // The program covers what stands in the window.
+    let asked = asked.lock().expect("lock");
+    let told = asked.iter().find(|(m, _)| m == "notify.send");
+    let (_, told) = told.unwrap_or_else(|| panic!("{asked:?}"));
+    assert!(told["text"].to_string().contains("outside"), "{told}");
     let said = both(&out);
     assert!(
         said.contains("runs outside TermOS's sandbox, and so does its window"),
@@ -1126,6 +1193,25 @@ fn a_socket_that_goes_does_not_keep_the_window_from_starting() {
     drop(open);
     assert_eq!(read(&f.env.path().join("tries")), "x\n", "{said}");
     assert!(said.contains("short.sock"), "it did not start: {said}");
+    assert_eq!(f.out().matches("args").count(), 1, "{said}");
+}
+
+/// Nor does it look then as if the CLI's own sandbox did not start in there.
+#[test]
+fn a_socket_that_goes_says_nothing_about_the_inner_sandbox() {
+    if !usable() {
+        return;
+    }
+    let f = Fixture::with("claude", "", "", |path| path);
+    let on = json!({ "sandbox": { "enabled": true } }).to_string();
+    write(&f.env.path().join(".claude/settings.json"), &on);
+    let bin = std::fs::read_link(f.env.path().join("bin")).expect("link");
+    let open = a_socket_that_goes(&bin, f.env.path());
+    let said = both(&f.alone().output().expect("termos"));
+    drop(open);
+    assert_eq!(read(&f.env.path().join("tries")), "x\n", "{said}");
+    // (Root's own reason is another one.)
+    assert!(!said.contains("short.sock"), "{said}");
     assert_eq!(f.out().matches("args").count(), 1, "{said}");
 }
 

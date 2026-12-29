@@ -52,7 +52,7 @@ use crate::checks::{Cache, Policy};
 use crate::events::{self, Tokens};
 use crate::plan::{self, Plan, Task};
 use crate::route::{self, Availability, Backend, Choice, Route};
-use crate::{claude_box, claude_sandbox};
+use crate::{claude_box, claude_sandbox, own_code};
 
 mod asking;
 pub mod best;
@@ -770,10 +770,15 @@ impl Availability for Live<'_> {
                     Ok(p) => p,
                     Err(e) => return Some(e),
                 };
+                let h = &self.ctx.config.harness;
+                if (b.kind != BackendKind::Claude || h.claude_box == SandboxMode::Off)
+                    && let Some(why) = program.not_outside()
+                {
+                    return Some(why);
+                }
                 if b.kind != BackendKind::Claude {
                     return None;
                 }
-                let h = &self.ctx.config.harness;
                 if h.claude_box == SandboxMode::Required
                     && let Some(why) = claude_box::why_not(
                         &program,
@@ -956,7 +961,8 @@ async fn worker(ctx: Arc<Context>, shared: Shared, mut rx: mpsc::UnboundedReceiv
 
 /// Opens the plan's audit log (continuing it: planning and running
 /// write to the same chain).
-fn open_records(ctx: &Context, id: &str) -> Records {
+fn open_records(ctx: &Context, shared: &Shared, id: &str) -> Records {
+    let mut lost = None;
     let log = match AuditLog::open(&audit::dir(&ctx.state_dir), &format!("harness-{id}")) {
         Ok(mut l) => {
             if l.head() == audit::GENESIS {
@@ -971,22 +977,29 @@ fn open_records(ctx: &Context, id: &str) -> Records {
             Some(Arc::new(Mutex::new(l)))
         }
         Err(e) => {
-            tracing::warn!("harness: no audit log: {e}");
+            lost = Some(e);
             None
         }
     };
-    Records {
+    let out = Records {
         log,
+        shared: shared.clone(),
         journal: ctx.journal.clone(),
         plan: id.to_owned(),
         told: Arc::default(),
+    };
+    if let Some(e) = lost {
+        out.lost(&e);
     }
+    out
 }
 
 /// Where the hand-off records go.
 #[derive(Clone)]
 struct Records {
     log: Option<Arc<Mutex<AuditLog>>>,
+    /// To tell the user where that fails.
+    shared: Shared,
     journal: Option<Arc<Journal>>,
     plan: String,
     /// The lines like [`claude_box::network::QUIET`] that were said.
@@ -1036,7 +1049,7 @@ impl Records {
                 detail,
             })
         {
-            tracing::warn!("harness: cannot write the audit log: {e}");
+            self.lost(&e);
         }
         if let Some(j) = &self.journal {
             j.record(journal::Event::Handoff {
@@ -1056,6 +1069,18 @@ impl Records {
         {
             let _ = l.append(audit::Event::Note { text });
         }
+    }
+
+    /// The audit log cannot be written. Said once.
+    fn lost(&self, why: &dyn std::fmt::Display) {
+        const LOST: &str = "Not all of this plan is in its audit log";
+        tracing::warn!("harness: cannot write the audit log: {why}");
+        self.shared.update(|v| {
+            if !v.notes.iter().any(|n| n.starts_with(LOST)) {
+                v.notes
+                    .push(format!("{LOST}, which cannot be written: {why}"));
+            }
+        });
     }
 }
 
@@ -1326,6 +1351,13 @@ async fn attempt_all(
                     session: None,
                 });
                 t.started.get_or_insert_with(Instant::now);
+                // Why another is passed over stands in the status. This the
+                // user has to look at, and would not know.
+                for (who, why) in r.skipped.iter().filter(|_| tried.len() == 1) {
+                    if why.contains(own_code::SAY_SO) {
+                        t.note(format!("not {who}: {why}"));
+                    }
+                }
                 t.note(format!("→ {what}"));
             });
         } else {
@@ -1400,7 +1432,7 @@ async fn make_plan(ctx: &Arc<Context>, shared: &Shared, goal: &str) -> bool {
         v.goal = goal.to_owned();
         v.phase = Phase::Planning(String::new());
     });
-    let records = open_records(ctx, &id);
+    let records = open_records(ctx, shared, &id);
     records.note(format!("goal: {}", events::one_line(goal, 300)));
     let h = &ctx.config.harness;
     let prompt = plan::planner_prompt(goal, &ctx.project, h.max_tasks);
@@ -2277,7 +2309,7 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
         return;
     };
     shared.update(|v| v.phase = Phase::Running);
-    let records = open_records(ctx, &id);
+    let records = open_records(ctx, shared, &id);
     records.note(format!(
         "run: {}",
         tasks

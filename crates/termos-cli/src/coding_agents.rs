@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, bail};
 use termos_core::config::Config;
 use termos_core::paths::Paths;
+pub(crate) use termos_core::paths::home;
 use termos_devkit::accounts::{Account, Accounts};
 use termos_devkit::cli_agents::{self as ca, Curl, Platform, Tool};
 
@@ -191,12 +192,6 @@ pub(crate) fn describe(a: &Account) -> String {
     } else {
         format!("{} · {}", a.tool.title(), a.title())
     }
-}
-
-pub(crate) fn home() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
 }
 
 pub(crate) fn env(k: &str) -> Option<String> {

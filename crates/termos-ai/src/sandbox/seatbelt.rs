@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{Job, Network, SandboxError, around};
+use super::{Job, Network, SandboxError, around, temporary};
 use crate::policy::canonical;
 
 /// Never from the `PATH`, where an agent could have put another.
@@ -433,7 +433,7 @@ pub(super) fn command_line(job: &Job<'_>) -> Result<Vec<String>, SandboxError> {
     };
     let tmp = temporary(&std::env::temp_dir(), &job.spec.workspace)
         .map_err(|e| SandboxError(format!("no temporary folder: {e}")))?;
-    let home = std::env::var_os("HOME").map(|h| canonical(Path::new(&h)));
+    let home = termos_core::paths::home().map(|h| canonical(&h));
     let mut w = wanted(job, &tmp, home.as_deref())?;
     if w.network == Network::Local {
         w.closed = listening()
@@ -543,21 +543,6 @@ fn of_nettop(text: &str) -> Vec<u16> {
         port_of(ends.split_once("<->")?.0)
     };
     text.lines().filter_map(port).collect()
-}
-
-/// The folder in `all` for the temporary files of commands in `workspace`.
-/// They cannot have a `/tmp` of their own. It is the same one each time, as
-/// clang keeps what it has made of the system's headers there: seconds for
-/// each command else. macOS takes away what nobody used for some days.
-fn temporary(all: &Path, workspace: &Path) -> std::io::Result<PathBuf> {
-    use sha2::Digest as _;
-    let at = canonical(workspace);
-    let digest = sha2::Sha256::digest(at.as_os_str().as_encoded_bytes());
-    let name: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let dir = canonical(all).join(format!("termos-sandbox-{name}"));
-    // An error where somebody else made it, or put a link there.
-    termos_core::paths::ensure_private_dir(&dir)?;
-    Ok(dir)
 }
 
 /// The variables that name the command's temporary folder `tmp` on macOS.
