@@ -91,11 +91,13 @@ fn is_a_name(word: &str) -> bool {
 pub(crate) struct Ready {
     pub(crate) launch: Launch,
     pub(crate) options: Vec<String>,
+    /// Where the model answers.
+    pub(crate) url: String,
 }
 
 /// `sandbox = true` and `network = false`: Codex has no network at all then,
 /// and would ask a model that it cannot reach again and again.
-pub(crate) const CUT_OFF: &str = "Codex reaches the model on this computer over the network, and [agents.external.codex] has `network = false`: take that line out. In its sandbox nothing else holds it from the internet then.";
+pub(crate) const CUT_OFF: &str = "Codex reaches the model on this computer over the network, and [agents.external.codex] has `network = false`. Write `network = \"ask\"` there: then it reaches the model, and where you let it go.";
 
 /// Gets everything ready. `None`: it cannot be, and the user has been told.
 pub(crate) fn open(
@@ -168,6 +170,7 @@ fn ready(
     Ok(Some(Ready {
         options: folder::options(&format!("{url}/v1"), id, &catalog, asked.args),
         launch: on_the_model(launch, account, id, key, &env),
+        url,
     }))
 }
 

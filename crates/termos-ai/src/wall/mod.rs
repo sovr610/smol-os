@@ -41,8 +41,8 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
-pub use endpoint::Endpoint;
-pub use rules::{Asks, Door, Found, Mode, No, Nobody, Rules, Seen};
+pub use endpoint::{Endpoint, port};
+pub use rules::{Asks, Door, Found, Mode, No, Nobody, Rules, Said, Seen};
 
 use place::{Place, place};
 use request::{Bad, Plain, Request, Through};
@@ -155,7 +155,7 @@ impl Wall {
 /// tokio runtime.
 pub fn serve(
     endpoint: Endpoint,
-    rules: Rules,
+    rules: impl Into<Arc<Rules>>,
     asks: Arc<dyn Asks>,
     outside: Arc<dyn Outside>,
 ) -> Wall {
@@ -166,7 +166,7 @@ pub fn serve(
 /// the doors.
 pub fn serve_at(
     listeners: Vec<std::net::TcpListener>,
-    rules: Rules,
+    rules: impl Into<Arc<Rules>>,
     asks: Arc<dyn Asks>,
     outside: Arc<dyn Outside>,
 ) -> Wall {
@@ -174,14 +174,14 @@ pub fn serve_at(
 }
 
 fn start(
-    rules: Rules,
+    rules: impl Into<Arc<Rules>>,
     asks: Arc<dyn Asks>,
     outside: Arc<dyn Outside>,
     listeners: impl Future<Output = io::Result<Vec<std::net::TcpListener>>> + Send + 'static,
 ) -> Wall {
     let seen = Arc::new(Seen::default());
     let cx = Arc::new(Cx {
-        rules,
+        rules: rules.into(),
         asks,
         outside,
         seen: Arc::clone(&seen),
@@ -204,7 +204,7 @@ fn start(
 }
 
 struct Cx {
-    rules: Rules,
+    rules: Arc<Rules>,
     asks: Arc<dyn Asks>,
     outside: Arc<dyn Outside>,
     seen: Arc<Seen>,
@@ -254,7 +254,8 @@ enum Way {
 
 /// Why there is none.
 enum Failed {
-    No(No),
+    /// With what the program is told, where that is more than usual.
+    No(No, Option<&'static str>),
     /// In words.
     Gone(String),
 }
@@ -296,13 +297,16 @@ impl Cx {
     async fn refuse(&self, stream: TcpStream, to: &Target, why: Failed) {
         let (number, what) = match why {
             Failed::Gone(what) => ("502", what),
-            Failed::No(no) => {
+            Failed::No(no, what) => {
                 self.seen.refused(to, no);
-                let what = match no {
-                    No::Unlisted | No::Quiet => "is not an allowed address",
+                let what = what.unwrap_or(match no {
+                    No::Unlisted => "is not an allowed address",
+                    No::Quiet => {
+                        "is not an allowed address, unless the user names it in their list of hosts"
+                    }
                     No::Inward(_) => "leads into the user's own network, which is not allowed",
                     No::Never(_) => "leads to a place that is never allowed",
-                };
+                });
                 ("403", what.to_owned())
             }
         };
@@ -315,7 +319,7 @@ impl Cx {
             let out = self.connect(&door.outside).await;
             return out.map(Way::There).map_err(Failed::Gone);
         }
-        let never = |ip| Err(Failed::No(No::Never(ip)));
+        let never = |ip| Err(Failed::No(No::Never(ip), None));
         let own_ip = match &to.host {
             Host::Ip(ip) => Some(*ip),
             Host::Name(_) => None,
@@ -327,24 +331,37 @@ impl Cx {
         }
         let record = self.rules.mode == Mode::Record;
         let listed = self.rules.says(to);
+        let is_inward = |ip: &IpAddr| matches!(self.place(*ip), Place::Private | Place::Mine);
+        // A number says so itself: one question, not two.
+        let inward = own_ip.filter(is_inward);
+        let mut may_inward = listed == Listed::Users || record;
         match listed {
             Listed::Users | Listed::Own => {}
             _ if record => {}
-            Listed::Quiet => return Err(Failed::No(No::Quiet)),
-            Listed::Nowhere if self.asks.ask(to, None).await => {}
-            Listed::Nowhere => return Err(Failed::No(No::Unlisted)),
+            Listed::Quiet => return Err(Failed::No(No::Quiet, None)),
+            Listed::Nowhere => match self.asks.ask(to, inward).await {
+                Said::Yes => may_inward = inward.is_some(),
+                Said::No(why) => return Err(Failed::No(No::Unlisted, why)),
+            },
         }
         let hop = self.rules.next.hop(to, encrypted);
-        let ips = match (own_ip, &to.host) {
+        let mut ips = match (own_ip, &to.host) {
             (Some(ip), _) => vec![ip],
             // The next proxy looks it up.
             (None, _) if hop.is_some() => Vec::new(),
             (None, host) => self.look_up(&host.to_string()).await?,
         };
         let places: Vec<(IpAddr, Place)> = ips.iter().map(|ip| (*ip, self.place(*ip))).collect();
-        match judge(&places, listed == Listed::Users || record) {
-            Err(No::Inward(ip)) if self.asks.ask(to, Some(ip)).await => {}
-            judged => judged.map_err(Failed::No)?,
+        match judge(&places, may_inward) {
+            Err(No::Inward(ip)) => {
+                if let Said::No(why) = self.asks.ask(to, Some(ip)).await {
+                    return Err(Failed::No(No::Inward(ip), why));
+                }
+                // Yes to that machine, not to others that the name leads to.
+                let others = places.iter().filter(|(_, p)| *p == Place::Public);
+                ips = std::iter::once(ip).chain(others.map(|(i, _)| *i)).collect();
+            }
+            judged => judged.map_err(|no| Failed::No(no, None))?,
         }
         if record && listed == Listed::Nowhere {
             self.seen.reached(to);

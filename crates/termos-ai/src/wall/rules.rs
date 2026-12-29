@@ -45,9 +45,18 @@ pub struct Rules {
 
 /// Asks somebody about an address in no list.
 pub trait Asks: Send + Sync {
-    /// `leads_to`: the name is allowed, but it leads into the user's own
-    /// network, to there.
-    fn ask<'a>(&'a self, to: &'a Target, leads_to: Option<IpAddr>) -> BoxFuture<'a, bool>;
+    /// `leads_to`: it is in the user's own network, there. A name is asked for
+    /// before that is known, and then once more. A yes is for that address.
+    fn ask<'a>(&'a self, to: &'a Target, leads_to: Option<IpAddr>) -> BoxFuture<'a, Said>;
+}
+
+/// What they said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Said {
+    Yes,
+    /// With what the program is told, after the address; else that it is not
+    /// allowed.
+    No(Option<&'static str>),
 }
 
 /// Where nobody watches: always no.
@@ -55,8 +64,8 @@ pub trait Asks: Send + Sync {
 pub struct Nobody;
 
 impl Asks for Nobody {
-    fn ask<'a>(&'a self, _: &'a Target, _: Option<IpAddr>) -> BoxFuture<'a, bool> {
-        Box::pin(std::future::ready(false))
+    fn ask<'a>(&'a self, _: &'a Target, _: Option<IpAddr>) -> BoxFuture<'a, Said> {
+        Box::pin(std::future::ready(Said::No(None)))
     }
 }
 
@@ -114,12 +123,16 @@ pub(super) enum Listed {
 /// What `places` of a name come to, all of them together: one bad one is
 /// enough. `inward`: the user's own network is allowed.
 pub(super) fn judge(places: &[(IpAddr, Place)], inward: bool) -> Result<(), No> {
-    let at = |all: &[Place]| places.iter().find(|(_, p)| all.contains(p));
-    if let Some((ip, _)) = at(&[Place::Never]) {
-        return Err(No::Never(Some(*ip)));
+    // The same one each time: a name's addresses come in any order.
+    let at = |all: &[Place]| {
+        let there = places.iter().filter(|(_, p)| all.contains(p));
+        there.map(|(ip, _)| *ip).min()
+    };
+    if let Some(ip) = at(&[Place::Never]) {
+        return Err(No::Never(Some(ip)));
     }
     match at(&[Place::Private, Place::Mine]) {
-        Some((ip, _)) if !inward => Err(No::Inward(*ip)),
+        Some(ip) if !inward => Err(No::Inward(ip)),
         _ => Ok(()),
     }
 }

@@ -161,13 +161,17 @@ impl Desktop {
 
     /// The questions whose hooks wait.
     pub fn held(&self) -> impl Iterator<Item = QuestionId> + '_ {
-        let held = self.panes.values().flat_map(|p| &p.heard.held);
-        held.map(|h| h.question.id())
+        let panes = self.panes.values();
+        let held = panes.clone().flat_map(|p| &p.heard.held);
+        let addresses = panes.flat_map(Pane::addresses);
+        let held = held.map(|h| h.question.id());
+        held.chain(addresses.map(|a| a.question.id()))
     }
 
     /// Lets go what need not wait any more: the user is where the CLI asks by
     /// itself, or has switched this off.
     pub fn settle_held(&mut self) {
+        self.keep_addresses_marked();
         let off = !self.config.agents.answer_from_center;
         let ids: Vec<(PaneId, bool)> = self
             .panes
@@ -196,7 +200,7 @@ impl Desktop {
         for p in self.panes.values_mut() {
             let before = p.heard.held.len();
             p.heard.held.retain(|h| !is_gone(h.question.id()));
-            if p.heard.held.len() != before {
+            if p.addresses_over(&is_gone) || p.heard.held.len() != before {
                 self.dirty |= unmark(p);
             }
         }
@@ -218,6 +222,9 @@ impl Desktop {
     }
 
     fn answer_agent(&mut self, id: QuestionId, answer: Answer) -> Result<(), String> {
+        if let Some(done) = self.answer_address(id, answer) {
+            return done;
+        }
         let asks = |p: &&Pane| p.heard.held.iter().any(|h| h.is(id));
         let pane = self.panes.values().find(asks);
         let found = pane.and_then(|p| {
@@ -290,8 +297,9 @@ impl Desktop {
 /// Takes the mark of a question away when none is open any more; whether
 /// there was one. A program that says so itself takes it back itself: not
 /// every CLI does as its hook says.
-fn unmark(p: &mut Pane) -> bool {
+pub(super) fn unmark(p: &mut Pane) -> bool {
     !p.heard.is_open()
+        && p.addresses().next().is_none()
         && !p.reported.is_blocked()
         && p.attention.take_if(|a| a.need == Need::You).is_some()
 }

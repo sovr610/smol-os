@@ -12,7 +12,7 @@
 use std::time::{Duration, Instant};
 
 use ratatui_core::layout::Rect as TuiRect;
-use termos_core::agents::{Answer, Key, Kind, Question, QuestionId, Row, State, local_model};
+use termos_core::agents::{Answer, Asks, Key, Kind, Question, QuestionId, Row, State, local_model};
 use termos_render::cell::{Attrs, Style};
 use termos_render::color::Color;
 use termos_render::icons::{IconSet, Mark};
@@ -92,10 +92,16 @@ pub(crate) fn called(r: &Row) -> String {
 
 /// The buttons that answer a question.
 pub(crate) fn answers(q: &Question) -> Vec<(&'static str, Button)> {
-    vec![
-        ("Allow", Button::Answer(q.id(), Answer::Allow)),
-        ("Deny", Button::Answer(q.id(), Answer::Deny)),
-    ]
+    let all: &[_] = match q.kind() {
+        Asks::Address => &[
+            ("This window", Answer::Allow),
+            ("Always here", Answer::Always),
+            ("No", Answer::Deny),
+        ],
+        _ => &[("Allow", Answer::Allow), ("Deny", Answer::Deny)],
+    };
+    let button = |(label, a): &(&'static str, Answer)| (*label, Button::Answer(q.id(), *a));
+    all.iter().map(button).collect()
 }
 
 /// The way to an agent: its pane, or for one in the background a window that
@@ -392,7 +398,7 @@ impl List {
         if q.can_answer() && !covered {
             buttons = answers(q);
             if !all_read {
-                buttons.remove(0);
+                buttons.retain(|(_, b)| matches!(b, Button::Answer(_, Answer::Deny)));
             }
         }
         buttons.extend(way_to(row));
@@ -499,8 +505,11 @@ impl Below {
         let mut whole = false;
         if let Some(q) = &r.question {
             let lines = asked(q, true, room);
-            // The agent's own line, two for the rest, and the buttons'.
-            let fits = height.saturating_sub(5).clamp(1, IN_LIST);
+            // The agent's own line, two for the rest, and the buttons'. What helps
+            // with an address is longer than most commands, and without all of
+            // it there is no answer.
+            let rest = if q.kind() == Asks::Address { 4 } else { 5 };
+            let fits = height.saturating_sub(rest).clamp(1, IN_LIST);
             whole = lines.len() <= usize::from(fits);
             question = lines;
             if !whole {
@@ -601,7 +610,6 @@ impl Below {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use termos_core::agents::Asks;
 
     #[test]
     fn a_question_is_broken_into_lines_with_all_of_it() {

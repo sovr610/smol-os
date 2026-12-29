@@ -206,7 +206,7 @@ impl Background {
         let row = self.rows.remove(at);
         self.write();
         match note(launcher, &row, answer) {
-            Err(why) if answer == Answer::Allow => Err(format!(
+            Err(why) if answer != Answer::Deny => Err(format!(
                 "nothing was allowed ({why}): answer in the session itself"
             )),
             _ => Ok(()),

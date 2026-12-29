@@ -900,6 +900,17 @@ pub fn state_copies(paths: &termos_core::paths::Paths) -> PathBuf {
 
 const COPIES: &str = "claude-box";
 
+/// Where the user's answers about addresses are kept (D-171).
+pub fn answers_about_hosts(paths: &termos_core::paths::Paths) -> PathBuf {
+    paths.state_dir.join("reach")
+}
+
+/// Where TermOS knows what changed in an account's settings while an agent was
+/// at work (D-168).
+pub fn changed_settings(paths: &termos_core::paths::Paths) -> PathBuf {
+    paths.state_dir.join("claude-left")
+}
+
 /// The same for an agent CLI in the sandbox, whose own sign-in is among them
 /// (`account`: its folder), and whose TermOS MCP server reads runs. (It
 /// cannot write its audit log there, so it only reads.) What is not there yet
@@ -919,6 +930,10 @@ pub fn private_from_clis(
         paths.state_dir.join("follows"),
         crate::mcp::tokens::folder(&paths.state_dir),
         state_copies(paths),
+        // Who can write there says where it goes on the network, and which
+        // changes to its settings count.
+        answers_about_hosts(paths),
+        changed_settings(paths),
     ];
     out.extend(record_dir.map(Path::to_owned));
     // `accounts/CLI/NAME`

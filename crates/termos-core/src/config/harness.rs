@@ -349,7 +349,7 @@ fn de_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
 
 /// Claude Code does not start with a value in its settings that it cannot
 /// read, so what is no host is refused here, where the message has a line.
-fn de_hosts<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+pub(super) fn de_hosts<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let hosts = Vec::<String>::deserialize(d)?;
     match hosts.iter().find(|h| HostRule::parse(h).is_err()) {
         Some(h) => Err(serde::de::Error::custom(format!(

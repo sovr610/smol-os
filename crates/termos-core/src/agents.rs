@@ -169,6 +169,9 @@ pub enum Asks {
     Plan,
     /// The user has to sign in.
     SignIn,
+    /// May it go to this address on the network? It is asked by TermOS, which
+    /// stands in between (D-171).
+    Address,
     /// Anything else: a model, a passphrase, whether to trust a project.
     Other,
 }
@@ -180,6 +183,7 @@ impl Asks {
             Asks::Question => "question",
             Asks::Plan => "plan",
             Asks::SignIn => "sign-in",
+            Asks::Address => "address",
             Asks::Other => "other",
         }
     }
@@ -356,6 +360,8 @@ impl std::fmt::Debug for Note {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Allow,
+    /// Also from now on, in this folder. Only for [`Asks::Address`].
+    Always,
     Deny,
 }
 
@@ -776,9 +782,10 @@ impl Agents {
                 return Err(Gone);
             }
             let now = Instant::now();
+            let fits = |q: &Question| answer != Answer::Always || q.kind == Asks::Address;
             let open = |r: &Row| {
                 r.question.as_ref().is_some_and(|q| {
-                    q.id == id && q.can_answer() && q.until.is_none_or(|u| now < u)
+                    q.id == id && q.can_answer() && fits(q) && q.until.is_none_or(|u| now < u)
                 })
             };
             let written = inner.seats.iter().find(|s| s.rows.iter().any(open));
@@ -1053,6 +1060,26 @@ mod tests {
         drop(seat);
         assert_eq!(agents.answer(last.id(), Answer::Allow), Err(Gone));
         assert_eq!(lock(&done).len(), 1);
+    }
+
+    /// Nobody says "from now on" to a command by a key that is there for
+    /// addresses.
+    #[test]
+    fn always_is_for_addresses_alone() {
+        let agents = Agents::default();
+        let (seat, done) = doing(&agents);
+        let mut r = row(Kind::Cli, "claude", State::Asks);
+        for kind in [Asks::Permission, Asks::Question, Asks::Plan, Asks::Address] {
+            let q = Question::new(kind, "x").answerable(None);
+            let id = q.id();
+            r.question = Some(q);
+            seat.set(vec![r.clone()]);
+            let is_address = kind == Asks::Address;
+            assert_eq!(agents.answer(id, Answer::Always).is_ok(), is_address);
+            // It took nothing away from the right answer.
+            assert_eq!(agents.answer(id, Answer::Deny).is_err(), is_address);
+        }
+        assert_eq!(lock(&done).len(), 4);
     }
 
     #[test]

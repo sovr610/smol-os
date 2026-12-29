@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use termos_ai::audit::{self, AuditLog};
-use termos_core::agents::{Answer, Row};
+use termos_core::agents::{Answer, Asks, Question, Row};
 use termos_core::journal::{self, Journal};
 
 /// The longest question that is written down whole.
@@ -43,8 +43,11 @@ fn whom(row: &Row) -> String {
 
 /// The entry for an answer. The question's texts are masked already.
 fn entry(row: &Row, answer: Answer) -> String {
+    let about = row.question.as_ref().map(Question::kind);
     let word = match answer {
+        Answer::Allow if about == Some(Asks::Address) => "allowed for that window",
         Answer::Allow => "allowed once",
+        Answer::Always => "allowed from now on in that project",
         Answer::Deny => "denied",
     };
     let mut asked = String::new();
@@ -92,7 +95,7 @@ impl Answers {
         *log = Some(now);
         // Without what was asked: the history never has that.
         let word = match answer {
-            Answer::Allow => "allowed",
+            Answer::Allow | Answer::Always => "allowed",
             Answer::Deny => "denied",
         };
         self.journal.record(journal::Event::Action {
@@ -106,7 +109,7 @@ impl Answers {
 mod tests {
     use super::*;
     use std::time::Instant;
-    use termos_core::agents::{Asks, Key, Kind, Place, Question, State};
+    use termos_core::agents::{Key, Kind, Place, State};
     use termos_core::ids::PaneId;
 
     fn row() -> Row {
@@ -175,6 +178,15 @@ mod tests {
             done,
             ["allowed what claude asked", "denied what claude asked"]
         );
+        // For how long an address is allowed.
+        let mut reach = row();
+        reach.question = Some(Question::new(Asks::Address, "Claude Code wants to reach x"));
+        for (answer, word) in [
+            (Answer::Allow, "allowed for that window by"),
+            (Answer::Always, "allowed from now on in that project by"),
+        ] {
+            assert!(entry(&reach, answer).starts_with(word));
+        }
         // A long question is cut, and says so.
         let mut long = row();
         long.question = Some(Question::new(Asks::Permission, &"x ".repeat(WHOLE)));

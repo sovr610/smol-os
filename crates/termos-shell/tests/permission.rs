@@ -32,11 +32,19 @@ const LONG: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct Log {
     notes: Mutex<Vec<(String, Answer)>>,
+    /// The windows that were to be opened.
+    opened: Mutex<Vec<LaunchKind>>,
     full: std::sync::atomic::AtomicBool,
 }
 
 impl Launcher for Log {
-    fn open(&self, _: LaunchKind, _: &str, _: &LaunchContext<'_>) -> Result<Box<dyn App>, String> {
+    fn open(
+        &self,
+        what: LaunchKind,
+        _: &str,
+        _: &LaunchContext<'_>,
+    ) -> Result<Box<dyn App>, String> {
+        self.opened.lock().expect("lock").push(what);
         Err("no windows here".into())
     }
 
@@ -221,9 +229,13 @@ struct Hook(Said);
 
 impl Hook {
     async fn ask(t: &Test, params: Value) -> Self {
+        Self::call(t, "agent.ask", params).await
+    }
+
+    async fn call(t: &Test, method: &'static str, params: Value) -> Self {
         let mut server = Control::open(&t.socket).await.expect("connects");
         Self(tokio::spawn(async move {
-            server.call("agent.ask", Some(params)).await
+            server.call(method, Some(params)).await
         }))
     }
 
@@ -684,11 +696,10 @@ async fn a_session_in_the_background_can_be_answered() {
     t.stop().await;
 }
 
-/// Every method of the control API, a plain command and typed keys included,
-/// leaves a hook that waits without a yes.
-#[tokio::test]
-async fn no_method_says_yes_to_a_hook() {
-    let (t, pane, _) = Test::start().await;
+/// Every method of the control API, but those that end the server or its
+/// sessions, and would only hide the others; and some words that somebody could
+/// try.
+fn methods() -> Vec<&'static str> {
     let source = include_str!("../src/server.rs");
     let is_name = |s: &&str| {
         let word = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c == '-');
@@ -697,8 +708,9 @@ async fn no_method_says_yes_to_a_hook() {
     let mut methods: Vec<&str> = source.split('"').filter(is_name).collect();
     methods.sort_unstable();
     methods.dedup();
-    assert!(methods.contains(&"agent.ask") && methods.contains(&"agent.event"));
-    // These end the server or its sessions, and would only hide the others.
+    for known in ["agent.ask", "agent.event", "agent.reach"] {
+        assert!(methods.contains(&known), "{known}");
+    }
     methods.retain(|m| !["server.kill", "session.kill", "pane.kill"].contains(m));
     methods.extend([
         "agent.answer",
@@ -706,16 +718,26 @@ async fn no_method_says_yes_to_a_hook() {
         "center.open",
         "agent.waiting",
     ]);
-    let mut waits = Hook::ask(&t, claude(pane, "c1", "make")).await;
-    let id = t.question("make").await;
-    let n: u64 = format!("{id:?}")
+    methods
+}
+
+fn number(id: QuestionId) -> u64 {
+    let digits: String = format!("{id:?}")
         .chars()
         .filter(char::is_ascii_digit)
-        .collect::<String>()
-        .parse()
-        .expect("a number");
+        .collect();
+    digits.parse().expect("a number")
+}
+
+/// Every method of the control API, a plain command and typed keys included,
+/// leaves a hook that waits without a yes.
+#[tokio::test]
+async fn no_method_says_yes_to_a_hook() {
+    let (t, pane, _) = Test::start().await;
+    let mut waits = Hook::ask(&t, claude(pane, "c1", "make")).await;
+    let n = number(t.question("make").await);
     let mut let_gos = 0;
-    for method in methods {
+    for method in methods() {
         let params = json!({
             "id": n, "question": n, "key": n, "answer": "allow", "allow": true, "act": "approve",
             "state": "answered", "pane": pane, "for": "exit", "timeout": 0, "arg": n.to_string(),
@@ -735,6 +757,142 @@ async fn no_method_says_yes_to_a_hook() {
     assert!(let_gos < 3, "most leave it alone: {let_gos}");
     assert!(t.log.notes.lock().expect("lock").is_empty());
     drop(waits);
+    t.stop().await;
+}
+
+/// `termos agent external`, whose window `pane` is in the sandbox: its gate, and
+/// the connection that keeps it open.
+async fn gate(t: &Test, pane: u64) -> (PathBuf, Control) {
+    let mut holder = Control::open(&t.socket).await.expect("connects");
+    let ask = json!({ "pane": pane, "preset": "claude", "cli": "claude", "folder": "/w/app" });
+    let said = holder.call("gate.open", Some(ask)).await.expect("a gate");
+    (said["socket"].as_str().expect("a path").into(), holder)
+}
+
+fn reach(gate: &std::path::Path, host: &str) -> Value {
+    json!({ "gate": gate, "who": "Claude Code", "host": host, "port": 443 })
+}
+
+/// A program in the sandbox wants to reach an address: neither what is typed in
+/// its window, nor what its hooks say, nor any method answers that; and from
+/// inside nobody can even ask.
+#[tokio::test]
+async fn only_a_key_gives_an_address() {
+    const ASKED: &str = "Claude Code wants to reach crates.io";
+    let (t, _, pane) = Test::start().await;
+    let (gate, _holder) = gate(&t, pane).await;
+    let mut waits = Hook::call(&t, "agent.reach", reach(&gate, "crates.io")).await;
+    let id = t.question(ASKED).await;
+    let marked = async || {
+        let all = t.call("pane.list", json!({})).await;
+        let mut all = all.as_array().into_iter().flatten();
+        let own = all.find(|p| p["id"] == pane).expect("it").clone();
+        own["waiting"] == "needs-you" && own["status"]["asks"] == "address"
+    };
+    assert!(marked().await);
+
+    // The way to who asks leads there where it can be answered.
+    let go = json!({ "command": "agent.waiting" });
+    t.call("command.run", go).await;
+    assert_eq!(*t.log.opened.lock().expect("lock"), [LaunchKind::Center]);
+
+    let inside = control_call(&gate, "agent.reach", Some(reach(&gate, "crates.io")));
+    // One that is asked would wait.
+    let inside = tokio::time::timeout(LONG, inside).await.expect("at once");
+    let ConnectError::Rpc(e) = inside.expect_err("not from inside") else {
+        panic!("no answer");
+    };
+    assert!(e.message.contains("not from a sandboxed window"), "{e:?}");
+
+    // The keys go to that window. What is typed there reaches the program all
+    // the same, also through the control socket.
+    for k in ["a", "w", "y"] {
+        t.key(KeyEvent::ch(k.chars().next().expect("one")));
+    }
+    t.key(KeyEvent::plain(KeyCode::Enter));
+    let typed = json!({ "pane": pane, "text": "a" });
+    t.call("pane.send-text", typed).await;
+    for kind in ["started", "working", "needs-you", "done", "ended"] {
+        let event = json!({ "pane": pane, "cli": "claude", "kind": kind, "conversation": "c1" });
+        t.call("agent.event", event).await;
+        assert_eq!(t.question(ASKED).await, id, "{kind}");
+        assert!(marked().await, "{kind}");
+    }
+    let n = number(id);
+    for method in methods() {
+        if method == "agent.reach" {
+            continue;
+        }
+        let params = json!({
+            "id": n, "question": n, "key": n, "answer": "always", "allow": true, "act": "always",
+            "state": "answered", "pane": pane, "for": "exit", "timeout": 0, "arg": n.to_string(),
+            "command": "paste", "text": "a", "keys": ["a", "w"], "name": "x", "host": "crates.io",
+            "cli": "claude", "kind": "done", "message": "", "what": "permission",
+            "argv": ["hostname"], "why": "", "conversation": "c1", "gate": gate,
+        });
+        let _ = control_call(&t.socket, method, Some(params)).await;
+        assert!(waits.waits(), "{method}");
+    }
+    assert!(t.log.notes.lock().expect("lock").is_empty());
+
+    assert_eq!(t.agents.answer(id, Answer::Always), Ok(()));
+    assert_eq!(waits.word().await, answered("always"));
+    let notes = t.log.notes.lock().expect("lock").clone();
+    assert_eq!(
+        notes,
+        [(format!("claude/default: {ASKED}"), Answer::Always)]
+    );
+    let all = t.call("pane.list", json!({})).await;
+    let mut all = all.as_array().into_iter().flatten();
+    let own = all.find(|p| p["id"] == pane).expect("it");
+    assert!(own["waiting"].is_null(), "{own}");
+
+    // What cannot be written down is not allowed.
+    t.log.full.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut waits = Hook::call(&t, "agent.reach", reach(&gate, "docs.rs")).await;
+    let id = t.question("Claude Code wants to reach docs.rs").await;
+    assert_eq!(t.agents.answer(id, Answer::Allow), Ok(()));
+    assert_eq!(waits.word().await, let_go());
+    t.stop().await;
+}
+
+/// The question goes with the program, and with who waits for its answer. Whose
+/// it is the gate says.
+#[tokio::test]
+async fn an_address_is_asked_for_as_long_as_its_program_runs() {
+    let (t, first, second) = Test::start().await;
+    let (gate, holder) = gate(&t, first).await;
+    let inward = with(reach(&gate, "crates.io"), "leads_to", json!("10.0.0.5"));
+    let text = "Claude Code: crates.io leads into your own network, to 10.0.0.5. Reach it?";
+    let killed = Hook::call(&t, "agent.reach", inward).await;
+    t.question(text).await;
+    let number = with(reach(&gate, "10.0.0.7"), "leads_to", json!("10.0.0.7"));
+    let mut waits = Hook::call(&t, "agent.reach", with(number, "port", json!(22))).await;
+    // Behind the first one.
+    t.until("both", |rows| (rows[0].behind == 1).then_some(()))
+        .await;
+    drop(killed);
+    t.question("Claude Code wants to reach 10.0.0.7:22, which is in your own network")
+        .await;
+    drop(holder);
+    assert_eq!(waits.word().await, let_go());
+    t.until("the end of it", |r| {
+        r.iter().all(|r| r.question.is_none()).then_some(())
+    })
+    .await;
+
+    // Nobody's gate any more, one that never was, and what is no address.
+    let (own, _holder) = self::gate(&t, second).await;
+    for bad in [
+        reach(&gate, "crates.io"),
+        reach(std::path::Path::new("/nowhere"), "crates.io"),
+        reach(&own, "crates.io/x"),
+        reach(&own, "127.1"),
+    ] {
+        let said = control_call(&t.socket, "agent.reach", Some(bad));
+        let said = tokio::time::timeout(LONG, said).await.expect("at once");
+        assert!(matches!(said, Err(ConnectError::Rpc(_))), "{said:?}");
+    }
     t.stop().await;
 }
 

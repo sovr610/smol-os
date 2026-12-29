@@ -1,0 +1,24 @@
+---
+source: crates/termos-center/src/app.rs
+expression: screen
+---
+  Overview   AI   System   History                               ↻ 12:00:00
+────────────────────────────────────────────────────────────────────────────
+ AI                                    System
+ Agents     1 asking · 1 working       CPU      ████████▏·············  37%
+   ● claude asks                       Memory   ██████▊··········· 6.0G/16G
+   │ Claude Code wants to reach        Network ↓ 2.0K/s ↑ 512B/s
+   ┆ crates.io                         Busiest runaway 97% · editor 3%
+   · What it reads, it can send        Sessions 1 · panes 2 · terminals at…
+   there: your files, too.
+   · Not sure? Say No: the rest goes
+   on, and a new window asks again.
+   [This window] [Always here] [No]
+ 24 h       12.8k tokens · $0.42
+ Tool calls 3 (1 refused)
+ Audit      3 logs, all verified
+ Models     1 installed · router off
+
+
+
+ a this window · w always here · d no

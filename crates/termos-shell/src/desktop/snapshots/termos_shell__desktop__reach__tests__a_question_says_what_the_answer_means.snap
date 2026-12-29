@@ -1,0 +1,27 @@
+---
+source: crates/termos-shell/src/desktop/reach.rs
+expression: "all.join(\"\\n\\n\")"
+---
+Codex CLI wants to reach crates.io
+What it reads, it can send there: your files, too.
+Not sure? Say No: the rest goes on, and a new window asks again.
+
+Codex CLI wants to reach github.com.evil.example
+What it reads, it can send there: your files, too.
+It belongs to evil.example: only the end of a name counts. Not sure? Say No.
+
+Codex CLI wants to reach github.com
+What it reads, it can send there: your files, too.
+It looks there. Not sure? Say No.
+
+Codex CLI: nas.example leads into your own network, to 10.0.0.5. Reach it?
+Only a machine of yours or your company's should. Not sure? Say No.
+
+Codex CLI wants to reach 10.0.0.5, which is in your own network
+Do you know this machine? If not, say No: the rest goes on.
+
+Codex CLI: dev.example leads to this computer, to 10.0.0.9. Reach it?
+Did you start a server here for it? If not, say No: the rest goes on.
+
+Codex CLI wants to reach 10.0.0.9, which is this computer
+Did you start a server here for it? If not, say No: the rest goes on.

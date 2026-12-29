@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Which addresses Claude Code reaches in its box (D-168): what it needs
 //! itself, and what the user allowed already, here or in Claude Code. A
-//! project has no say in it.
+//! project has no say in it. The windows of agent CLIs go by the same
+//! ([`super::for_a_window`], D-171).
 //!
 //! The wall itself is [`termos_ai::wall`].
 
@@ -11,7 +12,6 @@ use std::path::Path;
 use serde_json::Value;
 use termos_ai::wall::next::{self, Next};
 use termos_ai::wall::{Door, Found, MOST_DOORS, Mode, Rules, lists};
-use termos_core::config::harness::ClaudeNetwork;
 use termos_core::hosts::{Host, HostRule, Target};
 use termos_devkit::worktrees;
 
@@ -26,51 +26,78 @@ pub fn open(why: &str) -> String {
     format!("Claude Code's network is not limited: {why}")
 }
 
+/// Whose network it is.
+#[derive(Debug, Clone, Copy)]
+pub struct Of<'a> {
+    /// `Claude Code`.
+    pub who: &'a str,
+    pub needs: lists::List,
+    /// The setting where the user names hosts.
+    pub list: &'a str,
+}
+
+/// The harness's.
+pub(super) const TASKS: Of<'static> = Of {
+    who: "Claude Code",
+    needs: lists::CLAUDE,
+    list: "claude-hosts",
+};
+
 /// The rules for a run, and what there is to say about them.
 #[derive(Debug)]
-pub(super) struct Limits {
+pub struct Limits {
     pub rules: Rules,
     pub notes: Vec<String>,
 }
 
+impl Limits {
+    /// `users`: what the user allowed.
+    pub fn new(
+        of: &Of<'_>,
+        mode: Mode,
+        users: impl IntoIterator<Item = HostRule>,
+        next: Next,
+    ) -> Self {
+        let mut all: Vec<HostRule> = Vec::new();
+        for r in users {
+            if !all.contains(&r) {
+                all.push(r);
+            }
+        }
+        let (doors, notes) = doors(&all, of);
+        let rules = Rules {
+            own: of.needs,
+            users: all,
+            doors,
+            mode,
+            next,
+        };
+        Self { rules, notes }
+    }
+}
+
 /// The rules for a Claude Code with these `settings` in `project`, or why its
-/// network cannot be limited. `mode` is not [`ClaudeNetwork::Open`]; `hosts`
-/// are `[harness] claude-hosts`, `state` what counts of the account's
-/// `.claude.json`.
+/// network cannot be limited. `hosts` are what the user named in TermOS's
+/// config, `state` what counts of the account's `.claude.json`.
 pub(super) fn limits(
-    mode: ClaudeNetwork,
+    of: &Of<'_>,
+    mode: Mode,
     hosts: &[String],
     settings: &ClaudeSettings<'_>,
     state: &Value,
     project: &Path,
 ) -> Result<Limits, String> {
     let next = way_out(settings)?;
-    let mut users: Vec<HostRule> = Vec::new();
     let gateway = Target::of_url(&settings.users("ANTHROPIC_BASE_URL"));
-    let all = hosts
+    let users = hosts
         .iter()
         .filter_map(|h| HostRule::parse(h).ok())
         .chain(gateway.map(HostRule::from))
         .chain(servers(state, project))
         .chain(allowed_there(settings));
-    for r in all {
-        if !users.contains(&r) {
-            users.push(r);
-        }
-    }
-    let (doors, mut notes) = doors(&users);
-    notes.extend(settings.passed_over());
-    let rules = Rules {
-        own: lists::CLAUDE,
-        users,
-        doors,
-        mode: match mode {
-            ClaudeNetwork::Record => Mode::Record,
-            _ => Mode::Listed,
-        },
-        next,
-    };
-    Ok(Limits { rules, notes })
+    let mut limits = Limits::new(of, mode, users, next);
+    limits.notes.extend(settings.passed_over(of.list));
+    Ok(limits)
 }
 
 /// The user's own proxy, which the wall goes on through, or why it cannot.
@@ -130,12 +157,13 @@ fn allowed_there(settings: &ClaudeSettings<'_>) -> Vec<HostRule> {
 
 /// The servers of this computer among `users`, and what to say of those that
 /// cannot be reached.
-fn doors(users: &[HostRule]) -> (Vec<Door>, Vec<String>) {
+fn doors(users: &[HostRule], of: &Of<'_>) -> (Vec<Door>, Vec<String>) {
+    let (who, list) = (of.who, of.list);
     let (mut doors, mut notes) = (Vec::<Door>::new(), Vec::new());
     for r in users.iter().filter(|r| r.is_loopback()) {
         let Some(to) = r.target() else {
             notes.push(format!(
-                "{r} is this computer: Claude Code reaches a server on it only where claude-hosts names its port, as in `127.0.0.1:8080`"
+                "{r} is this computer: {who} reaches a server on it only where {list} names its port, as in `127.0.0.1:8080`"
             ));
             continue;
         };
@@ -156,12 +184,12 @@ fn doors(users: &[HostRule]) -> (Vec<Door>, Vec<String>) {
         };
         if to.port < 1024 {
             notes.push(format!(
-                "Claude Code cannot reach {}:{}: ports below 1024 cannot be opened in the sandbox",
+                "{who} cannot reach {}:{}: ports below 1024 cannot be opened in the sandbox",
                 to.host, to.port
             ));
         } else if doors.len() == MOST_DOORS {
             notes.push(format!(
-                "Claude Code cannot reach {to}: there are more than {MOST_DOORS} servers of this computer"
+                "{who} cannot reach {to}: there are more than {MOST_DOORS} servers of this computer"
             ));
         } else if !doors.iter().any(|d| d.inside == door.inside) {
             doors.push(door);
@@ -319,7 +347,7 @@ mod tests {
     fn limited(s: &ClaudeSettings<'_>, hosts: &[&str], state: &Value) -> Limits {
         let hosts: Vec<String> = hosts.iter().map(|h| (*h).to_owned()).collect();
         let project = Path::new("/work/proj");
-        limits(ClaudeNetwork::Listed, &hosts, s, state, project).expect("limits")
+        limits(&TASKS, Mode::Listed, &hosts, s, state, project).expect("limits")
     }
 
     /// What the user said yes to once is not asked for again; what a project

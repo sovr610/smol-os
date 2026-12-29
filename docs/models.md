@@ -109,7 +109,9 @@ To start over, or to be rid of it, close its windows and delete that folder, wit
 conversations. The next start makes it anew.
 
 It does not start with `sandbox = true` and `network = false` in
-`[agents.external.codex]`: without a network it cannot reach the model either.
+`[agents.external.codex]`: without a network it cannot reach the model either. With
+`network = "ask"` it reaches the model, and [asks you](agents.md#a-window-that-asks-before-a-new-address)
+for everything else.
 
 TermOS's [MCP server](agents.md#termoss-mcp-server) is there with five of its
 tools (`enabled_tools` in that `config.toml`): each tool is more to read before

@@ -199,11 +199,12 @@ termos msg server.info
 | `pane.wait` | `pane`, `for` (`exit`, `command`, `text`, `agent`), `block?`, `pattern?`, `timeout?` (seconds) | answers when that has happened (below) |
 | `pane.focus` | `pane` | shows a pane in its session |
 | `pane.kill` | `pane` | closes a pane without asking |
-| `agents.list` | `session?` | every agent TermOS knows, those that need you first: `kind`, `cli`, `account`, `session`, `pane`, `folder`, `state` (`asking`, `failed`, `finished`, `working`, `idle`, or `running` where nothing tells), `seconds` in it, in `asks` the kind of question (`permission`, `question`, `plan`, `sign-in`, `other`), and `progress` in percent where it says so. Not what it asks, and no method answers it |
+| `agents.list` | `session?` | every agent TermOS knows, those that need you first: `kind`, `cli`, `account`, `session`, `pane`, `folder`, `state` (`asking`, `failed`, `finished`, `working`, `idle`, or `running` where nothing tells), `seconds` in it, in `asks` the kind of question (`permission`, `question`, `plan`, `sign-in`, `address`, `other`), and `progress` in percent where it says so. Not what it asks, and no method answers it |
 | `notify.send` | `text`, `level?`, `session?`, `outside?` | shows a notification; with `outside` also one of the system, where the terminal can and the settings allow it |
 | `command.run` | `command`, `session?` | runs a named command |
 | `plugin.list` | — | plugins, their windows, commands and widgets, and how well the sandbox holds each |
 | `gate.open` | `pane`, `preset`, `cli`, `folder`, `account?`, `record?` | an endpoint for a sandboxed program in a pane: see [below](#from-a-sandboxed-window). It is there as long as the connection that asked for it, so not with `termos msg` |
+| `agent.reach` | `gate`, `who`, `host`, `port`, `leads_to?`, `is_here?`, `why?` | asks the user whether the program with this gate may go there ([more](agents.md#a-window-that-asks-before-a-new-address)). It answers when they have, with `allow`, `always` or `deny`; no method can. For `termos agent external` |
 
 `session` is a name or an id (`$1`). Without it, a method acts on the
 session used most recently.

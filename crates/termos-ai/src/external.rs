@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use termos_core::config::agents::{ExternalAgentConfig, SandboxMode};
+use termos_core::config::agents::{AgentNetwork, ExternalAgentConfig, SandboxMode};
 
 use crate::sandbox;
 use crate::sandbox::around::{self, Bind, Cli};
@@ -28,7 +28,9 @@ pub struct Preset {
     pub command: Vec<String>,
     pub description: String,
     pub sandbox: bool,
-    pub network: bool,
+    pub network: AgentNetwork,
+    /// What it reaches without a question ([`AgentNetwork::Ask`]).
+    pub hosts: Vec<String>,
     pub write_paths: Vec<PathBuf>,
     /// Where to get it, for the "not installed" message.
     pub install: Option<&'static str>,
@@ -94,7 +96,8 @@ pub fn presets(config: &BTreeMap<String, ExternalAgentConfig>) -> BTreeMap<Strin
                     command: vec![(*program).to_owned()],
                     description: (*description).to_owned(),
                     sandbox: false,
-                    network: true,
+                    network: AgentNetwork::Open,
+                    hosts: Vec::new(),
                     write_paths: writes.iter().map(PathBuf::from).collect(),
                     install: Some(install),
                 },
@@ -116,7 +119,8 @@ pub fn presets(config: &BTreeMap<String, ExternalAgentConfig>) -> BTreeMap<Strin
                 .or_else(|| base.as_ref().map(|b| b.description.clone()))
                 .unwrap_or_else(|| name.clone()),
             sandbox: c.sandbox,
-            network: c.network.unwrap_or(true),
+            network: c.network,
+            hosts: c.hosts.clone(),
             write_paths: if c.write_paths.is_empty() {
                 base.as_ref()
                     .map(|b| b.write_paths.clone())
@@ -169,6 +173,8 @@ pub struct Place<'a> {
     /// The agent makes a sandbox of its own for its commands, so without
     /// Landlock's rules for files ([`around`]).
     pub nested: bool,
+    /// Its network where TermOS stands in between ([`AgentNetwork::is_watched`]).
+    pub walled: Option<&'a sandbox::Network>,
 }
 
 /// The command line for `preset` at `place`: the program itself, or the
@@ -186,6 +192,13 @@ pub fn command_line(
             preset.name
         ));
     }
+    let network = match (preset.network, place.walled) {
+        (AgentNetwork::Open, _) => sandbox::Network::Full,
+        (AgentNetwork::Off, _) => sandbox::Network::full(false),
+        (_, Some(n)) if preset.sandbox => n.clone(),
+        // Never more than was asked for.
+        _ => return Err("nothing stands between it and the network".into()),
+    };
     let mut argv = preset.command.clone();
     argv.extend(extra_args.iter().cloned());
     if !preset.sandbox {
@@ -213,7 +226,7 @@ pub fn command_line(
         readable: Vec::new(),
         hidden,
         hide_sockets: true,
-        network: sandbox::Network::full(preset.network),
+        network,
         cwd: place.workspace.to_owned(),
         keep_env: true,
         git_writable: false,
@@ -333,7 +346,7 @@ mod tests {
         );
         let p = presets(&cfg);
         assert_eq!(p["claude"].command, ["claude"]);
-        assert!(p["claude"].sandbox && p["claude"].network);
+        assert!(p["claude"].sandbox && p["claude"].network == AgentNetwork::Open);
         assert_eq!(
             p["claude"].write_paths,
             [PathBuf::from("~/.claude"), PathBuf::from("~/.claude.json")]
@@ -353,9 +366,24 @@ mod tests {
             kept: &[],
             out_of_sight: &[],
             nested: false,
+            walled: None,
         };
         let line = command_line(&p["codex"], &["--help".into()], place, &caps, None).expect("line");
         assert_eq!(line, ["codex", "--help"]);
+        // Whoever forgets the wall gets no window, not an open one.
+        for (sandbox, network) in [
+            (true, AgentNetwork::Ask),
+            (true, AgentNetwork::Record),
+            (false, AgentNetwork::Ask),
+        ] {
+            let asks = Preset {
+                sandbox,
+                network,
+                ..p["codex"].clone()
+            };
+            let line = command_line(&asks, &[], place, &caps, None);
+            assert!(line.is_err(), "{line:?}");
+        }
     }
 
     /// On Windows nothing is mounted: what the account shares with the default
@@ -367,7 +395,8 @@ mod tests {
             command: vec!["claude".into()],
             description: String::new(),
             sandbox: true,
-            network: true,
+            network: AgentNetwork::Open,
+            hosts: Vec::new(),
             write_paths: Vec::new(),
             install: None,
         };
@@ -386,6 +415,7 @@ mod tests {
             kept: &[],
             out_of_sight: &[],
             nested: false,
+            walled: None,
         };
         let helper = Some(Path::new("/t/termos"));
         let line = command_line(&preset, &[], place, &caps, helper).expect("line");
@@ -409,7 +439,8 @@ mod tests {
             command: vec!["/usr/bin/claude".into()],
             description: String::new(),
             sandbox: true,
-            network: true,
+            network: AgentNetwork::Open,
+            hosts: Vec::new(),
             write_paths: vec![home.join("work")],
             install: None,
         };
@@ -430,6 +461,7 @@ mod tests {
                 kept: &[],
                 out_of_sight: &[],
                 nested,
+                walled: None,
             };
             let helper = Some(Path::new("/usr/bin/termos"));
             let line = command_line(&preset, &[], place, &caps, helper).expect("line");
@@ -465,7 +497,8 @@ mod tests {
             command: vec!["/usr/bin/claude".into()],
             description: String::new(),
             sandbox: true,
-            network: true,
+            network: AgentNetwork::Open,
+            hosts: Vec::new(),
             write_paths: writes.iter().map(|w| top.join(w)).collect(),
             install: None,
         };
@@ -482,6 +515,7 @@ mod tests {
             kept: &kept,
             out_of_sight: &never,
             nested: false,
+            walled: None,
         };
         let line = |writes: &[&str]| {
             let helper = Some(Path::new("/usr/bin/termos"));
@@ -544,7 +578,8 @@ mod tests {
             command: vec!["/usr/bin/aider".into()],
             description: String::new(),
             sandbox: true,
-            network: true,
+            network: AgentNetwork::Open,
+            hosts: Vec::new(),
             write_paths: vec![top.join("own"), top.join("run/p")],
             install: None,
         };
@@ -558,6 +593,7 @@ mod tests {
             kept: &[top.join("own/skills")],
             out_of_sight: &[],
             nested: false,
+            walled: None,
         };
         let helper = Some(Path::new("/usr/bin/termos"));
         let line = command_line(&preset, &[], place, &caps, helper).expect("line");

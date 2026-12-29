@@ -38,7 +38,7 @@ impl Endpoint {
         if doors.len() > MOST_DOORS {
             return Err(io::Error::other("too many ports of this computer"));
         }
-        let port = free_port(doors);
+        let port = port(doors);
         Ok(Self {
             doorway: Doorway::bind(&dir.join(DOORWAY))?,
             port,
@@ -92,8 +92,8 @@ impl Endpoint {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn free_port(doors: &[Door]) -> u16 {
+/// Which port the proxy has in a sandbox with these doors.
+pub fn port(doors: &[Door]) -> u16 {
     let taken = |p: &u16| doors.iter().any(|d| d.inside.port() == *p);
     (PORT..=u16::MAX).find(|p| !taken(p)).unwrap_or(PORT)
 }
@@ -108,7 +108,7 @@ mod tests {
             inside: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             outside: Vec::new(),
         };
-        assert_eq!(free_port(&[door(80)]), PORT);
-        assert_eq!(free_port(&[door(PORT + 1), door(PORT)]), PORT + 2);
+        assert_eq!(port(&[door(80)]), PORT);
+        assert_eq!(port(&[door(PORT + 1), door(PORT)]), PORT + 2);
     }
 }

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect as TuiRect;
 use ratatui_core::widgets::Widget;
-use termos_core::agents::{Agents, Answer, Calm, Key, Place, QuestionId, Reader, Row, State};
+use termos_core::agents::{Agents, Answer, Asks, Calm, Key, Place, QuestionId, Reader, Row, State};
 use termos_core::app::{App, AppEffect, AppImage, AppWaker, new_image_key, tui_style};
 use termos_core::ids::PaneId;
 use termos_core::input::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseKind};
@@ -323,6 +323,10 @@ impl CommandCenter {
                 self.list.unpick();
                 self.message = Some(match (sent, answer) {
                     (Ok(()), Answer::Allow) => ("your yes is sent".into(), false),
+                    (Ok(()), Answer::Always) => {
+                        let text = "your yes is sent, for later too (termos agent hosts)";
+                        (text.into(), false)
+                    }
                     (Ok(()), Answer::Deny) => ("your no is sent".into(), false),
                     (Err(_), _) => (
                         "that question is no longer open: nothing was answered".into(),
@@ -446,6 +450,17 @@ impl CommandCenter {
 
 // ---------------------------------------------------------------------
 // Drawing
+
+/// Whether the question that a key answers, the first one, is about an address.
+fn is_about_an_address(buttons: &[(TuiRect, Button)]) -> bool {
+    let of = |(_, b): &(TuiRect, Button)| match b {
+        Button::Answer(id, a) => Some((*id, *a)),
+        _ => None,
+    };
+    let first = buttons.iter().find_map(of);
+    let always = first.map(|(id, _)| (id, Answer::Always));
+    first.is_some() && buttons.iter().any(|b| of(b) == always)
+}
 
 /// Draws into the buffer and remembers where the buttons are (`B`: what
 /// a button does).
@@ -686,6 +701,9 @@ impl CommandCenter {
             return;
         }
         let hints = match self.tab {
+            Tab::Overview | Tab::Ai if is_about_an_address(ui.buttons) => {
+                "a this window · w always here · d no"
+            }
             Tab::Overview => "1-4 tabs · a allow · d deny · r refresh · q close",
             Tab::Ai if self.list.is_opened() => "↑↓ read · a allow · d deny · Esc back",
             Tab::Ai if ui.area.width < 62 => "↑↓ · a allow · d deny · Enter go",
@@ -905,7 +923,12 @@ impl CommandCenter {
         }
         ui.text(x, y, &format!("{who} asks"), warn);
         let left = usize::from(ui.area.bottom().saturating_sub(y + 2));
-        let few = FEW_LINES.min(left);
+        // What helps to decide about an address is a part of it.
+        let most = match q.kind() {
+            Asks::Address => 3 * FEW_LINES,
+            _ => FEW_LINES,
+        };
+        let few = most.min(left);
         let whole = lines.len() <= few;
         let mut y = y + 1;
         let shown = if whole { few } else { few.saturating_sub(1) };
@@ -1530,6 +1553,9 @@ impl App for CommandCenter {
             }
             KeyCode::Char('a') => self.answer_key(Answer::Allow, calm),
             KeyCode::Char('d') => self.answer_key(Answer::Deny, calm),
+            KeyCode::Char('w') if is_about_an_address(&self.buttons) => {
+                self.answer_key(Answer::Always, calm)
+            }
             KeyCode::Char('e') if !calm && self.tab == Tab::System => self.too_soon(),
             KeyCode::Char('s') if in_list => self.agent_key(|b| matches!(b, Button::Stop(_)), calm),
             KeyCode::Char(c @ ('g' | 'n')) if in_list && self.agents.rows().is_empty() => {
@@ -1659,7 +1685,7 @@ impl App for CommandCenter {
 mod tests {
     use super::*;
     use crate::data::{AuditInfo, ExternalAgent, ModelsInfo, PaneRow, SessionRow, history};
-    use termos_core::agents::{Act, Asks, Kind, Note, Question, Seat, Used};
+    use termos_core::agents::{Act, Kind, Note, Question, Seat, Used};
     use termos_core::input::Mods;
     use termos_core::journal::{Event, Record};
     use termos_hw::{CpuSample, DiskSample, MemorySample, NetSample, ProcessSample, Sample};
@@ -2271,6 +2297,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A CLI that wants to reach an address, as the desktop asks for it.
+    fn wants(host: &str) -> Row {
+        let mut r = Row::new(
+            Key::fresh(),
+            Kind::Cli,
+            "claude",
+            State::Asks,
+            Instant::now(),
+        );
+        r.set_title("Fix the login");
+        r.folder = Some("/home/you/app".into());
+        r.place = Some(Place {
+            session: "main".into(),
+            pane: PaneId(5),
+        });
+        let q = Question::new(Asks::Address, &format!("Claude Code wants to reach {host}"))
+            .with("What it reads, it can send there: your files, too.", "")
+            .with(
+                "Not sure? Say No: the rest goes on, and a new window asks again.",
+                "",
+            );
+        r.question = Some(q.answerable(None));
+        r
+    }
+
+    /// Three answers, and all that helps to choose one is on the screen of 80
+    /// columns, in the first tab too.
+    #[test]
+    fn an_address_has_three_answers() {
+        let (mut app, calls, seat) = center();
+        loaded(&mut app);
+        for (key, tab) in [('1', "overview"), ('2', "ai")] {
+            seat.set(vec![wants("crates.io"), own(State::WORKING, "s1")]);
+            app.handle_key(KeyEvent::ch(key));
+            let screen = drawn(&mut app, 76, 20, &Theme::default());
+            insta::assert_snapshot!(format!("address-{tab}"), screen);
+        }
+        // A name can be long, and others wait behind it.
+        let long = "github.com.a-very-long-name-that-goes-on.for-more-than-a-line.evil.example";
+        let mut row = wants(long);
+        row.behind = 2;
+        seat.set(vec![row]);
+        for key in ['1', '2'] {
+            app.handle_key(KeyEvent::ch(key));
+            let screen = drawn(&mut app, 70, 20, &Theme::default());
+            assert!(screen.contains("[This window] [Always here]"), "{screen}");
+            assert!(screen.contains("evil.example"), "{screen}");
+        }
+        for (key, answer) in [('a', "Allow"), ('w', "Always"), ('d', "Deny")] {
+            seat.set(vec![wants("crates.io")]);
+            render(&mut app);
+            look(&mut app);
+            app.handle_key(KeyEvent::ch(key));
+            assert_eq!(calls.lock().expect("calls").last().expect("one"), answer);
+        }
+        // Not for a command.
+        seat.set(vec![asking("cargo test")]);
+        render(&mut app);
+        look(&mut app);
+        let before = calls.lock().expect("calls").len();
+        app.handle_key(KeyEvent::ch('w'));
+        assert_eq!(calls.lock().expect("calls").len(), before);
     }
 
     /// How far a program is, and what it says it does, in every width.

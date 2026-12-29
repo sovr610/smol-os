@@ -1220,6 +1220,19 @@ mod tests {
         assert_eq!(text("a\"\\"), r#""a\"\\""#);
     }
 
+    /// With the message of the refusal of all else macOS 15 and 26 pass over a
+    /// closed port. No other system can show that.
+    #[test]
+    fn a_closed_port_has_a_refusal_of_its_own() {
+        let r = rules(&Wanted {
+            network: Network::Local,
+            closed: vec![5432],
+            ..Wanted::default()
+        });
+        let refusal = "(deny network-outbound (remote ip \"localhost:5432\"))";
+        assert!(r.lines.iter().any(|l| l == refusal), "{:#?}", r.lines);
+    }
+
     #[test]
     fn the_ports_of_servers_are_read() {
         let lsof = "p712\nf6\nn*:22\np1262\nf3\nn127.0.0.1:49164\nf4\nn[::1]:5432\nnodd\nn*:*\n";

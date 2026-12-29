@@ -51,7 +51,12 @@ struct World {
 
 impl World {
     fn new(config: &str, models: &[&str]) -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
+        Self::below(&std::env::temp_dir(), |_| config.to_owned(), models)
+    }
+
+    /// Below `parent`; `config` of the folder where the stand-in writes.
+    fn below(parent: &Path, config: impl FnOnce(&Path) -> String, models: &[&str]) -> Self {
+        let dir = tempfile::tempdir_in(parent).expect("tempdir");
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).expect("mkdir");
         std::os::unix::fs::symlink(fixture("tests/fixtures/fake_codex.py"), bin.join("codex"))
@@ -68,7 +73,7 @@ impl World {
             ),
         ];
         let world = Self {
-            env: Env::with_vars(config, vars),
+            env: Env::below(parent, &config(dir.path()), vars),
             dir,
         };
         for m in models {
@@ -178,10 +183,39 @@ fn a_sandbox_without_a_network_is_said_before_it_starts() {
     let (well, said) = w.external(&["codex", "--local", "exec", "hello"]);
     assert!(!well, "{said}");
     assert!(
-        said.contains("has `network = false`: take that line out"),
+        said.contains("has `network = false`. Write `network = \"ask\"` there"),
         "{said}"
     );
     assert!(w.calls().is_empty(), "{:?}", w.calls());
+}
+
+/// Behind the wall the model is the one server of this computer that it
+/// reaches, without a word from the user.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_model_is_reached_from_a_window_that_asks() {
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_termos"))
+        .args(["sandbox", "status"])
+        .output();
+    let status = String::from_utf8_lossy(&status.expect("termos").stdout).into_owned();
+    if !status.contains("sandbox: bubblewrap") {
+        let must = std::env::var_os("TERMOS_REQUIRE_SANDBOX").is_some();
+        assert!(!must, "no sandbox here: {status}");
+        return;
+    }
+    let config = |dir: &Path| {
+        format!(
+            "[agents.external.codex]\nsandbox = true\nnetwork = \"ask\"\nwrite-paths = [\"~/.codex\", {:?}]\n",
+            dir.display().to_string()
+        )
+    };
+    // The sandbox has a `/tmp` of its own.
+    let w = World::below(Path::new("/var/tmp"), config, &["org/m"]);
+    let (well, said) = w.external(&["codex", "--local", "exec", "say hello"]);
+    assert!(
+        well && said.contains("said: served org/m as org/m"),
+        "{said}"
+    );
 }
 
 /// `codex exec --json` is for programs: they read what Codex prints, all of it.

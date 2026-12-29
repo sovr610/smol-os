@@ -546,7 +546,11 @@ that comes back to `localhost` (do that outside).
 **What it does not hold:** data sent to an allowed host, and another site behind the
 same provider that is reached by the name of an allowed one.
 
-**When your account's files change during a run,** an agent can have done that. What
+Windows of agent CLIs can have such a limit too, and [ask you](agents.md#a-window-that-asks-before-a-new-address)
+instead of refusing.
+
+**When your account's files change during a run,** or while a window of Claude Code in
+the sandbox is open, an agent can have done that. What
 they then say of hosts, MCP servers, proxies and the sign-in does not count for later
 runs, and the log says so. If it was you, name the hosts in `claude-hosts`; a proxy
 can stand in the environment of TermOS.

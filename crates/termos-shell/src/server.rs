@@ -42,6 +42,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::attention::EventKind;
 use crate::commands::{Command, CommandError};
+use crate::desktop::reach::Reach;
 use crate::desktop::{Desktop, DesktopOptions, InBox, Opening, PaneKind, SessionRequest};
 use crate::held::{Caller, On, Reply, Waits};
 use crate::images::ShownImage;
@@ -1389,19 +1390,14 @@ impl Server {
         let key = self.session_with(None, Some(p.pane))?;
         let guest = Guest::Window(gate::Window {
             pane,
-            cli: p.cli,
+            cli: p.cli.clone(),
             account: p.account,
             folder: p.folder.clone(),
         });
         let gate = gates
             .open(guest, None)
             .map_err(|e| RpcError::new(codes::INTERNAL_ERROR, e.to_string()))?;
-        let program = InBox {
-            gate: gate.n,
-            preset: p.preset,
-            folder: p.folder,
-            ended: None,
-        };
+        let program = InBox::begins(gate.n, p.preset, p.cli, p.folder);
         let desktop = self.sessions.get_mut(&key).map(|e| &mut e.desktop);
         if !desktop.is_some_and(|d| d.box_begins(pane, program)) {
             return Err(RpcError::invalid_params(format!(
@@ -1990,8 +1986,10 @@ impl Server {
             Some(Ok(Admitted::Say(v))) => return reply.send(Ok(v)),
             Some(Err(e)) => return reply.send(Err(e)),
         };
-        if req.method == "agent.ask" {
-            return self.agent_asks(&req, reply);
+        match req.method.as_str() {
+            "agent.ask" => return self.agent_asks(&req, reply),
+            "agent.reach" => return self.asks_to_reach(&req, reply),
+            _ => {}
         }
         match self.wait_for(&req) {
             Some(Ok((on, limit))) => {
@@ -2440,10 +2438,44 @@ impl Server {
         }
     }
 
+    /// `agent.reach {gate, who, host, port, leads_to?}`: a program in the
+    /// sandbox wants to reach an address that nobody allowed (D-171). The
+    /// process outside that stands in its way hears what the user says, however
+    /// long that takes. From inside nobody can ask this ([`gate::admit`]).
+    fn asks_to_reach(&mut self, req: &Request, reply: Reply) {
+        let asked = req.params_as::<Reach>().and_then(|ask| {
+            if !self.waits.has_room() || reply.is_for_nobody() {
+                return Ok(None);
+            }
+            // Whose it is the gate says: only who opened that one knows it.
+            let here = std::process::id();
+            let paths = &self.opts.paths;
+            let mut found = None;
+            for e in self.sessions.values_mut() {
+                let gate = e
+                    .desktop
+                    .gates()
+                    .find(|n| paths.gate_path(here, *n) == ask.gate);
+                if let Some(gate) = gate {
+                    found = e.desktop.asks_to_reach(gate, &ask);
+                    break;
+                }
+            }
+            let no = || RpcError::invalid_params("no such address, or no such program");
+            found.ok_or_else(no).map(Some)
+        });
+        match asked {
+            Ok(Some(id)) => self.waits.add(On::Answer(id), None, reply),
+            Ok(None) => reply.send(Ok(json!({ "state": "not-held" }))),
+            Err(e) => reply.send(Err(e)),
+        }
+    }
+
     /// The user's answer goes to the hook that asked for exactly this one.
     fn give(&mut self, id: QuestionId, answer: Answer) {
         let word = match answer {
             Answer::Allow => "allow",
+            Answer::Always => "always",
             Answer::Deny => "deny",
         };
         self.waits.answer(|w| {

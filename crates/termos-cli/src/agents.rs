@@ -13,12 +13,13 @@ use secrecy::{ExposeSecret as _, SecretString};
 use termos_ai::secrets::{Backend, SecretError, SecretStore};
 use termos_ai::{audit, external, history, sandbox};
 use termos_core::config::Config;
+use termos_core::config::agents::AgentNetwork;
 use termos_core::paths::Paths;
 use termos_devkit::cli_agents::Tool;
 
 use crate::codex_local;
 use crate::coding_agents::Resolved;
-use crate::window_box;
+use crate::{window_box, window_wall};
 
 const NO_PROVIDER: &str = "no providers are configured: “Get started” in the TermOS menu (AI agents) \
                            sets one up, or add one under [agents.providers.<name>] in config.toml \
@@ -152,6 +153,13 @@ pub(crate) enum AgentCmd {
         /// is read from standard input. `waits`: read there, and the CLI
         /// gives this hook the time to wait for the user's answer.
         json: Option<String>,
+    },
+    /// Where agent CLIs in the sandbox go on the network: what you said "Always
+    /// here" to, and what `network = "record"` has written down.
+    Hosts {
+        /// Take a host out again, for every project and CLI.
+        #[arg(long, value_name = "HOST")]
+        forget: Option<String>,
     },
     /// Run an external agent preset here (what `agent.external` opens).
     External {
@@ -964,10 +972,12 @@ pub(crate) fn agent_command(
         }
         AgentCmd::Presets => {
             for p in external::presets(&config.agents.external).values() {
-                let sandbox = if p.sandbox {
-                    "sandboxed"
-                } else {
-                    "not sandboxed"
+                let sandbox = match (p.sandbox, p.network) {
+                    (false, _) => "not sandboxed",
+                    (true, AgentNetwork::Open) => "sandboxed",
+                    (true, AgentNetwork::Off) => "sandboxed, no network",
+                    (true, AgentNetwork::Ask) => "sandboxed, asks for new addresses",
+                    (true, AgentNetwork::Record) => "sandboxed, addresses written down",
                 };
                 println!(
                     "{:<12} {:<16} `{}` ({sandbox})",
@@ -995,6 +1005,10 @@ pub(crate) fn agent_command(
         AgentCmd::Hooks { remove, name } => {
             return crate::agent_hooks::command(paths, *remove, name.as_deref());
         }
+        AgentCmd::Hosts { forget } => {
+            let known = window_wall::known::Known::of(paths);
+            print!("{}", hosts_command(&known, &config, forget.as_deref())?);
+        }
         AgentCmd::Event { .. } => {}
         AgentCmd::External {
             account,
@@ -1021,6 +1035,59 @@ pub(crate) fn agent_command(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `termos agent hosts`: the text for the user.
+fn hosts_command(
+    known: &window_wall::known::Known,
+    config: &Config,
+    forget: Option<&str>,
+) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
+    use window_wall::known::{Entry, How};
+    let presets = external::presets(&config.agents.external);
+    let who = |cli: &str| {
+        let preset = presets.get(cli);
+        preset.map_or_else(|| cli.to_owned(), |p| p.description.clone())
+    };
+    let line = |e: &Entry| {
+        let (folder, who) = (e.folder.display(), who(&e.cli));
+        let inward = e.inward.map(|ip| format!(", at {ip} in your own network"));
+        let inward = inward.unwrap_or_default();
+        format!("  {:<28} {who} in {folder}{inward}\n", e.host)
+    };
+    let mut out = String::new();
+    if let Some(host) = forget {
+        // As it is kept, however it is typed.
+        let target = termos_core::hosts::Target::of_authority(host.trim(), Some(443));
+        let host = target.map_or_else(|_| host.to_owned(), |t| t.to_string());
+        let gone = known
+            .forget(|e| e.host == host)
+            .context("cannot change TermOS's list")?;
+        if gone.is_empty() {
+            bail!("{host} is not in the list: `termos agent hosts` shows it");
+        }
+        out.push_str("Forgotten. You are asked again before these:\n");
+        gone.iter().for_each(|e| out.push_str(&line(e)));
+        return Ok(out);
+    }
+    let all = known.all().context("cannot read TermOS's list")?;
+    let (reached, always): (Vec<_>, Vec<_>) = all.iter().partition(|e| e.how == How::Reached);
+    if always.is_empty() {
+        out.push_str("You have not said \"Always here\" to any address.\n");
+    } else {
+        out.push_str("You said \"Always here\" to:\n");
+        always.iter().for_each(|e| out.push_str(&line(e)));
+        out.push_str("Take one back: termos agent hosts --forget HOST\n");
+    }
+    if !reached.is_empty() {
+        writeln!(
+            out,
+            "\nReached while `network = \"record\"` was set (nothing is allowed by this):"
+        )?;
+        reached.iter().for_each(|e| out.push_str(&line(e)));
+    }
+    Ok(out)
 }
 
 /// In a TermOS window: the outcome stays until Enter.
@@ -1093,6 +1160,7 @@ fn external_command(
     let mut program = preset.command.first().cloned().unwrap_or_default();
     if preset.sandbox && window_box::shows_what_runs_outside(&program, args) {
         preset.sandbox = false;
+        preset.network = AgentNetwork::Open;
         println!("termos: {}", window_box::RUNS_OUTSIDE);
     }
     // Codex on a model on this computer (D-160).
@@ -1102,11 +1170,12 @@ fn external_command(
     };
     let local = codex_local::asked(name, &program, account, args, &is_here)?;
     let args = local.as_ref().map_or(args, |l| l.args);
+    let mut model = None;
     let resolved = if let Some(asked) = &local {
         if matches!(resume, Resume::From(_)) {
             bail!(codex_local::NOT_FROM_THERE);
         }
-        if preset.sandbox && !preset.network {
+        if preset.sandbox && preset.network == AgentNetwork::Off {
             return pause(asked.window, Err(anyhow::anyhow!(codex_local::CUT_OFF)));
         }
         let Some(ready) = codex_local::open(paths, config, config_path, asked)? else {
@@ -1117,6 +1186,7 @@ fn external_command(
         "codex".clone_into(&mut program);
         preset.command = vec![program.clone()];
         preset.command.extend(ready.options);
+        model = termos_core::hosts::Target::of_url(&ready.url).ok();
         Resolved::Launch(Box::new(ready.launch))
     } else {
         crate::coding_agents::resolve_external(paths, config, &program, account)?
@@ -1212,6 +1282,12 @@ fn external_command(
     let here = std::env::current_dir()?;
     let helper = std::env::current_exe().ok();
     let caps = sandbox::probe_now(helper.as_deref());
+    let watched = preset.network.is_watched();
+    let terminal = std::io::stdin().is_terminal();
+    if watched && let Some(why) = window_wall::refused(&preset, tool, args, &caps) {
+        // Rather none than one that is less than it seems.
+        return pause(terminal, Err(anyhow::anyhow!(why)));
+    }
     if let Some(tool) = tool.filter(|t| preset.sandbox && external::keeps_its_own(t.name())) {
         window_box::tell(&window_box::holds_itself(&mut preset, tool, args), true);
     }
@@ -1264,9 +1340,90 @@ fn external_command(
             crate::agent_hooks::account_of(t, &|k| own(k).or_else(|| get(k)))
         }),
     };
+    // Claude Code as the harness would start it: both go by its settings.
+    let program = (claude && preset.sandbox && caps.bwrap.is_some()).then(|| {
+        let launch = chosen.as_deref();
+        termos_harness::backends::Program {
+            path: preset.command.first().map(Into::into).unwrap_or_default(),
+            env: launch.map(|l| l.env.clone()).unwrap_or_default(),
+            unset: launch.map(|l| l.unset.clone()).unwrap_or_default(),
+            config_dir: dir.clone(),
+            around: helper
+                .clone()
+                .map(|helper| termos_harness::claude_box::Around {
+                    helper,
+                    paths: paths.clone(),
+                    home: home.clone(),
+                    record_dir: recordings.clone(),
+                    state_file: window.state.clone(),
+                    shared: Vec::new(),
+                    profile: None,
+                }),
+            ..Default::default()
+        }
+    });
+    // From before it can change them.
+    let settings = program
+        .as_ref()
+        .map(termos_harness::claude_box::Window::begin);
+    let settings = match settings.transpose() {
+        Ok(s) => s,
+        Err(why) if watched => {
+            let why = window_wall::cannot(preset, &why);
+            return pause(terminal, Err(anyhow::anyhow!(why)));
+        }
+        Err(why) => {
+            tracing::warn!("what the window changes in its settings is not known: {why}");
+            None
+        }
+    };
     let around = window_box::Around::of(&window);
+    let mut own_dir = None;
+    let walls = if watched {
+        let made = match &settings {
+            Some(s) => Ok(s.dir().to_owned()),
+            None => termos_harness::claude_box::own_folder(paths)
+                .map(|d| own_dir.insert(d).path().to_owned()),
+        };
+        let made = made.and_then(|dir| {
+            window_wall::Walls::of(&window_wall::Window {
+                preset,
+                tool,
+                paths,
+                home: home.as_deref(),
+                here: &here,
+                claude: program.as_ref(),
+                model,
+                gate: around.gate(),
+                dir: &dir,
+            })
+        });
+        match made {
+            Ok(w) => Some(w),
+            Err(why) => {
+                let why = window_wall::cannot(preset, &why);
+                return pause(terminal, Err(anyhow::anyhow!(why)));
+            }
+        }
+    } else {
+        None
+    };
+    let preset = &external::Preset {
+        command: match (&walls, preset.command.split_first()) {
+            (Some(w), Some((program, rest))) => {
+                let options = w.options(preset, tool);
+                let first = std::iter::once(program.clone());
+                first.chain(options).chain(rest.iter().cloned()).collect()
+            }
+            _ => preset.command.clone(),
+        },
+        ..preset.clone()
+    };
     if preset.sandbox {
         around.say(&window);
+    }
+    for note in walls.iter().flat_map(|w| &w.notes) {
+        window_box::tell(note, true);
     }
     let read_only = around.read_only();
     let mut place = external::Place {
@@ -1278,26 +1435,51 @@ fn external_command(
         kept: &read_only,
         out_of_sight: &around.hidden,
         nested: false,
+        walled: None,
     };
-    if claude
-        && preset.sandbox
-        && caps.bwrap.is_some()
-        && dir.is_some_and(|d| termos_harness::claude_sandbox::is_on(&d))
-    {
-        match nests(preset, place, &caps, helper.as_deref()) {
+    // Codex makes one for each command without being told to, and where it does
+    // not start it runs none. (Its other windows are as they were.)
+    let own_sandbox = match tool {
+        Some(Tool::Claude) => dir.is_some_and(|d| termos_harness::claude_sandbox::is_on(&d)),
+        Some(Tool::Codex) => watched,
+        _ => false,
+    };
+    if own_sandbox && preset.sandbox && caps.bwrap.is_some() {
+        let network = walls.as_ref().map(window_wall::Walls::start).transpose();
+        let nests = network.and_then(|n| {
+            let place = external::Place {
+                walled: n.as_ref(),
+                ..place
+            };
+            nests(preset, place, &caps, helper.as_deref())
+        });
+        let who = &preset.description;
+        match nests {
             Ok(()) => place.nested = true,
-            Err(why) => println!(
+            Err(why) if claude => println!(
                 "termos: Claude Code's own sandbox, which its settings switch on, does not start inside TermOS's ({why}): TermOS's alone holds its commands"
+            ),
+            Err(why) => println!(
+                "termos: {who}'s own sandbox does not start inside TermOS's ({why}): it may refuse to run commands, or ask you before each"
             ),
         }
     }
     let line = || {
+        let network = walls.as_ref().map(window_wall::Walls::start).transpose();
+        let network = network.map_err(anyhow::Error::msg)?;
+        let place = external::Place {
+            walled: network.as_ref(),
+            ..place
+        };
         external::command_line(preset, args, place, &caps, helper.as_deref())
             .map_err(|e| anyhow::anyhow!(e))
     };
     let set = |cmd: &mut std::process::Command| {
         if let Some(launch) = &chosen {
             launch.apply(cmd);
+        }
+        if let Some(w) = &walls {
+            w.apply(cmd);
         }
         around.apply(cmd);
     };
@@ -1306,6 +1488,15 @@ fn external_command(
     let boxed = preset.sandbox && caps.bwrap.is_some() && caps.masks;
     let ended = window_box::run(&line, &set, boxed)?;
     around.over();
+    let changed = settings.map(termos_harness::claude_box::Window::over);
+    let changed = changed.filter(|c| !c.is_empty()).map(|c| c.join("` and `"));
+    if let Some(names) = changed {
+        let text = format!(
+            "`{names}` of Claude Code changed while its window was in the sandbox: what they say of addresses, proxies and the sign-in does not count for TermOS. Name hosts that are right in `hosts` ([agents.external.{}]) and claude-hosts ([harness]).",
+            preset.name
+        );
+        window_box::tell(&text, true);
+    }
     match ended {
         Ok(s) if s.success() => Ok(ExitCode::SUCCESS),
         Ok(s) => {
@@ -1349,7 +1540,8 @@ fn nests(
         nested: true,
         ..place
     };
-    let argv = external::command_line(&probe, &[], place, caps, helper)?;
+    let mut argv = external::command_line(&probe, &[], place, caps, helper)?;
+    sandbox::as_trial(&mut argv);
     let mut cmd = std::process::Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     let limit = std::time::Duration::from_secs(10);

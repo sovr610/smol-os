@@ -55,6 +55,7 @@ mod update;
 mod waiting;
 mod wifi;
 mod window_box;
+mod window_wall;
 mod worktree_cmd;
 
 use std::io::{IsTerminal, Write};

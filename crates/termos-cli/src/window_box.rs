@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use termos_ai::external::Preset;
 use termos_ai::policy::{Confinement, canonical, expand_home};
 use termos_ai::sandbox::{self, Capabilities, Network, around};
-use termos_core::config::agents::SandboxMode;
+use termos_core::config::agents::{AgentNetwork, SandboxMode};
 use termos_core::paths::{Paths, ensure_private_dir};
 use termos_core::transport::{ConnectError, Control};
 use termos_core::wire::codes;
@@ -238,7 +238,9 @@ impl Around {
     /// stood there.
     pub(crate) fn say(&self, w: &Window<'_>) {
         let (line, less) = said(w, !self.kept.is_empty(), !self.kept_of_termos.is_empty());
-        tell(&line, less);
+        let network = about_the_network(w.preset, self.way);
+        let nobody = w.preset.network == AgentNetwork::Ask && self.way != Way::Gate;
+        tell(&(line + network), less || nobody);
     }
 
     /// Gives the program its way to TermOS.
@@ -320,7 +322,7 @@ pub(crate) fn holds_itself(preset: &mut Preset, tool: Tool, args: &[String]) -> 
             line += " Whether it is on is up to the settings.";
         }
     }
-    if !preset.network {
+    if preset.network == AgentNetwork::Off {
         line += " `network = false` does not count here.";
     }
     line
@@ -392,6 +394,29 @@ fn once(
     _set: &dyn Fn(&mut std::process::Command),
 ) -> std::io::Result<(std::process::ExitStatus, bool)> {
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// What a window says of a network that is not simply open.
+fn about_the_network(preset: &Preset, way: Way) -> &'static str {
+    match (preset.network, way) {
+        // Who wrote a list may think that it is the end of it.
+        (AgentNetwork::Open, _) if !preset.hosts.is_empty() => {
+            " It goes everywhere on the network: `hosts` counts only with `network = \"ask\"`."
+        }
+        (AgentNetwork::Open | AgentNetwork::Off, _) => "",
+        (AgentNetwork::Record, _) => {
+            " It goes everywhere on the network, and TermOS writes down where that was: `termos agent hosts`."
+        }
+        (AgentNetwork::Ask, Way::Gate) => {
+            " Before it goes to a new address, TermOS asks you in the command center."
+        }
+        (AgentNetwork::Ask, Way::OldServer) => {
+            " New addresses are refused until TermOS is started again: only then can it ask you."
+        }
+        (AgentNetwork::Ask, Way::NoServer) => {
+            " New addresses are refused, as only in a window of TermOS you can be asked."
+        }
+    }
 }
 
 /// Where the records are.
@@ -488,7 +513,7 @@ fn at_work(tool: Tool, folder: &Path) -> Vec<PathBuf> {
 }
 
 /// Writes `text` to `file` for the user alone.
-fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut how = std::fs::OpenOptions::new();
     how.write(true).create(true).truncate(true);
@@ -595,7 +620,8 @@ mod tests {
             command: vec![command.into()],
             description: "Codex CLI".into(),
             sandbox: true,
-            network: true,
+            network: AgentNetwork::Open,
+            hosts: Vec::new(),
             write_paths: Vec::new(),
             install: None,
         }
@@ -674,6 +700,25 @@ mod tests {
             line.starts_with("Codex CLI is NOT in a sandbox: ") && less,
             "{line}"
         );
+    }
+
+    /// A list alone limits nothing, and a window that writes down asks nothing.
+    #[test]
+    fn a_window_says_where_it_goes() {
+        let mut p = preset("codex");
+        assert_eq!(about_the_network(&p, Way::Gate), "");
+        p.hosts.push("crates.io".into());
+        assert!(about_the_network(&p, Way::Gate).contains("goes everywhere"));
+        p.network = AgentNetwork::Record;
+        assert!(about_the_network(&p, Way::Gate).contains("goes everywhere"));
+        p.network = AgentNetwork::Ask;
+        for (way, words) in [
+            (Way::Gate, "TermOS asks you in the command center"),
+            (Way::OldServer, "New addresses are refused"),
+            (Way::NoServer, "New addresses are refused"),
+        ] {
+            assert!(about_the_network(&p, way).contains(words), "{way:?}");
+        }
     }
 
     /// Claude Code and Codex on macOS.

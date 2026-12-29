@@ -123,7 +123,7 @@ struct Known {
 /// Where that is kept: out of sight for every agent.
 fn known_at(paths: &Paths, file: &Path) -> PathBuf {
     let name = hash(file.as_os_str().as_encoded_bytes());
-    paths.state_dir.join("claude-left").join(name)
+    sandbox::changed_settings(paths).join(name)
 }
 
 fn known(paths: &Paths, file: &Path) -> Option<Known> {

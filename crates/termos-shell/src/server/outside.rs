@@ -55,7 +55,7 @@ fn in_words(u: &Urgent) -> Option<Status> {
         State::Finished { seen: true } | State::Idle | State::Unknown => return None,
     };
     let kind = match u.asks {
-        Some(Asks::Permission) => Some(status::Kind::Permission),
+        Some(Asks::Permission | Asks::Address) => Some(status::Kind::Permission),
         Some(Asks::Question | Asks::Plan) => Some(status::Kind::Question),
         Some(Asks::SignIn) => Some(status::Kind::Auth),
         Some(Asks::Other) | None => None,

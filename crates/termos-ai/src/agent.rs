@@ -548,6 +548,8 @@ impl Listed {
                 return false;
             };
             let sent = input.send(match act {
+                // It asks for no address, so nobody can say this.
+                Act::Answer(_, Said::Always) => return false,
                 Act::Answer(question, Said::Allow) => Input::Approve {
                     question,
                     remember: false,

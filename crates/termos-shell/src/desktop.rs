@@ -65,6 +65,7 @@ mod listing;
 mod menus;
 mod permission;
 pub(crate) mod power;
+pub(crate) mod reach;
 mod reported;
 mod review;
 mod sound;
@@ -159,12 +160,27 @@ pub(crate) struct InBox {
     pub(crate) gate: u64,
     /// What it was started as, in the config: that says how it is held.
     pub(crate) preset: String,
+    /// Which CLI it is.
+    pub(crate) cli: String,
     /// Where it was started, and writes.
     pub(crate) folder: PathBuf,
     pub(crate) ended: Option<Instant>,
+    /// The addresses that it wants to reach, and the user is asked about.
+    asks: Vec<reach::Asked>,
 }
 
 impl InBox {
+    pub(crate) fn begins(gate: u64, preset: String, cli: String, folder: PathBuf) -> Self {
+        Self {
+            gate,
+            preset,
+            cli,
+            folder,
+            ended: None,
+            asks: Vec::new(),
+        }
+    }
+
     /// Whether what comes from the pane can be of this one: what it wrote last
     /// is read after its end.
     fn can_speak(&self) -> bool {
@@ -1381,6 +1397,7 @@ impl Desktop {
         for b in pane.into_iter().flat_map(|p| &mut p.boxes) {
             if b.gate == gate {
                 b.ended = Some(Instant::now());
+                b.asks.clear();
             }
         }
     }
@@ -5225,6 +5242,13 @@ impl Desktop {
                 .filter(|p| p.attention.as_ref().is_some_and(|a| a.need == Need::You))
                 .map(|p| p.id)
                 .collect();
+            // In its own window there is nothing to answer: where that is.
+            let elsewhere: Vec<PaneId> = panes
+                .values()
+                .filter(|p| p.asks_only_to_reach())
+                .map(|p| p.id)
+                .collect();
+            let center = self.keys.key_for(&Command::CenterOpen);
             let ring_style = Style::new().fg(theme.colors.warn);
             // Panes typed into at once are ringed in the accent (D-120).
             let synced = self.sync.clone();
@@ -5382,7 +5406,12 @@ impl Desktop {
                     }
                     if needs_you {
                         let sign = Mark::NeedsYou.glyph(theme.icons);
-                        let label = format!(" {sign} needs you ");
+                        let label = match &center {
+                            Some(key) if elsewhere.contains(&id) => {
+                                format!(" {sign} needs you: {key} ")
+                            }
+                            _ => format!(" {sign} needs you "),
+                        };
                         let w = u16::try_from(label.chars().count()).unwrap_or(u16::MAX);
                         if rect.w >= w + 2 {
                             let style = Style::new()
@@ -5552,10 +5581,8 @@ mod tests {
     #[test]
     fn a_box_is_heard_a_moment_longer() {
         let boxed = |ended| InBox {
-            gate: 1,
-            preset: "codex".into(),
-            folder: "/w".into(),
             ended,
+            ..InBox::begins(1, "codex".into(), "codex".into(), "/w".into())
         };
         let now = Instant::now();
         assert!(boxed(None).can_speak() && boxed(Some(now)).can_speak());

@@ -29,6 +29,7 @@ pub struct AgentsConfig {
     pub mcp: BTreeMap<String, McpServerConfig>,
     /// External CLI agents (Claude Code, Codex CLI, …) by name, added to
     /// or replacing the built-in presets.
+    #[serde(deserialize_with = "de_external")]
     pub external: BTreeMap<String, ExternalAgentConfig>,
     /// TermOS's own MCP server, for Claude Code and Codex CLI (D-094).
     pub termos_mcp: TermosMcpConfig,
@@ -584,6 +585,75 @@ impl<'de> Deserialize<'de> for EnvValue {
     }
 }
 
+/// Where an agent CLI in the sandbox can go: `true`, `false`, `"ask"` or
+/// `"record"` (D-171).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentNetwork {
+    /// Everywhere, also to the servers of this computer.
+    #[default]
+    Open,
+    /// Nowhere.
+    Off,
+    /// Where it needs to, and where the user lets it when they are asked.
+    Ask,
+    /// Everywhere on the internet, and TermOS writes down where that was.
+    Record,
+}
+
+impl AgentNetwork {
+    /// Whether TermOS stands between it and the network.
+    pub fn is_watched(self) -> bool {
+        matches!(self, Self::Ask | Self::Record)
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentNetwork {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = AgentNetwork;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`true`, `false`, `\"ask\"` or `\"record\"`")
+            }
+
+            fn visit_bool<E>(self, on: bool) -> Result<AgentNetwork, E> {
+                Ok(if on {
+                    AgentNetwork::Open
+                } else {
+                    AgentNetwork::Off
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, word: &str) -> Result<AgentNetwork, E> {
+                match word {
+                    "ask" => Ok(AgentNetwork::Ask),
+                    "record" => Ok(AgentNetwork::Record),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(word), &self)),
+                }
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Without the sandbox nothing would stand in the way: who asks for that is
+/// told, not left to believe that something does.
+fn de_external<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, ExternalAgentConfig>, D::Error> {
+    let all = BTreeMap::<String, ExternalAgentConfig>::deserialize(d)?;
+    match all
+        .iter()
+        .find(|(_, c)| c.network.is_watched() && !c.sandbox)
+    {
+        Some((name, _)) => Err(serde::de::Error::custom(format!(
+            "[agents.external.{name}] `network = \"ask\"` (or \"record\") needs `sandbox = true` beside it"
+        ))),
+        None => Ok(all),
+    }
+}
+
 /// `[agents.external.<name>]`: a CLI agent opened in a terminal window.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -594,8 +664,11 @@ pub struct ExternalAgentConfig {
     pub description: Option<String>,
     /// Run it in the sandbox: the workspace and `write-paths` writable.
     pub sandbox: bool,
-    /// Its sandbox may reach the network (it needs it to reach its API).
-    pub network: Option<bool>,
+    /// Where it can go in the sandbox (it needs to reach its API).
+    pub network: AgentNetwork,
+    /// What it reaches without a question, besides what it needs itself.
+    #[serde(deserialize_with = "super::harness::de_hosts")]
+    pub hosts: Vec<String>,
     /// Writable besides the workspace (its own settings, e.g. `~/.claude`).
     pub write_paths: Vec<PathBuf>,
 }
@@ -641,6 +714,39 @@ mod tests {
             .filter(|n| !n.is_empty())
             .collect();
         assert_eq!(names, DENIED_COMMANDS);
+    }
+
+    #[test]
+    fn a_window_that_asks_needs_the_sandbox() {
+        let read = |text: &str| {
+            let text = format!("[agents.external.claude]\n{text}\n");
+            let c = crate::config::Config::parse(&text, std::path::Path::new("c.toml"));
+            c.map(|c| c.agents.external["claude"].clone())
+                .map_err(|e| e.to_string())
+        };
+        for (text, is) in [
+            ("", AgentNetwork::Open),
+            ("network = true", AgentNetwork::Open),
+            ("sandbox = true\nnetwork = false", AgentNetwork::Off),
+            ("sandbox = true\nnetwork = \"ask\"", AgentNetwork::Ask),
+            ("network = \"record\"\nsandbox = true", AgentNetwork::Record),
+        ] {
+            assert_eq!(read(text).expect(text).network, is, "{text}");
+        }
+        for (text, why) in [
+            (
+                "network = \"ask\"",
+                "[agents.external.claude] `network = \"ask\"`",
+            ),
+            (
+                "sandbox = true\nnetwork = \"yes\"",
+                "`true`, `false`, `\"ask\"` or `\"record\"`",
+            ),
+            ("hosts = [\"https://crates.io\"]", "not a host's name"),
+        ] {
+            let e = read(text).expect_err(text);
+            assert!(e.contains(why), "{e}");
+        }
     }
 
     #[test]

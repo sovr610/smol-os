@@ -31,6 +31,10 @@ enum Kind {
     /// The image's time zone (`/etc/localtime`): Enter opens a list to
     /// search (D-124).
     Zone,
+    /// Whether the windows of this agent CLI run in the sandbox and ask before
+    /// each new address (D-171): two keys of its table. The key is the CLI's
+    /// name in the config.
+    Asks,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -226,6 +230,30 @@ const SETTINGS: &[Setting] = &[
         "Allow and Deny",
         "for Claude Code and Codex, in the command center",
         Kind::Bool,
+    ),
+    s(
+        "Developer",
+        "agents.external",
+        "claude",
+        "Claude Code asks first",
+        "before it goes to a new address; in a sandbox",
+        Kind::Asks,
+    ),
+    s(
+        "Developer",
+        "agents.external",
+        "codex",
+        "Codex asks first",
+        "before it goes to a new address; in a sandbox",
+        Kind::Asks,
+    ),
+    s(
+        "Developer",
+        "agents.external",
+        "gemini",
+        "Gemini CLI asks first",
+        "before it goes to a new address; in a sandbox",
+        Kind::Asks,
     ),
     s(
         "Developer",
@@ -445,6 +473,43 @@ const SETTINGS: &[Setting] = &[
     ),
 ];
 
+/// Whether the windows of `cli` ask before each new address.
+fn asks_first(doc: &DocumentMut, cli: &str) -> bool {
+    let table = || doc.get("agents")?.get("external")?.get(cli);
+    let table = table();
+    let is = |key: &str, want: &str| {
+        let value = table.and_then(|t| shown(t.get(key)?));
+        value.is_some_and(|v| v == want)
+    };
+    is("sandbox", "true") && is("network", "ask")
+}
+
+/// Switches that on or off. Off, the windows stay in the sandbox: who had them
+/// there before would not notice that they are not any more.
+fn set_asks_first(doc: &mut DocumentMut, cli: &str, on: bool) {
+    let agents = config_edit::table(doc, "agents");
+    let external = config_edit::table(agents, "external");
+    let table = config_edit::table(external, cli);
+    if on {
+        config_edit::set(table, "sandbox", true);
+        config_edit::set(table, "network", "ask");
+    } else {
+        config_edit::set(table, "network", true);
+    }
+}
+
+/// What it means, in words.
+fn asks_first_said(s: &Setting, on: bool) -> String {
+    let who = s.label.trim_end_matches(" asks first");
+    if on {
+        let cli = s.key;
+        format!("New windows ask, a `{cli}` typed in a shell does not")
+    } else {
+        // Out of that only the file leads.
+        format!("{who} asks no more, and stays in the sandbox")
+    }
+}
+
 fn lookup<'a>(doc: &'a DocumentMut, table: &str, key: &str) -> Option<&'a Item> {
     if table.is_empty() {
         doc.get(key)
@@ -589,6 +654,10 @@ impl Settings {
 
     /// The current value of a setting: the file's, else the default.
     fn value(&self, s: &Setting) -> String {
+        if s.kind == Kind::Asks {
+            let on = self.doc.as_ref().is_ok_and(|d| asks_first(d, s.key));
+            return on.to_string();
+        }
         self.doc
             .as_ref()
             .ok()
@@ -616,6 +685,9 @@ impl Settings {
             };
         }
         let current = self.value(&s);
+        if s.kind == Kind::Asks {
+            return self.ask_first(&s, current != "true", cfg!(target_os = "linux"));
+        }
         let new: Value = match s.kind {
             Kind::Bool => Value::from(current != "true"),
             Kind::Choice(options) => {
@@ -633,23 +705,40 @@ impl Settings {
                 let v = if forward { v + step } else { v - step };
                 Value::from(v.clamp(min, max))
             }
-            Kind::Action(_) | Kind::Zone => return AppEffect::None,
+            Kind::Action(_) | Kind::Zone | Kind::Asks => return AppEffect::None,
         };
         self.save(&s, new)
     }
 
-    fn save(&mut self, s: &Setting, value: Value) -> AppEffect {
-        if self.doc.is_err() {
-            return AppEffect::None;
+    /// `can`: this system has the sandbox that it needs.
+    fn ask_first(&mut self, s: &Setting, on: bool, can: bool) -> AppEffect {
+        if on && !can {
+            self.message = Some(("TermOS can do that on Linux only".into(), false));
+            return AppEffect::Redraw;
         }
-        // The file as it is now: another window may have changed it.
-        let saved = config_edit::edit(&self.path, |doc| {
+        let effect = self.edit(|doc| set_asks_first(doc, s.key, on));
+        if effect != AppEffect::Redraw && effect != AppEffect::None {
+            self.message = Some((asks_first_said(s, on), false));
+        }
+        effect
+    }
+
+    fn save(&mut self, s: &Setting, value: Value) -> AppEffect {
+        self.edit(|doc| {
             let table = match s.table {
                 "" => doc.as_table_mut(),
                 name => config_edit::table(doc, name),
             };
             config_edit::set(table, s.key, value);
-        });
+        })
+    }
+
+    fn edit(&mut self, change: impl FnOnce(&mut DocumentMut)) -> AppEffect {
+        if self.doc.is_err() {
+            return AppEffect::None;
+        }
+        // The file as it is now: another window may have changed it.
+        let saved = config_edit::edit(&self.path, change);
         match saved {
             Ok(()) => {
                 self.doc = read(&self.path);
@@ -870,8 +959,8 @@ impl App for Settings {
             }
             buf.set_stringn(area.x + 3, y, s.label, label_w, tui_style(base.fg(c.fg)));
             let value = match s.kind {
-                Kind::Bool if self.value(s) == "true" => "on".to_owned(),
-                Kind::Bool => "off".to_owned(),
+                Kind::Bool | Kind::Asks if self.value(s) == "true" => "on".to_owned(),
+                Kind::Bool | Kind::Asks => "off".to_owned(),
                 Kind::Action(_) => "open".to_owned(),
                 Kind::Zone => termos_core::timezones::current_zone(Path::new("/etc/localtime"))
                     .unwrap_or_else(|| "the system's".to_owned()),
@@ -913,6 +1002,11 @@ impl App for Settings {
         let (line, style) = match &self.message {
             Some((m, true)) => (m.clone(), Style::new().fg(c.error)),
             Some((m, false)) => (m.clone(), Style::new().fg(c.muted)),
+            // The help beside it is cut in a narrow window.
+            None if SETTINGS[self.selected].kind == Kind::Asks => (
+                "It asks you before each new address, in a sandbox.".to_owned(),
+                Style::new().fg(c.fg),
+            ),
             None => (
                 "↑↓ choose · ←→ change · saved at once · q close".to_owned(),
                 Style::new().fg(c.muted),
@@ -948,7 +1042,7 @@ mod tests {
             assert!(!v.is_empty(), "{} has no default", setting.key);
             match setting.kind {
                 Kind::Choice(options) => assert!(options.contains(&v.as_str()), "{v}"),
-                Kind::Bool => assert!(v == "true" || v == "false"),
+                Kind::Bool | Kind::Asks => assert!(v == "true" || v == "false"),
                 Kind::Number { min, max, .. } => {
                     let n: i64 = v.parse().expect("a number");
                     assert!((min..=max).contains(&n));
@@ -1084,6 +1178,48 @@ mod tests {
             .map(|l| format!("{l}\n"))
             .collect();
         insta::assert_snapshot!("settings-window", snap);
+    }
+
+    /// One switch for two keys, which count only together.
+    #[test]
+    fn a_window_that_asks_is_one_switch() {
+        use termos_core::config::agents::AgentNetwork;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let mine = "[agents.external.claude]\n# mine\nwrite-paths = [\"~/.claude\"]\n";
+        std::fs::write(&path, mine).expect("write");
+        let mut s = Settings::open(path.clone());
+        let read = || {
+            let text = std::fs::read_to_string(&path).expect("read");
+            assert!(text.contains("# mine\nwrite-paths"), "{text}");
+            Config::parse(&text, &path).expect("valid").agents.external
+        };
+        for cli in ["claude", "codex", "gemini"] {
+            let is_it = |x: &Setting| x.key == cli;
+            s.selected = SETTINGS.iter().position(is_it).expect("listed");
+            let row = SETTINGS[s.selected];
+            assert_eq!(s.value(&row), "false");
+            // Where there is no such sandbox nothing is written.
+            let before = std::fs::read_to_string(&path).expect("read");
+            assert_eq!(s.ask_first(&row, true, false), AppEffect::Redraw);
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+            let done = AppEffect::Command("config.reload".into());
+            assert_eq!(s.ask_first(&row, true, true), done);
+            let said = &s.message.as_ref().expect("said").0;
+            assert!(said.ends_with(&format!("`{cli}` typed in a shell does not")));
+            assert_eq!(s.value(&row), "true");
+            let c = &read()[cli];
+            assert!(c.sandbox && c.network == AgentNetwork::Ask);
+            assert_eq!(s.ask_first(&row, false, true), done);
+            assert_eq!(s.value(&row), "false");
+            let c = &read()[cli];
+            assert!(c.sandbox && c.network == AgentNetwork::Open);
+        }
+        let said = s.message.take().expect("said").0;
+        assert_eq!(said, "Gemini CLI asks no more, and stays in the sandbox");
+        s.message = None;
+        let small = crate::testing::render_text(&mut s, 54, 15);
+        assert!(small.contains(" It asks you before each new address, in a sandbox."));
     }
 
     fn change(s: &mut Settings, key: &str) {

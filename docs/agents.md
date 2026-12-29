@@ -1174,7 +1174,9 @@ Change one or add your own:
 
 ```toml
 [agents.external.claude]
-sandbox = true                        # the workspace and write-paths writable, network on
+sandbox = true                        # the workspace and write-paths writable
+network = "ask"                       # true (everywhere) | false | "ask" | "record": see below
+hosts = ["crates.io"]                 # where it goes without a question
 write-paths = ["~/.claude", "~/.claude.json"]
 
 [agents.external.mine]
@@ -1251,7 +1253,8 @@ written again, such as `~/.claude/settings.json`.
   `.codex/`, `.mcp.json`, a Makefile, a repository that it makes itself. Look at the changes first. In your home folder
   everything is the project, `~/.bashrc` too: the window warns you.
 - **The network,** which is on: what the CLI can read, it can send, and it reaches
-  servers on this computer (`127.0.0.1`).
+  servers on this computer (`127.0.0.1`). On Linux TermOS can
+  [ask you first](#a-window-that-asks-before-a-new-address).
 - **Sockets** that are made after the window has started, in a folder that is not hidden,
   those in the project's folder, and before Linux 6.12 those without a file (X11).
 - **Its memory and conversations:** the CLI can change the older ones, too, and a window
@@ -1276,6 +1279,115 @@ written again, such as `~/.claude/settings.json`.
   from inside (Landlock) for files, with which it could not start. When it cannot
   start in there at all, the window says so. What is read-only is no wall then, as a
   program inside can move it aside. TermOS notices it when the window has ended.
+
+### A window that asks before a new address
+
+*Linux, with bubblewrap.* Whatever an agent can read, it can also send somewhere: a
+file it opened, a key it found. With `network = "ask"` its window reaches what the CLI
+itself needs. For every other address on the network TermOS asks you:
+
+```
+ ›● asking   claude        Fix the login                                now
+     /home/you/app
+     │ Claude Code wants to reach crates.io
+     · What it reads, it can send there: your files, too.
+     · Not sure? Say No: the rest goes on, and a new window asks again.
+     [This window] [Always here] [No]
+```
+
+**Switch it on** in Settings (Developer → "Claude Code asks first", and the same for
+Codex and Gemini CLI), or in the file. New windows that TermOS opens go by it: from the
+palette, the menu or the command center. **A `claude` that you type into a shell does
+not:** it is in no sandbox, and nobody asks. (There, `termos agent external claude`
+does.)
+
+```toml
+[agents.external.claude]
+sandbox = true
+network = "ask"
+```
+
+**Answer** in the command center (`C-b C`); the window's frame says so while something
+is asked. There is nothing to answer in the window itself.
+
+| Answer | Key | |
+| --- | --- | --- |
+| **This window** | `a` | until you close it |
+| **Always here** | `w` | from now on: for this CLI, in this project and its worktrees |
+| **No** | `d` | nothing goes there from this window. A new one asks again |
+
+How to decide: is this what you asked it to do? `crates.io` fits when it adds a Rust
+library, and `docs.python.org` when it looks something up. What counts of a long name
+is its end: `github.com.evil.example` belongs to `evil.example`. A name with `xn--` in
+it stands for other letters, which can look like those of a name you know. When in
+doubt, say No. Only that one thing fails, and the CLI is told that you said no.
+
+**What comes by itself:** Codex looks for new plugins on `github.com` at each start, and
+Gemini CLI for a newer version on `registry.npmjs.org`. The question says so. Both work
+without. Claude Code brings no question of its own, but each site that it reads for
+you is one.
+
+- **You have time.** The program waits ten seconds. After that it hears that you were
+  asked, and that it can try again after your answer. The question stays. Many programs
+  only show "403" then: tell the agent to try again.
+- **A second question** comes when a name leads into your own network: your router, a
+  computer in the next room, your company's servers, or this computer. A name from the
+  internet that does can be a trick. Your yes is for that one machine. Behind your
+  company's proxy this question does not come: only the proxy knows where a name leads.
+- **At most three questions** of a window are open at a time. After twenty that you
+  answered with No the window asks no more: all new addresses are refused until you
+  open it again, and TermOS says so. An agent that asks for one address after another
+  is up to something, or lost.
+- **What you allowed for good** stands in `termos agent hosts`; `termos agent hosts
+  --forget crates.io` takes it back, for open windows as well. Each answer is in the
+  audit log (`answers-…`).
+- **Without a question** go: what the CLI needs, `hosts` (`example.com`,
+  `*.example.com`, `example.com:8080`), and for Claude Code the MCP servers, pages and
+  hosts that you allowed in its own settings, [as in the
+  harness](harness.md#what-it-reaches-on-the-network). Codex needs `chatgpt.com`,
+  `api.openai.com` and `auth.openai.com`; Gemini CLI `cloudcode-pa`,
+  `generativelanguage`, `aiplatform` and `oauth2`, all `.googleapis.com`. Their makers
+  publish no such list, so more can come up. What their settings name is asked for, too.
+- **Refused without a question:** telemetry and update checks. That takes
+  `api.github.com` and `raw.githubusercontent.com` with it for Claude Code and Codex,
+  and `storage.googleapis.com` for Claude Code, as they ask for these by themselves. If
+  you need one in there (`gh`, an install script, some Go modules), put it into `hosts`.
+- **Servers on this computer** need a name and a port in `hosts`: `127.0.0.1:8080`.
+  MCP servers that you gave Claude Code are there by themselves, and so is the model of
+  [Codex on a local model](models.md).
+
+**`hosts` alone limits nothing:** it counts with `network = "ask"`.
+
+**`network = "record"`** asks nothing and lets everything through, but writes down
+where the window goes: `termos agent hosts` shows it. Use it for a day to see what your
+work needs, copy that into `hosts`, and go over to `"ask"`.
+
+**It does not start** when it could not ask: without bubblewrap (Ubuntu since 24.04,
+see [above](#the-sandbox)), on macOS and Windows, behind an `https://` or SOCKS proxy, or
+where your company's settings for Claude Code name a proxy. The window says why. With
+`network = true` it starts without the questions. Give Claude Code no `--settings` of
+your own there: TermOS needs that option.
+
+**New addresses are refused** when nobody can be asked: with `termos agent external`
+in a terminal that is no window of TermOS, and while an older TermOS still runs
+(`termos kill-server`). The window says so. After a restart the windows that come back
+ask again; what you allowed for good stays.
+
+**What does not work in there** is the same [as in the
+harness](harness.md#what-it-reaches-on-the-network): ssh, databases, programs that take
+no proxy from the environment, a dev server seen from your browser, and signing in by a
+page that comes back to `localhost`: sign in once in a window without it.
+
+**What it does not hold.** Nobody looks at what is sent to an address that you allowed.
+Started in your home folder, the CLI can write where other programs run it later,
+outside, and what you allowed for good stands in there, too: start it in a project's
+folder. For Codex TermOS leaves out its rules for files from inside (Landlock), as
+Codex's own sandbox could not start with them: what is read-only is no wall then, as
+[above](#in-the-sandbox).
+What the account's settings say of addresses does not count any more when it changed
+while a sandboxed window of Claude Code was open: neither for the next window nor for
+the harness, until it says something else. TermOS names the file; put what is right into
+`hosts`.
 
 ### Windows on macOS
 

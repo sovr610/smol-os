@@ -80,6 +80,7 @@ first one: answer it, and the next that asks is there.
 | Button | Key | What it does |
 | --- | --- | --- |
 | **[Allow]** / **[Deny]** | `a` / `d` | Answers what the chosen agent asks, once |
+| **[This window]** / **[Always here]** / **[No]** | `a` / `w` / `d` | Answers where a window may go on the network ([more](agents.md#a-window-that-asks-before-a-new-address)) |
 | **[Show]** | `o` | Opens a question that is too long for the list |
 | **[Go]** | `Enter`, `g` | Shows its pane or window, in another session too |
 | **[Review]** | `v` | Opens the [review](review.md) of its folder |
@@ -126,6 +127,10 @@ first one: answer it, and the next that asks is there.
   at most. Codex says "asking you in TermOS" meanwhile. A subagent of Claude
   Code may wait in the same way. In tmux inside a pane TermOS cannot tell
   where you are, and holds neither.
+- **Any agent CLI** whose window [asks before a new
+  address](agents.md#a-window-that-asks-before-a-new-address): here and nowhere else,
+  whatever `answer-from-center` says. TermOS asks this itself, so all the words are its
+  own but for the name of the address.
 - **Nothing else.** Questions, plans, browser tools, tools TermOS does not
   know, and the auto and bypass modes are only shown: press [Go]. Codex does
   not say when it would not have asked (because you allowed the same for the

@@ -13,6 +13,7 @@ use termos_wm::workspace::Workspace;
 use super::permission::Held;
 use super::{Desktop, Pane, PaneKind, PaneStatus, SessionRequest, by_hand};
 use crate::attention::{AgentEvent, Attention, Hooked, Need};
+use crate::commands::Command;
 use crate::notify::Level;
 use crate::permission::Hold;
 use crate::status::AtWork;
@@ -145,7 +146,15 @@ impl Desktop {
     /// What the agent CLI in a pane is doing, and since when; `reports`: its
     /// hooks have spoken.
     pub(super) fn agent_state(p: &Pane, reports: bool) -> (State, Instant) {
-        if let Some((_, since)) = p.heard.open() {
+        let address = p.addresses().next().map(|a| a.since);
+        if let Some(since) = p
+            .heard
+            .open()
+            .map(|(_, s)| s)
+            .into_iter()
+            .chain(address)
+            .min()
+        {
             return (State::Asks, since);
         }
         if let Some(own) = Self::own_word(p, reports) {
@@ -182,10 +191,13 @@ impl Desktop {
         let hooked = p.hooked.as_ref().filter(is_there);
         let window = p.agent.as_ref();
         let own = p.reported.said.as_ref();
+        let address = p.addresses().next();
+        let in_box = p.in_box().filter(|_| address.is_some());
         let who = hooked
             .map(|h| &h.cli)
             .or_else(|| window.map(|w| &w.preset))
-            .or_else(|| own.map(|s| &s.who))?;
+            .or_else(|| own.map(|s| &s.who))
+            .or_else(|| in_box.map(|b| &b.cli))?;
         let (state, since) = Self::agent_state(p, hooked.is_some());
         let mut row = Row::new(p.heard.key, Kind::Cli, who, state, since);
         row.account = hooked
@@ -196,11 +208,16 @@ impl Desktop {
         row.pid = hooked.and_then(|h| h.pid);
         // Not the folder it was in before it went to another machine.
         let here = || p.cwd.clone().filter(|_| p.remote.is_none());
-        row.folder = hooked.and_then(|h| h.cwd.clone()).or_else(here);
-        match (p.heard.held.first(), &p.heard.asked) {
-            (Some(held), _) => held.write_in(&mut row),
-            (None, Some((q, _))) => row.question = Some(q.clone()),
-            (None, None) => row.question = own.and_then(|s| s.question.clone()),
+        let started = || Some(p.in_box()?.folder.clone());
+        row.folder = hooked
+            .and_then(|h| h.cwd.clone())
+            .or_else(here)
+            .or_else(started);
+        match (p.heard.held.first(), address, &p.heard.asked) {
+            (Some(held), ..) => held.write_in(&mut row),
+            (None, Some(a), _) => row.question = Some(a.question.clone()),
+            (None, None, Some((q, _))) => row.question = Some(q.clone()),
+            (None, None, None) => row.question = own.and_then(|s| s.question.clone()),
         }
         // What it called the user for, where nothing else says what it asks.
         let called = || p.attention.as_ref().filter(|a| a.need == Need::You);
@@ -208,7 +225,9 @@ impl Desktop {
             (State::Asks, None) => called().and_then(|a| Note::new(&a.message)),
             _ => own.and_then(|s| s.note.clone()),
         };
-        row.behind = p.heard.behind();
+        // Of the one that is seen `behind` knows, but for an address.
+        let more = p.addresses().count();
+        row.behind = p.heard.behind() + more.saturating_sub(usize::from(!p.heard.is_open()));
         let known = hooked.is_some() || window.is_some() || own.is_some_and(|s| s.is_agent);
         row.can_stop = known && Self::can_stop(p, who, state);
         let title = p.name.as_ref().unwrap_or(&p.title);
@@ -400,6 +419,9 @@ impl Desktop {
     pub(super) fn jump_to_waiting(&mut self) {
         self.list_agents();
         if let Some(w) = self.first_wanting() {
+            if w.state == State::Asks && self.is_asked_in_center(&w.place) {
+                return self.run(Command::CenterOpen);
+            }
             return self.go_to(&w.place);
         }
         // One in the background has no pane.
@@ -412,6 +434,19 @@ impl Desktop {
             None => "no agent is waiting".to_owned(),
         };
         self.notify(Level::Info, text);
+    }
+
+    /// Whether the agent there asks for an address: its window has no question
+    /// on it.
+    fn is_asked_in_center(&self, at: &Place) -> bool {
+        if at.session == self.session.name {
+            let pane = self.panes.get(&at.pane);
+            return pane.is_some_and(Pane::asks_only_to_reach);
+        }
+        let rows = self.opts.agents.rows();
+        let row = rows.iter().find(|r| r.place.as_ref() == Some(at));
+        row.and_then(|r| r.question.as_ref())
+            .is_some_and(|q| q.kind() == Asks::Address)
     }
 
     /// Shows a pane, also one of another session: the client goes there.

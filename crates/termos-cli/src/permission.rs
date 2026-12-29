@@ -390,7 +390,8 @@ fn reviewer_in(bytes: &[u8], turn: &str) -> Option<Reviewer> {
 pub(crate) fn printed(answer: Answer) -> String {
     let decision = match answer {
         Answer::Allow => json!({ "behavior": "allow" }),
-        Answer::Deny => json!({ "behavior": "deny", "message": NO }),
+        // Nobody can say the second to a command.
+        Answer::Deny | Answer::Always => json!({ "behavior": "deny", "message": NO }),
     };
     json!({
         "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision }

@@ -482,89 +482,9 @@ class T(unittest.TestCase):
     std::fs::write(root.join("requirements.txt"), "").expect("write");
     let out = env.run_in(&root, &["check"]);
     let said = text(&out);
-    #[cfg(target_os = "macos")]
-    let said = match code(&out) {
-        Some(0) => said,
-        _ => said + &closed_here(&root, port),
-    };
     assert_eq!(code(&out), Some(0), "{said}");
     assert!(said.contains("Ran 4 tests"), "{said}");
     assert!(said.contains("in the sandbox"), "{said}");
-}
-
-/// What the rules for a check say of ports, and what comes of one asked for in
-/// other ways: for the log.
-#[cfg(target_os = "macos")]
-fn closed_here(root: &std::path::Path, port: u16) -> String {
-    use std::path::Path;
-    use std::process::Command;
-    use termos_ai::sandbox::{self, Network, Spec};
-    let helper = Path::new(env!("CARGO_BIN_EXE_termos"));
-    let spec = Spec {
-        workspace: root.to_owned(),
-        writable: Vec::new(),
-        readable: Vec::new(),
-        hidden: Vec::new(),
-        hide_sockets: true,
-        network: Network::Local,
-        cwd: root.to_owned(),
-        keep_env: false,
-        git_writable: false,
-    };
-    let caps = sandbox::probe(Some(helper));
-    let mode = termos_core::config::agents::SandboxMode::Required;
-    let ask = format!("nc -z -w 3 127.0.0.1 {port}");
-    let inner = ["/bin/sh".to_owned(), "-c".into(), ask];
-    let argv = sandbox::wrap(&spec, caps, mode, Some(helper), &inner).expect("rules");
-    let at = argv.iter().position(|a| a.starts_with("(version 1)"));
-    let at = at.expect("the rules");
-    let lines: Vec<String> = argv[at].lines().map(str::to_owned).collect();
-    let reached = |lines: &[String], argv: &[String]| {
-        let mut argv = argv.to_vec();
-        argv[at] = lines.join("\n");
-        let ran = Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(root)
-            .output();
-        ran.expect("sandbox-exec").status.success()
-    };
-    let mut out = format!("\n--- port {port}, all rules: {}\n", reached(&lines, &argv));
-    let closes = |l: &String| l.contains(&format!("localhost:{port}"));
-    let (mut last, own): (Vec<String>, Vec<String>) =
-        lines.iter().cloned().partition(|l| !closes(l));
-    last.extend(own);
-    out += &format!("the refusal last: {}\n", reached(&last, &argv));
-    for how in [
-        "",
-        " (with message \"termos\")",
-        " (with message \"another\")",
-    ] {
-        let mut other = lines.clone();
-        other.retain(|l| !closes(l));
-        other.push(format!(
-            "(deny network-outbound (remote ip \"localhost:{port}\"){how})"
-        ));
-        out += &format!("refused with {how:?}: {}\n", reached(&other, &argv));
-    }
-    let end = argv.iter().position(|a| a == "--").expect("an end");
-    let direct = [&argv[..=end], &inner[..]].concat();
-    out += &format!("without the helper: {}\n", reached(&lines, &direct));
-    for n in 1..lines.len() {
-        let mut fewer = lines.clone();
-        let gone = fewer.remove(n);
-        if !closes(&gone) && !reached(&fewer, &argv) {
-            out += &format!("closed without {gone}\n");
-        }
-    }
-    // The shortest that still lets it through.
-    let mut least = lines.clone();
-    for n in (1..lines.len()).rev() {
-        let mut fewer = least.clone();
-        if !closes(&fewer.remove(n)) && reached(&fewer, &argv) {
-            least = fewer;
-        }
-    }
-    out + "the least that lets it through:\n" + &least.join("\n") + "\n"
 }
 
 /// `x` in the review window runs them in a window of their own, a second

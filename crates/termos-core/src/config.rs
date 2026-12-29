@@ -1231,6 +1231,8 @@ summaries = "auto"            # auto | ask | off: a full conversation goes on wi
 # [agents.external.claude]
 # command = ["claude"]
 # sandbox = true
+# network = "ask"             # true | false | "ask": you say where it goes | "record" (Linux)
+# hosts = []                  # where it goes without a question, e.g. ["crates.io"]
 # write-paths = ["~/.claude", "~/.claude.json"]
 # TermOS's MCP server for Claude Code and Codex CLI (`termos agent install`
 # registers it; when they ask you before a call: docs/agents.md).

@@ -12,8 +12,8 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use termos_ai::wall::lists::CLAUDE;
 use termos_ai::wall::next::Next;
-use termos_ai::wall::{Door, Mode, Nobody, Outside, Rules, Wall, serve_at};
-use termos_core::hosts::HostRule;
+use termos_ai::wall::{Asks, Door, Mode, Nobody, Outside, Rules, Said, Wall, serve_at};
+use termos_core::hosts::{HostRule, Target};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -166,6 +166,7 @@ struct Wants<'a> {
     mode: Mode,
     /// Where each door leads.
     doors: &'a [SocketAddr],
+    asks: Arc<dyn Asks>,
 }
 
 impl Default for Wants<'_> {
@@ -175,6 +176,7 @@ impl Default for Wants<'_> {
             vars: &[],
             mode: Mode::Listed,
             doors: &[],
+            asks: Arc::new(Nobody),
         }
     }
 }
@@ -212,7 +214,7 @@ fn wall(net: Net, wants: Wants<'_>) -> Fixture {
     let net = Arc::new(net);
     let outside: Arc<dyn Outside> = Arc::clone(&net) as _;
     Fixture {
-        wall: serve_at(listeners, rules, Arc::new(Nobody), outside),
+        wall: serve_at(listeners, rules, wants.asks, outside),
         at: at[0],
         doors: at[1..].to_vec(),
         net,
@@ -309,6 +311,138 @@ async fn a_refused_name_is_never_looked_up() {
     let found = f.wall.found();
     assert!(found.quiet.contains("downloads.claude.ai"), "{found:?}");
     assert_eq!(found.refused.len(), 2, "{found:?}");
+}
+
+/// Says what it is told to, and keeps what it was asked.
+struct User {
+    says: Vec<(&'static str, Said)>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Asks for User {
+    fn ask<'a>(&'a self, to: &'a Target, leads_to: Option<IpAddr>) -> BoxFuture<'a, Said> {
+        let what = match leads_to {
+            Some(ip) => format!("{to} at {ip}"),
+            None => to.to_string(),
+        };
+        let said = self.says.iter().find(|(w, _)| *w == what);
+        let said = said.unwrap_or_else(|| panic!("asked for {what}")).1;
+        self.asked.lock().expect("lock").push(what);
+        Box::pin(std::future::ready(said))
+    }
+}
+
+/// Before a name is looked up, and again where it leads into their own network;
+/// a number says that at once.
+#[tokio::test]
+async fn the_user_is_asked_before_a_name_is_looked_up() {
+    let server = Server::new(HI).await;
+    let own = ip("10.0.0.5");
+    let net = Net::default()
+        .name("new.example", &[&["192.0.2.1"]])
+        .name("own.example", &[&["10.0.0.5"]])
+        .name("trick.example", &[&["10.0.0.5"]])
+        .server(PUBLIC, server.at)
+        .server(own, server.at);
+    let user = Arc::new(User {
+        says: vec![
+            ("new.example", Said::Yes),
+            ("no.example", Said::No(None)),
+            ("later.example", Said::No(Some("is being asked for"))),
+            ("own.example", Said::Yes),
+            ("own.example at 10.0.0.5", Said::Yes),
+            ("trick.example", Said::Yes),
+            ("trick.example at 10.0.0.5", Said::No(None)),
+            ("10.0.0.5 at 10.0.0.5", Said::Yes),
+            ("10.0.0.6 at 10.0.0.6", Said::No(None)),
+        ],
+        asked: Mutex::default(),
+    });
+    let f = wall(
+        net,
+        Wants {
+            asks: Arc::clone(&user) as _,
+            ..Wants::default()
+        },
+    );
+    for (to, line) in [
+        ("new.example", "200 Connection established"),
+        (
+            "no.example",
+            "403 TermOS: no.example is not an allowed address",
+        ),
+        (
+            "later.example",
+            "403 TermOS: later.example is being asked for",
+        ),
+        ("own.example", "200 Connection established"),
+        (
+            "trick.example",
+            "403 TermOS: trick.example leads into the user's own network, which is not allowed",
+        ),
+        ("10.0.0.5", "200 Connection established"),
+        ("10.0.0.6", "403 TermOS: 10.0.0.6 is not an allowed address"),
+    ] {
+        let mut s = f.connect().await;
+        let ask = connect(&format!("{to}:443"));
+        s.write_all(ask.as_bytes()).await.expect("write");
+        let want = format!("HTTP/1.1 {line}\r\n");
+        assert_eq!(read(&mut s, want.len()).await, want);
+    }
+    // Nobody is asked about this computer.
+    for to in ["localhost:5173", "169.254.169.254:80"] {
+        let line = f.first_line(&connect(to)).await;
+        assert!(line.contains("never allowed"), "{line}");
+    }
+    assert_eq!(
+        f.net.asked(),
+        ["new.example", "own.example", "trick.example"]
+    );
+    let asked = user.asked.lock().expect("lock").clone();
+    let all: Vec<&str> = user.says.iter().map(|(w, _)| *w).collect();
+    assert_eq!(asked, all, "each once, in this order");
+}
+
+/// A yes to one machine of the own network is none to the others that the same
+/// name leads to, now or later: whoever has the name says where that is.
+#[tokio::test]
+async fn a_yes_is_for_the_machine_that_was_named() {
+    let server = Server::new(HI).await;
+    let net = Net::default()
+        .name(
+            "many.example",
+            &[
+                &["10.0.0.9", "10.0.0.5"],
+                &["10.0.0.5", "10.0.0.9"],
+                &["10.0.0.9"],
+            ],
+        )
+        .server(ip("10.0.0.5"), server.at)
+        .server(ip("10.0.0.9"), server.at);
+    let user = Arc::new(User {
+        says: vec![
+            ("many.example", Said::Yes),
+            ("many.example at 10.0.0.5", Said::Yes),
+            ("many.example at 10.0.0.9", Said::No(None)),
+        ],
+        asked: Mutex::default(),
+    });
+    let f = wall(
+        net,
+        Wants {
+            asks: Arc::clone(&user) as _,
+            ..Wants::default()
+        },
+    );
+    // In whichever order they come.
+    for line in ["HTTP/1.1 200", "HTTP/1.1 200", "HTTP/1.1 403"] {
+        let mut s = f.connect().await;
+        let ask = connect("many.example:443");
+        s.write_all(ask.as_bytes()).await.expect("write");
+        assert_eq!(read(&mut s, line.len()).await, line);
+    }
+    let to = SocketAddr::from(([10, 0, 0, 5], 443));
+    assert_eq!(f.net.connected(), [to, to]);
 }
 
 #[tokio::test]

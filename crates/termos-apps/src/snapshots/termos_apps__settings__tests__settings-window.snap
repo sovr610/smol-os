@@ -2,9 +2,6 @@
 source: crates/termos-apps/src/settings.rs
 expression: snap
 ---
-
- Status line
-   Position                    top
    Clock                       on
 
  Input
@@ -19,6 +16,9 @@ expression: snap
  Developer
    Editor                      auto
    Allow and Deny              on
+   Claude Code asks first      off
+   Codex asks first            off
+   Gemini CLI asks first       off
    Servers in Claude Code      off
    Undo for agents' turns      on
    Long conversations          auto
