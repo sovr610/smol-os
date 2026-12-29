@@ -983,41 +983,74 @@ SOURCES = [
 ]
 
 
+# Connects to one after another in one program: to a server of its own, or to
+# the port that is named.
+SEVERAL = """
+import socket, sys
+for what in sys.argv[1:]:
+    server = None
+    if what == "own":
+        server = socket.create_server(("127.0.0.1", 0)); port = server.getsockname()[1]
+    else:
+        port = int(what)
+    try:
+        socket.create_connection(("127.0.0.1", port), 5); came = "REACHED"
+    except OSError as e:
+        came = f"refused ({e.errno})"
+    print("own" if server else "closed", came)
+"""
+
+
 def closed_ports(t):
     """`localhost` for a check, but not a server that ran before."""
     kernel = t.outside / "kernel.py"
     kernel.write_text(KERNEL)
     with listener(socket.AF_INET, ("127.0.0.1", 0)) as (_, port):
         for source in SOURCES:
-            for _ in range(3):
-                out = run(["/bin/sh", "-c", source], 30, t.work, t.env)
-                lines = [line for line in out.said.splitlines() if str(port) in line]
-                t.detail(f"{source}: exit {out.code}, {out.seconds:.2f} s, "
-                         f"{len(out.said.splitlines())} lines, first {out.said[:80]!r}")
-                has = "YES" if any("LISTEN" in x or "listen" in x.lower() for x in lines) else "NO"
-                t.answer(f"`{source}` names a server on 127.0.0.1", f"{has} {lines[:1]}")
-        for _ in range(3):
-            out = run([sys.executable, str(kernel), str(port)], 30, t.work, t.env)
-            t.answer("the kernel's lists", " | ".join(out.said.splitlines()))
+            out = run(["/bin/sh", "-c", source], 30, t.work, t.env)
+            lines = [line for line in out.said.splitlines() if str(port) in line]
+            t.detail(
+                f"{source}: exit {out.code}, {out.seconds:.2f} s, "
+                f"{len(out.said.splitlines())} lines, first {out.said[:80]!r}"
+            )
+            has = "YES" if any("listen" in line.lower() for line in lines) else "NO"
+            t.answer(f"`{source}` names a server on 127.0.0.1", f"{has} {lines[:1]}")
+        out = run([sys.executable, str(kernel), str(port)], 30, t.work, t.env)
+        t.answer("the kernel's lists", " | ".join(out.said.splitlines()))
     python = shutil.which("python3", path=t.env["PATH"]) or sys.executable
-    connect = t.outside / "connect.py"
-    connect.write_text(CONNECT)
+    several = t.outside / "several.py"
+    several.write_text(SEVERAL)
     with listener(socket.AF_INET, ("127.0.0.1", 0)) as (_, port):
-        for how, rule in {
-            "localhost:PORT": f'(deny network-outbound (remote ip "localhost:{port}"))',
-            "*:PORT": f'(deny network-outbound (remote ip "*:{port}"))',
-            "tcp localhost:PORT": f'(deny network-outbound (remote tcp "localhost:{port}"))',
-            "tcp *:PORT": f'(deny network-outbound (remote tcp "*:{port}"))',
-            "localhost:PORT, network*": f'(deny network* (remote ip "localhost:{port}"))',
-        }.items():
-            for address in ("127.0.0.1", "localhost"):
-                t.holds(
-                    f"with localhost only, a port is closed by {how}, asked for as {address}",
-                    f"{python} {connect} tcp {address} {port}",
-                    t.says(GREETING),
-                    network="local",
-                    extra=[rule],
-                )
+        one = f'(remote ip "localhost:{port}")'
+        others = " ".join(f'(remote ip "localhost:{p}")' for p in (22, 5432, 8888, 49152))
+        named = '(with message "termos")'
+        rules = {
+            "a refusal": [f"(deny network-outbound {one})"],
+            "a refusal with a message": [f"(deny network-outbound {one} {named})"],
+            "a refusal among others": [
+                *(f'(deny network-outbound (remote ip "localhost:{p}"))' for p in (22, 5432)),
+                f"(deny network-outbound {one})",
+                '(deny network-outbound (remote ip "localhost:8888"))',
+            ],
+            "one refusal of several": [f"(deny network-outbound {others} {one})"],
+            "an exception": [
+                "(deny network-outbound (remote ip))",
+                '(allow network-outbound (require-all (remote ip "localhost:*") '
+                f"(require-not {one})))",
+            ],
+            "an exception of several": [
+                "(deny network-outbound (remote ip))",
+                '(allow network-outbound (require-all (remote ip "localhost:*") '
+                f"(require-not (require-any {others} {one}))))",
+            ],
+        }
+        # Each alone, after a server of the program's own, and before one.
+        for how, extra in rules.items():
+            for order in (f"{port}", f"own {port}", f"own own {port}", f"{port} own {port}"):
+                line = ["/bin/sh", "-c", f"{python} {several} {order}"]
+                out, _ = t.inside(line, 20, network="local", extra=extra)
+                t.answer(f"{how}, asked for {order.replace(str(port), 'closed')}",
+                         ", ".join(out.said.split("\n")))
 
 
 def ask(t):

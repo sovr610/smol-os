@@ -18,8 +18,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-/// A server that keeps all that it is sent, answers each time it has a whole
-/// head, and never ends a connection by itself: `Connection: close` or not.
+/// A server that keeps all that it is sent, answers a request once it is whole
+/// and whatever comes after it, and never ends a connection by itself:
+/// `Connection: close` or not.
 struct Server {
     at: SocketAddr,
     got: Arc<Mutex<Vec<String>>>,
@@ -47,7 +48,7 @@ impl Server {
                         let whole = {
                             let mut all = all.lock().expect("lock");
                             all[n].push_str(&part);
-                            all[n].contains("\r\n\r\n")
+                            is_whole(&all[n])
                         };
                         if whole && s.write_all(answer.as_bytes()).await.is_err() {
                             break;
@@ -62,6 +63,17 @@ impl Server {
     fn got(&self) -> Vec<String> {
         self.got.lock().expect("lock").clone()
     }
+}
+
+/// The head, and as much after it as that says. (It can come in pieces.)
+fn is_whole(request: &str) -> bool {
+    let Some((head, body)) = request.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let length = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length: "));
+    body.len() >= length.map_or(0, |n| n.parse().expect("a length"))
 }
 
 const HI: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
