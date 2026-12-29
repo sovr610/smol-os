@@ -181,11 +181,11 @@ fn a_socket_that_goes_does_not_fail_a_check() {
         std::fs::remove_file(&tries).expect("rm");
         (done, times)
     };
-    let (done, times) = ran(2);
+    let (done, times) = ran(4);
     assert_eq!(done[0].outcome, Outcome::Failed, "{done:?}");
-    assert_eq!((done[0].tail.join(" "), times), ("not ok 1".into(), 3));
+    assert_eq!((done[0].tail.join(" "), times), ("not ok 1".into(), 5));
     // Not for ever.
-    assert_eq!(ran(9).1, 3);
+    assert_eq!(ran(9).1, 5);
 }
 
 /// A `bwrap` that is this script.

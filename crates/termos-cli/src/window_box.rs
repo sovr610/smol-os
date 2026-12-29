@@ -331,7 +331,6 @@ pub(crate) fn run(
     set: &dyn Fn(&mut std::process::Command),
     boxed: bool,
 ) -> anyhow::Result<std::io::Result<std::process::ExitStatus>> {
-    const TRIES: usize = 3;
     let mut tries = 0;
     loop {
         tries += 1;
@@ -347,7 +346,7 @@ pub(crate) fn run(
             set(&mut cmd);
             return Ok(cmd.status());
         };
-        if began || tries == TRIES {
+        if began || tries == sandbox::STARTS {
             return Ok(Ok(status));
         }
         tracing::info!("the sandbox did not start: once more");

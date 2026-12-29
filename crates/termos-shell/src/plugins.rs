@@ -807,7 +807,7 @@ impl PluginHost {
         tokio::spawn(async move {
             // The sandbox does not start when a socket that it is to hide has
             // gone just now: it is asked for again, with those that are there.
-            let mut tries = if sandboxed { 3 } else { 1 };
+            let mut tries = if sandboxed { 5 } else { 1 };
             let status = loop {
                 tries -= 1;
                 let said = running.child.stderr.take();

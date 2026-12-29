@@ -737,6 +737,17 @@ pub(crate) fn runtime_dir() -> Option<PathBuf> {
     dir.map(PathBuf::from)
 }
 
+/// How often a command is started in all, where [`did_not_start`] says so.
+pub const STARTS: usize = 5;
+
+/// Whether this is all that bubblewrap says when a socket that it was to hide
+/// has gone, with its folder, since it was listed ([`listening_sockets`]).
+/// Then nothing has run, and a new command line knows better. (A command that
+/// prints just this runs again, and that is its own doing.)
+pub fn did_not_start(output: &str) -> bool {
+    output.starts_with("bwrap: Can't ") && output.trim_end().lines().count() == 1
+}
+
 /// The Unix sockets that programs on this computer listen on and the user
 /// may write to, so connect to; but for those a program with `network` may
 /// ask for names ([`answers_names`]).

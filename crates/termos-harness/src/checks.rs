@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use termos_ai::policy::Confinement;
-use termos_ai::sandbox::{self, Capabilities, Network, Spec};
+use termos_ai::sandbox::{self, Capabilities, Network, STARTS, Spec};
 use termos_ai::tools::shell_command;
 use termos_core::config::agents::SandboxMode;
 use termos_core::paths::Paths;
@@ -321,9 +321,9 @@ struct One {
 /// its folder, before bubblewrap comes to it, and then nothing has run.
 #[derive(Default)]
 struct Runners {
-    before: [Runner; 2],
-    step: [Runner; 3],
-    after: [Runner; 2],
+    before: [Runner; STARTS],
+    step: [Runner; STARTS],
+    after: [Runner; STARTS],
 }
 
 /// Stops them, also when nobody waits for them any more.
@@ -414,7 +414,7 @@ impl One {
                 live: Some(&live),
             });
             let again = argv.is_some() && tries.len() > 0 && ran.end == End::Exited(Some(1));
-            if !(again && printed.borrow().not_begun()) {
+            if !(again && sandbox::did_not_start(&printed.borrow().text())) {
                 break (ran, argv.is_some());
             }
             printed.take();
@@ -515,7 +515,7 @@ impl One {
     /// whole command line with a command that does nothing.
     fn does_not_start(
         &self,
-        runners: [Runner; 2],
+        runners: [Runner; STARTS],
         cwd: &Path,
         env: &[(String, String)],
     ) -> Option<Outcome> {
@@ -532,7 +532,7 @@ impl One {
             Ok(d) => d,
             Err(e) => return failed(format!("no temporary folder: {e}")),
         };
-        for (runner, last) in runners.into_iter().zip([false, true]) {
+        for (runner, left) in runners.into_iter().zip((0..STARTS).rev()) {
             let (argv, more) = match self.wrapped(caps, cwd, "exit 0") {
                 Ok(all) => all,
                 Err(why) => return Some(Outcome::NotRun(why)),
@@ -553,7 +553,7 @@ impl One {
             return match ran.end {
                 End::Exited(Some(0)) => None,
                 End::Stopped => Some(Outcome::Stopped),
-                End::Exited(_) if !last => continue,
+                End::Exited(_) if left > 0 && sandbox::did_not_start(&said) => continue,
                 _ if !said.is_empty() => failed(said),
                 End::Exited(Some(code)) => failed(format!("exit status {code}")),
                 End::TimedOut => failed("it did not end".into()),
@@ -715,13 +715,6 @@ impl Printed {
 
     fn text(&self) -> String {
         self.of.concat()
-    }
-
-    /// One line of bubblewrap's, and nothing else: it did not start the
-    /// command. (Or that prints just this; then it runs again.)
-    fn not_begun(&self) -> bool {
-        let text = self.text();
-        text.starts_with("bwrap: Can't ") && text.lines().count() == 1
     }
 }
 
