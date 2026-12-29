@@ -775,7 +775,12 @@ impl Availability for Live<'_> {
                 }
                 let h = &self.ctx.config.harness;
                 if h.claude_box == SandboxMode::Required
-                    && let Some(why) = claude_box::why_not(&program, Some(&self.ctx.project), false)
+                    && let Some(why) = claude_box::why_not(
+                        &program,
+                        &claude_box::Wanted::of(h),
+                        Some(&self.ctx.project),
+                        false,
+                    )
                 {
                     return Some(claude_box::required(&why));
                 }
@@ -974,6 +979,7 @@ fn open_records(ctx: &Context, id: &str) -> Records {
         log,
         journal: ctx.journal.clone(),
         plan: id.to_owned(),
+        told: Arc::default(),
     }
 }
 
@@ -983,6 +989,8 @@ struct Records {
     log: Option<Arc<Mutex<AuditLog>>>,
     journal: Option<Arc<Journal>>,
     plan: String,
+    /// The lines like [`claude_box::network::QUIET`] that were said.
+    told: Arc<Mutex<BTreeSet<String>>>,
 }
 
 /// One hand-off: a task, the backend it went to and what came of it.
@@ -1150,6 +1158,13 @@ async fn one_attempt(
     let (progress_records, progress_id) = (records.clone(), task_id.to_owned());
     let progress: Arc<dyn Fn(Progress) + Send + Sync> = Arc::new(move |p| {
         if let Progress::Note(t) = &p {
+            // The same for every run, and seldom anybody has to do something.
+            if t.starts_with(claude_box::network::QUIET)
+                && let Ok(mut told) = progress_records.told.lock()
+                && !told.insert(t.clone())
+            {
+                return;
+            }
             // It can quote what a CLI said.
             let t = termos_ai::redact::Redactor::new().notice(t);
             progress_records.note(format!("{progress_id}: {t}"));

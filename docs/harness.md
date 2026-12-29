@@ -333,7 +333,8 @@ the harness turns it on for that run, whatever the project's settings say:
 
 - commands write only in the project folder and in `claude-writable`;
 - they reach only the hosts in `claude-hosts`, so without any they have no
-  network;
+  network ([Claude Code itself](#what-it-reaches-on-the-network) also reaches what
+  it needs);
 - `.git` is read-only for them: TermOS makes the commits;
 - they cannot read Claude Code's own sign-in, those of your other accounts, Codex
   and Gemini, nor `.claude.json`, where keys of MCP servers can be, nor
@@ -416,6 +417,7 @@ inside.
   The task's log names them.
 - **TermOS's MCP server** is not there for Claude Code's tasks, in the sandbox or not:
   with it a task could run commands in a window, outside of every sandbox.
+- **It reaches listed addresses only:** [see below](#what-it-reaches-on-the-network).
 
 It needs Claude Code 2.1.348 or newer and bubblewrap 0.5 or newer, and on Ubuntu
 24.04 [your leave](agents.md#on-ubuntu). TermOS tries it
@@ -424,7 +426,7 @@ task's log how it ran.
 
 | `claude-box` | The sandbox works | It does not |
 | --- | --- | --- |
-| `"auto"` | used | Claude Code runs without it, and the log says why |
+| `"auto"` | used | Claude Code runs without it, with an open network, and the log says why |
 | `"required"` | used | Claude Code gets no task at all; the next backend does |
 | `"off"` | not used | not used |
 
@@ -440,7 +442,9 @@ task's log how it ran.
   as it also keeps the commands from the network and your sign-in;
 - Claude Code did not begin in it. The task then starts once more without, and this
   Claude Code gets no such sandbox until TermOS starts again. A task that began is
-  never run twice for this.
+  never run twice for this. Nor is one that was refused an address, or whose
+  account's settings, hooks or skills changed during an earlier run: outside, that
+  would count. Such a task fails, and says why.
 
 **What hooks, servers and tools can miss in it:**
 
@@ -450,16 +454,17 @@ task's log how it ran.
 | Variables with secrets, such as `GITHUB_TOKEN` | name them in `claude-env` (commands then get them too) |
 | Folders elsewhere that links in the account's folder lead to, such as `projects` on another disk: its conversations are not saved there. The log names them | name the folders in `claude-writable` |
 | What a hook saves in `CLAUDE_ENV_FILE` when a session starts, once TermOS sends a task back into the same conversation | let that hook run for `resume` too |
+| An address that is not listed. The log names it | name the host in `claude-hosts` (your commands may then reach it too) |
 | Plugins that write to their own folder (`plugins/data`), programs of Windows (WSL), `gh`, `aws`, `ssh`, Docker, D-Bus, the ssh-agent, a database's socket | `claude-box = "off"` |
 
 The log also names the MCP servers that did not start.
 
 **What it does not do:**
 
-- **The network is open.** Claude Code needs it, and TermOS cannot limit it to some
-  hosts yet. What a hook or a server can read, it can send anywhere: the project,
-  this account's sign-in, and most of your home folder, which stays readable
-  because your tools live there. Servers on this computer can be reached too.
+- **It does not look at what is sent.** What a hook or a server can read, it can
+  send to every host that is allowed: the project, this account's sign-in, and most
+  of your home folder, which stays readable because your tools live there. So: fewer
+  places, not "nothing leaks".
 - **What is read-only in a folder that is writable is no wall.** Claude Code's own
   sandbox needs a right (user namespaces) with which a hook or a server can move
   such a file aside and put another in its place. Its commands cannot. After each
@@ -476,11 +481,75 @@ The log also names the MCP servers that did not start.
   of yours saves as a new file while it works. A socket that is made later in a
   folder that is not hidden can be used, such as `/run/docker.sock` when you start
   Docker.
-- **`"auto"` gives way** when the sandbox does not start, also when an earlier run
-  is to blame for that. Only `"required"` never does.
+- **`"auto"` gives way** when the sandbox does not start, or Claude Code does not begin
+  in it, also when a hook of yours or an earlier run is to blame for that. The limit on
+  addresses goes with it. Only `"required"` never does.
 - **On kernels before 6.12** some sockets without a file, such as an X server's, can
   still be reached.
 - Codex has a sandbox of its own, and this one is not put around it.
+
+### What it reaches on the network
+
+In [TermOS's sandbox](#termoss-sandbox-around-claude-code), so on Linux only, Claude
+Code and all that it starts reach these addresses and no others:
+
+- **what Claude Code needs:** `api.anthropic.com`, `platform.claude.com` (it renews
+  every sign-in there), `claude.ai` and `mcp-proxy.anthropic.com` (the connectors of
+  your account);
+- **what you allowed already:** the hosts in `claude-hosts`, the MCP servers that you
+  added to Claude Code yourself, the gateway in `ANTHROPIC_BASE_URL`, and in your own
+  Claude Code settings the pages it may read (`WebFetch(domain:…)`) and
+  `sandbox.network.allowedDomains`. What a project says about any of these does not
+  count.
+
+Every other address is refused, and nobody looks its name up. The log of the task
+names it, also when the task went well:
+
+```text
+refused: crates.io (4 times), example.org:8443. If a task needs them, add to claude-hosts under [harness]: "crates.io", "example.org:8443". Its commands may then go there too
+```
+
+| `claude-network` | |
+| --- | --- |
+| `"listed"` | as above |
+| `"record"` | everything is reached, and the log names what no list has. Use it for a day, then copy the names |
+| `"open"` | everything is reached, as before there was a limit |
+
+- **Telemetry, update checks and `api.github.com`,** which Claude Code itself asks for
+  at each start, are refused as well. The log names them once a plan, as a hook of
+  yours (`gh`, for example) can need one of them.
+- **Servers on this computer** (a model router, an MCP server) need their port:
+  `claude-hosts = ["127.0.0.1:8080"]`. Ports below 1024 cannot be reached. MCP servers
+  and gateways that you set up in Claude Code are there by themselves.
+- **Your own network:** when a name that Claude Code needs leads there, it is refused,
+  until you name it in `claude-hosts`. A name that leads to this computer, or to where
+  clouds keep their machines' keys, is always refused.
+- **Behind a company's proxy** TermOS goes on through the one that your environment
+  or your account's Claude Code settings name. Its password does not get into the
+  sandbox by variables; one that stands in Claude Code's `settings.json` can be read
+  there. That proxy looks names up itself, so where they lead is for it to judge.
+- **The network is not limited, and the log says so,** when that proxy is an
+  `https://` or a SOCKS one, when a program signs in there (`proxyAuthHelper`), or when
+  your company's settings for Claude Code name a proxy: they count more than TermOS's.
+  With `claude-box = "required"` Claude Code then gets no task, unless
+  `claude-network` is `"open"` or `"record"`.
+- **Without TermOS's sandbox** there is no limit either: when it does not start under
+  `"auto"`, and with `claude-box = "off"`.
+- **On macOS and Windows** the network is not limited: TermOS can do that on Linux
+  only. The log and `termos harness status` say so.
+
+**What does not work in there:** ssh, databases, UDP and whatever else does not ask a
+proxy; programs that take their proxy from settings of their own (git, npm, cargo); a
+dev server seen from your browser, as its port is in the sandbox; signing in by a page
+that comes back to `localhost` (do that outside).
+
+**What it does not hold:** data sent to an allowed host, and another site behind the
+same provider that is reached by the name of an allowed one.
+
+**When your account's files change during a run,** an agent can have done that. What
+they then say of hosts, MCP servers, proxies and the sign-in does not count for later
+runs, and the log says so. If it was you, name the hosts in `claude-hosts`; a proxy
+can stand in the environment of TermOS.
 
 ## Settings
 
@@ -506,9 +575,10 @@ checks = true                # run the project's lint and tests on a task before
 check-rounds = 3             # how often on one task; after the last it is merged and marked
 check-minutes = 15           # checks running longer are stopped
 claude-sandbox = "auto"      # Claude Code's sandbox for commands: auto, required or off
-claude-hosts = ["registry.npmjs.org"]    # hosts its commands may reach (default: none)
+claude-hosts = ["registry.npmjs.org"]    # hosts it and its commands may reach (default: none)
 claude-writable = ["~/.cache/sccache"]   # folders they may write to besides the project
 claude-box = "auto"          # TermOS's sandbox around Claude Code (Linux): auto, required or off
+claude-network = "listed"    # in there: listed (what it needs, and claude-hosts), record or open
 claude-env = ["GITHUB_TOKEN"]            # variables with secrets it gets all the same (default: none)
 
 # The model behind each tier, per backend. These are examples from
@@ -540,9 +610,10 @@ search = { tier = "fast", backends = ["anthropic"] }
 ```
 
 - `disabled = true` on a backend keeps it out.
-- `claude-hosts` takes the names of hosts, not URLs: `example.com`, or
-  `*.example.com` for all below it. A test that an agent wrote can send what
-  it can read to a host you allow.
+- `claude-hosts` takes the names of hosts, not URLs: `example.com`,
+  `*.example.com` for all below it, or `example.com:8080` for one port only. Claude
+  Code's own sandbox does not take `*.example.com` for `example.com` itself: name
+  both. A test that an agent wrote can send what it can read to a host you allow.
 - `claude-writable` takes whole paths (`/…` or `~/…`) of folders that exist;
   others are left out, and the task's log says so. Give it no folder that your
   shell or other programs load code from.

@@ -57,6 +57,7 @@ mod init;
 mod plugin;
 mod seatbelt;
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -353,7 +354,7 @@ fn starts(bwrap: &Path, mask: bool) -> Result<(), String> {
 }
 
 /// What network a command in the sandbox has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Network {
     /// None: no TCP at all.
     #[default]
@@ -364,6 +365,14 @@ pub enum Network {
     /// it. On macOS it is the computer's own `localhost`, others' servers
     /// included; elsewhere it is as [`Network::None`].
     Local,
+    /// As [`Network::Local`], with one way out: the helper listens at
+    /// `listen` in there and hands the listeners out through the doorway `at`
+    /// ([`crate::wall::Endpoint`]). Only bubblewrap can give it, and nothing
+    /// starts without.
+    Only {
+        listen: Vec<SocketAddr>,
+        at: PathBuf,
+    },
     /// The computer's.
     Full,
 }
@@ -516,6 +525,12 @@ pub(crate) fn build(
             "the profile requires the sandbox, and bubblewrap is not available here".into()
         }));
     }
+    let limited = matches!(spec.network, Network::Only { .. });
+    if limited && (caps.bwrap.is_none() || helper.is_none() || mode == SandboxMode::Off) {
+        return Err(SandboxError(
+            "only bubblewrap can limit the network to some addresses".into(),
+        ));
+    }
     if mode == SandboxMode::Off {
         return Ok(argv.to_vec());
     }
@@ -607,6 +622,12 @@ fn helper_line(job: &Job<'_>, boxed: bool) -> Result<Vec<String>, SandboxError> 
         _ => return Ok(argv.to_vec()),
     };
     let mut v = vec![helper.display().to_string(), "sandbox-exec".into()];
+    if let Network::Only { listen, at } = &spec.network {
+        v.extend([WALL.into(), around::target(at).display().to_string()]);
+        for a in listen {
+            v.extend(["--listen".into(), a.to_string()]);
+        }
+    }
     if let Some(cli) = job.cli {
         v.push("--scopes-only".into());
         if cli.headless {
@@ -630,7 +651,7 @@ fn helper_line(job: &Job<'_>, boxed: bool) -> Result<Vec<String>, SandboxError> 
     }
     // Landlock knows no difference between this computer and the rest: a
     // network of its own is bubblewrap's to give.
-    let alone = spec.network == Network::Local && boxed;
+    let alone = matches!(spec.network, Network::Local | Network::Only { .. }) && boxed;
     if spec.network == Network::Full || alone {
         v.push("--net".into());
     }
@@ -640,6 +661,22 @@ fn helper_line(job: &Job<'_>, boxed: bool) -> Result<Vec<String>, SandboxError> 
     v.push("--".into());
     v.extend(argv.iter().cloned());
     Ok(v)
+}
+
+/// The helper's options for a [`Network::Only`]: hand the listeners out, or
+/// only see whether that would work.
+const WALL: &str = "--wall";
+const TRY_WALL: &str = "--wall-try";
+
+/// Makes `line`, the command line of a sandbox, one for a trial start: all of
+/// it is as it will be, but the wall's one handover stays for later.
+pub fn as_trial(line: &mut [String]) {
+    let helper = line.iter().position(|w| w == "sandbox-exec");
+    if let Some(w) = helper.and_then(|h| line.get_mut(h + 1))
+        && w == WALL
+    {
+        *w = TRY_WALL.into();
+    }
 }
 
 /// A fresh folder, readable only by us, for a sandboxed command's
@@ -750,8 +787,10 @@ pub fn did_not_start(output: &str) -> bool {
 
 /// The Unix sockets that programs on this computer listen on and the user
 /// may write to, so connect to; but for those a program with `network` may
-/// ask for names ([`answers_names`]).
-pub fn listening_sockets(network: Network) -> Vec<PathBuf> {
+/// ask for names ([`answers_names`]). For a wall's doorway the folder of all of
+/// them: each is there for a moment only, and bubblewrap does not start when
+/// what it is to hide has gone.
+pub fn listening_sockets(network: &Network) -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -769,6 +808,9 @@ pub fn listening_sockets(network: Network) -> Vec<PathBuf> {
             |d: &Path| std::fs::metadata(d).is_ok_and(|m| m.uid() != me && m.mode() & 0o011 == 0);
         all.retain(|p| !p.ancestors().skip(1).any(closed));
         all.retain(|p| !answers_names(p, network));
+        let mut all: Vec<PathBuf> = all.into_iter().map(or_all_doorways).collect();
+        all.sort();
+        all.dedup();
         all
     }
     #[cfg(not(target_os = "linux"))]
@@ -778,16 +820,28 @@ pub fn listening_sockets(network: Network) -> Vec<PathBuf> {
     }
 }
 
+/// The folder of the doorways where `socket` is one of them
+/// (`…/claude-box/RUN/wall`), else itself.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn or_all_doorways(socket: PathBuf) -> PathBuf {
+    let is = socket.ends_with(crate::wall::DOORWAY);
+    let all = socket.ancestors().nth(2);
+    match all.filter(|d| is && d.ends_with(COPIES)) {
+        Some(all) => all.to_owned(),
+        None => socket,
+    }
+}
+
 /// Whether a system service that tells names listens at `socket`. Without
 /// those that know the users, a user of a company's directory (SSSD) has no
 /// name and no home folder. Those that look up hosts are only for a program
 /// with the network: without it, a question for a name can carry data out.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn answers_names(socket: &Path, network: Network) -> bool {
+fn answers_names(socket: &Path, network: &Network) -> bool {
     let users = ["/var/lib/sss/pipes", "/run/systemd/userdb"];
     let hosts = ["/run/nscd", "/var/run/nscd", "/run/systemd/resolve"];
     let at = |all: &[&str]| all.iter().any(|d| socket.starts_with(d));
-    at(&users) || network == Network::Full && at(&hosts)
+    at(&users) || *network == Network::Full && at(&hosts)
 }
 
 /// The paths of the listening sockets in the text of `/proc/net/unix`: `Num:
@@ -833,10 +887,13 @@ pub fn private_folders(
 }
 
 /// Where the harness keeps the copies of `.claude.json` that its sandboxed
-/// Claude Codes work with: there can be keys in them.
+/// Claude Codes work with, as there can be keys in them, and the doorways of
+/// their networks.
 pub fn state_copies(paths: &termos_core::paths::Paths) -> PathBuf {
-    paths.runtime_dir.join("claude-box")
+    paths.runtime_dir.join(COPIES)
 }
+
+const COPIES: &str = "claude-box";
 
 /// The same for an agent CLI in the sandbox, whose own sign-in is among them
 /// (`account`: its folder), and whose TermOS MCP server reads runs. (It
@@ -881,6 +938,9 @@ pub fn private_from_clis(
 /// ([`around`]): of Landlock only the scopes, the calls such a program needs,
 /// and the environment as it is.
 /// `--tell`: say so on stderr just before it begins.
+///
+/// `--wall PATH --listen ADDRESS…` comes first of all: it hands listeners out
+/// ([`Network::Only`]), and any failure ends the helper.
 pub fn helper_main(args: &[String]) -> i32 {
     let mut writable = Vec::new();
     let mut readable = Vec::new();
@@ -891,6 +951,7 @@ pub fn helper_main(args: &[String]) -> i32 {
     let mut keep_env = false;
     let (mut scopes_only, mut tell) = (false, false);
     let mut tmp: Option<PathBuf> = None;
+    let (mut wall, mut listen) = (None, Vec::new());
     let mut rest: &[String] = &[];
     // Only what `--probe` starts asks this.
     #[cfg(target_os = "macos")]
@@ -947,6 +1008,15 @@ pub fn helper_main(args: &[String]) -> i32 {
                     tmp = Some(PathBuf::from(p));
                 }
             }
+            WALL | TRY_WALL => {
+                let give = args[i] == WALL;
+                i += 1;
+                wall = Some((args.get(i).map(PathBuf::from), give));
+            }
+            "--listen" => {
+                i += 1;
+                listen.push(args.get(i).and_then(|a| a.parse::<SocketAddr>().ok()));
+            }
             "--" => {
                 rest = &args[i + 1..];
                 break;
@@ -961,6 +1031,14 @@ pub fn helper_main(args: &[String]) -> i32 {
     if !probe && rest.is_empty() {
         eprintln!("termos sandbox-exec: nothing to run");
         return 2;
+    }
+    // Before Landlock and the filter, which could forbid it, and before the
+    // program, which must not reach the doorway.
+    if let Some((at, give)) = wall
+        && let Err(e) = hand_out(at, listen, give)
+    {
+        eprintln!("termos sandbox-exec: the way out through TermOS cannot be made: {e}");
+        return 126;
     }
     #[cfg(windows)]
     {
@@ -977,6 +1055,33 @@ pub fn helper_main(args: &[String]) -> i32 {
             return scoped_main(tell, rest);
         }
         unix_main(probe, &writable, net, keep_env, tmp.as_deref(), rest)
+    }
+}
+
+/// The helper's part of a [`Network::Only`].
+fn hand_out(
+    at: Option<PathBuf>,
+    listen: Vec<Option<SocketAddr>>,
+    give: bool,
+) -> std::io::Result<()> {
+    let listen: Option<Vec<SocketAddr>> = listen.into_iter().collect();
+    let (Some(at), Some(listen)) = (at, listen.filter(|l| !l.is_empty())) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use termos_core::local::handover;
+        let how = if give {
+            handover::give
+        } else {
+            handover::knock
+        };
+        how(&at, &listen)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (at, listen, give);
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -1590,6 +1695,60 @@ mod tests {
         assert_eq!(line(&bubblewrap(), Network::Full), (true, true));
         assert_eq!(line(&none, Network::Local), (false, false));
         assert_eq!(line(&none, Network::Full), (false, true));
+
+        // With a way out it is no less than that, or nothing.
+        let only = Network::Only {
+            listen: vec!["127.0.0.1:61080".parse().expect("an address")],
+            at: canonical(dir.path()).join("wall"),
+        };
+        std::fs::write(dir.path().join("wall"), "").expect("write");
+        let s = Spec {
+            network: only,
+            ..spec(dir.path())
+        };
+        let argv = |caps: &Capabilities, mode, helper| wrap(&s, caps, mode, helper, &["x".into()]);
+        let at = canonical(dir.path()).join("wall").display().to_string();
+        let mut made = argv(&bubblewrap(), SandboxMode::Auto, Some(&*helper)).expect("wrapped");
+        let text = made.join(" ");
+        assert!(!text.contains("--share-net"), "{text}");
+        assert!(text.contains(&format!("--bind {at} {at}")), "{text}");
+        let wall = format!("sandbox-exec --wall {at} --listen 127.0.0.1:61080 --write ");
+        assert!(text.contains(&wall), "{text}");
+        assert!(text.contains(" --net "), "{text}");
+        as_trial(&mut made);
+        assert!(made.join(" ").contains("sandbox-exec --wall-try "));
+        for (caps, mode, helper) in [
+            (&none, SandboxMode::Auto, Some(&*helper)),
+            (&bubblewrap(), SandboxMode::Off, Some(&*helper)),
+            (&bubblewrap(), SandboxMode::Auto, None),
+            (&Capabilities::none(), SandboxMode::Auto, Some(&*helper)),
+        ] {
+            assert!(argv(caps, mode, helper).is_err(), "{mode:?}");
+        }
+    }
+
+    /// What the program would do without it goes somewhere else.
+    #[test]
+    fn a_helper_without_its_doorway_starts_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let made = dir.path().join("made");
+        let door = dir.path().join("wall").display().to_string();
+        let run = |options: &[&str]| {
+            let made = made.display().to_string();
+            let mut args: Vec<String> = options.iter().map(|o| (*o).to_owned()).collect();
+            args.extend(["--".into(), "touch".into(), made]);
+            helper_main(&args)
+        };
+        for options in [
+            &["--wall", &door, "--listen", "127.0.0.1:0"][..],
+            &["--wall", &door],
+            &["--wall", &door, "--listen", "here"],
+            &["--wall"],
+            &["--wall-try", &door, "--listen", "127.0.0.1:0"],
+        ] {
+            assert_ne!(run(options), 0, "{options:?}");
+        }
+        assert!(!made.exists());
     }
 
     #[test]
@@ -1654,6 +1813,25 @@ nonsense
             [Path::new("/run/a b.sock"), Path::new("/run/udev/control")]
         );
         assert!(parse_listening("").is_empty());
+    }
+
+    /// It has gone by the time that bubblewrap comes to it.
+    #[test]
+    fn a_doorway_is_hidden_with_its_folder() {
+        for (socket, hidden) in [
+            (
+                "/run/user/1/termos/claude-box/7-x/wall",
+                "/run/user/1/termos/claude-box",
+            ),
+            (
+                "/run/user/1/termos/claude-box/wall",
+                "/run/user/1/termos/claude-box/wall",
+            ),
+            ("/home/me/x/y/wall", "/home/me/x/y/wall"),
+            ("/run/user/1/bus", "/run/user/1/bus"),
+        ] {
+            assert_eq!(or_all_doorways(socket.into()), Path::new(hidden));
+        }
     }
 
     /// A bubblewrap that does not start here says why, and that is shown.

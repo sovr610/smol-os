@@ -12,6 +12,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use termos_core::config::agents::{ProfileConfig, Rule, SandboxMode, ToolRules};
+use termos_core::hosts::{Host, HostRule, Target};
 
 /// Classes of tool call, each with a rule in the profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,7 +122,8 @@ pub struct Policy {
     pub write_paths: Vec<PathBuf>,
     allow_commands: Vec<String>,
     deny_commands: Vec<String>,
-    domains: Vec<String>,
+    /// `None`: the profile names none. One that cannot be read covers nothing.
+    domains: Option<Vec<HostRule>>,
     pub mcp_servers: Vec<String>,
     pub sandbox: SandboxMode,
     /// Paths that are never read or written by file tools (the secrets
@@ -220,11 +222,10 @@ impl Policy {
                 .map(|c| normalize(c))
                 .collect(),
             deny_commands: profile.deny_commands.iter().map(|c| normalize(c)).collect(),
-            domains: profile
-                .domains
-                .iter()
-                .map(|d| d.to_ascii_lowercase())
-                .collect(),
+            domains: (!profile.domains.is_empty()).then(|| {
+                let all = profile.domains.iter();
+                all.filter_map(|d| HostRule::parse(d).ok()).collect()
+            }),
             mcp_servers: profile.mcp_servers.clone(),
             sandbox: profile.sandbox,
             forbidden: forbidden.iter().map(|p| canonical(p)).collect(),
@@ -319,8 +320,11 @@ impl Policy {
                 if self.rules.network == Rule::Deny {
                     return Decision::Deny("the profile denies network access".into());
                 }
-                let listed = self.domains.iter().any(|d| domain_matches(d, host));
-                if !self.domains.is_empty() && !listed {
+                // No port is known here, so an entry with one covers nothing.
+                let to = Host::parse(host).map(|host| Target { host, port: 0 });
+                let covers = |d: &HostRule| to.as_ref().is_ok_and(|t| d.covers(t));
+                let listed = self.domains.iter().flatten().any(covers);
+                if self.domains.is_some() && !listed {
                     return Decision::Deny(format!("{host} is not in the profile's domains"));
                 }
                 if listed && self.rules.network == Rule::Allow {
@@ -411,16 +415,6 @@ fn always_ask(why: &str) -> Decision {
     Decision::Ask {
         why: why.to_owned(),
         remember: false,
-    }
-}
-
-/// `*.example.com` covers subdomains (and the domain itself);
-/// `example.com` only itself.
-fn domain_matches(pattern: &str, host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    match pattern.strip_prefix("*.") {
-        Some(base) => host == base || host.ends_with(&format!(".{base}")),
-        None => host == pattern,
     }
 }
 
@@ -1561,6 +1555,15 @@ mod tests {
         assert!(matches!(fetch("doc.rust-lang.org"), Decision::Allow(_)));
         assert!(matches!(fetch("docs.rs"), Decision::Allow(_)));
         assert!(matches!(fetch("evil.example"), Decision::Deny(_)));
+        // Entries that nobody can read are no reason to open it.
+        let typo = ProfileConfig {
+            domains: vec!["https://docs.rs".into()],
+            ..ProfileConfig::default()
+        };
+        let typo = policy(dir.path(), typo, Confinement::Full);
+        let host = "docs.rs".to_owned();
+        let said = typo.decide(&Action::Fetch { host }, &a);
+        assert!(matches!(said, Decision::Deny(_)));
         let open = policy(dir.path(), ProfileConfig::default(), Confinement::Full);
         assert!(asks_always(&open.decide(
             &Action::Fetch {

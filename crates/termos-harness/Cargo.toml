@@ -22,6 +22,7 @@ ratatui-core.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 termos-ai.workspace = true
 termos-core.workspace = true

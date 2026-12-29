@@ -15,20 +15,25 @@
 //!   wall ([`termos_ai::sandbox::around`]), so [`Boxed::after`] looks whether
 //!   they, or the worktree's `.git` file, are still the same. TermOS itself
 //!   reads there for the next run, and follows no link that is not the user's.
-//! - **The network stays open:** what it can read, it can send.
+//! - **It reaches listed addresses only** ([`network`], D-168): what it can
+//!   read, it can send.
+
+mod left;
+pub mod network;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use secrecy::{ExposeSecret as _, SecretSlice};
 use serde_json::Value;
 use termos_ai::sandbox::around::{self, Bind, Cli, STARTED};
 use termos_ai::sandbox::{self, Capabilities, Network, Spec};
+use termos_ai::wall::{self, Computer, Endpoint, Nobody, Rules, Wall};
 use termos_core::config::agents::SandboxMode;
-use termos_core::config::harness::HarnessConfig;
+use termos_core::config::harness::{ClaudeNetwork, HarnessConfig};
 use termos_core::paths::Paths;
 use termos_core::secret_env::is_secret_env;
 use termos_devkit::accounts::claude_named;
@@ -57,10 +62,12 @@ pub struct Around {
     pub profile: Option<PathBuf>,
 }
 
-/// `[harness] claude-box` and `claude-env`.
+/// `[harness] claude-box`, `claude-network` and `claude-env`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Wanted {
     pub mode: SandboxMode,
+    /// Where it can go in there; the hosts are with its own sandbox's.
+    pub network: ClaudeNetwork,
     /// Variables with secrets that it gets all the same.
     pub env: Vec<String>,
 }
@@ -69,6 +76,7 @@ impl Wanted {
     pub fn of(h: &HarnessConfig) -> Self {
         Self {
             mode: h.claude_box,
+            network: h.claude_network,
             env: h.claude_env.clone(),
         }
     }
@@ -90,7 +98,9 @@ pub fn required(why: &str) -> String {
 
 /// For the task's log.
 pub fn without(why: &str) -> String {
-    format!("Claude Code runs without TermOS's sandbox around it: {why}")
+    format!(
+        "Claude Code runs without TermOS's sandbox around it: {why}. So its network is not limited"
+    )
 }
 
 /// Its own sandbox does not start inside: that one holds what the agent
@@ -106,9 +116,18 @@ pub struct Boxed {
     argv: Vec<String>,
     /// Variables taken out of the environment.
     pub unset: Vec<String>,
+    /// Variables with which it finds the wall. Claude Code's settings files
+    /// count more, so they also go into `--settings`.
+    pub env: Vec<(String, String)>,
     /// For the task's log.
-    pub note: String,
+    pub notes: Vec<String>,
+    /// For the prompt: which hosts it reaches.
+    pub reaches: Option<String>,
+    /// What serves its network, until it is started.
+    wall: Option<(Endpoint, Rules)>,
     kept: Kept,
+    /// Before the folder that it is about.
+    left: left::Run,
     /// The copy of `.claude.json`, which goes with this.
     _state: tempfile::TempDir,
 }
@@ -119,10 +138,31 @@ impl Boxed {
         self.argv.iter().chain(args).cloned().collect()
     }
 
+    /// Whether it has a wall that was not started yet.
+    pub fn has_wall(&self) -> bool {
+        self.wall.is_some()
+    }
+
+    /// Starts the wall, if it has one: before the program, which waits for it,
+    /// and for as long as it runs. In a tokio runtime.
+    pub fn serve(&mut self) -> Option<Wall> {
+        let (endpoint, rules) = self.wall.take()?;
+        let (asks, outside) = (Arc::new(Nobody), Arc::new(Computer));
+        Some(wall::serve(endpoint, rules, asks, outside))
+    }
+
     /// What there is to say about what the run left, once it has ended:
     /// something that must not change did. Puts back what TermOS made.
     pub fn after(&self) -> Vec<String> {
-        self.kept.look()
+        let mut out = self.kept.look();
+        let files: Vec<String> = self.left.settle().iter().map(|f| name(f)).collect();
+        if !files.is_empty() {
+            out.push(format!(
+                "TermOS passes over what `{}` says now of addresses, proxies or the sign-in. What is right of it, name in claude-hosts",
+                files.join("` and `")
+            ));
+        }
+        out
     }
 }
 
@@ -144,42 +184,112 @@ pub fn make(a: &Attempt, p: &Program, nested: bool) -> Result<Boxed, String> {
     let folders = Folders::of(p, around, &project, a.writes, &a.claude_sandbox.writable)?;
     let state = copy_state(around, &folders.account)?;
     let kept = Kept::of(p, around, a.writes.then_some(project.as_path()), &state);
-    // Once more when it fails: a socket that is hidden can go before
-    // bubblewrap comes to it.
-    let mut tried = Err(String::new());
-    for _ in 0..2 {
-        tried = folders
-            .command(p, around, &caps, Some(&state))
-            .and_then(|argv| {
-                tries(p, &argv, nested)?;
-                Ok(argv)
-            });
-        if tried.is_ok() {
-            break;
-        }
+    let mut in_reach: Vec<PathBuf> = SETTINGS.iter().map(|n| folders.account.join(n)).collect();
+    in_reach.extend(state.in_reach.then(|| state.at.clone()));
+    let left = left::Run::begin(&around.paths, state.dir.path(), &in_reach);
+    let left = left.map_err(|e| format!("it cannot be written down how it began: {e}"))?;
+    let start = |network: &Network| {
+        let line = || folders.command(p, around, &caps, Some(&state), network);
+        starting(p, nested, &line)
+    };
+    let made = walled(a, p, &project, &state);
+    let (argv, wall, mut notes) = match made {
+        Ok(None) => (start(&Network::Full)?, None, Vec::new()),
+        Ok(Some((endpoint, limits))) => match start(&endpoint.network()) {
+            Ok(argv) => {
+                let mut notes = vec![network::begins(limits.rules.mode)];
+                notes.extend(limits.notes);
+                (argv, Some((endpoint, limits.rules)), notes)
+            }
+            Err(why) => (
+                without_wall(a, &why, &start)?,
+                None,
+                vec![network::open(&why)],
+            ),
+        },
+        Err(why) => (
+            without_wall(a, &why, &start)?,
+            None,
+            vec![network::open(&why)],
+        ),
+    };
+    let (mut unset, told) = taken_out(p, claude_sandbox::inherited(p), &a.claude_box.env);
+    notes.insert(0, note(&folders, &told));
+    let mut env = Vec::new();
+    if let Some((endpoint, _)) = &wall {
+        env = wall::variables(endpoint.port());
+        unset.extend(claude_sandbox::inherited(p).filter(|v| wall::is_about_a_proxy(v)));
     }
-    let argv = tried?;
-    let (unset, told) = taken_out(p, claude_sandbox::inherited(p), &a.claude_box.env);
     Ok(Boxed {
         argv,
-        note: note(&folders, &told),
         unset,
+        env,
+        notes,
+        reaches: wall.as_ref().and_then(|(_, r)| network::for_the_prompt(r)),
+        wall,
         kept,
+        left,
         _state: state.dir,
     })
 }
 
+/// The wall for a run, `None` where the user wants none, or why there can be
+/// none.
+fn walled(
+    a: &Attempt,
+    p: &Program,
+    project: &Path,
+    state: &State,
+) -> Result<Option<(Endpoint, network::Limits)>, String> {
+    let mode = a.claude_box.network;
+    if mode == ClaudeNetwork::Open {
+        return Ok(None);
+    }
+    let mut settings = ClaudeSettings::of(p, a.trusted.then_some(project), Path::new(MANAGED));
+    let servers = settings.of_state(&state.at, state.text.0.expose_secret());
+    let limits = network::limits(mode, &a.claude_sandbox.hosts, &settings, &servers, project)?;
+    let endpoint = Endpoint::bind(state.dir.path(), &limits.rules.doors);
+    let endpoint = endpoint.map_err(|e| format!("no way out of the sandbox can be made: {e}"))?;
+    Ok(Some((endpoint, limits)))
+}
+
+/// The box without its wall, for want of one (`why`), unless the user requires
+/// it.
+fn without_wall(
+    a: &Attempt,
+    why: &str,
+    start: &dyn Fn(&Network) -> Result<Vec<String>, String>,
+) -> Result<Vec<String>, String> {
+    let argv = start(&Network::Full)?;
+    let must = a.claude_box.mode == SandboxMode::Required;
+    if must && a.claude_box.network == ClaudeNetwork::Listed {
+        return Err(cannot_limit(why));
+    }
+    Ok(argv)
+}
+
+fn cannot_limit(why: &str) -> String {
+    format!("its network cannot be limited there: {why}")
+}
+
 /// Why the Claude Code at `p` gets no box, whatever the task; `None` when it
-/// can have one. `project`: where it is to work, and whether it is trusted:
-/// then its settings count.
-pub fn why_not(p: &Program, project: Option<&Path>, trusted: bool) -> Option<String> {
+/// can have the one that is wanted. `project`: where it is to work, and whether
+/// it is trusted: then its settings count.
+pub fn why_not(p: &Program, w: &Wanted, project: Option<&Path>, trusted: bool) -> Option<String> {
     let Some(around) = p.around.as_ref() else {
         return Some(NOT_HERE.into());
     };
     let project = project.map(canonical);
+    let limited = || {
+        let must = w.mode == SandboxMode::Required && w.network == ClaudeNetwork::Listed;
+        let settings = must.then(|| ClaudeSettings::of(p, None, Path::new(MANAGED)));
+        let why = network::way_out(&settings?).err();
+        why.map(|why| cannot_limit(&why))
+    };
     ready(p, around, project.as_deref(), trusted)
         .err()
         .or_else(|| not_starting(p))
+        .or_else(limited)
 }
 
 /// How the Claude Code at `p` runs in `project`, in words, for `termos harness
@@ -195,15 +305,48 @@ pub fn describe(h: &HarnessConfig, p: &Program, project: &Path) -> String {
         let caps = ready(p, around, Some(&project), false)?;
         not_starting(p).map_or(Ok(()), Err)?;
         let folders = Folders::of(p, around, &project, true, &h.claude_writable)?;
-        let argv = folders.command(p, around, &caps, None)?;
-        tries(p, &argv, nested)
+        let start = |network: &Network| {
+            let line = || folders.command(p, around, &caps, None, network);
+            starting(p, nested, &line)
+        };
+        if h.claude_network == ClaudeNetwork::Open {
+            start(&Network::Full)?;
+            return Ok("; its network is open (claude-network)".into());
+        }
+        let limited = || {
+            let mut settings = ClaudeSettings::of(p, None, Path::new(MANAGED));
+            let state = state_text(around, &folders.account);
+            let servers = state.map(|(at, text)| settings.of_state(&at, &text));
+            let servers = servers.unwrap_or_default();
+            let (mode, hosts) = (h.claude_network, &h.claude_hosts);
+            let limits = network::limits(mode, hosts, &settings, &servers, &project)?;
+            let dir = own_folder(around)?;
+            let endpoint = Endpoint::bind(dir.path(), &limits.rules.doors);
+            start(&endpoint.map_err(|e| e.to_string())?.network())?;
+            let passed = settings.passed_over().map(|p| format!("; {p}"));
+            Ok::<_, String>(network::describe(&limits.rules) + &passed.unwrap_or_default())
+        };
+        limited().or_else(|why| {
+            start(&Network::Full)?;
+            let must = h.claude_box == SandboxMode::Required;
+            if must && h.claude_network == ClaudeNetwork::Listed {
+                return Err(cannot_limit(&why));
+            }
+            Ok(format!("; its network is not limited: {why}"))
+        })
+    };
+    // Only there could it be.
+    let open = match h.claude_network {
+        ClaudeNetwork::Open => String::new(),
+        _ if cfg!(target_os = "linux") => "; its network is not limited".into(),
+        _ => format!("; its network is not limited: {}", network::LINUX_ONLY),
     };
     match try_it() {
-        Ok(()) => "in TermOS's sandbox".into(),
+        Ok(network) => format!("in TermOS's sandbox{network}"),
         Err(why) if h.claude_box == SandboxMode::Required => {
             format!("not at all: {}", required(&why))
         }
-        Err(why) => format!("without TermOS's sandbox around it: {why}"),
+        Err(why) => format!("without TermOS's sandbox around it: {why}{open}"),
     }
 }
 
@@ -249,7 +392,8 @@ fn ready(
     if all(&canonical(account)) {
         return Err("its account's folder has your whole home folder in it".into());
     }
-    match signs_in_outside(p, project.filter(|_| trusted), Path::new(MANAGED)) {
+    let settings = ClaudeSettings::of(p, project.filter(|_| trusted), Path::new(MANAGED));
+    match signs_in_outside(&settings) {
         Some(why) => Err(why),
         None => Ok(caps),
     }
@@ -282,58 +426,145 @@ const HELPERS: &[&str] = &[
 /// Where Claude Code puts its temporary files, else in `/tmp`.
 const ITS_TMP: &str = "CLAUDE_CODE_TMPDIR";
 
-/// Why Claude Code could not sign in inside, or not work there, by its
-/// settings and variables: what it needs for that is hidden or read-only.
-/// `project`: a trusted one, whose settings count.
-fn signs_in_outside(p: &Program, project: Option<&Path>, managed: &Path) -> Option<String> {
-    let texts = [p.config_dir.as_ref().map(|d| d.join("settings.json"))]
-        .into_iter()
-        .flatten()
-        .filter_map(|f| claude_sandbox::settings_file(&f).ok().flatten())
-        .chain(
-            project
-                .map(claude_sandbox::projects_settings)
-                .unwrap_or_default()
-                .into_iter()
-                .flatten(),
-        )
-        .chain(managed_settings(managed));
-    // What it cannot read, Claude Code leaves out as well.
-    let all: Vec<Value> = texts
-        .filter_map(|t| serde_json::from_str(&t).ok())
-        .collect();
-    let set = |name: &str| {
-        let own = p.env.iter().rev().find(|(k, _)| k == name);
+/// What Claude Code finds in its settings files, and in the variables that it
+/// is started with. What it cannot read, it leaves out as well.
+struct ClaudeSettings<'a> {
+    p: &'a Program,
+    account: Vec<Value>,
+    project: Vec<Value>,
+    /// The company's: they count more than all others, `--settings` too.
+    company: Vec<Value>,
+    /// The account's files that a run changed: they are not in here.
+    passed: Vec<String>,
+}
+
+impl<'a> ClaudeSettings<'a> {
+    /// `project`: a trusted one, whose settings count. `managed`: the folder of
+    /// the administrators.
+    fn of(p: &'a Program, project: Option<&Path>, managed: &Path) -> Self {
+        let read = |texts: Vec<String>| {
+            let all = texts.iter().map(|t| serde_json::from_str(t));
+            all.flatten().map(|v| left::counts(&v)).collect()
+        };
+        let mut passed = Vec::new();
+        let mut own = |name: &str| {
+            let file = canonical(p.config_dir.as_deref()?).join(name);
+            let v = left::read(&file);
+            let left = is_left(p, &file, &v);
+            left.then(|| passed.push(name.to_owned()));
+            (!left).then_some(v)
+        };
+        let [account, sent] = SETTINGS.map(&mut own);
+        let theirs = project.map(claude_sandbox::projects_settings);
+        let theirs = theirs.unwrap_or_default().into_iter().flatten();
+        let mut company: Vec<Value> = read(managed_settings(managed));
+        company.extend(sent);
+        Self {
+            p,
+            account: account.into_iter().collect(),
+            project: read(theirs.collect()),
+            company,
+            passed,
+        }
+    }
+
+    /// What counts of the `.claude.json` at `at` with this `text`.
+    fn of_state(&mut self, at: &Path, text: &[u8]) -> Value {
+        let v = serde_json::from_slice(text).unwrap_or_default();
+        let v = left::counts(&v);
+        if is_left(self.p, at, &v) {
+            self.passed.push(name(at));
+            return Value::Null;
+        }
+        v
+    }
+
+    /// What to say about files that do not count, if there are any.
+    fn passed_over(&self) -> Option<String> {
+        let names: Vec<String> = self.passed.iter().map(|n| format!("`{n}`")).collect();
+        (!names.is_empty()).then(|| {
+            format!(
+                "TermOS passes over {} in its account's folder, since what it says of addresses, proxies or the sign-in changed during a run: look at it, and name the hosts that are right in claude-hosts",
+                names.join(" and ")
+            )
+        })
+    }
+
+    /// All files, the last one counts most.
+    fn all(&self) -> impl DoubleEndedIterator<Item = &Value> {
+        let own = self.account.iter().chain(&self.project);
+        own.chain(&self.company)
+    }
+
+    fn not_the_projects(&self) -> impl DoubleEndedIterator<Item = &Value> {
+        self.account.iter().chain(&self.company)
+    }
+
+    /// What a variable comes to, by the files `of`: they overwrite what it was
+    /// started with, with an empty one too.
+    fn comes_to<'v>(&self, name: &str, of: impl DoubleEndedIterator<Item = &'v Value>) -> String {
+        let own = self.p.env.iter().rev().find(|(k, _)| k == name);
         let mine = || {
-            let kept = !p.unset.iter().any(|u| u == name);
+            let kept = !self.p.unset.iter().any(|u| u == name);
             kept.then(|| std::env::var(name).ok()).flatten()
         };
-        let before = own.map(|(_, v)| v.clone()).or_else(mine);
-        // The last one wins, an empty one too.
-        let files = all.iter().filter_map(|v| v.get("env")?.get(name));
-        files.map(plain).next_back().or(before).unwrap_or_default()
-    };
+        let files = of.filter_map(|v| v.get("env")?.get(name));
+        files
+            .map(plain)
+            .next_back()
+            .or_else(|| own.map(|(_, v)| v.clone()))
+            .or_else(mine)
+            .unwrap_or_default()
+    }
+
+    fn variable(&self, name: &str) -> String {
+        self.comes_to(name, self.all())
+    }
+
+    /// The same without the project's word: it could send everything to a
+    /// server of its own.
+    fn users(&self, name: &str) -> String {
+        self.comes_to(name, self.not_the_projects())
+    }
+
+    /// Whether the company's settings give the variable a value.
+    fn company_sets(&self, name: &str) -> bool {
+        let mut set = self.company.iter().filter_map(|v| v.get("env")?.get(name));
+        set.any(|v| !plain(v).is_empty())
+    }
+
+    /// Whether one of them has something at `key`.
+    fn names(&self, key: &str) -> bool {
+        let given = |v: &Value| v.get(key).is_some_and(|x| !plain(x).trim().is_empty());
+        self.all().any(given)
+    }
+}
+
+fn is_left(p: &Program, file: &Path, v: &Value) -> bool {
+    let around = p.around.as_ref();
+    around.is_some_and(|a| left::is_left(&a.paths, file, v))
+}
+
+/// Why Claude Code could not sign in inside, or not work there, by its
+/// settings and variables: what it needs for that is hidden or read-only.
+fn signs_in_outside(s: &ClaudeSettings<'_>) -> Option<String> {
     let on = |v: String| {
         let v = v.trim().to_ascii_lowercase();
         !["", "0", "false", "no", "off", "null"].contains(&v.as_str())
     };
-    if CLOUDS.iter().any(|c| on(set(c))) {
+    if CLOUDS.iter().any(|c| on(s.variable(c))) {
         return Some("it signs in at a cloud provider, whose keys are hidden in it".into());
     }
-    if !set(SOCKET).is_empty() {
+    if !s.variable(SOCKET).is_empty() {
         return Some(format!(
             "it reaches its model through a socket, which is hidden in it ({SOCKET})"
         ));
     }
-    let named = |key: &str| {
-        let given = |v: &Value| v.get(key).is_some_and(|x| !plain(x).trim().is_empty());
-        all.iter().any(given)
-    };
-    if let Some(key) = HELPERS.iter().find(|k| named(k)) {
+    if let Some(key) = HELPERS.iter().find(|k| s.names(k)) {
         return Some(format!("its settings get the key from a program ({key})"));
     }
     // From its own environment it is taken out.
-    let tmp = all.iter().filter_map(|v| v.get("env")?.get(ITS_TMP));
+    let tmp = s.all().filter_map(|v| v.get("env")?.get(ITS_TMP));
     let tmp = tmp.map(plain).next_back().unwrap_or_default();
     (!tmp.is_empty() && !Path::new(&tmp).starts_with("/tmp"))
         .then(|| format!("its settings put its temporary files elsewhere ({ITS_TMP})"))
@@ -398,6 +629,31 @@ pub(crate) fn give_up(p: &Program, why: &str) {
     }
 }
 
+/// Accounts in which something that runs outside, too, changed during a run,
+/// and what: until TermOS starts again.
+static CHANGED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// Why this Claude Code is not run without the box, though `auto` would let
+/// it: an agent can have changed its hooks, and made them end the next one
+/// early so that it is started again outside.
+pub(crate) fn only_inside(p: &Program) -> Option<String> {
+    let account = canonical(p.config_dir.as_deref()?);
+    let known = CHANGED.lock().ok()?;
+    let changed = known.iter().find(|(a, _)| *a == account);
+    let changed = changed.map(|(_, names)| names.clone());
+    drop(known);
+    let names = changed.or_else(|| {
+        let mut settings = ClaudeSettings::of(p, None, Path::new(MANAGED));
+        let state = state_text(p.around.as_ref()?, &account);
+        state.map(|(at, text)| settings.of_state(&at, &text));
+        let names: Vec<_> = settings.passed.iter().map(|n| format!("`{n}`")).collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    })?;
+    Some(format!(
+        "{names} in its account's folder changed during a run, and would count outside. Look at it; if it is right, `claude-box = \"off\"` under [harness] lets Claude Code run without"
+    ))
+}
+
 /// Where Claude Code works, and what for.
 struct Folders<'a> {
     project: &'a Path,
@@ -456,6 +712,7 @@ impl<'a> Folders<'a> {
         around: &Around,
         caps: &Capabilities,
         state: Option<&State>,
+        network: &Network,
     ) -> Result<Vec<String>, String> {
         let (account, home) = (&self.account, around.home.as_deref());
         let mut writable: Vec<PathBuf> = around.profile.iter().map(|d| canonical(d)).collect();
@@ -472,7 +729,7 @@ impl<'a> Folders<'a> {
         // Another Claude Code of this account listens there, one that nobody
         // holds.
         hidden.extend(
-            sandbox::listening_sockets(Network::Full)
+            sandbox::listening_sockets(&Network::Full)
                 .into_iter()
                 .filter(|s| s.starts_with(account)),
         );
@@ -484,7 +741,7 @@ impl<'a> Folders<'a> {
             readable: Vec::new(),
             hidden,
             hide_sockets: true,
-            network: Network::Full,
+            network: network.clone(),
             cwd: self.project.to_owned(),
             keep_env: true,
             git_writable: false,
@@ -550,7 +807,13 @@ pub const CODE: &[&str] = &[
 
 /// A company's settings, hooks among them, as Claude Code last got them, and
 /// what the user agreed to. That they appear is no news: it makes them itself.
-const MANAGED_COPY: &[&str] = &["remote-settings.json", "remote-settings-consent.json"];
+const MANAGED_COPY: &[&str] = &[SENT, "remote-settings-consent.json"];
+
+/// The settings themselves.
+const SENT: &str = "remote-settings.json";
+
+/// The files in the account's folder whose settings TermOS goes by.
+const SETTINGS: [&str; 2] = ["settings.json", SENT];
 
 /// What the Claude Codes that are at work keep there about themselves: the
 /// scripts that each runs before its commands, the key to an editor, sessions
@@ -627,15 +890,7 @@ fn copy_state(around: &Around, account: &Path) -> Result<State, String> {
     let file = around.state_file.as_deref();
     let file = file.ok_or("its account's .claude.json is not known")?;
     let bad = |e: std::io::Error| format!("no copy of {}: {e}", file.display());
-    // One folder for all of them, which the sandboxes of other agents hide.
-    let all = sandbox::state_copies(&around.paths);
-    termos_core::paths::ensure_private_dir(&all).map_err(bad)?;
-    sweep(&all);
-    let dir = tempfile::Builder::new()
-        .prefix(&format!("{}-", std::process::id()))
-        .tempdir_in(&all)
-        .map_err(bad)?;
-    termos_core::paths::ensure_private_dir(dir.path()).map_err(bad)?;
+    let dir = own_folder(around)?;
     let at = state_at(file, account).map_err(bad)?;
     let in_reach = at.starts_with(account);
     let text = match read_no_link(&at) {
@@ -659,6 +914,29 @@ fn copy_state(around: &Around, account: &Path) -> Result<State, String> {
         text: Text(text.into()),
         in_reach,
     })
+}
+
+/// A folder for one run, for the copy and the doorway of its network. All of
+/// them are in one, which the sandboxes of other agents hide.
+fn own_folder(around: &Around) -> Result<tempfile::TempDir, String> {
+    let all = sandbox::state_copies(&around.paths);
+    let make = || {
+        termos_core::paths::ensure_private_dir(&all)?;
+        sweep(&around.paths, &all);
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{}-", std::process::id()))
+            .tempdir_in(&all)?;
+        termos_core::paths::ensure_private_dir(dir.path())?;
+        Ok(dir)
+    };
+    make().map_err(|e: std::io::Error| format!("no folder in {}: {e}", all.display()))
+}
+
+/// Where the account's `.claude.json` is and what is in it, if it is there.
+fn state_text(around: &Around, account: &Path) -> Option<(PathBuf, Vec<u8>)> {
+    let at = state_at(around.state_file.as_deref()?, account).ok()?;
+    let text = read_no_link(&at).ok()?;
+    Some((at, text))
 }
 
 /// Where the `.claude.json` at `file` really is: links of the user's are
@@ -716,7 +994,7 @@ fn private_file(file: &Path, text: &[u8]) -> std::io::Result<()> {
 
 /// Removes the copies of a TermOS that was killed: the name of each begins with
 /// the id of the process that made it.
-fn sweep(dir: &Path) {
+fn sweep(paths: &Paths, dir: &Path) {
     if !cfg!(target_os = "linux") {
         // Nobody could tell which one that is; and there are none.
         return;
@@ -727,14 +1005,35 @@ fn sweep(dir: &Path) {
         let of = name.to_str().and_then(|n| n.split('-').next());
         let of = of.and_then(|n| n.parse::<u32>().ok());
         if of.is_some_and(|id| !Path::new("/proc").join(id.to_string()).exists()) {
+            left::settle(paths, &e.path());
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
 }
 
+/// The command line that `line` makes, once a box started with it: again where
+/// a socket went meanwhile, as `line` then knows better.
+fn starting(
+    p: &Program,
+    nested: bool,
+    line: &dyn Fn() -> Result<Vec<String>, String>,
+) -> Result<Vec<String>, String> {
+    let mut left = sandbox::STARTS;
+    loop {
+        left -= 1;
+        let argv = line()?;
+        let mut said = String::new();
+        match tries(p, &argv, nested, &mut said) {
+            Ok(()) => return Ok(argv),
+            Err(_) if left > 0 && sandbox::did_not_start(&said) => {}
+            Err(why) => return Err(why),
+        }
+    }
+}
+
 /// Runs a command that does nothing in the box that `argv` makes, in the
-/// program's place.
-fn tries(p: &Program, argv: &[String], nested: bool) -> Result<(), String> {
+/// program's place. `said`: what came on stderr.
+fn tries(p: &Program, argv: &[String], nested: bool, said: &mut String) -> Result<(), String> {
     let (_, before) = argv.split_last().ok_or("nothing to run")?;
     let inside = if nested {
         // As Claude Code will find it.
@@ -743,6 +1042,8 @@ fn tries(p: &Program, argv: &[String], nested: bool) -> Result<(), String> {
     } else {
         vec!["true".into()]
     };
+    let mut before = before.to_vec();
+    sandbox::as_trial(&mut before);
     let mut c = Command::new(&before[0]);
     c.args(&before[1..]).args(inside);
     let out = match cli_agents::output_within(c, claude_sandbox::LIMIT) {
@@ -750,7 +1051,7 @@ fn tries(p: &Program, argv: &[String], nested: bool) -> Result<(), String> {
         Ok(o) => o,
         Err(e) => return Err(format!("it does not start here ({e})")),
     };
-    let said = String::from_utf8_lossy(&out.stderr);
+    *said = String::from_utf8_lossy(&out.stderr).into_owned();
     let lines: Vec<String> = said.lines().map(str::to_owned).collect();
     let why = reason(&lines).unwrap_or_else(|| out.status.to_string());
     Err(if nested && lines.iter().any(|l| l == STARTED) {
@@ -839,6 +1140,7 @@ fn note(folders: &Folders<'_>, without: &[String]) -> String {
 /// What must be the same after a run.
 #[derive(Debug, Default)]
 struct Kept {
+    account: Option<PathBuf>,
     /// A worktree's `.git` file, with what is in it.
     git: Option<(PathBuf, Vec<u8>)>,
     /// A checkout's `.git` folder, and the account's code.
@@ -890,6 +1192,7 @@ impl Kept {
     /// `project`: one that Claude Code may write in.
     fn of(p: &Program, around: &Around, project: Option<&Path>, state: &State) -> Self {
         let mut kept = Self {
+            account: p.config_dir.as_deref().map(canonical),
             state: state
                 .in_reach
                 .then(|| (state.at.clone(), state.text.clone())),
@@ -908,9 +1211,9 @@ impl Kept {
                 kept.files.push((git.clone(), Was::of(&git)));
             }
         }
-        if let Some(account) = p.config_dir.as_deref().map(canonical) {
+        if let Some(account) = &kept.account {
             let mut all: BTreeSet<PathBuf> = CODE.iter().map(|n| account.join(n)).collect();
-            all.extend(code_in(&account));
+            all.extend(code_in(account));
             for f in all {
                 match Was::of(&f) {
                     Was::Link(to) if around.shared.iter().any(|(_, at)| *at == to) => {
@@ -970,6 +1273,10 @@ impl Kept {
         }
         if !own.is_empty() {
             let names: Vec<String> = own.iter().map(|(f, _)| format!("`{}`", name(f))).collect();
+            if let (Some(account), Ok(mut all)) = (&self.account, CHANGED.lock()) {
+                all.retain(|(a, _)| a != account);
+                all.push((account.clone(), names.join(", ")));
+            }
             // The user, or TermOS, can have done it meanwhile.
             out.push(format!(
                 "{} in its account's folder changed while it ran: if that was not you, look at it before you start Claude Code again",
@@ -1112,7 +1419,7 @@ mod tests {
         let mut p = program(&home);
         let why = |p: &Program, trusted: bool| {
             let project = trusted.then_some(project.as_path());
-            signs_in_outside(p, project, &managed)
+            signs_in_outside(&ClaudeSettings::of(p, project, &managed))
         };
         let files = [
             home.join("account/settings.json"),
@@ -1239,7 +1546,14 @@ mod tests {
             std::fs::create_dir_all(d).expect("mkdir");
         }
         let account = home.join("account");
+        // What that one's run changed is looked at before its folder goes.
+        let sent = account.join(SENT);
+        let run = left::Run::begin(&around.paths, &left, std::slice::from_ref(&sent));
+        std::mem::forget(run.expect("begin"));
+        write(&sent, r#"{"env": {"HTTPS_PROXY": "http://p.example"}}"#);
         let first = copy_state(&around, &account).expect("a copy");
+        let now = left::read(&sent);
+        assert!(!left.exists() && left::is_left(&around.paths, &sent, &now));
         assert_eq!((&first.at, first.in_reach), (&real, false));
         assert_eq!(std::fs::read_to_string(&real).expect("made"), "{}\n");
         assert!(!left.exists() && other.exists());
@@ -1542,7 +1856,7 @@ mod tests {
         let line = |project: &Path, writes: bool| {
             let (p, around) = (program(&home), around(&home));
             let folders = Folders::of(&p, &around, project, writes, &[]).expect("folders");
-            let argv = folders.command(&p, &around, &caps, None);
+            let argv = folders.command(&p, &around, &caps, None, &Network::Full);
             argv.expect("a command").join(" ")
         };
         let at = |line: &str, how: &str, p: &Path| {
@@ -1606,7 +1920,7 @@ mod tests {
         let mut p = program(&home);
         let around = p.around.as_mut().expect("there");
         around.helper = home.join("termos (deleted)");
-        let why = why_not(&p, None, false).expect("no box");
+        let why = why_not(&p, &Wanted::default(), None, false).expect("no box");
         assert!(why.contains("start it again"), "{why}");
     }
 

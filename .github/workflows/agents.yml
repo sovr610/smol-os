@@ -61,6 +61,8 @@ on:
       - ".github/scripts/claude-box.py"
       - "crates/termos-ai/src/sandbox.rs"
       - "crates/termos-ai/src/sandbox/**"
+      - "crates/termos-ai/src/wall/**"
+      - "crates/termos-core/src/local/**"
       - ".github/scripts/trial-codex/codex_local.py"
       - ".github/scripts/trial-codex/standin.py"
       - ".github/scripts/trial-codex/trial.py"

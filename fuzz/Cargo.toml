@@ -278,3 +278,17 @@ path = "fuzz_targets/oauth_replies.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "proxy_request"
+path = "fuzz_targets/proxy_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_rule"
+path = "fuzz_targets/host_rule.rs"
+test = false
+doc = false
+bench = false

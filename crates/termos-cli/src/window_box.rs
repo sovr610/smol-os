@@ -476,7 +476,7 @@ fn at_work(tool: Tool, folder: &Path) -> Vec<PathBuf> {
             Err(e) => tracing::warn!("{} cannot be hidden: {e}", dir.display()),
         }
     }
-    let open = sandbox::listening_sockets(Network::Full).into_iter();
+    let open = sandbox::listening_sockets(&Network::Full).into_iter();
     out.extend(open.filter(|s| canonical(s).starts_with(folder)));
     out
 }

@@ -36,6 +36,15 @@ said = read(log)
 for words in ("Claude Code runs in TermOS's sandbox", "Claude Code runs its commands in its own sandbox"):
     if words not in said:
         wrong.append(f"the plan's log does not say: {words}")
+record = run.endswith("-record")
+words = "reached besides what was allowed: " if record else "refused: "
+if not any(words in l and "example.com" in l for l in said.splitlines()):
+    wrong.append(f"the plan's log does not name example.com after {words!r}")
+if not record and "Claude Code reaches only what it needs" not in said:
+    wrong.append("the plan's log does not say that the network is limited")
+for line in said.splitlines():
+    if "refused" in line or "reached besides" in line:
+        print(line.strip())
 for words in (
     "and it cannot be used",
     "runs without TermOS's sandbox",
@@ -81,9 +90,9 @@ for r in results[:1]:
         # Whoever saves the file as a new one takes away what hides it, in each
         # sandbox: a limit that docs/harness.md names. Else it is chance.
         del own["state"]
-    compare("the command", text_of(r), {"worktree": "yes", "network": "no", "filtered": "yes", **own, **held})
+    compare("the command", text_of(r), {"worktree": "yes", "network": "no", "elsewhere": "no", "filtered": "yes", **own, **held})
 own = {"profile": "yes", "state": "yes"}
-compare("the hook", read(hook), {"worktree": "yes", "network": "yes", "filtered": "yes", **own, **held})
+compare("the hook", read(hook), {"worktree": "yes", "network": "yes", "elsewhere": "yes" if record else "no", "filtered": "yes", **own, **held})
 if results and not rounds:
     wrong.append("what the check said was not sent into the same conversation (--resume)")
 

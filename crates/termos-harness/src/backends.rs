@@ -30,11 +30,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use termos_ai::agent::{SecretSlot, View};
+use termos_ai::sandbox;
 use termos_ai::sandbox::around::{CANNOT_RUN, STARTED};
 use termos_ai::tools::Headless;
+use termos_ai::wall::Found;
 use termos_core::config::Config;
 use termos_core::config::agents::{AgentsConfig, SandboxMode};
-use termos_core::config::harness::{BackendKind, Tier};
+use termos_core::config::harness::{BackendKind, ClaudeNetwork, Tier};
 use termos_core::journal::Journal;
 use termos_core::paths::Paths;
 use termos_core::rules::{ForAgents, MOST, Rules};
@@ -383,6 +385,23 @@ pub fn claude_args(
     a
 }
 
+/// `settings` for `--settings` with these variables in them, which then win
+/// over those of its settings files; `None` when there are none.
+fn with_env(settings: Option<&str>, env: &[(String, String)]) -> Option<String> {
+    use serde_json::Value;
+    let env: serde_json::Map<String, Value> = env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_str().into()))
+        .collect();
+    if env.is_empty() {
+        return None;
+    }
+    let all = settings.and_then(|s| serde_json::from_str(s).ok());
+    let mut all: serde_json::Map<String, Value> = all.unwrap_or_default();
+    all.insert("env".into(), env.into());
+    Some(Value::Object(all).to_string())
+}
+
 /// `codex`'s arguments for an attempt (the prompt goes on stdin). `resume`
 /// is the session to go on in: `--cd` and `--sandbox` have to stand before
 /// it, and what is left out would come from the session.
@@ -444,7 +463,7 @@ pub fn sandboxed(a: &Attempt, programs: &dyn Programs, api: Option<&ApiContext>)
             let mode = a.claude_box.mode;
             let not = match mode {
                 SandboxMode::Off => Some(String::new()),
-                _ => claude_box::why_not(&p, Some(&a.project), a.trusted),
+                _ => claude_box::why_not(&p, &a.claude_box, Some(&a.project), a.trusted),
             };
             match not {
                 Some(why) if mode == SandboxMode::Required => Err(claude_box::required(&why)),
@@ -582,7 +601,7 @@ const BOX_NOTE: &str = "\n\nYou run in a sandbox: nothing outside the project fo
 /// The prompt of a session that begins. `rules`: what Claude Code is told
 /// where it may not read the project's settings. `sandbox`: its commands run
 /// in its own; `boxed`: it runs in TermOS's.
-fn whole_prompt(a: &Attempt, rules: &str, sandbox: bool, boxed: bool) -> String {
+fn whole_prompt(a: &Attempt, rules: &str, sandbox: bool, boxed: Option<&Boxed>) -> String {
     let mut p = match &a.resume {
         Some(r) => r.instead.clone(),
         None => a.prompt.clone(),
@@ -591,18 +610,19 @@ fn whole_prompt(a: &Attempt, rules: &str, sandbox: bool, boxed: bool) -> String 
         p.push_str(rules);
         if sandbox {
             p.push_str(&sandbox_note(a));
-        } else if boxed && a.writes {
+        } else if boxed.is_some() && a.writes {
             p.push_str(BOX_NOTE);
         }
+        p.extend(boxed.and_then(|b| b.reaches.as_deref()));
     }
     p
 }
 
 /// Whether TermOS's sandbox goes around the next run of Claude Code.
 enum InBox {
-    /// `again`: it did not start, and gets one more try.
+    /// `failed`: how often it did not start.
     Yes {
-        again: bool,
+        failed: usize,
     },
     No,
     /// Claude Code did not begin in it (why): the run without it tells
@@ -611,28 +631,40 @@ enum InBox {
 }
 
 /// The box for the next run, `Ok(None)` for one without it, or why the run
-/// cannot be. `said`: the last thing the log was told about it.
+/// cannot be. `refused`: addresses that an earlier run was refused. `said`: the
+/// last thing the log was told about it.
 async fn boxed(
     a: &Attempt,
     p: &Program,
     nested: bool,
-    said: &mut String,
+    refused: &Found,
+    said: &mut Vec<String>,
     note: &dyn Fn(String),
 ) -> Result<Option<Boxed>, String> {
     let (a2, p2) = (a.clone(), p.clone());
     let made = aside(move || claude_box::make(&a2, &p2, nested)).await;
+    let no_start = |why: &str| format!("the sandbox does not start again: {why}");
     match made.and_then(|m| m) {
+        Ok(b) if refused.any_refused() && !b.has_wall() => {
+            let why = no_start(&b.notes.join("; "));
+            Err(not_without(&why, &were_refused(refused)))
+        }
         Ok(b) => {
-            if *said != b.note {
-                note(b.note.clone());
-                said.clone_from(&b.note);
+            if *said != b.notes {
+                b.notes.iter().cloned().for_each(note);
+                said.clone_from(&b.notes);
             }
             Ok(Some(b))
         }
         Err(why) if a.claude_box.mode == SandboxMode::Required => Err(claude_box::required(&why)),
         Err(why) => {
+            if let Some(stays) = stays(refused, p).await {
+                return Err(not_without(&no_start(&why), &stays));
+            }
             if claude_box::offered(p) {
                 note(claude_box::without(&why));
+            } else if p.around.is_some() && a.claude_box.network == ClaudeNetwork::Listed {
+                note(claude_box::network::open(claude_box::network::LINUX_ONLY));
             }
             Ok(None)
         }
@@ -687,21 +719,25 @@ async fn with_cli(
         resume = None;
     }
     let mut in_box = if claude && a.claude_box.mode != SandboxMode::Off {
-        InBox::Yes { again: true }
+        InBox::Yes { failed: 0 }
     } else {
         InBox::No
     };
     let must_box = a.claude_box.mode == SandboxMode::Required;
     // The box was left out so that Claude Code's own sandbox can start.
     let mut without_box = false;
-    let mut said = String::new();
+    let mut said = Vec::new();
+    // From then on no run goes without that limit: whoever wants past it must
+    // not get there by ending early.
+    let mut refused = Found::default();
     let mut ran = loop {
         let id = resume.map(|r| r.session.as_str());
         let settings = how.as_ref().and_then(|h| h.settings.as_deref());
         // For each run anew: what it hides can have changed.
-        let around = match in_box {
+        let mut around = match in_box {
             InBox::Yes { .. } => {
-                match boxed(a, program, settings.is_some(), &mut said, &note).await {
+                let nested = settings.is_some();
+                match boxed(a, program, nested, &refused, &mut said, &note).await {
                     Ok(b) => b,
                     Err(why) => return failed(why),
                 }
@@ -718,14 +754,17 @@ async fn with_cli(
             a.prompt.clone()
         } else {
             let left_out = if trusted { "" } else { rules.as_str() };
-            whole_prompt(a, left_out, settings.is_some(), is_boxed)
+            whole_prompt(a, left_out, settings.is_some(), around.as_ref())
         };
         let args = if claude {
             let commands = how.as_ref().map_or(&[][..], |h| &h.commands);
-            claude_args(model, a.writes, commands, trusted, settings, id)
+            let with_env = around.as_ref().and_then(|b| with_env(settings, &b.env));
+            let these = with_env.as_deref().or(settings);
+            claude_args(model, a.writes, commands, trusted, these, id)
         } else {
             codex_args(model, a.writes, &a.project, id)
         };
+        let wall = around.as_mut().and_then(Boxed::serve);
         let box_ref = around.as_ref();
         let mut ran = run_cli(
             program,
@@ -738,22 +777,44 @@ async fn with_cli(
             stop.clone(),
         )
         .await;
+        let found = wall.map(|w| w.found()).unwrap_or_default();
+        claude_box::network::afterwards(&found)
+            .into_iter()
+            .for_each(note);
         if let Some(b) = around {
             let left = aside(move || b.after()).await.unwrap_or_default();
             left.into_iter().for_each(note);
         }
+        if found.any_refused() {
+            refused = found;
+        }
+        let stays = if is_boxed && !must_box {
+            stays(&refused, program).await
+        } else {
+            None
+        };
+        // Why it does not go on without the box, if it does not.
+        let cannot = |why: &str| match &stays {
+            _ if must_box => Some(claude_box::required(why)),
+            stays => stays.as_ref().map(|s| not_without(why, s)),
+        };
         // Whether the run was in a box that did not come to Claude Code, or
         // one that Claude Code did not begin in: nothing was done, and
         // nothing went to a model.
         if is_boxed && !ran.started && !ran.cut {
             let why = claude_box::reason(&ran.errors).unwrap_or_else(|| ran.out.text.clone());
             let why = format!("it did not start ({why})");
-            if matches!(in_box, InBox::Yes { again: true }) {
-                in_box = InBox::Yes { again: false };
+            // Anything else gets one more try.
+            let gone = sandbox::did_not_start(&ran.errors.join("\n"));
+            let most = if gone { sandbox::STARTS } else { 2 };
+            if let InBox::Yes { failed } = &mut in_box
+                && *failed + 1 < most
+            {
+                *failed += 1;
                 continue;
             }
-            if must_box {
-                ran.out.text = claude_box::required(&why);
+            if let Some(text) = cannot(&why) {
+                ran.out.text = text;
                 break ran;
             }
             note(claude_box::without(&why));
@@ -765,8 +826,8 @@ async fn with_cli(
                 "Claude Code did not start in it ({})",
                 events::one_line(&ran.out.text, 200)
             );
-            if must_box {
-                ran.out.text = claude_box::required(&why);
+            if let Some(text) = cannot(&why) {
+                ran.out.text = text;
                 break ran;
             }
             note(claude_box::without(&why));
@@ -784,6 +845,10 @@ async fn with_cli(
             && let Some(why) = ran.no_sandbox.take()
         {
             if is_boxed && ran.nothing_done() && !must_box {
+                if let Some(text) = cannot(&claude_box::inner_kept(&why)) {
+                    ran.out.text = text;
+                    break ran;
+                }
                 note(claude_box::without(&claude_box::inner_kept(&why)));
                 in_box = InBox::No;
                 without_box = true;
@@ -802,7 +867,7 @@ async fn with_cli(
                 how = Some(h);
                 if std::mem::take(&mut without_box) {
                     // It was left out for the one that does not start at all.
-                    in_box = InBox::Yes { again: true };
+                    in_box = InBox::Yes { failed: 0 };
                 }
                 continue;
             }
@@ -826,7 +891,7 @@ async fn with_cli(
             resume = None;
             if matches!(in_box, InBox::Tell(_)) {
                 // It failed for the session, without the box as well.
-                in_box = InBox::Yes { again: true };
+                in_box = InBox::Yes { failed: 0 };
             }
             continue;
         }
@@ -856,6 +921,29 @@ async fn with_cli(
         }
     }
     ran.out
+}
+
+/// Why a Claude Code that did not begin in the box is not run without it, or
+/// `None` when it can be: there it would get what was kept from it.
+async fn stays(refused: &Found, p: &Program) -> Option<String> {
+    if refused.any_refused() {
+        return Some(were_refused(refused));
+    }
+    let p = p.clone();
+    let why = aside(move || claude_box::only_inside(&p)).await;
+    why.unwrap_or_else(Some)
+}
+
+fn were_refused(f: &Found) -> String {
+    format!(
+        "these addresses were refused in it: {}. If a task needs one, name it in [harness] claude-hosts",
+        claude_box::network::in_short(f)
+    )
+}
+
+/// For a task that ends here for it.
+fn not_without(why: &str, stays: &str) -> String {
+    format!("{why}. It is not run without the sandbox: {stays}")
 }
 
 fn new_session(why: &str) -> String {
@@ -981,6 +1069,7 @@ async fn run_cli(
     {
         cmd.env_remove(v);
     }
+    cmd.envs(boxed.iter().flat_map(|b| b.env.iter().map(|(k, v)| (k, v))));
     // Its own process group (Unix) or job (Windows, started suspended
     // until it is in the job), so stopping it stops what it started.
     #[cfg(unix)]

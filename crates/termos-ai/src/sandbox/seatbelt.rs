@@ -279,7 +279,8 @@ fn files(r: &mut Rules, w: &Wanted) {
 
 fn network(r: &mut Rules, w: &Wanted) {
     match w.network {
-        Network::None => {}
+        // The second is bubblewrap's alone.
+        Network::None | Network::Only { .. } => {}
         Network::Local => {
             r.allow("network-bind (local ip \"localhost:*\")");
             r.allow("network-inbound (local ip \"localhost:*\")");
@@ -298,7 +299,7 @@ fn network(r: &mut Rules, w: &Wanted) {
             );
         }
     }
-    if w.network != Network::None {
+    if matches!(w.network, Network::Local | Network::Full) {
         r.allow("system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2))");
         r.allow(&format!("mach-lookup {}", all("global-name", MACH_LOCAL)));
     }
@@ -472,7 +473,7 @@ fn wanted(job: &Job<'_>, tmp: &Path, home: Option<&Path>) -> Result<Wanted, Sand
         there.map(|w| canonical(w)).partition(|w| is_socket(w));
     writable.push(tmp.to_owned());
     let mut w = Wanted {
-        network: spec.network,
+        network: spec.network.clone(),
         sockets,
         ..Wanted::default()
     };

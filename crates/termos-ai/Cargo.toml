@@ -23,6 +23,9 @@ futures-util.workspace = true
 getrandom.workspace = true
 grep.workspace = true
 http.workspace = true
+# Which of the user's connections go through their own proxy (D-168); reqwest
+# brings it.
+hyper-util = { workspace = true, features = ["client-proxy"] }
 ignore.workspace = true
 jiff.workspace = true
 keyring.workspace = true

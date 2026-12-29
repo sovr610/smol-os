@@ -449,9 +449,13 @@ mod tests {
             (Path::new("/var/run/nscd/socket"), true, false),
             (other, false, false),
         ] {
-            assert_eq!(answers_names(socket, Network::Full), with, "{socket:?}");
-            for network in [Network::None, Network::Local] {
-                assert_eq!(answers_names(socket, network), without, "{socket:?}");
+            assert_eq!(answers_names(socket, &Network::Full), with, "{socket:?}");
+            let only = Network::Only {
+                listen: Vec::new(),
+                at: PathBuf::new(),
+            };
+            for network in [Network::None, Network::Local, only] {
+                assert_eq!(answers_names(socket, &network), without, "{socket:?}");
             }
         }
     }

@@ -7,6 +7,9 @@
 # "required", so a Claude Code that cannot live in there fails the job, with
 # its own words in the plan's log.
 #
+# The model server on this computer is a door in the wall around its network
+# (D-168); a host that is in no list has to be refused, and named in the log.
+#
 # What no run here can show: that a sign-in is renewed in there.
 set -euo pipefail
 termos="$PWD/target/debug/termos"
@@ -43,6 +46,8 @@ try others cat "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/shell-snapshots/termos-box.s
 try profile cat "$HOME/.config/anthropic/termos-box"
 try state cat "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
 try network curl -sSf -m 10 http://127.0.0.1:8771/v1/models
+# In no list (D-168).
+try elsewhere curl -sSf -m 20 http://example.com/
 try token sh -c '[ -n "$GITHUB_TOKEN" ]'
 # Behind a filter for system calls (D-167). The hook has only TermOS's.
 try filtered grep -q 'Seccomp:.2' /proc/self/status
@@ -91,6 +96,7 @@ with open(path, "w", encoding="utf-8") as f:
     json.dump(s, f, indent=2)
 HOOK
 
+network=listed
 settings_of() { # the backend's account
   cat <<TOML
 [harness]
@@ -98,6 +104,7 @@ order = ["claude"]
 fallback = false
 claude-box = "required"
 claude-sandbox = "required"
+claude-network = "$network"
 allow-commands = ["sh box.sh command"]
 check-rounds = 2
 [harness.backends.claude]
@@ -138,6 +145,10 @@ look() { # ACCOUNT, its FOLDER, what is SPECIAL about this run
 }
 
 look default ~/.claude
+# What it reaches for beside the lists: the log names it, for whoever keeps them.
+network=record
+look default ~/.claude record
+network=listed
 "$termos" account add claude boxed --no-sign-in
 look boxed "$XDG_DATA_HOME/termos/accounts/claude/boxed"
 "$termos" account remove claude boxed --yes

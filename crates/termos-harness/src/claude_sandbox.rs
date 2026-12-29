@@ -241,6 +241,10 @@ const MAX_SETTINGS: u64 = 1024 * 1024;
 pub(crate) fn settings_file(file: &Path) -> Result<Option<String>, ()> {
     use std::io::Read as _;
     let mut text = String::new();
+    // An agent can have put a pipe there, which would hold whoever opens it.
+    if file.metadata().is_ok_and(|m| !m.is_file()) {
+        return Err(());
+    }
     match std::fs::File::open(file) {
         Ok(f) => match f.take(MAX_SETTINGS).read_to_string(&mut text) {
             Ok(_) => Ok(Some(text)),

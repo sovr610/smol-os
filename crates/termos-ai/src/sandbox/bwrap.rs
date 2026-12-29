@@ -21,12 +21,20 @@ pub(super) fn command_line(
 ) -> Result<Vec<String>, SandboxError> {
     let Job {
         spec,
-        binds,
         cli,
         first,
         argv,
         ..
     } = *job;
+    // The doorway of its network is there like something of the caller's.
+    let mut binds = job.binds.to_vec();
+    if let Network::Only { at, .. } = &spec.network {
+        binds.push(around::Bind {
+            from: at.clone(),
+            to: at.clone(),
+            write: true,
+        });
+    }
     let mut v = vec![
         bwrap.display().to_string(),
         "--die-with-parent".into(),
@@ -70,7 +78,7 @@ pub(super) fn command_line(
         )));
     }
     let sockets = if spec.hide_sockets && masks {
-        let mut there = listening_sockets(spec.network);
+        let mut there = listening_sockets(&spec.network);
         // Not where they are out of sight already, or the command's own.
         there.retain(|s| {
             let covered = ["/tmp", "/dev", "/proc"].iter().any(|d| s.starts_with(d));
@@ -114,7 +122,7 @@ pub(super) fn command_line(
         mounts.push((w.clone(), vec!["--bind".into(), text(w), text(w)]));
     }
     let hidden: Vec<PathBuf> = spec.hidden.iter().map(|h| canonical(h)).collect();
-    mounts.extend(around::mounts(binds, &hidden, &mounts)?);
+    mounts.extend(around::mounts(&binds, &hidden, &mounts)?);
     // Where the command starts must exist inside, even under the private
     // /tmp or a hidden folder: read-only unless it is writable anyway.
     let real = cli.map(|_| canonical(&spec.cwd));

@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::agents::SandboxMode;
+use crate::hosts::HostRule;
 
 /// The kinds of task a plan is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
@@ -204,6 +205,19 @@ impl RouteConfig {
     }
 }
 
+/// Which addresses the harness's Claude Code reaches, with all that it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClaudeNetwork {
+    /// What it needs, and what the user allowed. The log names the others.
+    #[default]
+    Listed,
+    /// All of them, and the log names those that are in no list.
+    Record,
+    /// All of them.
+    Open,
+}
+
 /// `[harness]`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -255,7 +269,8 @@ pub struct HarnessConfig {
     /// need the user's yes. `required`: Claude Code gets no such task
     /// without it.
     pub claude_sandbox: SandboxMode,
-    /// Hosts its commands may reach (none without this).
+    /// Hosts its commands may reach (none without this), and Claude Code
+    /// itself besides those it needs ([`ClaudeNetwork`]).
     #[serde(deserialize_with = "de_hosts")]
     pub claude_hosts: Vec<String>,
     /// Folders its commands may write to besides the project (build
@@ -266,6 +281,8 @@ pub struct HarnessConfig {
     /// file tools (D-159, Linux). `auto`: where it works; `required`: Claude
     /// Code gets no task without it.
     pub claude_box: SandboxMode,
+    /// Where Claude Code can go in that sandbox (D-168).
+    pub claude_network: ClaudeNetwork,
     /// Variables that look like secrets and that Claude Code and its commands
     /// get all the same. The others do not reach its commands, nor in the
     /// box anything it starts.
@@ -297,6 +314,7 @@ impl Default for HarnessConfig {
             claude_hosts: Vec::new(),
             claude_writable: Vec::new(),
             claude_box: SandboxMode::Auto,
+            claude_network: ClaudeNetwork::Listed,
             claude_env: Vec::new(),
             backends: BTreeMap::new(),
             routes: BTreeMap::new(),
@@ -333,24 +351,12 @@ fn de_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
 /// read, so what is no host is refused here, where the message has a line.
 fn de_hosts<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let hosts = Vec::<String>::deserialize(d)?;
-    match hosts.iter().find(|h| !is_host(h)) {
+    match hosts.iter().find(|h| HostRule::parse(h).is_err()) {
         Some(h) => Err(serde::de::Error::custom(format!(
-            "{h:?} is not a host's name (`example.com` or `*.example.com`, without `https://`)"
+            "{h:?} is not a host's name (`example.com`, `*.example.com` or `example.com:8080`, without `https://`)"
         ))),
         None => Ok(hosts),
     }
-}
-
-/// `example.com`, `*.example.com`, `127.0.0.1`.
-fn is_host(h: &str) -> bool {
-    let name = h.strip_prefix("*.").unwrap_or(h);
-    name.split('.').all(|part| {
-        !part.is_empty()
-            && !part.starts_with('-')
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    })
 }
 
 /// Names only: who writes `NAME=value` here has put a secret into the file.
@@ -437,6 +443,7 @@ review = { tier = "frontier", backends = ["codex"] }
         assert_eq!(h.claude_sandbox, SandboxMode::Auto);
         assert!(h.claude_hosts.is_empty() && h.claude_writable.is_empty());
         assert_eq!(h.claude_box, SandboxMode::Auto);
+        assert_eq!(h.claude_network, ClaudeNetwork::Listed);
         assert!(h.claude_env.is_empty());
 
         let h = parse(
@@ -444,7 +451,8 @@ review = { tier = "frontier", backends = ["codex"] }
 check-rounds = 1
 check-minutes = 5
 claude-sandbox = "required"
-claude-hosts = ["registry.example.com", "*.example.org", "127.0.0.1"]
+claude-hosts = ["registry.example.com", "*.example.org", "127.0.0.1:5173"]
+claude-network = "record"
 claude-writable = ["~/.cache/fixture"]
 claude-box = "off"
 claude-env = ["GITHUB_TOKEN", "_x1"]"#,
@@ -452,6 +460,7 @@ claude-env = ["GITHUB_TOKEN", "_x1"]"#,
         .expect("parses")
         .harness;
         assert_eq!(h.claude_box, SandboxMode::Off);
+        assert_eq!(h.claude_network, ClaudeNetwork::Record);
         assert_eq!(h.claude_env, ["GITHUB_TOKEN", "_x1"]);
         assert!(!h.checks);
         assert_eq!((h.check_rounds, h.check_minutes), (1, 5));
@@ -471,6 +480,9 @@ claude-env = ["GITHUB_TOKEN", "_x1"]"#,
             ("claude-hosts = [\"*\"]", "not a host"),
             ("claude-hosts = [\"example.com/x\"]", "not a host"),
             ("claude-hosts = [\"\"]", "not a host"),
+            // The system reads it as 127.0.0.1.
+            ("claude-hosts = [\"127.1\"]", "not a host"),
+            ("claude-network = \"off\"", "unknown variant"),
             ("claude-writable = [\"target\"]", "not a whole path"),
             ("claude-box = \"on\"", "unknown variant"),
             ("claude-env = [\"A\", \"1X\"]", "entry 2 is not the name"),

@@ -15,6 +15,8 @@
 //! - [`policy`]: the permission engine; [`sandbox`]: bubblewrap and
 //!   Landlock; [`audit`]: the hash-chained log; [`redact`]: keeping
 //!   secrets out of what is written down.
+//! - [`wall`]: the proxy outside a sandbox that lets listed addresses
+//!   through (D-168).
 //! - [`mcp`]: MCP servers over stdio (sandboxed) and streamable HTTP.
 //! - [`secrets`]: API keys in the OS keyring or an age file.
 //! - [`history`]: saved conversations; [`external`]: CLI agent presets.
@@ -36,3 +38,4 @@ pub mod secrets;
 pub mod sse;
 pub mod tools;
 pub mod ui;
+pub mod wall;

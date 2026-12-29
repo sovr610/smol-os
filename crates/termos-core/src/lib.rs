@@ -14,6 +14,7 @@
 //!   reload. [`config_edit`]: changing it from a window.
 //! - [`local`]: local IPC endpoints (Unix sockets, Windows named pipes)
 //!   with peer identity.
+//! - [`hosts`]: names of hosts, in lists and as programs ask for them.
 //! - [`paths`]: XDG directories. [`log`]: file logging.
 //! - [`outer_terminal`]: what the terminal around TermOS says of itself.
 //! - [`redact`]: keeping secrets out of logs, records and commits.
@@ -43,6 +44,7 @@ pub mod config_edit;
 pub mod container;
 pub mod for_models;
 pub mod git;
+pub mod hosts;
 pub mod ids;
 pub mod input;
 #[cfg(windows)]

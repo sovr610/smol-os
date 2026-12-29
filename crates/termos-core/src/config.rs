@@ -1257,9 +1257,10 @@ summaries = "auto"            # auto | ask | off: a full conversation goes on wi
 # check-rounds = 3              # how often on one task; then it is merged and marked
 # check-minutes = 15            # checks running longer are stopped
 # claude-sandbox = "auto"       # auto | required | off: Claude Code's sandbox for its commands
-# claude-hosts = []             # hosts its commands may reach, e.g. ["registry.npmjs.org"]
+# claude-hosts = []             # hosts it and its commands may reach, e.g. ["registry.npmjs.org"]
 # claude-writable = []          # folders they may write to besides the project (they must exist)
 # claude-box = "auto"           # auto | required | off: TermOS's sandbox around all of Claude Code (Linux)
+# claude-network = "listed"     # in there: listed (what it needs, and claude-hosts) | record | open
 # claude-env = []               # variables with secrets it gets all the same, e.g. ["GITHUB_TOKEN"]
 # [harness.backends.claude]
 # models = { frontier = "…", balanced = "…", fast = "…" }   # docs/model-guide.md

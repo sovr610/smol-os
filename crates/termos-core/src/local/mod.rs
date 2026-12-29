@@ -23,6 +23,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::container::Sid;
 
+#[cfg(target_os = "linux")]
+pub mod handover;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
