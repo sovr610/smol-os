@@ -30,10 +30,16 @@
 //!
 //! An agent CLI as a whole, which makes sandboxes of its own, is wrapped by
 //! [`around`].
+//!
+//! [`build`] decides what is hidden, writable and read-only, and hands over to
+//! the file of the sandbox that is there: [`bwrap`] or [`appcontainer`].
 
-#[cfg(any(windows, test))]
+// Only Windows makes and grants a container; the line for the helper is made,
+// and tested, anywhere.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod appcontainer;
 pub mod around;
+mod bwrap;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -173,16 +179,7 @@ pub fn probe(helper: Option<&Path>) -> &'static Capabilities {
 pub fn probe_now(helper: Option<&Path>) -> Capabilities {
     // Windows: the helper says whether it can make its AppContainer.
     if cfg!(windows) {
-        let appcontainer = helper
-            .and_then(|h| {
-                Command::new(h)
-                    .args(["sandbox-exec", "--probe"])
-                    .stdin(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .output()
-                    .ok()
-            })
-            .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "appcontainer: yes");
+        let appcontainer = says(helper).is_some_and(|said| appcontainer_in(&said));
         tracing::info!("sandbox probe: AppContainer {appcontainer}");
         return Capabilities {
             appcontainer,
@@ -205,22 +202,7 @@ pub fn probe_now(helper: Option<&Path>) -> Capabilities {
             },
         }
     }
-    let landlock = helper
-        .and_then(|h| {
-            Command::new(h)
-                .args(["sandbox-exec", "--probe"])
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .ok()
-        })
-        .map_or(Landlock::None, |out| {
-            match String::from_utf8_lossy(&out.stdout).trim() {
-                "landlock: full" => Landlock::Full,
-                "landlock: partial" => Landlock::Partial,
-                _ => Landlock::None,
-            }
-        });
+    let landlock = says(helper).map_or(Landlock::None, |said| landlock_in(&said));
     tracing::info!(
         "sandbox probe: bwrap {bwrap:?} (refused: {refused:?}, masks: {masks}), landlock {landlock:?}"
     );
@@ -233,12 +215,48 @@ pub fn probe_now(helper: Option<&Path>) -> Capabilities {
     }
 }
 
+/// What `helper` says it can do here.
+fn says(helper: Option<&Path>) -> Option<String> {
+    let out = Command::new(helper?)
+        .args(["sandbox-exec", "--probe"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The first line of a probe that `known` makes something of. The helper can
+/// say more than this TermOS knows: after an update, the server that still
+/// runs asks the new binary. A server from before this reader takes only one
+/// line, and would find no Landlock: `--probe` itself keeps to one, and what
+/// is new gets an option of its own.
+fn first_known<T>(said: &str, known: impl Fn(&str) -> Option<T>) -> Option<T> {
+    said.lines().find_map(|l| known(l.trim()))
+}
+
+fn landlock_in(said: &str) -> Landlock {
+    let known = |l: &str| match l {
+        "landlock: full" => Some(Landlock::Full),
+        "landlock: partial" => Some(Landlock::Partial),
+        "landlock: none" => Some(Landlock::None),
+        _ => None,
+    };
+    first_known(said, known).unwrap_or(Landlock::None)
+}
+
+fn appcontainer_in(said: &str) -> bool {
+    // `yes`, or `no` with the reason.
+    let known = |l: &str| l.strip_prefix("appcontainer: ").map(|w| w == "yes");
+    first_known(said, known).unwrap_or(false)
+}
+
 /// Whether `bwrap` can make its namespaces here, and with `mask` also
 /// whether it can put a file in front of something that is no regular one
 /// (a device stands in for a socket); else what it says.
 fn starts(bwrap: &Path, mask: bool) -> Result<(), String> {
     let mut args = vec!["--ro-bind", "/", "/", "--unshare-all"];
-    args.extend(NO_CAPABILITIES);
+    args.extend(bwrap::NO_CAPABILITIES);
     if mask {
         args.extend(["--ro-bind", "/dev/null", "/dev/zero"]);
     }
@@ -260,10 +278,6 @@ fn starts(bwrap: &Path, mask: bool) -> Result<(), String> {
         None => format!("{}", out.status),
     })
 }
-
-/// Root's rights go with the sandbox: started by root, a command in it could
-/// mount the system writable again and take away what hides the keys.
-const NO_CAPABILITIES: [&str; 2] = ["--cap-drop", "ALL"];
 
 /// What network a command in the sandbox has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -381,6 +395,9 @@ pub fn wrap(
 
 /// [`wrap`], with `binds` in it. `cli`: `argv` is an agent CLI that makes
 /// sandboxes of its own ([`around::wrap_cli`]).
+///
+/// This decides what the command may touch and which sandbox holds it. The
+/// command line is made in that sandbox's own file.
 pub(crate) fn build(
     spec: &Spec,
     binds: &[around::Bind],
@@ -409,52 +426,60 @@ pub(crate) fn build(
     if caps.appcontainer
         && let Some(helper) = helper
     {
-        let mut v = vec![helper.display().to_string(), "sandbox-exec".into()];
-        for w in &writable {
-            v.push("--write".into());
-            v.push(w.display().to_string());
-        }
-        for r in &spec.readable {
-            v.push("--read".into());
-            v.push(r.display().to_string());
-        }
-        // Nothing is mounted anywhere: each is granted where it really is.
-        for b in binds {
-            v.push(if b.write { "--write" } else { "--read" }.into());
-            v.push(b.from.display().to_string());
-        }
-        for p in &protected {
-            v.push(
-                if spec.git_writable {
-                    "--unprotect"
-                } else {
-                    "--protect"
-                }
-                .into(),
-            );
-            v.push(p.display().to_string());
-        }
-        if spec.network == Network::Full {
-            v.push("--net".into());
-        }
-        if spec.keep_env {
-            v.push("--keep-env".into());
-        }
-        v.push("--".into());
-        v.extend(argv.iter().cloned());
-        return Ok(v);
+        return Ok(appcontainer::helper_line(
+            helper, spec, binds, &writable, &protected, argv,
+        ));
     }
-    // A worktree's git folders, in the main checkout: writable for a git
-    // command that needs it, else only read (they may be under `/tmp`,
-    // which is private inside). The `.git` file names them, so only real
-    // git folders, and never what is hidden.
-    let mut repositories = git_folders(&spec.workspace.join(".git"));
-    if cli.is_some() && !spec.cwd.starts_with(&spec.workspace) {
+    let outside = repositories(spec, cli.is_some(), &protected);
+    if spec.git_writable {
+        writable.extend(outside.iter().cloned());
+    }
+    let job = Job {
+        spec,
+        binds,
+        cli,
+        writable,
+        protected,
+        outside,
+        helper,
+        argv,
+    };
+    let inner = helper_line(&job, caps.bwrap.is_some())?;
+    // macOS has no sandbox here yet. Its file belongs beside `bwrap.rs`: it
+    // gets the same `job`, and puts its own program in front of `inner`.
+    match &caps.bwrap {
+        Some(bwrap) => bwrap::command_line(bwrap, caps.masks, &job, inner),
+        None => Ok(inner),
+    }
+}
+
+/// What [`build`] hands to a sandbox.
+struct Job<'a> {
+    spec: &'a Spec,
+    binds: &'a [around::Bind],
+    cli: Option<around::Cli>,
+    /// The workspace, and what else the command may change.
+    writable: Vec<PathBuf>,
+    /// What stays read-only in there ([`protected`]).
+    protected: Vec<PathBuf>,
+    /// The git folders that are elsewhere ([`repositories`]).
+    outside: Vec<PathBuf>,
+    /// The `termos` binary: it starts the command inside.
+    helper: Option<&'a Path>,
+    argv: &'a [String],
+}
+
+/// A worktree's git folders, in the main checkout: writable for a git
+/// command that needs it, else only read (they may be under `/tmp`, which is
+/// private inside). The `.git` file names them, so only real git folders, and
+/// never what is hidden.
+fn repositories(spec: &Spec, cli: bool, protected: &[PathBuf]) -> Vec<PathBuf> {
+    let mut all = git_folders(&spec.workspace.join(".git"));
+    if cli && !spec.cwd.starts_with(&spec.workspace) {
         // It only reads there.
-        repositories.extend(git_folders(&spec.cwd.join(".git")));
+        all.extend(git_folders(&spec.cwd.join(".git")));
     }
-    let outside: Vec<PathBuf> = repositories
-        .into_iter()
+    all.into_iter()
         .filter(|p| p.join("HEAD").is_file())
         .filter(|p| {
             !spec
@@ -463,187 +488,50 @@ pub(crate) fn build(
                 .any(|h| p.starts_with(h) || h.starts_with(p))
         })
         .filter(|p| !protected.contains(p))
-        .collect();
-    if spec.git_writable {
-        writable.extend(outside.iter().cloned());
-    }
-    let inner: Vec<String> = match (helper, cfg!(target_os = "linux")) {
-        (Some(helper), true) if cli.is_some() => {
-            let mut v = vec![helper.display().to_string(), "sandbox-exec".into()];
-            v.push("--scopes-only".into());
-            if cli.is_some_and(|c| c.headless) {
-                v.push("--tell".into());
-            }
-            v.push("--".into());
-            v.extend(argv.iter().cloned());
-            v
-        }
-        (Some(helper), true) => {
-            let mut v = vec![helper.display().to_string(), "sandbox-exec".into()];
-            for w in &writable {
-                v.push("--write".into());
-                v.push(w.display().to_string());
-            }
-            if caps.bwrap.is_some() {
-                // bubblewrap gives the command a /tmp of its own.
-                v.extend(["--write".into(), "/tmp".into()]);
-            } else {
-                // The system's /tmp is shared: a private folder instead.
-                let tmp =
-                    private_tmp().map_err(|e| SandboxError(format!("no temporary folder: {e}")))?;
-                v.extend(["--tmp".into(), tmp.display().to_string()]);
-            }
-            // Landlock knows no difference between this computer and the
-            // rest: a network of its own is bubblewrap's to give.
-            let alone = spec.network == Network::Local && caps.bwrap.is_some();
-            if spec.network == Network::Full || alone {
-                v.push("--net".into());
-            }
-            if spec.keep_env {
-                v.push("--keep-env".into());
-            }
-            v.push("--".into());
-            v.extend(argv.iter().cloned());
-            v
-        }
-        _ => argv.to_vec(),
+        .collect()
+}
+
+/// The command behind TermOS's helper, which adds Landlock; outside Linux the
+/// command as it is. `boxed`: bubblewrap comes around it.
+fn helper_line(job: &Job<'_>, boxed: bool) -> Result<Vec<String>, SandboxError> {
+    let Job { spec, argv, .. } = *job;
+    let helper = match job.helper {
+        Some(helper) if cfg!(target_os = "linux") => helper,
+        _ => return Ok(argv.to_vec()),
     };
-    let Some(bwrap) = &caps.bwrap else {
-        return Ok(inner);
-    };
-    let mut v = vec![
-        bwrap.display().to_string(),
-        "--die-with-parent".into(),
-        "--unshare-all".into(),
-    ];
-    if cli.is_some_and(|c| c.headless) {
-        // It could type into the terminal TermOS was started from.
-        v.push("--new-session".into());
+    let mut v = vec![helper.display().to_string(), "sandbox-exec".into()];
+    if let Some(cli) = job.cli {
+        v.push("--scopes-only".into());
+        if cli.headless {
+            v.push("--tell".into());
+        }
+        v.push("--".into());
+        v.extend(argv.iter().cloned());
+        return Ok(v);
     }
-    v.extend(NO_CAPABILITIES.map(str::to_owned));
-    if spec.network == Network::Full {
-        v.push("--share-net".into());
+    for w in &job.writable {
+        v.push("--write".into());
+        v.push(w.display().to_string());
     }
-    for a in [
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-    ] {
-        v.push(a.into());
-    }
-    let home = std::env::var_os("HOME").map(|h| canonical(Path::new(&h)));
-    // Not through a link: inside, bubblewrap can make no folder below one.
-    let writable: Vec<PathBuf> = writable.iter().map(|w| canonical(w)).collect();
-    // In a folder without git [`programs`] cannot tell. (With all of the
-    // system to write in, this is the least of it.)
-    let theirs = |w: &&PathBuf| w.parent().is_some() && bwrap.starts_with(w);
-    if let Some(w) = writable.iter().find(theirs) {
-        return Err(SandboxError(format!(
-            "{} is in {}, which the command may change",
-            bwrap.display(),
-            w.display()
-        )));
-    }
-    let sockets = if spec.hide_sockets && caps.masks {
-        let mut there = listening_sockets(spec.network);
-        // Not where they are out of sight already, or the command's own.
-        there.retain(|s| {
-            let covered = ["/tmp", "/dev", "/proc"].iter().any(|d| s.starts_with(d));
-            let below = |all: &[PathBuf]| all.iter().any(|d| s.starts_with(d));
-            !covered && !below(&spec.hidden) && !below(&writable)
-        });
-        there
+    if boxed {
+        // bubblewrap gives the command a /tmp of its own.
+        v.extend(["--write".into(), "/tmp".into()]);
     } else {
-        Vec::new()
-    };
-    let text = |p: &Path| p.display().to_string();
-    let mut mounts: Vec<(PathBuf, Vec<String>)> = Vec::new();
-    let instead: Vec<PathBuf> = binds.iter().map(|b| around::target(&b.to)).collect();
-    for h in spec.hidden.iter().chain(&sockets) {
-        if !h.is_absolute() {
-            continue;
-        }
-        // A link would be hidden, not what it leads to.
-        let Ok(h) = std::fs::canonicalize(h) else {
-            continue;
-        };
-        // Never the workspace itself. What it lives in is hidden around it
-        // (a plugin's folder is in TermOS's state folder), but for the home
-        // folder, which has the programs too.
-        let around = writable.iter().any(|w| w.starts_with(&h));
-        let everything = home.as_ref().is_some_and(|d| d.starts_with(&h));
-        if writable.contains(&h) || (around && everything) || instead.contains(&h) {
-            continue;
-        }
-        match std::fs::metadata(&h) {
-            Ok(m) if m.is_dir() => mounts.push((h.clone(), vec!["--tmpfs".into(), text(&h)])),
-            Ok(m) if !m.is_file() && !caps.masks => {}
-            Ok(_) => mounts.push((
-                h.clone(),
-                vec!["--ro-bind".into(), "/dev/null".into(), text(&h)],
-            )),
-            Err(_) => {}
-        }
+        // The system's /tmp is shared: a private folder instead.
+        let tmp = private_tmp().map_err(|e| SandboxError(format!("no temporary folder: {e}")))?;
+        v.extend(["--tmp".into(), tmp.display().to_string()]);
     }
-    for w in writable.iter().filter(|w| w.exists()) {
-        mounts.push((w.clone(), vec!["--bind".into(), text(w), text(w)]));
+    // Landlock knows no difference between this computer and the rest: a
+    // network of its own is bubblewrap's to give.
+    let alone = spec.network == Network::Local && boxed;
+    if spec.network == Network::Full || alone {
+        v.push("--net".into());
     }
-    let hidden: Vec<PathBuf> = spec.hidden.iter().map(|h| canonical(h)).collect();
-    mounts.extend(around::mounts(binds, &hidden, &mounts)?);
-    // Where the command starts must exist inside, even under the private
-    // /tmp or a hidden folder: read-only unless it is writable anyway.
-    let real = cli.map(|_| canonical(&spec.cwd));
-    let cwd = real.as_ref().unwrap_or(&spec.cwd);
-    let elsewhere = !writable.iter().any(|w| cwd.starts_with(w)) && cwd.exists();
-    if cli.is_some() && elsewhere {
-        // Before what is hidden in it: a CLI starts in a project that it only
-        // reads, and that can be the user's `~/.config`.
-        mounts.push((cwd.clone(), vec!["--ro-bind".into(), text(cwd), text(cwd)]));
+    if spec.keep_env {
+        v.push("--keep-env".into());
     }
-    // A mount covers what is mounted below it already: the outer ones first.
-    // So `~/.ssh` stays hidden when the workspace is the home folder.
-    mounts.sort_by_key(|(p, _)| p.components().count());
-    let started = match (cli, helper) {
-        (Some(_), Some(h)) => around::programs(&[h, Path::new(&argv[0])], &mounts),
-        _ => Vec::new(),
-    };
-    // The helper starts inside: also when TermOS lies where nothing is to be
-    // seen (started from `/tmp`, or from its own data folder).
-    let helper = helper.filter(|_| cli.is_none()).filter(|h| {
-        cfg!(target_os = "linux")
-            && h.is_file()
-            && (h.starts_with("/tmp") || mounts.iter().any(|(m, _)| h.starts_with(m)))
-    });
-    v.extend(mounts.into_iter().flat_map(|(_, args)| args));
-    if !spec.git_writable {
-        for p in outside.iter().chain(&protected) {
-            let p = p.display().to_string();
-            v.extend(["--ro-bind".into(), p.clone(), p]);
-        }
-    }
-    if let Some(h) = helper {
-        v.extend(["--ro-bind".into(), text(h), text(h)]);
-    }
-    v.extend(started);
-    if cli.is_none() && elsewhere {
-        v.extend([
-            "--ro-bind".into(),
-            spec.cwd.display().to_string(),
-            spec.cwd.display().to_string(),
-        ]);
-    }
-    v.extend([
-        "--chdir".into(),
-        spec.cwd.display().to_string(),
-        "--".into(),
-    ]);
-    v.extend(inner);
+    v.push("--".into());
+    v.extend(argv.iter().cloned());
     Ok(v)
 }
 
@@ -1205,7 +1093,7 @@ mod landlock {
 mod tests {
     use super::*;
 
-    fn spec(dir: &Path) -> Spec {
+    pub(super) fn spec(dir: &Path) -> Spec {
         Spec {
             workspace: dir.join("ws"),
             writable: vec![dir.join("cache")],
@@ -1273,78 +1161,9 @@ mod tests {
         assert!(!hidden(&own.join("x")) && !hidden(&accounts.join("accounts.toml")));
     }
 
-    /// A plugin's folder is in the state folder: that is hidden around it
-    /// (D-135). Nor does a path that is not whole stop the sandbox.
-    // bubblewrap, which Windows does not have.
-    #[cfg(unix)]
-    #[test]
-    fn what_the_workspace_lives_in_is_hidden_around_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let state = canonical(dir.path()).join("state");
-        let own = state.join("plugins/clock");
-        std::fs::create_dir_all(&own).expect("mkdir");
-        let caps = Capabilities {
-            bwrap: Some("/usr/bin/bwrap".into()),
-            refused: None,
-            masks: true,
-            landlock: Landlock::None,
-            appcontainer: false,
-        };
-        let argv = |workspace: &Path| {
-            let spec = Spec {
-                workspace: workspace.to_owned(),
-                writable: Vec::new(),
-                readable: Vec::new(),
-                hidden: vec![state.clone(), "src".into()],
-                hide_sockets: false,
-                network: Network::None,
-                cwd: workspace.to_owned(),
-                keep_env: false,
-                git_writable: false,
-            };
-            let argv = wrap(&spec, &caps, SandboxMode::Auto, None, &["true".into()]);
-            argv.expect("wrapped").join(" ")
-        };
-        let text = argv(&own);
-        let hide = text.find(&format!("--tmpfs {}", state.display()));
-        let bind = text.find(&format!("--bind {}", own.display()));
-        assert!(hide.is_some() && hide < bind, "{text}");
-        assert!(!text.contains("--tmpfs src"), "{text}");
-        assert!(!argv(&state).contains(&format!("--tmpfs {}", state.display())));
-        // Reached through a link: what it leads to is hidden.
-        {
-            let (big, link) = (state.join("../big"), state.join("../recordings"));
-            std::fs::create_dir(&big).expect("mkdir");
-            std::os::unix::fs::symlink(&big, &link).expect("link");
-            let spec = Spec {
-                workspace: own.clone(),
-                writable: Vec::new(),
-                readable: Vec::new(),
-                hidden: vec![link.clone(), state.join("gone")],
-                hide_sockets: false,
-                network: Network::None,
-                cwd: own.clone(),
-                keep_env: false,
-                git_writable: false,
-            };
-            let argv = wrap(&spec, &caps, SandboxMode::Auto, None, &["true".into()]);
-            let text = argv.expect("wrapped").join(" ");
-            let big = canonical(&big);
-            assert!(
-                text.contains(&format!("--tmpfs {}", big.display())),
-                "{text}"
-            );
-            assert!(
-                !text.contains("recordings") && !text.contains("gone"),
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_repositorys_git_folder_stays_read_only() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let d = canonical(dir.path());
+    /// A checkout `ws`, and `wt`, a worktree of `main`, in `d`. The worktree's
+    /// own git folder.
+    pub(super) fn checkouts(d: &Path) -> PathBuf {
         for p in ["ws/.git", "main/.git/worktrees/wt", "wt", "cache", "link"] {
             std::fs::create_dir_all(d.join(p)).expect("dir");
         }
@@ -1354,6 +1173,14 @@ mod tests {
         for g in [&own, &d.join("main/.git")] {
             std::fs::write(g.join("HEAD"), "ref: refs/heads/x\n").expect("file");
         }
+        own
+    }
+
+    #[test]
+    fn a_repositorys_git_folder_stays_read_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let d = canonical(dir.path());
+        let own = checkouts(&d);
         // A checkout: its folder. A worktree: its file; the folder it names
         // is outside, read-only like everything else.
         assert_eq!(protected(&[d.join("ws")]), [d.join("ws/.git")]);
@@ -1370,65 +1197,6 @@ mod tests {
         // No repository, or asked for by name.
         assert!(protected(&[d.join("cache")]).is_empty());
         assert!(protected(&[d.join("ws"), d.join("ws/.git")]).is_empty());
-
-        if cfg!(target_os = "linux") {
-            let full = Capabilities {
-                bwrap: Some(PathBuf::from("/usr/bin/bwrap")),
-                refused: None,
-                masks: true,
-                landlock: Landlock::Full,
-                appcontainer: false,
-            };
-            let argv = vec!["true".to_owned()];
-            let line = |git_writable| {
-                let s = Spec {
-                    workspace: d.join("wt"),
-                    git_writable,
-                    ..spec(&d)
-                };
-                wrap(&s, &full, SandboxMode::Auto, None, &argv)
-                    .expect("wrap")
-                    .join(" ")
-            };
-            let (wt, main) = (d.join("wt"), d.join("main/.git"));
-            let ro = format!("--bind {0} {0}", wt.display());
-            let git = format!("--ro-bind {0}/.git {0}/.git", wt.display());
-            let text = line(false);
-            assert!(
-                text.find(&ro) < text.find(&git) && text.contains(&git),
-                "{text}"
-            );
-            assert!(!text.contains(&format!("-- --bind {0} {0}", main.display())));
-            assert!(
-                text.contains(&format!("--ro-bind {0} {0}", main.display())),
-                "{text}"
-            );
-            // A `.git` file that names a hidden folder shows nothing of it.
-            let ssh = d.join("home/.ssh");
-            std::fs::create_dir_all(&ssh).expect("dir");
-            std::fs::write(ssh.join("HEAD"), "x").expect("file");
-            std::fs::write(d.join("cache/.git"), format!("gitdir: {}\n", ssh.display()))
-                .expect("file");
-            let s = Spec {
-                workspace: d.join("cache"),
-                writable: vec![],
-                git_writable: true,
-                ..spec(&d)
-            };
-            let text = wrap(&s, &full, SandboxMode::Auto, None, &argv)
-                .expect("wrap")
-                .join(" ");
-            assert!(
-                !text.contains(&format!("bind {0} {0}", ssh.display())),
-                "{text}"
-            );
-            let text = line(true);
-            assert!(!text.contains(&git), "{text}");
-            assert!(
-                text.contains(&format!("--bind {0} {0}", main.display())),
-                "{text}"
-            );
-        }
     }
 
     #[test]
@@ -1501,6 +1269,33 @@ mod tests {
         assert_eq!(ll.confinement(SandboxMode::Auto), Confinement::Partial);
     }
 
+    /// A newer helper than this TermOS: it runs with the server of before the
+    /// update.
+    #[test]
+    fn a_probe_may_say_more_than_is_known() {
+        for (said, landlock) in [
+            ("landlock: full\n", Landlock::Full),
+            ("landlock: partial", Landlock::Partial),
+            ("landlock: none\nlandlock: full\n", Landlock::None),
+            ("landlock: full\nsyscalls: strict\n", Landlock::Full),
+            ("news: 1\r\nlandlock: full\r\n", Landlock::Full),
+            ("landlock: fuller\n", Landlock::None),
+            ("", Landlock::None),
+        ] {
+            assert_eq!(landlock_in(said), landlock, "{said:?}");
+        }
+        for (said, there) in [
+            ("appcontainer: yes\r\n", true),
+            ("appcontainer: yes\nplugins: yes\n", true),
+            ("news: 1\nappcontainer: yes\n", true),
+            ("appcontainer: no (access denied)\n", false),
+            ("landlock: full\n", false),
+            ("", false),
+        ] {
+            assert_eq!(appcontainer_in(said), there, "{said:?}");
+        }
+    }
+
     #[test]
     fn secret_looking_variables() {
         for name in [
@@ -1533,7 +1328,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn bubblewrap() -> Capabilities {
+    pub(super) fn bubblewrap() -> Capabilities {
         Capabilities {
             bwrap: Some("/usr/bin/bwrap".into()),
             refused: None,
@@ -1541,35 +1336,6 @@ mod tests {
             landlock: Landlock::Full,
             appcontainer: false,
         }
-    }
-
-    /// What makes the sandbox runs outside of it. With a virtual environment
-    /// or `node_modules/.bin` on the `PATH`, an agent's command could have put
-    /// it there.
-    #[cfg(unix)]
-    #[test]
-    fn a_sandbox_the_command_may_change_is_not_used() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let top = canonical(dir.path());
-        // Without git nobody can tell; but not one the command may change.
-        let caps = Capabilities {
-            bwrap: Some(top.join("ws/bin/bwrap")),
-            ..bubblewrap()
-        };
-        std::fs::create_dir(top.join("ws")).expect("mkdir");
-        // Also through a link.
-        std::os::unix::fs::symlink(top.join("ws"), top.join("work")).expect("link");
-        for ws in ["ws", "work"] {
-            let mut spec = spec(&top);
-            spec.workspace = top.join(ws);
-            let refused = wrap(&spec, &caps, SandboxMode::Auto, None, &["x".into()]);
-            let why = refused.expect_err("refused").0;
-            assert!(why.contains("the command may change"), "{why}");
-        }
-        // Someone may work at the top of the system.
-        let mut all = spec(&top);
-        all.workspace = "/".into();
-        assert!(wrap(&all, &caps, SandboxMode::Auto, None, &["x".into()]).is_ok());
     }
 
     /// A network of its own is bubblewrap's to give: with Landlock alone it
@@ -1663,73 +1429,6 @@ nonsense
             [Path::new("/run/a b.sock"), Path::new("/run/udev/control")]
         );
         assert!(parse_listening("").is_empty());
-    }
-
-    /// The workspace is mounted over what was hidden in it, unless that comes
-    /// after it: a home folder kept in git has the keys in it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn what_is_hidden_in_the_workspace_stays_hidden() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        // As the kernel names it: the sandbox makes no folder below a link.
-        let real = dir.path().canonicalize().expect("real");
-        let home = real.join("home");
-        let cache = home.join(".state/termos/cache");
-        for d in [home.join(".ssh"), cache.clone()] {
-            std::fs::create_dir_all(d).expect("mkdir");
-        }
-        let link = real.join("link");
-        std::os::unix::fs::symlink(&home, &link).expect("link");
-        for home in [&home, &link] {
-            let s = Spec {
-                workspace: home.clone(),
-                writable: vec![home.join(".state/termos/cache")],
-                hidden: vec![home.join(".ssh"), home.join(".state/termos")],
-                cwd: home.clone(),
-                ..spec(&real)
-            };
-            let argv = wrap(&s, &bubblewrap(), SandboxMode::Auto, None, &["x".into()]);
-            let line = argv.expect("wrapped").join(" ");
-            let at = |how: &str, p: &Path| {
-                let mount = format!(" {how} {} ", p.display());
-                line.find(&mount)
-                    .unwrap_or_else(|| panic!("{mount}: {line}"))
-            };
-            let real = real.join("home");
-            let workspace = at("--bind", &real);
-            assert!(workspace < at("--tmpfs", &real.join(".ssh")), "{line}");
-            let state = at("--tmpfs", &real.join(".state/termos"));
-            assert!(workspace < state && state < at("--bind", &cache), "{line}");
-        }
-    }
-
-    /// An old bubblewrap does not start when told to hide a socket; without
-    /// it there would be no sandbox at all.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn only_a_bubblewrap_that_can_is_told_to_hide_sockets() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let line = |masks| {
-            let s = Spec {
-                // No regular file either.
-                hidden: vec!["/dev/full".into()],
-                ..spec(dir.path())
-            };
-            let caps = Capabilities {
-                masks,
-                ..bubblewrap()
-            };
-            wrap(&s, &caps, SandboxMode::Auto, None, &["x".into()])
-                .expect("wrapped")
-                .join(" ")
-        };
-        assert!(line(true).contains("--ro-bind /dev/null /dev/full"));
-        assert!(!line(false).contains("/dev/full"));
-        let old = Capabilities {
-            masks: false,
-            ..bubblewrap()
-        };
-        assert!(old.describe(SandboxMode::Auto).contains("older than 0.5.0"));
     }
 
     /// A bubblewrap that does not start here says why, and that is shown.

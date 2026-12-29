@@ -37,7 +37,7 @@ questions (DECISIONS.md, "Open questions").
 | M12a | Parallel agents in git worktrees, a review window that answers the agent, best-of-N (D-111, D-113, D-114) | 🔍 |
 | M12b | Agent attention and resume: "needs you" badges, jump to the waiting agent, agent panes resumed after restore, command blocks (D-111, D-115, D-116) | 🔍 |
 | M12c | Remote access: a web client with share links, remote attach with local rendering, approvals on the phone (D-111) | ⏳ |
-| M12d | Hardening: pinned Actions, seccomp, a macOS sandbox, a network allowlist for agent CLIs (D-111) | ⏳ |
+| M12d | Hardening: pinned Actions, seccomp, a macOS sandbox, a network allowlist for agent CLIs (D-111, D-163) | 🚧 |
 | M12e | Harness v2, from T3 Code's design: long-lived two-way sessions with the CLIs, capability-based fallbacks, per-task checkpoints (proposed) | ⏳ |
 | M13a | Links, hints, search and finished commands: programs' links and paths clickable, hint mode, search across panes, alerts when a long command finishes (D-117, D-118) | 🔍 |
 | M13b | Layouts and workspace tools: layout files, a drop-down terminal, typing into several panes, saved commands, SSH hosts, pane recording (D-117, D-119, D-120) | 🔍 |
@@ -1166,12 +1166,16 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M12d — Hardening
-**Status:** ⏳ planned (D-111) · Ask first: the macOS sandbox's mechanism.
+**Status:** 🚧 in progress · Owner answers (D-163): Apple's `sandbox-exec` on macOS, with fewer questions where it holds; allowed addresses on Linux only, by themselves for the harness's Claude Code, in windows when switched on; the owner sets up GitHub's protections.
 
 **Deliverables**
-- GitHub Actions pinned by commit, starting with the signing workflow, kept current by Dependabot.
-- seccomp under the bubblewrap sandbox; a sandbox for agents' commands on macOS; plugins sandboxed on Windows.
-- A network allowlist for Claude Code, Codex and Gemini CLI panes (a local proxy, "allow once"). (D-129: neither sandbox can reach a proxy on the machine's own address; on Linux it needs a socket bound into the sandbox.)
+- [ ] Gaps in today's Linux sandbox for agent windows and plugins closed, before anything is built on it.
+- [ ] seccomp under the bubblewrap sandbox.
+- [ ] A sandbox for agents' commands, checks and plugins on macOS (Seatbelt).
+- [ ] A network allowlist on Linux: for the harness's Claude Code by itself, for Claude Code, Codex and Gemini CLI windows when switched on, with a question for each new address. (D-129: neither sandbox can reach a proxy on the machine's own address; it needs a socket handed out of the sandbox.)
+- [ ] Plugins sandboxed on Windows.
+- [ ] GitHub Actions pinned by commit, starting with the signing workflow, kept current by Dependabot; the release's rehearsal without the right to write; steps for the owner's settings.
+- [ ] All parts attacked together.
 
 ---
 

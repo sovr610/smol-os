@@ -268,6 +268,9 @@ fn a_session_fixes_a_bug_with_approvals() {
     );
     handle.send(Input::Model("fixture-coder".into()));
     wait_until(&handle, "ready", |v| v.phase == Phase::Ready);
+    // The window's colour for the sandbox goes by this.
+    let held = termos_ai::sandbox::probe(None).confinement(ProfileConfig::default().sandbox);
+    assert_eq!(handle.view.lock().expect("view").confinement, held);
 
     handle.send(Input::Send(format!(
         "add() subtracts; fix it. (my key is {CANARY})"

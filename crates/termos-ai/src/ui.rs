@@ -27,6 +27,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::agent::{self, Handle, Input, Item, Launch, Phase, SecretSlot, ToolState, View};
 use crate::audit;
 use crate::history::{self, Saved};
+use crate::policy::Confinement;
 use crate::tools::Preview;
 
 // ---------------------------------------------------------------------
@@ -798,6 +799,16 @@ fn sign_in_hint(view: &View) -> String {
     format!("Ctrl+L signs in to {server} · {more}")
 }
 
+/// The sandbox in the header: a warning unless it holds all that it should,
+/// whatever it is called.
+fn sandbox_span(name: &str, held: Confinement, theme: &Theme) -> Span<'static> {
+    let style = match held {
+        Confinement::Full => fg(theme, |c| c.muted),
+        Confinement::Partial | Confinement::None => fg(theme, |c| c.warn),
+    };
+    Span::styled(format!(" · {name}"), style)
+}
+
 fn last_said(v: &View) -> Option<String> {
     v.items.iter().rev().find_map(|i| match i {
         Item::User(text) => Some(text.clone()),
@@ -1223,15 +1234,7 @@ impl App for AgentWindow {
             head.push(Span::styled(format!(" · ${c:.4}"), fg(theme, |c| c.muted)));
         }
         if !view.sandbox.is_empty() {
-            let warn = !view.sandbox.starts_with("sandbox: bubblewrap");
-            head.push(Span::styled(
-                format!(" · {}", view.sandbox),
-                if warn {
-                    fg(theme, |c| c.warn)
-                } else {
-                    fg(theme, |c| c.muted)
-                },
-            ));
+            head.push(sandbox_span(&view.sandbox, view.confinement, theme));
         }
         put_line(buf, inner, 0, &Line::from(head));
         // Bottom: status and input.
@@ -2165,6 +2168,22 @@ mod tests {
         let mut grid = Grid::new(70, 12);
         render_app(w, &Theme::default(), &mut grid, Rect::new(0, 0, 70, 12));
         grid.to_text()
+    }
+
+    #[test]
+    fn a_sandbox_that_does_not_hold_is_a_warning() {
+        let theme = Theme::default();
+        let (quiet, warn) = (fg(&theme, |c| c.muted), fg(&theme, |c| c.warn));
+        assert_ne!(quiet, warn);
+        for name in ["sandbox: bubblewrap + Landlock", "sandbox: AppContainer"] {
+            for (held, style) in [
+                (Confinement::Full, quiet),
+                (Confinement::Partial, warn),
+                (Confinement::None, warn),
+            ] {
+                assert_eq!(sandbox_span(name, held, &theme).style, style, "{name}");
+            }
+        }
     }
 
     /// Nothing to talk to: a key and a click lead to the start page, with

@@ -44,7 +44,7 @@ use tokio::task::JoinSet;
 use crate::audit::{self, AuditLog, Event};
 use crate::history::{self, Saved};
 use crate::mcp;
-use crate::policy::{Decision, Policy, SessionApprovals};
+use crate::policy::{Confinement, Decision, Policy, SessionApprovals};
 use crate::provider::{
     self, Block, ChatRequest, Delta, ErrorKind, Message, ModelInfo, Provider, ProviderError, Reply,
     Role, StopReason, Usage,
@@ -90,7 +90,9 @@ pub struct View {
     pub full: bool,
     /// Then: what the user said last has no answer, and can be taken back.
     pub takes_back: bool,
+    /// The sandbox in words, and how much it holds.
     pub sandbox: String,
+    pub confinement: Confinement,
     pub session_id: String,
     /// The last turn finished in this window and nothing was asked since:
     /// the first line of its answer (not of a conversation resumed).
@@ -126,6 +128,7 @@ impl View {
             full: false,
             takes_back: false,
             sandbox: String::new(),
+            confinement: Confinement::None,
             session_id: String::new(),
             finished: None,
             failed: None,
@@ -1371,6 +1374,7 @@ impl Session {
             v.window = window;
             v.used = talk.kept().length.map(|_| talk.length());
             v.sandbox.clone_from(&sandbox_line);
+            v.confinement = confinement;
             v.session_id.clone_from(&id);
             v.usage = usage;
             v.cost = cost;

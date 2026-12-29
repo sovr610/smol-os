@@ -218,8 +218,10 @@ jobs:
       # command, a second turn, a tool of TermOS's MCP server, a prompt that is
       # too long, a silent model, its window, and which other computers that
       # asks for something: docs/models.md names them. TermOS and the "model"
-      # have folders of their own. A failure names the case, what Codex said and
-      # what it most likely means; then come the router's last lines.
+      # have folders of their own, and so has the user's Codex for this step:
+      # nothing may write there, and the Codex of an earlier step cannot. A
+      # failure names the case, what Codex said and what it most likely means;
+      # then come the router's last lines.
       # (On Windows a script cannot stand in for llama-server.)
       - name: Codex CLI on a local model
         if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os != 'Windows' }}

@@ -2,7 +2,7 @@
 """The real Codex CLI on a local model, as TermOS starts it (D-160): a command,
 a second turn, a tool of TermOS's MCP server, a prompt longer than the context,
 a model that is silent for a while, and Codex's window, also with what it asks
-other computers for.
+other computers for. None of it may write into the user's own Codex folder.
 
 `scripted`: a script answers in the model's place (`standin.py`). It calls the
 tools for sure, and refuses what the pinned llama-server refuses: what fails is
@@ -23,7 +23,9 @@ import argparse
 import hashlib
 import os
 import re
+import shutil
 import sys
+from pathlib import Path
 
 import trial
 from trial import OUT, REPO, result, say, short
@@ -215,18 +217,81 @@ def window(step, model):
                       "(KNOWN_HOSTS)")
 
 
-def theirs():
-    """The user's own Codex folder, as it is now."""
-    folder = os.environ.get("CODEX_HOME")
-    if not folder or not os.path.isdir(folder):
-        return None
-    files = {}
-    for base, _, names in os.walk(folder):
-        for name in names:
-            path = os.path.join(base, name)
-            with open(path, "rb") as f:
-                files[os.path.relpath(path, folder)] = hashlib.sha256(f.read()).hexdigest()
-    return files
+# The user's own Codex folder, where TermOS must not write (D-160)
+
+# Not `hooks.json`: an earlier step put TermOS's hooks there. Written once more
+# they would be the same, and nobody would see that it was in the wrong folder.
+SETTINGS = ("config.toml", "AGENTS.md")
+
+
+def a_folder_of_theirs():
+    """Puts a folder in the place of the user's own ($CODEX_HOME), with their
+    settings in it, and returns it, and those that other Codex processes use.
+    They write there whenever they like: one that an earlier step killed can
+    leave its `git` running. The new one is known only to TermOS and what it
+    starts, so who changes it is no question."""
+    default = Path.home() / ".codex"
+    real = Path(os.environ.get("CODEX_HOME") or default)
+    folder = trial.fresh(trial.ROOT / "their-codex")
+    for name in SETTINGS:
+        if (real / name).is_file():
+            shutil.copy(real / name, folder / name)
+    os.environ["CODEX_HOME"] = str(folder)
+    return folder, sorted({real, default})
+
+
+def contents(folder):
+    """What is in a folder, by name: enough to see that something was written,
+    even the same again. A link counts as itself, not as what it leads to."""
+    found = {}
+    for base, folders, files in os.walk(folder):
+        for path in (Path(base, name) for name in folders + files):
+            try:
+                if path.is_symlink():
+                    what = os.readlink(path)
+                elif path.is_file():
+                    data = hashlib.sha256(path.read_bytes()).hexdigest()
+                    what = (data, path.stat().st_mtime_ns)
+                else:
+                    what = "a folder, or a socket"
+            except OSError:
+                what = "gone meanwhile, or not readable"
+            found[path.relative_to(folder).as_posix()] = what
+    return found
+
+
+def differences(before, after):
+    """The names of what came, went and changed, never what is in it; "" for
+    nothing. What came or went as a whole folder has one name."""
+    def told(word, names, most=12):
+        said = []
+        top = sorted(n for n in names if os.path.dirname(n) not in names)
+        for name in top[:most]:
+            inside = sum(n.startswith(name + "/") for n in names)
+            said.append(f"{name} ({inside} in it)" if inside else name)
+        if len(top) > most:
+            said.append(f"{len(top) - most} more")
+        # A name can have line ends, and bytes that are no text.
+        text = short(", ".join(said), 1000).encode("utf-8", "backslashreplace").decode()
+        return [f"{word}: {text}"] if said else []
+    return "; ".join(told("came", after.keys() - before.keys())
+                     + told("went", before.keys() - after.keys())
+                     + told("changed", {n for n in before.keys() & after.keys()
+                                        if before[n] != after[n]}))
+
+
+def untouched(step, folder, before, others):
+    """TermOS's local Codex wrote nothing into the user's own folder. What
+    happened in `others` is only told: TermOS does not know of them."""
+    wrote = differences(before, contents(folder))
+    result(step, "the user's own Codex folder stays as it is", "fails" if wrote else "works", wrote)
+    if wrote:
+        FAILED.append("TermOS, or a program it started, wrote into the user's own Codex folder "
+                      f"($CODEX_HOME). {wrote}. It was no other Codex: the folder was made for "
+                      "this run")
+    for other, was in others.items():
+        if now := differences(was, contents(other)):
+            result(step, f"not counted: {other}, where another Codex may write", "info", now)
 
 
 def scripted(a):
@@ -234,7 +299,6 @@ def scripted(a):
     os.environ["TRIAL_SILENT"] = str(a.silent)
     names = [f"trial/{s}" for s in ("answer", "shell", "mcp", "silent")]
     trial.config(more=trial.pretend(names))
-    before = theirs()
     router = trial.Router()
     cases("a stand-in", lambda case: {"long": "trial/answer"}.get(case, f"trial/{case}"), 180,
           a.turns)
@@ -248,8 +312,6 @@ def scripted(a):
     router.stop()
     ran = trial.codex("Say hello.", "trial/answer", 180, "without-a-router")
     told("a stand-in", "without a router, which TermOS then starts", ran)
-    if theirs() != before:
-        FAILED.append("the user's own Codex folder ($CODEX_HOME) was changed")
     trial.termos("models", "stop", limit=60)
 
 
@@ -277,12 +339,16 @@ if __name__ == "__main__":
     a = p.parse_args()
     (OUT / "logs").mkdir(parents=True, exist_ok=True)
     trial.config()
+    # Before anything of TermOS runs.
+    theirs, elsewhere = a_folder_of_theirs()
+    before, others = contents(theirs), {f: contents(f) for f in elsewhere}
     if not a.turns:
         trial.desktop()
     if a.models == ["scripted"]:
         scripted(a)
     else:
         real(a)
+    untouched("a stand-in" if a.models == ["scripted"] else "the models", theirs, before, others)
     if FAILED:
         level = "error" if a.strict else "warning"
         for what in FAILED:

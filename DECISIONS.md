@@ -2338,6 +2338,23 @@ rewrite history.
 - **Alternatives:** a question before each paste into a window that waits (nothing should paste there); hiding the state folder whole (the MCP server of TermOS reads runs in it); asking the model what a server did (it leaves things out); one list of hosts without a proxy in the config (`NO_PROXY` is there, and was forgotten).
 - **Known limits:** only what is typed into the pane is kept away: a program there that gives `termos` a terminal of its own can answer it. And the desktop hears nothing of a question in tmux inside a pane, or of a command that was started without `TERMOS` in its environment. Windows does not say which program has the terminal: one in the pane that clears its whole status takes the question back there, and with `cmd.exe` as the shell, which marks no prompts, a pane in which a question was ended with Ctrl+C stays closed to scripts until a program there says something else (`tos status clear`). A program that has learned a sign-in's `state` in another way can still end it at `localhost`. A message made of logs can be longer than a small model takes: it is refused, and made shorter only by a summary. The audit log stays readable in sandboxed agent windows. The first command in Windows's sandbox can take a minute, while the toolchains on `PATH` are opened to it.
 
+## D-163: M12d owner answers: Apple's sandbox tool, where addresses are limited, GitHub's settings
+- **Status:** Accepted (owner, 2026-12-28) · 2026-12-28 · answers M12d's open question; amends D-061 (macOS asks for everything)
+- **Context:** the questions left for M12d, asked after six pieces of research and trials on Linux. Two results changed the plan. The Linux sandbox has gaps of its own, which the entries that close them describe. And a list of allowed addresses holds well only on Linux: on macOS a sandbox of ours cannot go around Claude Code or Codex, whose own would not start in it, and on Windows it needs an administrator or a way that nobody has proved.
+- **Decision:**
+  - **macOS: Seatbelt through `/usr/bin/sandbox-exec`,** although Apple calls the tool deprecated. TermOS tries each time whether it holds; then commands ask as seldom as on Linux. Where the trial fails, every command asks, as before. Claude Code and Codex keep their own.
+  - **Allowed addresses** are on by themselves for the harness's Claude Code, which nobody watches: other addresses are refused and named in the task's log. In windows only when the user switches it on; there TermOS asks.
+  - **Linux only,** and TermOS says so on macOS and Windows.
+  - **The owner sets up on GitHub** what only they can: the signing keys behind an environment that opens for a release and with their click, actions only by full commit, and rules that nobody rewrites the default branch or a release's tag.
+  - **First those gaps, then the list.** A limit on addresses would be decoration otherwise.
+- **Alternatives:** asking for every command on macOS although there is a sandbox; a list in every window from the start (only Anthropic publishes the addresses its program needs); a partial one on macOS (half a wall is taken for a whole one); waiting until it works everywhere.
+
+## D-164: One zbus, 5.19.1, and an exception for its advisory
+- **Status:** Accepted · 2026-12-28 · about D-058 (the keyring) and D-125 to D-128 (Network and Bluetooth)
+- **Context:** RUSTSEC-2026-0724: one message with a header field or a flag that zbus does not know ends the connection. The keyring is on the user's own bus, but Network and Bluetooth are on the system's, where any local user could do that. The advisory names only 6.9.0 as fixed; keyring 4 needs zbus 5.
+- **Decision:** zbus 5.19.1, which has the fix for version 5 (tried with such messages; its whole difference was read), at least that in `Cargo.toml`, and an exception in `deny.toml` that goes when the advisory names 5.19.1 or keyring 5 is out.
+- **Alternatives:** zbus 6 for our own code beside 5 for the keyring (two D-Bus libraries, six more crates, and the keyring keeps the fault); no keyring on Linux.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

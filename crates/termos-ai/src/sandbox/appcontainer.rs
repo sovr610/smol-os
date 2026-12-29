@@ -22,6 +22,54 @@
 
 use std::path::{Path, PathBuf};
 
+use super::{Network, Spec, around};
+
+/// The command line that has TermOS's helper run `argv` in the container:
+/// what it may touch is granted by the helper, each folder where it is.
+pub(super) fn helper_line(
+    helper: &Path,
+    spec: &Spec,
+    binds: &[around::Bind],
+    writable: &[PathBuf],
+    protected: &[PathBuf],
+    argv: &[String],
+) -> Vec<String> {
+    let mut v = vec![helper.display().to_string(), "sandbox-exec".into()];
+    for w in writable {
+        v.push("--write".into());
+        v.push(w.display().to_string());
+    }
+    for r in &spec.readable {
+        v.push("--read".into());
+        v.push(r.display().to_string());
+    }
+    // Nothing is mounted anywhere: each is granted where it really is.
+    for b in binds {
+        v.push(if b.write { "--write" } else { "--read" }.into());
+        v.push(b.from.display().to_string());
+    }
+    for p in protected {
+        v.push(
+            if spec.git_writable {
+                "--unprotect"
+            } else {
+                "--protect"
+            }
+            .into(),
+        );
+        v.push(p.display().to_string());
+    }
+    if spec.network == Network::Full {
+        v.push("--net".into());
+    }
+    if spec.keep_env {
+        v.push("--keep-env".into());
+    }
+    v.push("--".into());
+    v.extend(argv.iter().cloned());
+    v
+}
+
 /// The container for one TermOS installation (its state folder), so a
 /// test's container is not the user's.
 pub(crate) fn container_name(state_dir: &Path) -> String {
@@ -870,6 +918,44 @@ pub(crate) use sys::temp;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_line_for_the_helper() {
+        let bind = |from: &str, write| around::Bind {
+            from: from.into(),
+            to: "/elsewhere".into(),
+            write,
+        };
+        let mut spec = Spec {
+            workspace: "/ws".into(),
+            writable: vec!["/cache".into()],
+            readable: vec!["/tools".into()],
+            hidden: vec!["/home/.ssh".into()],
+            hide_sockets: true,
+            network: Network::Local,
+            cwd: "/ws".into(),
+            keep_env: false,
+            git_writable: false,
+        };
+        let line = |spec: &Spec| {
+            let binds = [bind("/state", true), bind("/settings", false)];
+            let writable = ["/ws".into(), "/cache".into()];
+            let argv = ["make".to_owned(), "all".into()];
+            let git = ["/ws/.git".into()];
+            helper_line(Path::new("/termos"), spec, &binds, &writable, &git, &argv).join(" ")
+        };
+        let folders = "/termos sandbox-exec --write /ws --write /cache --read /tools \
+                       --write /state --read /settings";
+        assert_eq!(
+            line(&spec),
+            format!("{folders} --protect /ws/.git -- make all")
+        );
+        (spec.network, spec.keep_env, spec.git_writable) = (Network::Full, true, true);
+        assert_eq!(
+            line(&spec),
+            format!("{folders} --unprotect /ws/.git --net --keep-env -- make all")
+        );
+    }
 
     #[test]
     fn names_and_quoting() {

@@ -73,7 +73,7 @@ pub fn wrap_cli(
     build(spec, binds, Some(cli), caps, mode, Some(helper), argv)
 }
 
-/// The mounts of `binds`, in the form of [`build`]'s, whose others are
+/// The mounts of `binds`, in the form of [`super::bwrap`]'s, whose others are
 /// `there`. `hidden` as the kernel names it.
 pub(super) fn mounts(
     binds: &[Bind],
