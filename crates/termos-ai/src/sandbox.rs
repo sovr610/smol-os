@@ -362,8 +362,9 @@ pub enum Network {
     /// One of its own, with only itself in it: its servers and clients find
     /// each other on 127.0.0.1, and nothing else is there, neither the
     /// internet nor the servers of this computer. Only bubblewrap can give
-    /// it. On macOS it is the computer's own `localhost`, others' servers
-    /// included; elsewhere it is as [`Network::None`].
+    /// it. On macOS it is the computer's own `localhost`, without the servers
+    /// that listen there as the command starts; elsewhere it is as
+    /// [`Network::None`].
     Local,
     /// As [`Network::Local`], with one way out: the helper listens at
     /// `listen` in there and hands the listeners out through the doorway `at`
@@ -714,6 +715,10 @@ pub fn hidden(
         ("XDG_CONFIG_HOME", "git/credentials"),
         ("XDG_CONFIG_HOME", "gh"),
         ("XDG_CONFIG_HOME", "glab-cli"),
+        ("XDG_CONFIG_HOME", "colima"),
+        ("GLAB_CONFIG_DIR", ""),
+        ("COLIMA_HOME", ""),
+        ("LIMA_HOME", ""),
         ("GRADLE_USER_HOME", "gradle.properties"),
     ] {
         if let Some(at) = std::env::var_os(name).filter(|v| !v.is_empty()) {

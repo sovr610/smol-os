@@ -2428,18 +2428,20 @@ rewrite history.
 - **Context:** On macOS every command asked. Apple's `sandbox-exec` is marked as deprecated and its rules are documented nowhere, yet Codex, Claude Code, Bazel and Apple's own Swift package manager rest on it. Nobody here has a Mac.
 - **Decision:**
   - **A trial came first:** `trial-hardening.yml` asked 137 questions on macOS 15, 26 and 27. All three gave the same answers. It stays, for new versions.
-  - **Everything is refused that a rule does not name.** Reads are allowed but for what is hidden. What must hold comes last, as the later rule wins.
-  - **What the trial changed:**
-    - Another program's variables could be read, keys too: `default` does not cover `process-info*`, so that is refused by itself.
+  - **Everything is refused that a rule does not name.** Reads are allowed but for what is hidden. What must hold comes last. No rule relies on a later general one undoing an earlier specific one: macOS does not do that.
+  - **What the Macs changed:**
+    - Another program's variables could be read, keys too: `default` does not cover `process-info*`, and `(target others)` leaves out the same process group. All of it is refused, then the sandbox's own allowed again.
     - zsh and clang get their temporary folders by variables.
     - `FSEvents` is let in, or Node.js watches nothing.
-  - **One temporary folder for each workspace,** kept between commands: macOS has no `/tmp` for one command alone. Services that would name the user's own are refused, since `mktemp` prefers that one.
+  - **One temporary folder for each workspace,** kept between commands: macOS has no `/tmp` for one command alone. The shared ones are hidden, as other projects' commands and other programs leave files there. Services that would name the user's own are refused, since `mktemp` prefers that one.
   - **A probe at each start decides.** Whole only when a write outside, a hidden file, a connection and another program's variables are all refused, and ordinary work succeeds. Else every command asks, and TermOS says why.
   - **Unix sockets are refused, with the network too,** but for a gate and those that `write-paths` names.
-  - **Checks use the Mac's `localhost`:** Seatbelt has no private one. TermOS says so when they run.
-  - **Claude Code and Codex windows keep their own sandbox:** macOS starts none inside another. TermOS says that its own is not around them, and switches Claude Code's on.
-- **Alternatives:** the App Sandbox (no way to the project and the toolchains); a virtual machine (no Mac programs); Endpoint Security (needs Apple's leave); allowing by default and refusing what is known to be bad (the way out by Launch Services is known); letting `ps` out of the sandbox (it then shows other programs' variables).
-- **Known limits:** Apple may end or change it. `ps`, `sudo`, `swift build` without `--disable-sandbox`, Homebrew, and Unix sockets of one's own (Python's `Manager`) do not work, nor servers on `127.0.0.1` without the network. A check reaches the servers on this Mac, also by its address in the network. Names of files that change in hidden folders can be learned, and other programs' temporary files read. What a command leaves running goes on, inside. No allowed hosts on macOS.
+  - **Checks use the Mac's `localhost`,** as Seatbelt has no private one, but for the ports on which something listens when they begin: a database or a notebook there runs programs for whoever asks.
+  - **The keys of virtual machines are hidden:** these have the Mac's files in them.
+  - **TermOS's own file tools follow no link** that was put there after the decision, nor one that leads to nothing yet: what a command leaves running goes on.
+  - **Claude Code and Codex windows keep their own sandbox:** macOS starts none inside another. TermOS says that its own is not around them, and switches Claude Code's on, without its way to run a command outside.
+- **Alternatives:** the App Sandbox (no way to the project and the toolchains); a virtual machine (no Mac programs); Endpoint Security (needs Apple's leave); allowing by default and refusing what is known to be bad (the way out by Launch Services is known); letting `ps` out of the sandbox (it then shows other programs' variables); no `localhost` for checks (every test with a server would fail).
+- **Known limits:** Apple may end or change it. `ps`, `sudo`, `swift build` (without `--disable-sandbox`, and at all with Xcode 27), Homebrew, Docker, `git push`, signed commits, the clipboard, and Unix sockets of one's own (Python's `Manager`) do not work, nor servers on `127.0.0.1` without the network. A check reaches servers that start after it. Names of files that change in hidden folders can be learned. What a command leaves running goes on, inside. No allowed hosts on macOS.
 
 ## D-170: M12d: plugins on Windows each run in an AppContainer
 - **Status:** Accepted · 2026-12-29 · amends D-108 (plugins had no sandbox on Windows; what agents' grants cover), D-064 and D-166 (who may open a gate)

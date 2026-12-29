@@ -1038,8 +1038,9 @@ fn system_prompt(
     if seatbelt {
         s.push_str(
             " Without the network no server there can be reached, not on 127.0.0.1 either. What is refused \
-             says \"Operation not permitted\": files outside the workspace, Unix sockets, the keychain, ps, \
-             and other sandboxes (`swift build` needs --disable-sandbox).",
+             says \"Operation not permitted\": files outside the workspace, Unix sockets (Docker, ssh-agent), \
+             the keychain, keys to push or sign with, the clipboard, `open`, ps, and other sandboxes \
+             (Homebrew; `swift build` needs --disable-sandbox, and fails with Xcode 27). Leave these to the user.",
         );
     }
     if let Some(extra) = profile

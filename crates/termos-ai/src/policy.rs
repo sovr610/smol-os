@@ -165,28 +165,45 @@ pub const SENSITIVE_IN_HOME: &[&str] = &[
     ".gradle/gradle.properties",
 ];
 
-/// The same that only macOS has: keychains, what the system's own programs and
-/// browsers keep, and the sockets of virtual machines with Docker in them.
+/// The same that only macOS has.
 const SENSITIVE_ON_MACOS: &[&str] = &[
+    // What the system's own programs keep.
     "Library/Keychains",
     "Library/Cookies",
     "Library/HTTPStorages",
     "Library/Messages",
     "Library/Mail",
-    "Library/Safari",
+    "Library/Calendars",
     "Library/Containers",
     "Library/Group Containers",
+    "Library/Application Support/AddressBook",
+    // Backups of phones.
+    "Library/Application Support/MobileSync",
+    // Browsers. Google's folder has each kind of Chrome.
+    "Library/Safari",
     "Library/Application Support/Arc",
     "Library/Application Support/BraveSoftware",
     "Library/Application Support/Chromium",
-    "Library/Application Support/Claude",
     "Library/Application Support/Firefox",
-    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Google",
     "Library/Application Support/Microsoft Edge",
     "Library/Application Support/Vivaldi",
+    // Sign-ins. GitLab's program and Podman have theirs elsewhere on Linux.
+    "Library/Application Support/Claude",
+    "Library/Application Support/glab-cli",
+    ".config/containers/auth.json",
+    // Virtual machines with the Mac's files in them: their sockets, and the
+    // keys that let whoever reaches `localhost` sign in, as checks do.
     ".colima",
+    ".config/colima",
+    ".lima",
+    ".local/share/containers/podman",
     ".orbstack/run",
+    ".orbstack/ssh",
     ".rd",
+    "Library/Application Support/rancher-desktop",
+    // The passwords of notebooks that are open: they run what they are told.
+    "Library/Jupyter/runtime",
 ];
 
 /// What holds sign-ins and keys on this system, below the home folder.
@@ -245,6 +262,15 @@ impl Policy {
 
     pub fn in_workspace(&self, path: &Path) -> bool {
         path.starts_with(&self.workspace)
+    }
+
+    /// The keys and secrets below `folder`: who may read that one has not been
+    /// allowed these.
+    pub fn private_below(&self, folder: &Path) -> Vec<PathBuf> {
+        let all = self.forbidden.iter().chain(&self.sensitive);
+        all.filter(|p| *p != folder && p.starts_with(folder))
+            .cloned()
+            .collect()
     }
 
     fn readable(&self, path: &Path) -> bool {
@@ -1117,29 +1143,60 @@ fn absolute(p: &Path, base: &Path) -> PathBuf {
     out
 }
 
-/// Resolves symbolic links for the longest existing prefix of `p` (the
-/// rest does not exist yet, so it cannot be a link).
+/// `p` with its symbolic links resolved, also those that lead to what is not
+/// there yet: who writes to such a link makes the file at its other end.
 pub fn canonical(p: &Path) -> PathBuf {
-    let mut existing = p.to_owned();
-    let mut tail = Vec::new();
+    let whole = |p: &Path| std::fs::canonicalize(p).map(strip_verbatim);
+    if let Ok(c) = whole(p) {
+        return c;
+    }
+    let p = without_links(p);
+    // The rest in the system's own spelling (letter case, Windows' short
+    // names), as far as it is there.
+    for a in p.ancestors() {
+        if let Ok(c) = whole(a) {
+            return match p.strip_prefix(a) {
+                Ok(rest) if !rest.as_os_str().is_empty() => c.join(rest),
+                _ => c,
+            };
+        }
+    }
+    p
+}
+
+/// Goes through `p` name by name, as the system does: `..` after a link means
+/// the folder around what the link leads to.
+fn without_links(p: &Path) -> PathBuf {
+    /// The system gives up as well (`ELOOP`), so nothing is written there.
+    const MOST: usize = 40;
+    let mut out = PathBuf::new();
+    let mut rest = p.to_owned();
+    let mut links = 0;
     loop {
-        if let Ok(c) = std::fs::canonicalize(&existing) {
-            let mut out = c;
-            for t in tail.iter().rev() {
-                out.push(t);
+        let mut parts = rest.components();
+        let Some(first) = parts.next() else {
+            return out;
+        };
+        let after = parts.as_path().to_owned();
+        match first {
+            Component::ParentDir => {
+                out.pop();
             }
-            return strip_verbatim(out);
-        }
-        match (
-            existing.file_name().map(ToOwned::to_owned),
-            existing.parent(),
-        ) {
-            (Some(name), Some(parent)) => {
-                tail.push(name);
-                existing = parent.to_owned();
+            Component::CurDir => {}
+            first => {
+                let next = out.join(first);
+                match std::fs::read_link(&next) {
+                    Ok(to) if links < MOST => {
+                        links += 1;
+                        // An absolute one takes the place of `out`.
+                        rest = to.join(after);
+                        continue;
+                    }
+                    _ => out = next,
+                }
             }
-            _ => return p.to_owned(),
         }
+        rest = after;
     }
 }
 
@@ -1242,6 +1299,25 @@ mod tests {
         let target = p.resolve("escape/new-file");
         assert!(!p.in_workspace(&target));
         assert!(asks_always(&p.decide(&Action::Write(target), &approvals())));
+        // One that leads to what is not there yet: a command can make it, and
+        // the file tool would then write the user's next login.
+        let link = |to: &str, name: &str| {
+            std::os::unix::fs::symlink(to, dir.path().join("ws").join(name)).expect("link");
+        };
+        let home = canonical(&dir.path().join("home"));
+        link("../home/.zlogin", "direct");
+        link("direct", "twice");
+        link("escape/.ssh/../.zlogin", "back");
+        link(&home.join(".zlogin").display().to_string(), "whole");
+        for name in ["direct", "twice", "back", "whole"] {
+            let target = p.resolve(name);
+            assert_eq!(target, home.join(".zlogin"), "{name}");
+            assert!(asks_always(&p.decide(&Action::Write(target), &approvals())));
+        }
+        // Round and round: it ends, and nothing can be written there.
+        link("b", "a");
+        link("a", "b");
+        assert!(std::fs::write(p.resolve("a"), "x").is_err());
     }
 
     #[test]

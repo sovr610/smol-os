@@ -307,7 +307,13 @@ pub(crate) fn holds_itself(preset: &mut Preset, tool: Tool, args: &[String]) -> 
         let program = Path::new(&preset.command[0]).file_stem();
         let is_claude = tool == Tool::Claude && program.is_some_and(|p| p == tool.name());
         if is_claude && !given().any(sets) {
-            let on = json!({"sandbox": {"enabled": true, "failIfUnavailable": true}});
+            let on = json!({"sandbox": {
+                "enabled": true,
+                // Without these two it goes on without one: where it does not
+                // start, and where a command asks for it.
+                "failIfUnavailable": true,
+                "allowUnsandboxedCommands": false,
+            }});
             let on = ["--settings".to_owned(), on.to_string()];
             preset.command.splice(1..1, on);
         } else {
@@ -697,7 +703,7 @@ mod tests {
             [
                 "/opt/bin/claude",
                 "--settings",
-                r#"{"sandbox":{"enabled":true,"failIfUnavailable":true}}"#,
+                r#"{"sandbox":{"allowUnsandboxedCommands":false,"enabled":true,"failIfUnavailable":true}}"#,
                 "--plugin-dir=x"
             ]
         );

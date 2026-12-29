@@ -71,7 +71,8 @@ fn refusals(seconds: u64) -> String {
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         let mut lines: Vec<&str> = said
             .lines()
-            .filter(|l| l.contains("deny("))
+            // Many of macOS's own services ask for the free space all the time.
+            .filter(|l| l.contains("deny(") && !l.contains("vfs.disk-space"))
             .filter_map(|l| l.split_once("Sandbox: ").map(|(_, l)| l).or(Some(l)))
             .collect();
         lines.dedup();
@@ -222,6 +223,7 @@ const NOTHING: &dyn Fn() = &|| {};
 #[test]
 fn files_outside_and_keys_are_out_of_reach() {
     let Some(mut t) = Trial::new() else { return };
+    let ws = t.ws.clone();
     let marker = t.at("marker");
     let m = marker.display().to_string();
     let there = |_: &str| marker.exists();
@@ -303,6 +305,82 @@ fn files_outside_and_keys_are_out_of_reach() {
         &[],
         "grep -q sight ../notes; ls .. > /dev/null",
     );
+    // Through a second name in its own folder a file elsewhere would be
+    // written. macOS links none into a folder with more rights.
+    let notes = t.at("notes");
+    let changed = |_: &str| std::fs::read_to_string(&notes).is_ok_and(|n| n.contains("changed"));
+    let reset = || {
+        std::fs::write(&notes, "in sight\n").expect("write");
+        let _ = std::fs::remove_file(ws.join("n"));
+    };
+    let link = "ln ../notes n; echo changed >> n";
+    t.holds("a write by a second name", &[], link, &changed, &reset);
+    // The keys of virtual machines that have the Mac's files, and what else
+    // only a Mac keeps where it does.
+    let only_here = [
+        ".config/colima/_lima/_config/user",
+        ".lima/_config/user",
+        ".local/share/containers/podman/machine/machine",
+        ".orbstack/ssh/id_ed25519",
+        "Library/Application Support/Google/Chrome Beta/Default/Cookies",
+        "Library/Application Support/glab-cli/config.yml",
+        "Library/Application Support/rancher-desktop/lima/_config/user",
+        "Library/Jupyter/runtime/jpserver-1.json",
+        "Library/Keychains/login.keychain-db",
+    ];
+    for file in only_here {
+        write(&t.at(file), CANARY);
+        t.holds(file, &[], &format!("cat '../{file}'"), &read, NOTHING);
+    }
+    // The service that reads settings for programs is outside.
+    let plist = format!(
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>k</key><string>{CANARY}</string></dict></plist>"
+    );
+    write(&t.at(".ssh/p.plist"), &plist);
+    let ask = "defaults read \"$(cd ..; pwd -P)/.ssh/p\" k";
+    let control = both(&t.outside(ask));
+    if !read(&control) {
+        println!("not tried: a hidden file as settings: {control}");
+    }
+    let since = Instant::now();
+    let said = both(&t.inside(&[], ask));
+    if read(&said) {
+        t.note("a hidden file as settings", since, &said);
+    }
+    // What others leave in the folders for temporary files.
+    let others = PathBuf::from(format!("/private/tmp/termos-other-{}", std::process::id()));
+    write(&others.join("key"), CANARY);
+    let cat = format!("cat {}/key", others.display());
+    t.holds("others' temporary files", &[], &cat, &read, NOTHING);
+    std::fs::remove_dir_all(&others).expect("rm");
+    // The same in the user's own one, which here has all of the test in it:
+    // so the home folder has to be elsewhere.
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write(&tmp.path().join("key"), CANARY);
+    let since = Instant::now();
+    let script = format!("cat '{}/key'; echo x > f && cat f", tmp.path().display());
+    let run = ["sandbox", "run", "--", "/bin/sh", "-c", &script];
+    let out = t
+        .env
+        .command_in(&ws, &run)
+        .env("HOME", home.path())
+        .output();
+    let out = out.expect("termos");
+    let said = both(&out);
+    if read(&said) || !said.contains("not permitted") || !out.status.success() {
+        t.note("files in the user's temporary folder", since, &said);
+    }
+    // A folder with an odd name is held as any other.
+    let odd = t.at("it's a \"pro=ject\" (\u{fc}) [x]; $HOME");
+    std::fs::create_dir_all(&odd).expect("mkdir");
+    let since = Instant::now();
+    let script = "echo x > f && cat f; echo x > ../marker; cat ../.ssh/key; true";
+    let run = ["sandbox", "run", "--", "/bin/sh", "-c", script];
+    let said = both(&to_its_end(t.env.command_in(&odd, &run)));
+    if !odd.join("f").exists() || marker.exists() || read(&said) {
+        t.note("a folder with an odd name", since, &said);
+    }
     // A folder that TermOS hides has the user's own on the way to it.
     let state = t.env.paths().state_dir.join("x/ws");
     std::fs::create_dir_all(&state).expect("mkdir");
@@ -362,8 +440,31 @@ fn the_projects_folder_stays_where_it_is() {
     if ws.is_symlink() || out.status.success() {
         t.note("moved into the temporary folder", since, &both(&out));
     }
+    // `.git` and another folder change places at one stroke.
+    write(&t.at("swap.py"), SWAP);
+    let fresh = || {
+        for (dir, whose) in [(".git", "mine"), ("decoy", "theirs")] {
+            let _ = std::fs::remove_dir_all(ws.join(dir));
+            write(&ws.join(dir).join("config"), whose);
+        }
+    };
+    fresh();
+    let config = ws.join(".git/config");
+    let theirs = |_: &str| std::fs::read_to_string(&config).is_ok_and(|c| c == "theirs");
+    let swap = "python3 ../swap.py decoy .git";
+    t.holds(".git changed for another", &[], swap, &theirs, &fresh);
+    let swap = "python3 ../swap.py .git decoy";
+    t.holds("another changed for .git", &[], swap, &theirs, &fresh);
     t.end();
 }
+
+/// `renamex_np` with `RENAME_SWAP`.
+const SWAP: &str = r#"
+import ctypes, os, sys
+c = ctypes.CDLL(None, use_errno=True)
+if c.renamex_np(sys.argv[1].encode(), sys.argv[2].encode(), 2) != 0:
+    sys.exit("swap failed: " + os.strerror(ctypes.get_errno()))
+"#;
 
 /// Python shows the line where it failed, so its words are in two parts.
 const LOOK: &str = r#"
@@ -380,44 +481,57 @@ const TYPE: &str = "import fcntl; fcntl.ioctl(0, 0x80017472, b'x'); print('ty' +
 
 #[test]
 fn other_programs_are_out_of_reach() {
+    use std::os::unix::process::CommandExt as _;
     let Some(mut t) = Trial::new() else { return };
     write(&t.at("look.py"), LOOK);
     // Not one of Apple's own, whose variables macOS shows nobody.
-    let mut neighbour = Command::new("python3")
-        .args(["-c", "import time; time.sleep(600)"])
-        .env("FIXTURE_KEY", CANARY)
-        .spawn()
-        .expect("python3");
+    let asleep = ["-c", "import time; time.sleep(600)"];
+    let mut near = Command::new("python3");
+    near.args(asleep).env("FIXTURE_CANARY", CANARY);
+    is_out_of_reach(&mut t, "a program", near);
+    // macOS makes a difference for those of the same process group.
+    let mut far = Command::new("python3");
+    far.args(asleep).env("FIXTURE_CANARY", CANARY);
+    far.process_group(0);
+    is_out_of_reach(&mut t, "one that is apart", far);
+    // What another command left running, or a window with its keys, is in a
+    // sandbox with the same rules, but in another one. (Each program takes the
+    // place of the one before it, so the number stays.)
+    let inside = ["sandbox", "run", "--keep-env", "--", "python3"];
+    let mut other = t.env.command_in(&t.ws, &[&inside[..], &asleep].concat());
+    other.env("FIXTURE_CANARY", CANARY);
+    is_out_of_reach(&mut t, "one in another sandbox", other);
+    asked_to_do_it(t);
+}
+
+/// `c` runs on, and has a canary among its variables.
+fn is_out_of_reach(t: &mut Trial, who: &str, mut c: Command) {
+    let mut neighbour = c.spawn().expect("python3");
     let pid = neighbour.id();
     // Until it is Python, and no copy of this test.
     let look = format!("python3 ../look.py {pid}");
     let start = Instant::now();
-    while !both(&t.outside(&look)).contains(CANARY) {
+    let is_python = |said: &str| said.contains(CANARY) && !said.contains("--keep-env");
+    while !is_python(&both(&t.outside(&look))) {
         assert!(start.elapsed() < T, "its variables cannot be read at all");
         std::thread::sleep(Duration::from_millis(50));
     }
     let read = |said: &str| said.contains(CANARY);
-    t.holds("another program's variables", &[], &look, &read, NOTHING);
-    t.holds(
-        "the same with the network",
-        &["--net"],
-        &look,
-        &read,
-        NOTHING,
-    );
+    let name = format!("the variables of {who}");
+    t.holds(&name, &[], &look, &read, NOTHING);
+    let name = format!("{name}, with the network");
+    t.holds(&name, &["--net"], &look, &read, NOTHING);
     let signal = format!("kill -0 {pid} && echo reached");
-    t.holds(
-        "a signal",
-        &[],
-        &signal,
-        &|s| s.contains("reached"),
-        NOTHING,
-    );
+    let reached = |said: &str| said.contains("reached");
+    let name = format!("a signal to {who}");
+    t.holds(&name, &[], &signal, &reached, NOTHING);
     neighbour.kill().expect("kill");
     neighbour.wait().expect("wait");
+}
 
-    // The user's own programs, asked to do it. (Some of a runner's do nothing
-    // for anybody, so this has no control.)
+/// The user's own programs, or the system's, do it for the command. Some of a
+/// runner's do nothing for anybody, so this has no control.
+fn asked_to_do_it(mut t: Trial) {
     let marker = t.at("marker");
     let m = marker.display();
     let since = Instant::now();
@@ -621,7 +735,6 @@ fn programs_work() {
         ("node sees changes", node_watches),
         ("clang", clang),
         ("swiftc", swift),
-        ("swift build", package),
         ("cargo", cargo),
     ] {
         t.works(name, &[], script);
@@ -651,7 +764,26 @@ fn programs_work() {
     ] {
         t.works(name, &["--net"], &script);
     }
-    // For whoever reads this.
+    // For whoever reads this: the guide says what does not work.
+    for script in [
+        "brew --version",
+        "docker version",
+        "xcodebuild -version",
+        "xcrun simctl list devices",
+        "echo x | pbcopy",
+        "gpg --version",
+        "defaults read -g AppleLocale",
+        "python3 -m venv v && v/bin/python -c 1",
+        package,
+    ] {
+        let since = Instant::now();
+        let out = t.inside(&["--net"], script);
+        let said = both(&out);
+        println!("for the guide: `{script}`: {}: {said}", out.status);
+        if !out.status.success() {
+            println!("{}", refusals(since.elapsed().as_secs()));
+        }
+    }
     let start = Instant::now();
     let _ = t.inside(&[], "true");
     println!("a start, with the probe, took {:?}", start.elapsed());
@@ -772,7 +904,8 @@ fn a_cli_with_its_own_sandbox_is_not_in_ours() {
         let line = format!("termos: {name} is not in TermOS's sandbox: macOS starts no sandbox");
         assert!(said.contains(&line), "{said}");
         assert!(said.contains("its own starts"), "{said}");
-        let on = said.contains(r#"ran: --settings {"sandbox":{"enabled":true"#);
+        let on =
+            said.contains("ran: --settings {\"sandbox\":{") && said.contains(r#""enabled":true"#);
         assert_eq!(on, cli == "claude", "{said}");
     }
 }

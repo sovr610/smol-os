@@ -793,15 +793,16 @@ impl Toolbox {
                 glob,
                 literal,
             } => {
-                let (pattern, path, glob, literal, root) = (
+                let (pattern, path, glob, literal, root, private) = (
                     pattern.clone(),
                     path.clone(),
                     glob.clone(),
                     *literal,
                     self.policy.workspace.clone(),
+                    self.policy.private_below(path),
                 );
                 tokio::task::spawn_blocking(move || {
-                    search(&pattern, &path, glob.as_deref(), literal, &root)
+                    search(&pattern, &path, glob.as_deref(), literal, &root, private)
                 })
                 .await
                 .unwrap_or_else(|e| Output::err(format!("the search failed: {e}")))
@@ -1157,8 +1158,30 @@ fn left_out_before(text: &str) -> (usize, &str) {
     said().unwrap_or((0, text))
 }
 
+/// Opens `path`, which has no link in it ([`Policy::resolve`]). One that is
+/// there now was put there after the decision: on macOS what a command leaves
+/// running goes on, and could so have TermOS read a key, or write outside.
+fn open_exact(how: &mut std::fs::OpenOptions, path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Elsewhere only the last name in it can be asked about.
+        #[cfg(target_os = "macos")]
+        let no_links = libc::O_NOFOLLOW_ANY;
+        #[cfg(not(target_os = "macos"))]
+        let no_links = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0);
+        how.custom_flags(no_links);
+    }
+    how.open(path)
+}
+
+fn open_to_read(path: &Path) -> std::io::Result<std::fs::File> {
+    open_exact(std::fs::OpenOptions::new().read(true), path)
+}
+
 fn read_existing(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::metadata(path) {
+    use std::io::Read as _;
+    match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
         Ok(m) if m.is_dir() => Err(format!("{} is a folder", path.display())),
@@ -1168,8 +1191,10 @@ fn read_existing(path: &Path) -> Result<Option<String>, String> {
             MAX_FILE >> 20
         )),
         Ok(_) => {
-            let bytes =
-                std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let mut bytes = Vec::new();
+            open_to_read(path)
+                .and_then(|mut f| f.read_to_end(&mut bytes))
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             if bytes.iter().take(8192).any(|&b| b == 0) {
                 return Err(format!("{} is a binary file", path.display()));
             }
@@ -1224,7 +1249,11 @@ fn write_file(shown: &str, path: &Path, content: &str) -> Output {
     {
         return Output::err(format!("cannot create {}: {e}", dir.display()));
     }
-    match std::fs::write(path, content) {
+    let mut how = std::fs::OpenOptions::new();
+    how.write(true).create(true).truncate(true);
+    let done = open_exact(&mut how, path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, content.as_bytes()));
+    match done {
         Ok(()) => Output::ok(format!("wrote {shown} ({} lines)", content.lines().count())),
         Err(e) => Output::err(format!("cannot write {shown}: {e}")),
     }
@@ -1269,7 +1298,15 @@ fn list_dir(path: &Path) -> Output {
     Output::ok(out.join("\n"))
 }
 
-fn search(pattern: &str, path: &Path, glob: Option<&str>, literal: bool, root: &Path) -> Output {
+/// `private`: what is left out, wherever it is below `path`.
+fn search(
+    pattern: &str,
+    path: &Path,
+    glob: Option<&str>,
+    literal: bool,
+    root: &Path,
+    private: Vec<PathBuf>,
+) -> Output {
     use grep::regex::RegexMatcherBuilder;
     use grep::searcher::{BinaryDetection, SearcherBuilder, sinks::UTF8};
     let pattern = if literal {
@@ -1283,6 +1320,7 @@ fn search(pattern: &str, path: &Path, glob: Option<&str>, literal: bool, root: &
     };
     let mut walk = ignore::WalkBuilder::new(path);
     walk.require_git(false);
+    walk.filter_entry(move |e| !private.iter().any(|p| e.path() == p));
     if let Some(g) = glob {
         let mut ov = ignore::overrides::OverrideBuilder::new(path);
         if let Err(e) = ov.add(g) {
@@ -1311,9 +1349,12 @@ fn search(pattern: &str, path: &Path, glob: Option<&str>, literal: bool, root: &
             .unwrap_or(entry.path())
             .display()
             .to_string();
-        let _ = searcher.search_path(
+        let Ok(file) = open_to_read(entry.path()) else {
+            continue;
+        };
+        let _ = searcher.search_file(
             &matcher,
-            entry.path(),
+            &file,
             UTF8(|line, text| {
                 if out.len() >= SEARCH_MATCHES {
                     more = true;
@@ -1803,6 +1844,68 @@ mod tests {
         assert!(out.text.contains("lib.rs:1:"), "{}", out.text);
         assert!(tb.prepare("x", "read_file", &json!({})).is_err());
         assert!(tb.prepare("x", "nope", &json!({})).is_err());
+    }
+
+    /// Whoever may read the folder has not been allowed the keys in it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_search_goes_round_the_keys() {
+        let (dir, mut tb) = ws();
+        let key = dir.path().join("Library/keys/one");
+        std::fs::create_dir_all(key.parent().expect("folder")).expect("mkdir");
+        std::fs::write(&key, "a - b canary\n").expect("write");
+        let policy = |forbidden| {
+            let profile = ProfileConfig::default();
+            let full = Confinement::Full;
+            Policy::new("t", &profile, dir.path(), None, forbidden, full)
+        };
+        tb.policy = policy(vec![dir.path().join("Library/keys")]);
+        let out = run(&tb, "search_code", json!({"pattern": "a - b"})).await;
+        assert!(out.text.contains("lib.rs") && !out.text.contains("canary"));
+        tb.policy = policy(Vec::new());
+        let out = run(&tb, "search_code", json!({"pattern": "a - b"})).await;
+        assert!(out.text.contains("canary"), "{}", out.text);
+    }
+
+    /// What a command left running can put a link there between the decision
+    /// and the deed.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_link_that_comes_later_is_not_followed() {
+        let (dir, tb) = ws();
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("key"), "canary").expect("write");
+        let d = dir.path();
+        std::fs::create_dir(d.join("sub")).expect("mkdir");
+        for f in ["key", "sub/key"] {
+            std::fs::write(d.join(f), "mine").expect("write");
+        }
+        let write = |to: &str| ("write_file", json!({"path": to, "content": "theirs"}));
+        let read = |from: &str| ("read_file", json!({"path": from}));
+        let mut all = vec![read("key"), write("key"), write("login")];
+        // Only macOS can be asked to follow none on the way.
+        if cfg!(target_os = "macos") {
+            all.extend([read("sub/key"), write("sub/key"), write("sub/login")]);
+        }
+        let all = all.into_iter().map(|(tool, args)| {
+            let call = tb.prepare("x", tool, &args).expect("prepared");
+            (args, call)
+        });
+        let all: Vec<_> = all.collect();
+        let link = |to: &str, name: &str| {
+            let _ = std::fs::remove_file(d.join(name));
+            let _ = std::fs::remove_dir_all(d.join(name));
+            std::os::unix::fs::symlink(home.path().join(to), d.join(name)).expect("link");
+        };
+        link("key", "key");
+        link("login", "login");
+        link("", "sub");
+        for (args, call) in all {
+            let out = tb.run(&call, usize::MAX, &mut |_| {}).await;
+            assert!(out.is_error && !out.text.contains("canary"), "{args}");
+        }
+        let key = std::fs::read_to_string(home.path().join("key"));
+        assert_eq!(key.expect("key"), "canary");
+        assert!(!home.path().join("login").exists());
     }
 
     #[tokio::test(flavor = "current_thread")]

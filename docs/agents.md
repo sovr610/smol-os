@@ -573,10 +573,12 @@ Commands run under **Seatbelt**, macOS's own sandbox. There is nothing to instal
 `termos sandbox status` says `sandbox: Seatbelt`. A command:
 
 - writes only in the workspace, `write-paths` and a temporary folder that TermOS makes
-  for the workspace (`$TMPDIR`), and not in `.git`. **`/tmp` is not writable:** a
+  for the workspace (`$TMPDIR`), and not in `.git`. **`/tmp` is closed:** a
   script that names it instead of using `$TMPDIR` or `mktemp` fails;
 - does not see the folders and files [above](#the-sandbox), your keychains, cookies,
-  mail and messages, and what browsers keep. Unlike on Linux it is told "Operation not
+  mail, messages, calendars and contacts, what browsers keep, the keys of virtual
+  machines (Colima, Lima, OrbStack, Podman, Rancher Desktop), and what other programs
+  leave in the folders for temporary files. Unlike on Linux it is told "Operation not
   permitted" instead of finding them empty;
 - has no network unless the call asked for it and you agreed. Without it servers on
   `127.0.0.1` do not work either, not even its own;
@@ -588,8 +590,15 @@ Commands run under **Seatbelt**, macOS's own sandbox. There is nothing to instal
 | In the sandbox | What happens |
 | --- | --- |
 | `ps`, `sudo` and other programs with rights of their own | they do not start |
-| `swift build`, Homebrew, Bazel, Nix | they make a sandbox themselves, and macOS starts none inside another. Give `swift build` `--disable-sandbox` |
-| the keychain | closed: `git` finds no password in it |
+| `swift build`, Homebrew, Bazel, Nix | they make a sandbox themselves, and macOS starts none inside another. Give `swift build` `--disable-sandbox`; the one of Xcode 27 fails all the same |
+| `docker`, `podman`, `colima` | they do not reach their virtual machine |
+| `git push`, `ssh` | no key and no password, also with the network: `~/.ssh`, the ssh-agent and the keychain are closed |
+| a signed commit (`commit.gpgsign`) | fails, as the keys are closed. `git commit --no-gpg-sign` works |
+| `pbcopy`, `pbpaste`, `open` | nothing is copied or opened |
+| a development server | needs the network, also for `127.0.0.1` |
+| `xcodebuild`, the simulator | not tried. They write in `~/Library/Developer` and need other programs, so expect them to fail |
+
+Run these yourself in a pane.
 
 TermOS tries at each start whether this holds: a write outside, a hidden file, a
 connection and the variables of another program must all be refused. Apple promises
@@ -597,8 +606,7 @@ nothing for this sandbox and may change it. Where one gets through, or where Ter
 sandbox itself, `termos sandbox status` says why there is none, and every command asks.
 
 **What it does not hide:** the names of files that change elsewhere, also in hidden
-folders (development servers need the service that tells of them); and what other
-programs leave in the folders for temporary files, where you can read it yourself.
+folders (development servers need the service that tells of them).
 What a command leaves running goes on after it, in the sandbox.
 
 ### On Windows
@@ -1273,8 +1281,9 @@ for the commands they run, and macOS starts none inside another: in ours they co
 nothing. With `sandbox = true` the window says so, also in the session, and starts them
 with their own:
 
-- **Claude Code** gets its sandbox switched on for this window (`sandbox.enabled`),
-  unless you give it `--settings` yourself. Its own settings say the rest.
+- **Claude Code** gets its sandbox switched on for this window, and may not run a
+  command without it when that fails, unless you give it `--settings` yourself. Its own
+  settings say the rest, also which commands they leave out (`excludedCommands`).
 - **Codex** has its own on by itself. TermOS changes nothing in it.
 
 Such a sandbox holds the commands that the CLI runs, not the CLI: its hooks and MCP
@@ -1311,5 +1320,5 @@ TermOS's, as on Linux, with these differences:
   waits for your answer, is given up after five minutes. The question goes with it.
 - On Windows `cmd`'s `del` is refused in the sandbox. `rmdir` and
   PowerShell's `[IO.File]::Delete` work.
-- Where `.git` is a link, a sandboxed command can replace the link; what it
-  leads to stays read-only.
+- Where `.git` is a link, a sandboxed command can replace the link (not on macOS);
+  what it leads to stays read-only.

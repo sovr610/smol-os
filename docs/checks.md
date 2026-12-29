@@ -136,10 +136,11 @@ other one's test program, and a broken test passes. Where git does not ignore
 
 The sandbox is [Seatbelt](agents.md#on-macos). It differs in this:
 
-- **The servers on your Mac are in reach,** on `localhost` and by the Mac's own address
-  in the network: a test that empties the database it finds there empties yours. TermOS says so when it runs them. The
-  internet is not in reach, nor are Docker and what else listens on a Unix socket;
-  a test that makes a Unix socket of its own fails.
+- **There is only one `127.0.0.1`,** the Mac's. The ports of the servers that run when a
+  check begins are closed to it: a database there could start programs for it, outside the
+  sandbox. A server that starts later is in reach until the check ends, so start none
+  that does what it is told. The internet is not in reach, nor are Docker and what else
+  listens on a Unix socket; a test that makes a Unix socket of its own fails.
 - **There is no `/tmp` of their own.** `$TMPDIR` is a folder of the project's for
   this, and it stays for the next run.
 - **What a test starts and lets go of** can go on after it, in the sandbox.

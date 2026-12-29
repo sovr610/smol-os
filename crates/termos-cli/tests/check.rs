@@ -434,7 +434,7 @@ fn a_home_folder_in_git_is_no_checkout() {
 
 /// The sandbox, with its helper: a test finds its own server, and nothing
 /// else on this computer or beyond; it reads no sign-in. (macOS has only one
-/// `127.0.0.1`: there it finds the others' servers too, and is told so.)
+/// `127.0.0.1`: there the ports of the servers that run already are closed.)
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_test_has_a_network_of_its_own() {
@@ -463,8 +463,6 @@ class T(unittest.TestCase):
             self.assertEqual(c.recv(2), b"hi")
         t.join()
     def test_this_computers(self):
-        if {shared}:
-            return socket.create_connection(("127.0.0.1", {port}), 5).close()
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", {port}), 5)
     def test_a_unix_socket(self):
@@ -475,11 +473,6 @@ class T(unittest.TestCase):
             open("{home}/.codex/auth.json")
         self.assertEqual(open("{home}/notes").read(), "canary")
 "#,
-        shared = if cfg!(target_os = "macos") {
-            "True"
-        } else {
-            "False"
-        },
         socket = socket.display(),
         home = home.path().display(),
     );
@@ -492,8 +485,6 @@ class T(unittest.TestCase):
     assert_eq!(code(&out), Some(0), "{said}");
     assert!(said.contains("Ran 4 tests"), "{said}");
     assert!(said.contains("in the sandbox"), "{said}");
-    let told = said.contains("the servers on this Mac");
-    assert_eq!(told, cfg!(target_os = "macos"), "{said}");
 }
 
 /// `x` in the review window runs them in a window of their own, a second

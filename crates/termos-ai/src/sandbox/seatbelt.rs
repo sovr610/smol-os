@@ -15,8 +15,9 @@
 //!
 //! - **Paths, not mounts.** A hidden file gives an error instead of being
 //!   empty, and nothing can be put in the place of something else.
-//! - **No network of one's own:** [`Network::Local`] is the Mac's `localhost`,
-//!   with the servers that others have there.
+//! - **No network of one's own:** [`Network::Local`] is the Mac's `localhost`.
+//!   The servers that listen there as a command starts are closed to it, but
+//!   not those that come later.
 //! - **One sandbox at a time:** another does not start inside.
 //! - **Nothing ends with it:** what a command leaves running goes on, inside.
 
@@ -89,7 +90,7 @@ const SYSCTLS: &[&str] = &[
     "kern.iossupportversion",
 ];
 
-/// The last one is how the program `sysctl` learns to print a value.
+/// The last two are how the program `sysctl` learns to print a value.
 const SYSCTL_PREFIXES: &[&str] = &[
     "hw.optional.arm",
     "hw.perflevel",
@@ -97,6 +98,7 @@ const SYSCTL_PREFIXES: &[&str] = &[
     "kern.proc.pid.",
     "net.routetable.",
     "sysctl.oidfmt.",
+    "sysctl.name.",
 ];
 
 /// Services of the system that answer: names of users, settings.
@@ -105,13 +107,16 @@ const SYSCTL_PREFIXES: &[&str] = &[
 /// Without it Node.js can watch no folder at all, and development servers and
 /// test runners end at once.
 ///
+/// Not `com.apple.PowerManagement.control`, nor `iokit-open` for
+/// `RootDomainUserClient`, which others allow: with these a command keeps the Mac
+/// awake or sends it to sleep.
+///
 /// Not `com.apple.system.opendirectoryd.membership` and
 /// `com.apple.bsd.dirhelper`: with them programs learn of the user's own
 /// folder for temporary files. `mktemp` takes that one before `$TMPDIR`, and
 /// may not write there. Without them it takes ours, and so does the rest.
 const MACH: &[&str] = &[
     "com.apple.system.opendirectoryd.libinfo",
-    "com.apple.PowerManagement.control",
     "com.apple.cfprefsd.daemon",
     "com.apple.cfprefsd.agent",
     "com.apple.FSEvents",
@@ -150,6 +155,8 @@ struct Wanted {
     /// Unix sockets that it may connect to.
     sockets: Vec<PathBuf>,
     network: Network,
+    /// Ports of others' servers, for [`Network::Local`].
+    closed: Vec<u16>,
 }
 
 /// The rules as `sandbox-exec` takes them.
@@ -240,7 +247,6 @@ fn programs(r: &mut Rules) {
     ));
     // Java asks for the processor this way; nothing is written.
     r.allow("sysctl-write (sysctl-name \"kern.grade_cputype\")");
-    r.allow("iokit-open (iokit-registry-entry-class \"RootDomainUserClient\")");
     r.allow(&format!("mach-lookup {}", all("global-name", MACH)));
     r.allow("ipc-posix-shm-read* (ipc-posix-name-prefix \"apple.cfprefs.\")");
     r.allow("user-preference-read");
@@ -262,10 +268,13 @@ fn files(r: &mut Rules, w: &Wanted) {
     r.allow("file-read* file-write* file-ioctl (literal \"/dev/ptmx\")");
     r.allow("file-read* file-write-data file-ioctl (literal \"/dev/tty\")");
     // Whoever opens another pane's terminal gets what is typed there. The
-    // command's own is open already, and `/dev/tty` leads to it.
-    r.deny("file-read-data (regex #\"^/dev/ttys[0-9]+\")");
-    // A terminal that the command made itself has the extension; others only
-    // answer what kind of terminal they are.
+    // command's own is open already, and `/dev/tty` leads to it. One that the
+    // command made itself has the extension; others only answer what kind of
+    // terminal they are.
+    r.deny(
+        "file-read-data (require-all (regex #\"^/dev/ttys[0-9]+\") \
+         (require-not (extension \"com.apple.sandbox.pty\")))",
+    );
     r.allow(
         "file-read* file-write* (require-all (regex #\"^/dev/ttys[0-9]+\") \
          (extension \"com.apple.sandbox.pty\"))",
@@ -285,6 +294,13 @@ fn network(r: &mut Rules, w: &Wanted) {
             r.allow("network-bind (local ip \"localhost:*\")");
             r.allow("network-inbound (local ip \"localhost:*\")");
             r.allow("network-outbound (remote ip \"localhost:*\")");
+            // Some start programs for whoever comes from this Mac: a
+            // database, a notebook, a virtual machine with the user's files.
+            for port in &w.closed {
+                r.deny(&format!(
+                    "network-outbound (remote ip \"localhost:{port}\")"
+                ));
+            }
         }
         Network::Full => {
             r.allow("network-outbound");
@@ -414,7 +430,12 @@ pub(super) fn command_line(job: &Job<'_>) -> Result<Vec<String>, SandboxError> {
     let tmp = temporary(&std::env::temp_dir(), &job.spec.workspace)
         .map_err(|e| SandboxError(format!("no temporary folder: {e}")))?;
     let home = std::env::var_os("HOME").map(|h| canonical(Path::new(&h)));
-    let mut v = rules(&wanted(job, &tmp, home.as_deref())?).arguments(Path::new(PROGRAM));
+    let mut w = wanted(job, &tmp, home.as_deref())?;
+    if w.network == Network::Local {
+        w.closed = listening()
+            .map_err(|e| SandboxError(format!("cannot tell which servers run here: {e}")))?;
+    }
+    let mut v = rules(&w).arguments(Path::new(PROGRAM));
     v.extend(helper_line(helper, &tmp, job.spec.keep_env, job.argv));
     Ok(v)
 }
@@ -434,6 +455,31 @@ fn helper_line(helper: &Path, tmp: &Path, keep_env: bool, argv: &[String]) -> Ve
     v.push("--".into());
     v.extend(argv.iter().cloned());
     v
+}
+
+/// The TCP ports on which something listens now.
+fn listening() -> std::io::Result<Vec<u16>> {
+    let out = Command::new("/usr/sbin/netstat")
+        .args(["-anp", "tcp"])
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(Error::other(format!("netstat: {}", out.status)));
+    }
+    Ok(ports(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The ports in what `netstat -anp tcp` prints: `tcp4 0 0 127.0.0.1.5432 *.*
+/// LISTEN`, each once.
+fn ports(text: &str) -> Vec<u16> {
+    let port = |line: &str| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let is_one = fields.first()?.starts_with("tcp") && fields.get(5) == Some(&"LISTEN");
+        let (_, port) = fields.get(3).filter(|_| is_one)?.rsplit_once('.')?;
+        port.parse().ok()
+    };
+    let all: std::collections::BTreeSet<u16> = text.lines().filter_map(port).collect();
+    all.into_iter().collect()
 }
 
 /// The folder in `all` for the temporary files of commands in `workspace`.
@@ -482,6 +528,9 @@ fn wanted(job: &Job<'_>, tmp: &Path, home: Option<&Path>) -> Result<Wanted, Sand
         let all = job.protected.iter().chain(&job.outside);
         // Their folder can have been reached through a link.
         w.protected = all.map(|p| around::target(p)).collect();
+        // Of a link not only what it leads to, but the link: here a rule can.
+        let links = writable.iter().map(|d| d.join(".git"));
+        w.protected.extend(links.filter(|g| g.is_symlink()));
     }
     for h in spec.hidden.iter().filter(|h| h.is_absolute()) {
         // Also what is not there yet. Of a link both, or it could be put
@@ -496,6 +545,17 @@ fn wanted(job: &Job<'_>, tmp: &Path, home: Option<&Path>) -> Result<Wanted, Sand
             }
         }
     }
+    // What other programs, and commands in other projects, leave in the shared
+    // folders for temporary files. Some have their users' keys and talks there.
+    let shared = ["/private/tmp", "/private/var/tmp"].map(Path::new);
+    for t in shared.into_iter().chain(tmp.parent()) {
+        let around_home = home.is_none_or(|h| h.starts_with(t));
+        if !around_home && !writable.iter().any(|w| t.starts_with(w)) {
+            w.hidden.push(t.to_owned());
+        }
+    }
+    // A worktree in one of them needs its repository all the same.
+    w.shown.extend(job.outside.iter().map(|p| canonical(p)));
     for b in job.binds {
         let (to, from) = (around::target(&b.to), std::fs::canonicalize(&b.from));
         let from = match from {
@@ -782,7 +842,11 @@ fn variables_of(_pid: i32) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+mod evaluator;
+
+#[cfg(test)]
 mod tests {
+    use super::evaluator::Asked;
     use super::*;
 
     fn paths(all: &[&str]) -> Vec<PathBuf> {
@@ -935,7 +999,142 @@ mod tests {
             ] {
                 assert!(at(what) > last_allowed, "{what}");
             }
-            assert!(at("(deny file-read-data (regex") > at("(allow file-read*)"));
+            assert!(at("(deny file-read-data (require-all") > at("(allow file-read*)"));
+        }
+    }
+
+    #[test]
+    fn what_a_command_may_do_with_each_network() {
+        for network in [Network::None, Network::Local, Network::Full] {
+            let r = rules(&Wanted {
+                network: network.clone(),
+                writable: paths(&["/w"]),
+                hidden: paths(&["/h"]),
+                sockets: paths(&["/h/gate"]),
+                closed: vec![22, 5432],
+                ..Wanted::default()
+            });
+            let (net, full) = (network != Network::None, network == Network::Full);
+            let tty = "/dev/ttys007";
+            #[rustfmt::skip]
+            let all: &[(&str, &str, &str, &[&str], bool)] = &[
+                // Others' variables, also of whoever started it.
+                ("process-info-pidinfo", "", "", &["same-sandbox"], true),
+                ("process-info-pidinfo", "", "", &["others"], false),
+                ("process-info-pidinfo", "", "", &["pgrp"], false),
+                ("signal", "", "", &["same-sandbox"], true),
+                ("signal", "", "", &["pgrp"], false),
+                // Terminals.
+                ("file-read-data", tty, "", &[], false),
+                ("file-write-data", tty, "", &[], false),
+                ("file-read-data", tty, "", &["pty"], true),
+                ("file-write-data", tty, "", &["pty"], true),
+                ("file-ioctl", tty, "", &["2147578994"], false),
+                ("file-ioctl", tty, "", &["1"], true),
+                ("file-ioctl", "/dev/tty", "", &["2147578994"], false),
+                ("file-ioctl", "/dev/bpf0", "", &["1"], false),
+                ("system-fcntl", "/w/f", "", &["80"], false),
+                ("system-fcntl", "/w/f", "", &["3"], true),
+                // Who would do something for it.
+                ("lsopen", "", "", &[], false),
+                ("appleevent-send", "", "", &[], false),
+                ("job-creation", "", "", &[], false),
+                ("mach-lookup", "", "com.apple.SecurityServer", &[], false),
+                ("mach-lookup", "", "com.apple.pasteboard.1", &[], false),
+                ("mach-lookup", "", "any", &["xpc-service"], false),
+                ("mach-lookup", "", "com.apple.bsd.dirhelper", &[], false),
+                ("mach-lookup", "", "com.apple.trustd.agent", &[], full),
+                ("mach-lookup", "", "com.apple.PowerManagement.control", &[], false),
+                ("iokit-open", "", "", &[], false),
+                ("sysctl-write", "", "kern.hostname", &[], false),
+                ("user-preference-write", "", "", &[], false),
+                // The network, and sockets.
+                ("network-outbound", "", "", &["localhost"], net),
+                ("network-outbound", "", "", &["localhost", "5432"], full),
+                ("network-outbound", "", "", &[], full),
+                ("network-bind", "", "", &["localhost"], net),
+                ("network-bind", "", "", &[], full),
+                ("network-outbound", "/h/gate", "", &["unix-socket"], true),
+                ("network-outbound", "/h/other", "", &["unix-socket"], false),
+                ("network-outbound", "/w/own", "", &["unix-socket"], false),
+                ("network-outbound", "/private/var/run/mDNSResponder", "", &["unix-socket"], full),
+                // Devices.
+                ("file-write-data", "/dev/null", "", &["CHARACTER-DEVICE"], true),
+                ("file-write-data", "/dev/disk0", "", &[], false),
+                ("file-write-create", "/dev/null", "", &["CHARACTER-DEVICE"], false),
+            ];
+            for &(what, path, name, is, may) in all {
+                let asked = Asked {
+                    what,
+                    path,
+                    name,
+                    is,
+                };
+                assert_eq!(asked.may(&r), may, "{network:?}: {asked:?}");
+            }
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever lies in what: a hidden place is out of reach but for what
+        /// is shown in it, only what is writable is written, and nobody moves
+        /// what a rule is about.
+        #[test]
+        fn places_in_places(
+            all in proptest::collection::vec(("(/[ab]){1,4}", 0..5u8), 1..7),
+            path in "(/[ab]){1,5}",
+        ) {
+            let of = |kind: u8| -> Vec<PathBuf> {
+                let its = all.iter().filter(|(_, k)| *k == kind);
+                its.map(|(p, _)| PathBuf::from(p)).collect()
+            };
+            let w = Wanted {
+                writable: of(0),
+                hidden: of(1).into_iter().filter(|h| !of(0).contains(h)).collect(),
+                shown: of(2),
+                kept: of(3),
+                protected: of(4),
+                ..Wanted::default()
+            };
+            let r = rules(&w);
+            let at = Path::new(&path);
+            // How deep the innermost of these is that it lies in.
+            let inner = |all: &[PathBuf]| {
+                let around = all.iter().filter(|d| at.starts_with(d));
+                around.map(|d| d.components().count()).max().unwrap_or(0)
+            };
+            let may = |what| {
+                Asked {
+                    what,
+                    path: &path,
+                    ..Asked::default()
+                }
+                .may(&r)
+            };
+            let (hidden, written) = (inner(&w.hidden), inner(&w.writable));
+            let seen = hidden == 0 || hidden <= written || hidden <= inner(&w.shown);
+            proptest::prop_assert_eq!(may("file-read-data"), seen);
+            // Programs look up each folder on the way to their own.
+            let its = w.writable.iter().chain(&w.shown);
+            if its.into_iter().any(|p| p.starts_with(at) && {
+                let deeper = |h: &PathBuf| p.starts_with(h) && h.starts_with(at) && h != at;
+                !w.hidden.iter().any(deeper)
+            }) {
+                proptest::prop_assert!(may("file-read-metadata"));
+            }
+            proptest::prop_assert_eq!(may("file-read-xattr"), seen);
+            // Below a hidden place its rule holds for both.
+            let kept = inner(&w.kept);
+            let writes = written > 0
+                && written >= hidden
+                && written > kept
+                && inner(&w.protected) == 0;
+            for what in ["file-write-data", "file-write-create", "file-write-mode"] {
+                proptest::prop_assert_eq!(may(what), writes, "{}", what);
+            }
+            let named = [&w.hidden, &w.kept, &w.protected, &w.writable];
+            let is_on_the_way = named.into_iter().flatten().any(|p| p.starts_with(at));
+            proptest::prop_assert_eq!(may("file-write-unlink"), writes && !is_on_the_way);
         }
     }
 
@@ -956,6 +1155,23 @@ mod tests {
         assert!(line.contains(&"-DWRITE_1=/a b".to_owned()), "{line:?}");
         assert_eq!(line.last().map(String::as_str), Some("--"));
         assert_eq!(text("a\"\\"), r#""a\"\\""#);
+    }
+
+    #[test]
+    fn the_ports_of_other_servers() {
+        let said = "Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)
+tcp4       0      0  127.0.0.1.5432         *.*                    LISTEN
+tcp6       0      0  ::1.5432               *.*                    LISTEN
+tcp46      0      0  *.3000                 *.*                    LISTEN
+tcp6       0      0  2601:646:8300:3a.8888  *.*                    LISTEN     131072 131072
+tcp4       0      0  192.0.2.7.61234        192.0.2.9.443          ESTABLISHED
+tcp4       0      0  *.*                    *.*                    CLOSED
+tcp4       0      0  *.99999                *.*                    LISTEN
+nonsense
+";
+        assert_eq!(ports(said), [3000, 5432, 8888]);
+        assert!(ports("").is_empty());
     }
 
     #[test]
@@ -1126,16 +1342,78 @@ mod tests {
             assert!(w.hidden.contains(&d.join("home")));
             s.hidden = vec![d.clone(), d.join("ws")];
             let w = wants(&s, &[], &d.join("home")).expect("wanted");
-            assert!(w.hidden.is_empty(), "{w:?}");
+            assert!(w.hidden.iter().all(|h| !h.starts_with(&d)), "{w:?}");
 
             // A worktree: its file, and the folder that it names elsewhere.
             s.workspace = d.join("wt");
             s.hidden.clear();
             let w = wants(&s, &[], &d).expect("wanted");
             assert!(w.protected.contains(&d.join("main/.git")), "{w:?}");
+            // It is seen also where all around it is not.
+            assert!(w.shown.contains(&d.join("main/.git")), "{w:?}");
             s.git_writable = true;
             let w = wants(&s, &[], &d).expect("wanted");
             assert!(w.protected.is_empty(), "{w:?}");
+
+            // A link that is `.git`: neither it nor what it leads to.
+            std::fs::create_dir(d.join("linked")).expect("mkdir");
+            link("main/.git", "linked/.git");
+            s.workspace = d.join("linked");
+            s.git_writable = false;
+            let w = wants(&s, &[], &d).expect("wanted");
+            for git in ["linked/.git", "main/.git"] {
+                assert!(w.protected.contains(&d.join(git)), "{git}: {w:?}");
+            }
+        }
+
+        /// What other programs, and commands elsewhere, leave in the folders
+        /// that all use for temporary files.
+        #[test]
+        fn others_temporary_files_are_hidden() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let d = canonical(dir.path());
+            for p in ["T/termos-sandbox-1", "T/ws", "ws", "home"] {
+                std::fs::create_dir_all(d.join(p)).expect("mkdir");
+            }
+            let sees = |ws: &str, home: &str, path: &str| {
+                let mut s = spec(&d);
+                s.workspace = d.join(ws);
+                s.cwd = d.join(ws);
+                let job = Job {
+                    spec: &s,
+                    binds: &[],
+                    cli: None,
+                    first: false,
+                    writable: vec![d.join(ws)],
+                    protected: Vec::new(),
+                    outside: Vec::new(),
+                    helper: None,
+                    argv: &[],
+                };
+                let home = d.join(home);
+                let w = wanted(&job, &d.join("T/termos-sandbox-1"), Some(&home));
+                let asked = Asked {
+                    what: "file-read-data",
+                    path: &d.join(path).display().to_string(),
+                    ..Asked::default()
+                };
+                asked.may(&rules(&w.expect("wanted")))
+            };
+            for (ws, home, path, may) in [
+                ("ws", "home", "T/key", false),
+                ("ws", "home", "T/termos-sandbox-2/key", false),
+                ("ws", "home", "T/termos-sandbox-1/own", true),
+                ("ws", "home", "/private/tmp/key", false),
+                ("ws", "home", "/private/var/tmp/key", false),
+                // A project there, and where the user's programs are.
+                ("T/ws", "home", "T/ws/a", true),
+                ("T/ws", "home", "T/key", false),
+                ("ws", "T/me", "T/me/bin/tool", true),
+                // What it may write anyway.
+                ("", "elsewhere", "T/key", true),
+            ] {
+                assert_eq!(sees(ws, home, path), may, "{ws}, {home}: {path}");
+            }
         }
 
         #[test]
