@@ -1199,16 +1199,19 @@ fn windows_main(
         .unwrap_or_default();
     let toolchains = profile
         .as_deref()
-        .map(|home| appcontainer::toolchain_folders(&path, home))
+        .map(|home| appcontainer::toolchain_folders(&path, home, hidden))
         .unwrap_or_default();
     // The program itself, when named by its path (only the file).
     let program = Path::new(&argv[0]);
     let own = (program.is_absolute() && program.is_file()).then(|| program.to_path_buf());
+    let hidden = appcontainer::Hidden::new(hidden);
     for p in readable.iter().chain(&toolchains).chain(&own) {
-        appcontainer::read_around(p, hidden, &mut wanted);
+        appcontainer::read_around(p, &hidden, &mut wanted);
     }
     let ran = Container::make(Place::agents(&state)).and_then(|c| {
-        c.grant(&wanted, false, &|_| {})?;
+        let mut all = appcontainer::given_too_much(&c.granted(), &hidden);
+        all.append(&mut wanted);
+        c.grant(&all, false, &|_| {})?;
         let env = c.variables(&|k| keep_env || !is_secret_env(k));
         c.run(&Run {
             argv,

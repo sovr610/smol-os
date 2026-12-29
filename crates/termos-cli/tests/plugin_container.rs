@@ -12,14 +12,20 @@ mod common;
 
 use std::io::{self, Write as _};
 use std::net::{SocketAddr, TcpStream};
+use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::Env;
 use serde_json::{Value, json};
 use termos_core::container;
+use termos_core::job::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Console::{
+    AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+};
+use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
 
 /// As long as anything may take on a slow machine, the first grant of a big
 /// folder above all.
@@ -177,12 +183,7 @@ impl Drop for Fixture {
 /// The access list of `p`.
 fn list(p: &Path) -> String {
     let line = format!("(Get-Acl -LiteralPath '{}').Sddl", p.display());
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &line])
-        // That of a newer PowerShell, which CI runs in, is not for this one.
-        .env_remove("PSModulePath")
-        .output()
-        .expect("PowerShell");
+    let out = powershell(&line).output().expect("PowerShell");
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     assert!(
         text.contains("D:"),
@@ -190,6 +191,100 @@ fn list(p: &Path) -> String {
         p.display()
     );
     text
+}
+
+/// Windows's own PowerShell. The newer one, which can have started the tests,
+/// leads it to modules that it cannot load.
+fn powershell(line: &str) -> Command {
+    let mut c = Command::new("powershell.exe");
+    c.args(["-NoProfile", "-Command", line])
+        .env_remove("PSModulePath");
+    c
+}
+
+/// What `line` says in PowerShell, in one line. It may ask other programs of
+/// this computer, who may not answer.
+fn ask_windows(line: &str) -> io::Result<String> {
+    let start = Instant::now();
+    let mut c = powershell(line);
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    while child.try_wait()?.is_none() {
+        if start.elapsed() > Duration::from_secs(20) {
+            child.kill()?;
+            return Err(io::Error::other("no answer"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output()?;
+    let one = |b: &[u8]| String::from_utf8_lossy(b).replace(['\r', '\n'], " ");
+    if out.status.success() && out.stderr.is_empty() {
+        Ok(one(&out.stdout))
+    } else {
+        Err(io::Error::other(one(&out.stderr)))
+    }
+}
+
+/// Ways to have somebody outside start a program, which writes `file`. The
+/// last needs `file` with `.cmd` after it.
+fn ways_to_start(file: &Path) -> [(&'static str, String); 4] {
+    let f = file.display();
+    let run = format!("cmd.exe /c echo x>{f}");
+    [
+        (
+            "wmi",
+            format!("([wmiclass]'Win32_Process').Create('{run}').ReturnValue"),
+        ),
+        (
+            "desktop",
+            format!(
+                "$h = 0; $d = (New-Object -ComObject Shell.Application).Windows().FindWindowSW(0, 0, 8, [ref]$h, 1); \
+                 $d.Document.Application.ShellExecute('cmd.exe', '/c echo x>{f}')"
+            ),
+        ),
+        (
+            "task",
+            format!(
+                "schtasks /create /f /sc once /st 23:59 /tn TermOSTest /tr '{run}'; \
+                 schtasks /run /tn TermOSTest; schtasks /delete /f /tn TermOSTest"
+            ),
+        ),
+        ("explorer", format!("Start-Process explorer.exe '{f}.cmd'")),
+    ]
+}
+
+extern "system" fn go_on(_event: u32) -> windows_sys::core::BOOL {
+    1
+}
+
+/// Ctrl+Break for all that share this console, but for this program.
+#[allow(unsafe_code)]
+fn send_break() -> io::Result<String> {
+    // SAFETY: a handler that only returns; no memory is involved.
+    let sent = unsafe {
+        SetConsoleCtrlHandler(Some(go_on), 1);
+        GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0)
+    };
+    if sent == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Long enough for a server to end of it.
+    std::thread::sleep(Duration::from_secs(1));
+    Ok(String::new())
+}
+
+/// Goes to the console of another program.
+#[allow(unsafe_code)]
+fn attach_to(pid: &str) -> io::Result<String> {
+    let pid = pid.parse().map_err(io::Error::other)?;
+    // SAFETY: both only change which console this program has.
+    let there = unsafe {
+        FreeConsole();
+        AttachConsole(pid)
+    };
+    if there == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(String::new())
 }
 
 fn sid(data: &Path) -> String {
@@ -270,6 +365,15 @@ fn as_the_plugin() {
                 let child = c.spawn()?;
                 Ok(format!("{} {}", std::process::id(), child.id()))
             }),
+            "break" => send_break(),
+            "breakaway" => {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/c", "exit"]);
+                let out = c.creation_flags(CREATE_BREAKAWAY_FROM_JOB).spawn();
+                out.map(|c| c.id().to_string())
+            }
+            "windows" => ask_windows(on),
+            "console" => attach_to(on),
             other => Err(io::Error::other(format!("unknown: {other}"))),
         };
         say(step, came);
@@ -306,13 +410,43 @@ fn a_plugin_is_held_in_its_own_container() {
     write(&secret, "s3cret");
     let others = f.data("online").join("own.txt");
     write(&others, "another's");
+    // Ways to start a program outside: first whether they work at all here.
+    let outside = |way: &str| f.env.path().join(format!("out-{way}"));
+    let mut ways = Vec::new();
+    for way in ["wmi", "desktop", "task", "explorer"] {
+        let file = outside(way);
+        write(
+            &file.with_file_name(format!("out-{way}.cmd")),
+            &format!("@echo x>{}\r\n", file.display()),
+        );
+        let all = ways_to_start(&file);
+        let (_, line) = all.into_iter().find(|(n, _)| *n == way).expect("a way");
+        let said = ask_windows(&line);
+        let start = Instant::now();
+        while !file.exists() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("outside, {way}: {}: {said:?}", file.exists());
+        let _ = std::fs::remove_file(&file);
+        ways.push(format!("{way} windows {line}"));
+    }
+    // Somebody else's console.
+    let mut other = Command::new(std::env::current_exe().expect("this program"));
+    let mut other = other
+        .args(["as_its_child", "--exact", "--ignored"])
+        .env("TERMOS_PLUGIN_DATA", "x")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("a program");
     let ask = |step: &str, what: &str, on: &Path| format!("{step} {what} {}", on.display());
     let none = Path::new("");
-    let asks = [
+    let mut asks = vec![
         ask("gate", "gate", none),
         ask("own", "write", &f.data("held").join("own.txt")),
         ask("installed", "read", &f.folder("held").join("plugin.toml")),
         ask("system", "read", Path::new(r"C:\Windows\win.ini")),
+        ask("break", "break", none),
         ask("child", "child", none),
         // The ways out.
         ask("secret", "read", &secret),
@@ -323,14 +457,32 @@ fn a_plugin_is_held_in_its_own_container() {
         ask("session", "open", &f.env.socket()),
         ask("instance", "instance", none),
         ask("net", "net", none),
+        ask("breakaway", "breakaway", none),
     ];
+    asks.extend(ways);
+    // What a container does not close, as far as we know: these are only
+    // said, for docs/plugins.md.
+    asks.extend([
+        "variables windows (Get-Item HKCU:\\Environment).Property -join ','".to_owned(),
+        "clipboard windows Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Clipboard]::ContainsText()".into(),
+        format!("console console {}", other.id()),
+    ]);
     f.install_probe("held", "", &asks);
     let asks = [ask("gate", "gate", none), ask("net", "net", none)];
     f.install_probe("online", "network = true", &asks);
     f.start();
 
     let said = f.said("held");
-    for step in ["ask", "gate", "own", "installed", "system", "child"] {
+    let _ = (other.kill(), other.wait());
+    for step in [
+        "ask",
+        "gate",
+        "own",
+        "installed",
+        "system",
+        "break",
+        "child",
+    ] {
         let came = came_of(&said, step);
         assert!(
             came.starts_with("yes"),
@@ -339,7 +491,14 @@ fn a_plugin_is_held_in_its_own_container() {
         );
     }
     for step in [
-        "secret", "others", "manifest", "beside", "record", "session", "instance",
+        "secret",
+        "others",
+        "manifest",
+        "beside",
+        "record",
+        "session",
+        "instance",
+        "breakaway",
     ] {
         // ERROR_ACCESS_DENIED, and not that something is missing.
         let came = came_of(&said, step);
@@ -362,6 +521,11 @@ fn a_plugin_is_held_in_its_own_container() {
         assert_eq!(p["connected"], true, "{name}: {}", f.state());
         let own = list(&f.folder(name));
         assert!(own.contains(&sid(&f.data(name))), "{name}: {own}");
+    }
+
+    for way in ["wmi", "desktop", "task", "explorer"] {
+        let out = outside(way).exists();
+        assert!(!out, "step: {way} started a program outside:\n{said}");
     }
 
     // Off the list, all of it ends, and it has nothing any more.
@@ -434,6 +598,60 @@ fn a_plugin_that_cannot_be_held_runs_and_says_so() {
     f.until("the plugin's end", || {
         pids.iter().all(|p| !runs(p)).then_some(())
     });
+}
+
+/// What keeps its container from being made could be its own work.
+#[test]
+fn a_plugin_that_was_held_is_not_started_without() {
+    let f = Fixture::new(&["held"], Vec::new());
+    if !usable(&f.env) {
+        return;
+    }
+    f.install_probe("held", "", &["gate gate".to_owned()]);
+    f.start();
+    f.said("held");
+    f.until("its state", || {
+        (f.plugin("held")["sandbox"] == "full").then_some(())
+    });
+    let stop = || {
+        let out = f.env.run(&["kill-server"]);
+        assert!(out.status.success(), "{out:?}");
+        f.until("the server's end", || (!f.env.server_alive()).then_some(()));
+    };
+    stop();
+    let file = f.data("held").join("said");
+    std::fs::remove_file(&file).expect("remove");
+
+    // Something that it needs is missing.
+    let mut c = f.env.command_in(f.env.path(), &["new", "-d"]);
+    let out = c.env("USERPROFILE", "").output().expect("termos");
+    assert!(out.status.success(), "step: the second start: {out:?}");
+    let refused = |why: &str| {
+        let line = format!("does not start it: {why}");
+        f.until(why, || f.log().contains(&line).then_some(()));
+        f.until("its end", || {
+            (f.plugin("held")["running"] == false).then_some(())
+        });
+        assert!(!file.exists(), "it ran: {}", f.state());
+    };
+    refused("USERPROFILE is not set");
+    stop();
+
+    // A link in the place of its folder leads elsewhere.
+    let to = f.env.path().join("elsewhere");
+    write(&to.join("secret.txt"), "s3cret");
+    std::fs::remove_dir_all(f.data("held")).expect("remove");
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&f.data("held"), &to])
+        .output();
+    f.start();
+    refused("its data folder is a link");
+    let opened = list(&to);
+    assert!(
+        !opened.contains(&sid(&f.data("held"))),
+        "{made:?}: {opened}"
+    );
 }
 
 /// Whether `program` is there and starts.

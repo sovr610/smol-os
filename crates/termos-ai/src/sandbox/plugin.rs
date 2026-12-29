@@ -5,11 +5,14 @@
 //! the program that runs it (Python's, say), which no other container of
 //! TermOS gets with it. Where Windows does not allow one of these, the plugin
 //! runs without a container, as before there was one, and the helper says so
-//! first ([`termos_core::container::Said`]): the server tells the user.
+//! first ([`Said`]): the server tells the user. Not so one that ran in its
+//! container before ([`unheld`]).
 
 use std::path::{Path, PathBuf};
 
-use super::appcontainer::{Access, Grant, read_around, tool_home};
+use termos_core::container::Said;
+
+use super::appcontainer::{Access, Grant, Hidden, read_around, tool_folder};
 use crate::policy::canonical;
 
 /// A plugin, as the server starts it.
@@ -36,22 +39,20 @@ enum Found {
     Nowhere,
 }
 
-/// Looks for `program` in the folders of `path`, as Windows does. One with a
+/// Looks for `program` in the folders of `path`, as [`std::process::Command`]
+/// does: `clock.exe` before `clock`, which is another system's. One with a
 /// folder in its name is that file.
 fn find(program: &str, path: &[PathBuf]) -> Found {
-    let named = Path::new(program);
-    let dirs = match named.components().count() {
-        1 => path,
-        _ => &[PathBuf::new()][..],
+    let by_name = Path::new(program).components().count() == 1;
+    let dirs = if by_name { path } else { &[PathBuf::new()] };
+    let exe = format!("{program}.exe");
+    let is_exe = program.to_ascii_lowercase().ends_with(".exe");
+    let files: &[&str] = match (is_exe, by_name) {
+        (true, _) => &[program],
+        (false, true) if program.contains('.') => &[program],
+        (false, true) => &[&exe],
+        (false, false) => &[&exe, program],
     };
-    let ending = named
-        .extension()
-        .is_none()
-        .then(|| format!("{program}.exe"));
-    let files: Vec<&str> = [Some(program), ending.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect();
     for file in dirs.iter().flat_map(|d| files.iter().map(|f| d.join(f))) {
         // An alias cannot be followed, but looked at.
         let Ok(mut meta) = file.symlink_metadata() else {
@@ -73,9 +74,9 @@ fn find(program: &str, path: &[PathBuf]) -> Found {
     Found::Nowhere
 }
 
-/// The folders that `program` needs to start, but for the plugin's `own`. Not
-/// one that the user's `profile` is in, nor a whole disk: then only the file.
-fn folders(program: &Path, own: &Path, profile: &Path) -> Vec<PathBuf> {
+/// The folders that `program` needs to start, but for the plugin's `own`; only
+/// the file, where its folder is not to be opened ([`tool_folder`]).
+fn folders(program: &Path, own: &Path, profile: &Path, hidden: &[PathBuf]) -> Vec<PathBuf> {
     let Some(dir) = program.parent() else {
         return Vec::new();
     };
@@ -92,17 +93,43 @@ fn folders(program: &Path, own: &Path, profile: &Path) -> Vec<PathBuf> {
         let name = program.file_name()?;
         (home.is_absolute() && home.join(name).is_file()).then(|| canonical(&home))
     });
-    let too_wide = |d: &Path| d.parent().is_none() || profile.starts_with(d);
-    let home = venv.as_ref().map_or_else(|| tool_home(dir), |(d, _)| d);
-    let first = [home, dir, program].into_iter().find(|d| !too_wide(d));
-    let base = base.filter(|d| !too_wide(d));
+    let may = |d: &Path| tool_folder(d, profile, hidden).map(Path::to_owned);
+    let first = match &venv {
+        // Its programs are in `Scripts`.
+        Some((d, _)) => may(d).filter(|f| f == d),
+        None => may(dir),
+    };
+    // A key is no program, whatever a manifest says.
+    let is_key = hidden.iter().any(|h| program.starts_with(h)) && !starts_by_name(program);
+    let first = first.or_else(|| (!is_key).then(|| program.to_owned()));
     let mut out: Vec<PathBuf> = Vec::new();
-    for d in first.map(Path::to_owned).into_iter().chain(base) {
+    for d in first.into_iter().chain(base.and_then(|d| may(&d))) {
         if !d.starts_with(own) && !out.iter().any(|o| d.starts_with(o)) {
             out.push(d);
         }
     }
     out
+}
+
+fn starts_by_name(file: &Path) -> bool {
+    let ending = file.extension().and_then(|e| e.to_str());
+    let known = ["exe", "com", "bat", "cmd"];
+    ending.is_some_and(|e| known.iter().any(|k| e.eq_ignore_ascii_case(k)))
+}
+
+/// What becomes of a plugin that cannot be held, and `why`. A `link` in the
+/// place of its data folder, and what fails only since it `ran` in its
+/// container, can be its own work: it would have found a way out.
+fn unheld(why: String, ran: bool, link: bool) -> Said {
+    if link {
+        Said::Refused("its data folder is a link now, and has to be removed".into())
+    } else if ran {
+        Said::Refused(format!(
+            "{why}. It was in a sandbox before, so it does not run without one. To let it, take it off the list, save, and put it back"
+        ))
+    } else {
+        Said::NotHeld(why)
+    }
 }
 
 /// What a container gives a plugin.
@@ -137,8 +164,10 @@ fn given(p: &Plugin<'_>, program: &Path, profile: &Path) -> Given {
         path: path.to_owned(),
     };
     let mut needs = Vec::new();
-    for d in folders(&real, &own, &canonical(profile)) {
-        read_around(&d, p.hidden, &mut needs);
+    let hidden: Vec<PathBuf> = p.hidden.iter().map(|h| canonical(h)).collect();
+    let around = Hidden::new(p.hidden);
+    for d in folders(&real, &own, &canonical(profile), &hidden) {
+        read_around(&d, &around, &mut needs);
     }
     Given {
         argv,
@@ -150,7 +179,7 @@ fn given(p: &Plugin<'_>, program: &Path, profile: &Path) -> Given {
 /// Runs a plugin to its end; its exit code.
 #[cfg(windows)]
 pub fn run(p: &Plugin<'_>) -> i32 {
-    use termos_core::container::Said;
+    use super::appcontainer::Place;
 
     let Some(first) = p.argv.first() else {
         eprintln!("termos sandbox: nothing to run");
@@ -167,7 +196,14 @@ pub fn run(p: &Plugin<'_>) -> i32 {
             file.display()
         )),
     };
-    match program.and_then(|program| contained(p, &program)) {
+    // Whatever is granted there would be granted where a link leads.
+    let link = p.data.is_symlink();
+    let ran = Place::plugin(p.data).is_some_and(|place| place.held().exists());
+    let ran_in_it = match link {
+        true => Err(String::new()),
+        false => program.and_then(|program| contained(p, &program)),
+    };
+    match ran_in_it {
         Ok(code) => {
             // Windows's own words for "could not begin", such as 0xc0000135
             // for a file that it may not read.
@@ -177,7 +213,11 @@ pub fn run(p: &Plugin<'_>) -> i32 {
             code as i32
         }
         Err(why) => {
-            eprintln!("{}", Said::NotHeld(why));
+            let said = unheld(why, ran, link);
+            eprintln!("{said}");
+            if matches!(said, Said::Refused(_)) {
+                return 126;
+            }
             let ended = std::process::Command::new(first)
                 .args(&p.argv[1..])
                 .status();
@@ -202,19 +242,23 @@ fn split_path() -> Vec<PathBuf> {
 #[cfg(windows)]
 fn contained(p: &Plugin<'_>, program: &Path) -> Result<u32, String> {
     use super::appcontainer::{Container, Place, Run, is_open};
-    use termos_core::container::Said;
 
     let profile = std::env::var_os("USERPROFILE").filter(|p| !p.is_empty());
     let profile = PathBuf::from(profile.ok_or("USERPROFILE is not set")?);
     let mut given = given(p, program, &profile);
     given.program.retain(|g| !is_open(&g.path));
     let place = Place::plugin(p.data).ok_or("no plugin has such a folder")?;
+    let held = place.held();
     let inside = Container::make(place).map_err(|e| e.to_string())?;
+    // Once, not for each thing beside a hidden one.
+    let is_said = std::cell::Cell::new(false);
     inside
         .grant(&given.own, true, &|_| {})
         .and_then(|()| {
             inside.grant(&given.program, true, &|g| {
-                eprintln!("{}", Said::Opens(g.path.display().to_string()));
+                if !is_said.replace(true) {
+                    eprintln!("{}", Said::Opens(g.path.display().to_string()));
+                }
             })
         })
         .map_err(|e| e.to_string())?;
@@ -226,7 +270,12 @@ fn contained(p: &Plugin<'_>, program: &Path) -> Result<u32, String> {
             unprotect: &[],
             net: p.net,
             env: &env,
-            begins: &|| eprintln!("{}", Said::Held),
+            begins: &|| {
+                if let Err(e) = std::fs::write(&held, "") {
+                    eprintln!("termos sandbox: {}: {e}", held.display());
+                }
+                eprintln!("{}", Said::Held);
+            },
         })
         .map_err(|e| format!("cannot start {}: {e}", given.argv[0]))
 }
@@ -244,7 +293,9 @@ mod tests {
         }
 
         fn at(&self, p: &str) -> PathBuf {
-            canonical(self.0.path()).join(p)
+            // With this system's own separators.
+            let all = canonical(self.0.path()).join(p);
+            all.components().collect()
         }
 
         fn file(&self, p: &str, text: &str) -> PathBuf {
@@ -255,7 +306,8 @@ mod tests {
         }
 
         fn folders(&self, program: &Path) -> Vec<PathBuf> {
-            folders(program, &self.at("me/plugins/p"), &self.at("me"))
+            let hidden = [".ssh", ".docker"].map(|h| self.at("me").join(h));
+            folders(program, &self.at("me/plugins/p"), &self.at("me"), &hidden)
         }
     }
 
@@ -272,8 +324,15 @@ mod tests {
         assert_eq!(find("ruby", &path), Found::Nowhere);
         // `exec = ["./clock"]`, as the server hands it on.
         let named = d.at("me/plugins/p").join("./clock");
+        // The program for Linux is beside it, and a script of pyenv's.
+        d.file("me/plugins/p/clock", "ELF");
+        d.file("py/ruby", "#!/bin/sh");
+        let script = d.file("me/plugins/p/v1.2", "MZ");
         assert_eq!(find(&named.display().to_string(), &path), Found::At(own));
         assert_eq!(find("clock", &path), Found::Nowhere, "not from there");
+        assert_eq!(find("ruby", &path), Found::Nowhere, "a script");
+        let named = d.at("me/plugins/p").join("./v1.2");
+        assert_eq!(find(&named.display().to_string(), &path), Found::At(script));
         assert_eq!(find("py", &[d.at("")]), Found::Nowhere, "a folder");
     }
 
@@ -294,6 +353,39 @@ mod tests {
         assert_eq!(d.folders(&bin), [d.at("me/bin")]);
         let above = d.file("tool.exe", "MZ");
         assert_eq!(d.folders(&above), [&*above]);
+    }
+
+    /// The manifest says which program it is, and can name any.
+    #[test]
+    fn one_program_opens_no_folder_that_others_use() {
+        let d = Disk::new();
+        for shared in [
+            "me/Downloads",
+            "me/documents",
+            "me/AppData/Local",
+            "me/.local",
+        ] {
+            let lone = d.file(&format!("{shared}/x.exe"), "MZ");
+            assert_eq!(d.folders(&lone), [&*lone]);
+            let inner = d.file(&format!("{shared}/bin/x.exe"), "MZ");
+            assert_eq!(d.folders(&inner), [d.at(shared).join("bin")]);
+        }
+        let docker = d.file("me/.docker/bin/docker.exe", "MZ");
+        assert_eq!(d.folders(&docker), [d.at("me/.docker/bin")]);
+        let beside = d.file("me/.docker/x.EXE", "MZ");
+        assert_eq!(d.folders(&beside), [&*beside]);
+        let key = d.file("me/.ssh/id_ed25519", "key");
+        assert_eq!(d.folders(&key), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_plugin_that_was_held_does_not_get_out_by_breaking_that() {
+        let why = || String::from("Windows says no");
+        assert_eq!(unheld(why(), false, false), Said::NotHeld(why()));
+        for (ran, link) in [(true, false), (false, true), (true, true)] {
+            let said = unheld(why(), ran, link);
+            assert!(matches!(said, Said::Refused(_)), "{said:?}");
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
-pub use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+pub use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
 /// A handle kept as an integer, so the job can move between tasks.
 fn handle(h: usize) -> HANDLE {

@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use termos_core::container;
 
 use super::{Network, Spec, around};
+use crate::policy::canonical;
 
 /// The command line that has TermOS's helper run `argv` in the container:
 /// what it may touch is granted by the helper, each folder where it is.
@@ -108,10 +109,18 @@ impl Place {
             lock: data.parent()?.parent()?.join("sandbox").join("lock"),
         })
     }
+
+    /// A file that is there from the first time that a program ran in it
+    /// ([`super::plugin`]) until all is taken back.
+    pub(crate) fn held(&self) -> PathBuf {
+        self.record.with_extension(HELD)
+    }
 }
 
 /// No plugin's name has a dot.
 const RECORD: &str = "grants";
+/// Beside the record: the plugin has run in its container.
+const HELD: &str = "held";
 
 /// The plugins that were given something, by their own folders in `root`.
 pub(crate) fn plugins_with_grants(root: &Path) -> Vec<PathBuf> {
@@ -157,78 +166,155 @@ pub(crate) fn command_line(argv: &[String]) -> String {
     argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
 }
 
-/// The toolchain folders to grant read access to: each `PATH` folder
-/// inside `profile` (a `bin` or `shims` folder's parent instead, the
-/// tool's home), and `~/.rustup`. Folders that do not exist are left out.
-pub(crate) fn toolchain_folders(path: &[PathBuf], profile: &Path) -> Vec<PathBuf> {
+/// The toolchain folders to grant read access to: for each `PATH` folder
+/// inside `profile` its [`tool_folder`], and `~/.rustup`. Folders that do not
+/// exist are left out.
+pub(crate) fn toolchain_folders(
+    path: &[PathBuf],
+    profile: &Path,
+    hidden: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    let mut add = |p: PathBuf| {
-        if p.is_dir() && p != profile && !out.iter().any(|o| p.starts_with(o)) {
-            out.retain(|o| !o.starts_with(&p));
-            out.push(p);
+    let mut add = |p: &Path| {
+        if p.is_dir() && !out.iter().any(|o| is_in(p, o)) {
+            out.retain(|o| !is_in(o, p));
+            out.push(p.to_owned());
         }
     };
-    for dir in path.iter().filter(|d| d.starts_with(profile)) {
-        add(tool_home(dir).to_owned());
+    for dir in path.iter().filter(|d| is_in(d, profile)) {
+        tool_folder(dir, profile, hidden)
+            .into_iter()
+            .for_each(&mut add);
     }
-    add(profile.join(".rustup"));
+    add(&profile.join(".rustup"));
     out
 }
 
-/// The folder of the tool whose programs are in `dir`.
-pub(crate) fn tool_home(dir: &Path) -> &Path {
+/// Where many programs keep their things, below the profile. That one program
+/// is in there opens none of it.
+const SHARED: &[&str] = &[
+    "AppData",
+    "AppData/Local",
+    "AppData/Local/Programs",
+    "AppData/LocalLow",
+    "AppData/Roaming",
+    ".config",
+    ".local",
+    "Desktop",
+    "Documents",
+    "Downloads",
+];
+
+/// As Windows compares names: `PATH` is often written in another case.
+fn small(p: &Path) -> PathBuf {
+    PathBuf::from(p.to_string_lossy().to_lowercase())
+}
+
+/// Whether `p` is `folder` or in it, as Windows sees it.
+fn is_in(p: &Path, folder: &Path) -> bool {
+    small(p).starts_with(small(folder))
+}
+
+/// The folder that the programs in `dir` need: for a `bin` or `shims` the one
+/// it is in (`~/.cargo`, `~/scoop`), else `dir`. Not a disk, nor one that the
+/// `profile` is in, that others share or that is `hidden`; `None` if there is
+/// no other.
+pub(crate) fn tool_folder<'a>(
+    dir: &'a Path,
+    profile: &Path,
+    hidden: &[PathBuf],
+) -> Option<&'a Path> {
+    let too_wide = |d: &Path| {
+        let (d, profile) = (small(d), small(profile));
+        d.parent().is_none()
+            || profile.starts_with(&d)
+            || SHARED.iter().any(|s| d == small(&profile.join(s)))
+    };
     let name = dir.file_name().and_then(|n| n.to_str());
     let inner = ["bin", "shims"];
-    match dir.parent() {
-        Some(p) if name.is_some_and(|n| inner.iter().any(|i| n.eq_ignore_ascii_case(i))) => p,
-        _ => dir,
-    }
+    let is_inner = name.is_some_and(|n| inner.iter().any(|i| n.eq_ignore_ascii_case(i)));
+    // `~/.docker/bin` is no reason to open `~/.docker`.
+    let is_hidden = |d: &Path| hidden.iter().any(|h| is_in(d, h));
+    let home = dir
+        .parent()
+        .filter(|h| is_inner && !too_wide(h) && !is_hidden(h));
+    let is_one = hidden.iter().any(|h| small(h) == small(dir));
+    home.or_else(|| (!too_wide(dir) && !is_one).then_some(dir))
 }
 
 /// Adds to `out` what lets the container read `folder`, but for what is
 /// `hidden` in there: where that is, the folder's names and each other thing
 /// by itself. A program saves such a file by putting a new one in its place,
 /// and that one has what its folder passes on: nothing.
-pub(crate) fn read_around(folder: &Path, hidden: &[PathBuf], out: &mut Vec<Grant>) {
+pub(crate) fn read_around(folder: &Path, hidden: &Hidden, out: &mut Vec<Grant>) {
+    around_these(folder, &canonical(folder), hidden, out);
+}
+
+/// Where hidden things are, and where they lead if they are links. Made once:
+/// it looks each of them up.
+pub(crate) struct Hidden(Vec<PathBuf>);
+
+impl Hidden {
+    pub(crate) fn new(all: &[PathBuf]) -> Self {
+        let place = |h: &PathBuf| Some(canonical(h.parent()?).join(h.file_name()?));
+        let both = |h: &PathBuf| place(h).into_iter().chain([canonical(h)]);
+        Self(all.iter().flat_map(both).map(|h| small(&h)).collect())
+    }
+
+    /// Whether some of it is in `at`, which is as it really is.
+    fn is_in(&self, at: &Path) -> bool {
+        let here = small(at);
+        self.0.iter().any(|h| *h != here && h.starts_with(&here))
+    }
+}
+
+/// `folder` is really `at`.
+fn around_these(folder: &Path, at: &Path, hidden: &Hidden, out: &mut Vec<Grant>) {
     let grant = |access| Grant {
         access,
         path: folder.to_owned(),
     };
-    // As Windows compares names: `PATH` is often written in another case.
-    let small = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-    let here = small(folder);
-    let inside: Vec<PathBuf> = hidden
-        .iter()
-        .map(|h| small(h))
-        .filter(|h| *h != here && h.starts_with(&here))
-        .collect();
-    if inside.is_empty() {
+    let here = small(at);
+    if !hidden.is_in(at) {
         out.push(grant(Access::Read));
         return;
     }
     out.push(grant(Access::List));
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    for e in entries {
-        // The names, not the paths: a hidden one is often written with `/`.
-        let name = |p: &Path| small(Path::new(p.file_name().unwrap_or_default()));
-        let its = name(&e);
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut names: Vec<_> = entries.map(|e| e.file_name()).collect();
+    names.sort();
+    for name in names {
+        let text = name.to_string_lossy().to_lowercase();
         // An editor's copy has the same in it: `credentials.toml~`.
-        let is_hidden = inside.iter().any(|h| {
-            let named = its
-                .to_string_lossy()
-                .starts_with(&*name(h).to_string_lossy());
-            h.parent() == Some(&here) && named
+        let is_hidden = hidden.0.iter().any(|h| {
+            let hides = h.file_name().map(|n| n.to_string_lossy());
+            h.parent() == Some(&here) && hides.is_some_and(|n| text.starts_with(&*n))
         });
-        if !is_hidden {
-            read_around(&e, hidden, out);
+        if is_hidden {
+            continue;
         }
+        let (e, mut at) = (folder.join(&name), at.join(&name));
+        if e.is_symlink() {
+            at = canonical(&at);
+            if hidden.0.iter().any(|h| small(&at).starts_with(h)) {
+                continue;
+            }
+        }
+        around_these(&e, &at, hidden, out);
     }
+}
+
+/// What an earlier TermOS gave whole although something `hidden` is in there:
+/// its names only from now on. What is needed of it is granted after that.
+pub(crate) fn given_too_much(granted: &[Grant], hidden: &Hidden) -> Vec<Grant> {
+    let whole = granted.iter().filter(|g| g.access == Access::Read);
+    whole
+        .filter(|g| hidden.is_in(&canonical(&g.path)))
+        .map(|g| Grant {
+            access: Access::List,
+            path: g.path.clone(),
+        })
+        .collect()
 }
 
 /// What the container may do with a folder.
@@ -293,20 +379,40 @@ pub(crate) fn grant_line(g: &Grant) -> String {
 /// is only covered by itself.
 pub(crate) fn covered(granted: &[Grant], want: &Grant) -> bool {
     use Access::{Begun, List, Protect, Read, Write};
+    let is_in_it = |g: &Grant| is_in(&want.path, &g.path);
     granted.iter().any(|g| match want.access {
-        Protect | Begun => g == want,
-        Write => g.access == Write && want.path.starts_with(&g.path),
-        Read => matches!(g.access, Read | Write) && want.path.starts_with(&g.path),
+        Protect | Begun => is_same(g, want),
+        Write => g.access == Write && is_in_it(g),
+        Read => matches!(g.access, Read | Write) && is_in_it(g),
         // Not by a folder that can be read: what is in there is not to be.
-        List => g == want || g.access == Write && want.path.starts_with(&g.path),
+        List => is_same(g, want) || g.access == Write && is_in_it(g),
     })
+}
+
+fn is_same(a: &Grant, b: &Grant) -> bool {
+    a.access == b.access && small(&a.path) == small(&b.path)
 }
 
 /// Whether `want` has to be granted. What was granted by itself is looked at
 /// (`has`: it still has the container's entry), as something new can be in its
 /// place: many programs save a file so, and Python can be installed anew.
 pub(crate) fn is_missing(granted: &[Grant], want: &Grant, has: impl Fn(&Path) -> bool) -> bool {
-    !covered(granted, want) || granted.contains(want) && !has(&want.path)
+    let by_itself = granted.iter().any(|g| is_same(g, want));
+    !covered(granted, want) || by_itself && !has(&want.path)
+}
+
+/// `granted` with `path` as `access` from now on, whatever it was. (That a
+/// folder is protected is a thing of its own.) While Windows is at it, it is
+/// [`Access::Begun`]: this helper can be stopped halfway through a big folder.
+pub(crate) fn with(granted: &[Grant], access: Access, path: &Path) -> Vec<Grant> {
+    let new = Grant {
+        access,
+        path: path.to_owned(),
+    };
+    let of_a_kind = |o: &Grant| (o.access == Access::Protect) == (access == Access::Protect);
+    let replaces = |o: &Grant| of_a_kind(o) && small(&o.path) == small(path);
+    let kept = granted.iter().filter(|o| !replaces(o)).cloned();
+    kept.chain([new.clone()]).collect()
 }
 
 /// Whether the access list `sddl` has an entry of its own for the container
@@ -350,14 +456,14 @@ mod sys {
     use std::path::{Path, PathBuf};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HLOCAL, LocalFree,
-        WAIT_OBJECT_0,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+        LocalFree, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-        EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS,
-        SDDL_REVISION_1, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW,
-        TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, EXPLICIT_ACCESS_W,
+        GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
+        TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
@@ -387,14 +493,14 @@ mod sys {
         CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
         DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
         GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-        PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-        UpdateProcThreadAttribute, WaitForSingleObject,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
+        STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
     use super::{
-        Access, Grant, Place, command_line, grant_line, has_entry, is_missing, is_open_to_apps,
-        parse_grants,
+        Access, Grant, Place, command_line, container, grant_line, has_entry, is_missing,
+        is_open_to_apps, is_same, parse_grants, with,
     };
 
     /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`.
@@ -421,7 +527,7 @@ mod sys {
 
     /// The container's SID, making the container if needed.
     #[allow(unsafe_code)]
-    fn container(name: &str) -> io::Result<Sid> {
+    fn made(name: &str) -> io::Result<Sid> {
         let wname = wide(name.as_ref());
         let (display, about) = if name.starts_with("TermOS.Plugin.") {
             ("TermOS plugin", "A plugin of TermOS")
@@ -457,35 +563,99 @@ mod sys {
         Ok(Sid(sid))
     }
 
+    /// The permissions of a file or folder, freed when dropped.
+    struct Permissions {
+        all: PSECURITY_DESCRIPTOR,
+        /// The access list, in `all`; null if there is none, and everyone may
+        /// do everything.
+        list: *mut ACL,
+    }
+
+    impl Permissions {
+        #[allow(unsafe_code)]
+        fn of(path: &Path) -> io::Result<Self> {
+            let path = wide(path.as_os_str());
+            let mut p = Self {
+                all: std::ptr::null_mut(),
+                list: std::ptr::null_mut(),
+            };
+            // SAFETY: a valid path and places for the two; `list` points into
+            // `all`.
+            let err = unsafe {
+                GetNamedSecurityInfoW(
+                    path.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut p.list,
+                    std::ptr::null_mut(),
+                    &mut p.all,
+                )
+            };
+            done(err).map(|()| p)
+        }
+
+        /// Gives `path` the access list `list`; Windows passes on to all that
+        /// is inside what is to be passed on. `more`: whether it takes from
+        /// the folder it is in.
+        ///
+        /// # Safety
+        /// `list` is a valid access list.
+        #[allow(unsafe_code)]
+        unsafe fn set(path: &Path, list: *const ACL, more: u32) -> io::Result<()> {
+            let path = wide(path.as_os_str());
+            // SAFETY: a valid path, and a list as the caller promises.
+            done(unsafe {
+                SetNamedSecurityInfoW(
+                    path.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | more,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    list,
+                    std::ptr::null(),
+                )
+            })
+        }
+    }
+
+    impl Drop for Permissions {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: from GetNamedSecurityInfoW, or null; freed once.
+            unsafe { LocalFree(self.all as HLOCAL) };
+        }
+    }
+
+    /// What these functions return: 0, or an error's number.
+    fn done(err: u32) -> io::Result<()> {
+        match err {
+            0 => Ok(()),
+            e => Err(io::Error::from_raw_os_error(e as i32)),
+        }
+    }
+
     /// Adds (or with `revoke`, removes) the container's access to `path`.
     #[allow(unsafe_code)]
     fn set_access(path: &Path, sid: &Sid, access: Access, revoke: bool) -> io::Result<()> {
-        let wpath = wide(path.as_os_str());
-        let mut old: *mut ACL = std::ptr::null_mut();
-        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: a valid path; the DACL points into `sd`, freed below.
-        let err = unsafe {
-            GetNamedSecurityInfoW(
-                wpath.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut old,
-                std::ptr::null_mut(),
-                &mut sd,
-            )
-        };
-        if err != 0 {
-            return Err(io::Error::from_raw_os_error(err as i32));
+        if access == Access::Protect {
+            return set_protection(path, sid, !revoke);
+        }
+        let old = Permissions::of(path)?;
+        if old.list.is_null() {
+            // A list with one entry would take from all others what they may.
+            return match revoke {
+                true => Ok(()),
+                false => Err(io::Error::other("it has no access list")),
+            };
         }
         let rights = match access {
             // Not FILE_DELETE_CHILD here: it would let the container delete
             // or rename a protected folder. Everything inside inherits
             // DELETE, which is enough for the rest.
             Access::Write => FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
-            Access::Read | Access::List | Access::Begun => FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-            Access::Protect => return set_protection(path, sid, !revoke),
+            _ => FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
         };
         let ea = EXPLICIT_ACCESS_W {
             grfAccessPermissions: if revoke { 0 } else { rights },
@@ -509,34 +679,14 @@ mod sys {
             },
         };
         let mut new: *mut ACL = std::ptr::null_mut();
-        // SAFETY: one entry, the old DACL (still owned by `sd`), and a place
-        // for the new one, freed with LocalFree.
-        let err = unsafe { SetEntriesInAclW(1, &ea, old, &mut new) };
-        // SAFETY: `sd` came from GetNamedSecurityInfoW; `old` is not used
-        // after this.
-        unsafe { LocalFree(sd as HLOCAL) };
-        if err != 0 {
-            return Err(io::Error::from_raw_os_error(err as i32));
+        // SAFETY: one entry, the old list, and a place for the new one.
+        done(unsafe { SetEntriesInAclW(1, &ea, old.list, &mut new) })?;
+        // SAFETY: the new list is valid, and freed once after that.
+        unsafe {
+            let set = Permissions::set(path, new, 0);
+            LocalFree(new as HLOCAL);
+            set
         }
-        // SAFETY: a valid path and the new DACL; Windows passes inheritable
-        // entries on to everything inside.
-        let err = unsafe {
-            SetNamedSecurityInfoW(
-                wpath.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                new,
-                std::ptr::null(),
-            )
-        };
-        // SAFETY: `new` came from SetEntriesInAclW.
-        unsafe { LocalFree(new as HLOCAL) };
-        if err != 0 {
-            return Err(io::Error::from_raw_os_error(err as i32));
-        }
-        Ok(())
     }
 
     /// Takes `path` out of what its folder passes on: everyone keeps the
@@ -545,54 +695,15 @@ mod sys {
     /// folder's access applies again.
     #[allow(unsafe_code)]
     fn set_protection(path: &Path, sid: &Sid, on: bool) -> io::Result<()> {
-        let wpath = wide(path.as_os_str());
-        let mut old: *mut ACL = std::ptr::null_mut();
-        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: a valid path; the DACL points into `sd`, freed below.
-        let err = unsafe {
-            GetNamedSecurityInfoW(
-                wpath.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut old,
-                std::ptr::null_mut(),
-                &mut sd,
-            )
+        let old = Permissions::of(path)?;
+        let new = without_container(old.list, sid, on.then(|| path.is_dir()))?;
+        let inheritance = if on {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
         };
-        if err != 0 {
-            return Err(io::Error::from_raw_os_error(err as i32));
-        }
-        let new = without_container(old, sid, on.then(|| path.is_dir()));
-        let done = new.and_then(|mut new| {
-            let inheritance = if on {
-                PROTECTED_DACL_SECURITY_INFORMATION
-            } else {
-                UNPROTECTED_DACL_SECURITY_INFORMATION
-            };
-            // SAFETY: a valid path and an ACL built below; Windows passes
-            // its entries on to everything inside.
-            let err = unsafe {
-                SetNamedSecurityInfoW(
-                    wpath.as_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | inheritance,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    new.as_mut_ptr().cast(),
-                    std::ptr::null(),
-                )
-            };
-            if err == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::from_raw_os_error(err as i32))
-            }
-        });
-        // SAFETY: from GetNamedSecurityInfoW; `old` is not used after this.
-        unsafe { LocalFree(sd as HLOCAL) };
-        done
+        // SAFETY: a whole access list, which lives until the end.
+        unsafe { Permissions::set(path, new.as_ptr().cast(), inheritance) }
     }
 
     /// A copy of `old` without the container's entries, all of them the
@@ -689,40 +800,20 @@ mod sys {
     /// The access list of `path`, as text.
     #[allow(unsafe_code)]
     pub(super) fn sddl(path: &Path) -> io::Result<String> {
-        let wpath = wide(path.as_os_str());
-        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: a valid path and a place for the descriptor, freed below.
-        let err = unsafe {
-            GetNamedSecurityInfoW(
-                wpath.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut sd,
-            )
-        };
-        if err != 0 {
-            return Err(io::Error::from_raw_os_error(err as i32));
-        }
+        let p = Permissions::of(path)?;
         let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
         // SAFETY: the descriptor just read and a place for the string.
         let ok = unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd,
+                p.all,
                 SDDL_REVISION_1,
                 DACL_SECURITY_INFORMATION,
                 &mut text,
                 std::ptr::null_mut(),
             )
         };
-        let failed = io::Error::last_os_error();
-        // SAFETY: from GetNamedSecurityInfoW, not used after this.
-        unsafe { LocalFree(sd as HLOCAL) };
         if ok == 0 {
-            return Err(failed);
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: the string just made, which ends with a zero.
         let out = unsafe { read_wide(text) };
@@ -770,24 +861,33 @@ mod sys {
         place: Place,
         sid: Sid,
         /// The SID as text.
-        name: String,
+        name: container::Sid,
+        /// The record, open for as long as something may run in it
+        /// ([`is_in_use`]).
+        _record: std::fs::File,
     }
 
     impl Container {
         /// Makes it, if needed.
-        #[allow(unsafe_code)]
         pub(crate) fn make(place: Place) -> io::Result<Self> {
-            let sid = container(&place.name)?;
-            let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
-            // SAFETY: a valid SID and a place for the string.
-            if unsafe { ConvertSidToStringSidW(sid.0, &mut text) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: the string just made, which ends with a zero.
-            let name = unsafe { read_wide(text) }.to_string_lossy().into_owned();
-            // SAFETY: from ConvertSidToStringSidW, not used after this.
-            unsafe { LocalFree(text as HLOCAL) };
-            Ok(Self { place, sid, name })
+            // Who takes it back would delete it again right away.
+            let _alone = alone(&place)?;
+            let mut open = std::fs::OpenOptions::new();
+            let open = open.read(true).write(true).create(true).truncate(false);
+            let record = open.open(&place.record)?;
+            let sid = made(&place.name)?;
+            let name = container::sid(&place.name)?.ok_or_else(|| io::Error::other("no SID"))?;
+            Ok(Self {
+                place,
+                sid,
+                name,
+                _record: record,
+            })
+        }
+
+        /// What it was given so far.
+        pub(crate) fn granted(&self) -> Vec<Grant> {
+            parse_grants(&std::fs::read_to_string(&self.place.record).unwrap_or_default())
         }
 
         /// Grants what `wanted` asks for that is not granted yet, and records
@@ -801,9 +901,9 @@ mod sys {
         ) -> io::Result<()> {
             let _alone = alone(&self.place)?;
             let file = &self.place.record;
-            let mut granted = parse_grants(&std::fs::read_to_string(file).unwrap_or_default());
+            let mut granted = self.granted();
             let before = granted.clone();
-            let has = |p: &Path| sddl(p).is_ok_and(|s| has_entry(&s, &self.name));
+            let has = |p: &Path| sddl(p).is_ok_and(|s| has_entry(&s, self.name.as_str()));
             for g in wanted {
                 if !is_missing(&granted, g, has) || !g.path.exists() {
                     continue;
@@ -821,29 +921,21 @@ mod sys {
                 {
                     set_access(&old.path, &self.sid, Access::Write, false)?;
                 }
-                let known = granted.contains(g);
                 let write = |all: &[Grant]| {
                     std::fs::write(file, all.iter().map(grant_line).collect::<String>())
                 };
-                // This helper can be stopped halfway through a big folder.
-                let begun = Grant {
-                    access: Access::Begun,
-                    path: g.path.clone(),
-                };
-                if !known && g.access != Access::Protect && !granted.contains(&begun) {
-                    granted.push(begun.clone());
+                let known = granted.clone();
+                if g.access != Access::Protect {
+                    granted = with(&granted, Access::Begun, &g.path);
                     write(&granted)?;
                 }
                 let done = set_access(&g.path, &self.sid, g.access, false);
-                if done.is_ok() && !known {
-                    // An earlier TermOS may have given all that is in it.
-                    let old = |o: &Grant| g.access == Access::List && o.access == Access::Read;
-                    granted.retain(|o| o.path != g.path || *o != begun && !old(o));
-                    granted.push(g.clone());
+                if done.is_ok() {
+                    granted = with(&granted, g.access, &g.path);
                     write(&granted)?;
-                } else if done.is_err() && granted.contains(&begun) {
+                } else if !has(&g.path) {
                     // Refused at once: nothing was changed.
-                    granted.retain(|o| *o != begun);
+                    granted = known;
                     write(&granted)?;
                 }
                 match done {
@@ -871,10 +963,14 @@ mod sys {
         fn unprotect(&self, path: &Path) -> io::Result<()> {
             let _alone = alone(&self.place)?;
             let file = &self.place.record;
+            let protected = Grant {
+                access: Access::Protect,
+                path: path.to_owned(),
+            };
             let text = std::fs::read_to_string(file).unwrap_or_default();
             let kept: String = parse_grants(&text)
                 .iter()
-                .filter(|g| !(g.access == Access::Protect && g.path == path))
+                .filter(|g| !is_same(g, &protected))
                 .map(grant_line)
                 .collect();
             if kept != text {
@@ -885,8 +981,6 @@ mod sys {
 
         /// Runs `argv` in the container and returns its exit code.
         pub(crate) fn run(&self, run: &Run<'_>) -> io::Result<u32> {
-            // For [`is_in_use`].
-            let _record = std::fs::File::open(&self.place.record);
             // Writable for this command only (a git command the user agreed
             // to).
             for path in run.unprotect {
@@ -910,7 +1004,7 @@ mod sys {
         /// The variables for a program inside: ours for which `keeps` says so,
         /// and its own temporary folder.
         pub(crate) fn variables(&self, keeps: &dyn Fn(&str) -> bool) -> Vec<(OsString, OsString)> {
-            let temp = temp_dir(&self.name);
+            let temp = temp_dir(self.name.as_str());
             let is_temp = |k: &str| k.eq_ignore_ascii_case("TEMP") || k.eq_ignore_ascii_case("TMP");
             let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
                 .filter(|(k, _)| {
@@ -940,7 +1034,7 @@ mod sys {
 
     /// `sandbox-exec --probe`: whether the container can be made.
     pub(crate) fn probe(state_dir: &Path) -> Result<(), String> {
-        container(&Place::agents(state_dir).name)
+        made(&Place::agents(state_dir).name)
             .map(drop)
             .map_err(|e| e.to_string())
     }
@@ -953,10 +1047,12 @@ mod sys {
         if still() {
             return Ok(0);
         }
+        // From here on it is as if it had never run in one.
+        let _ = std::fs::remove_file(place.held());
         let mut grants = parse_grants(&std::fs::read_to_string(&place.record).unwrap_or_default());
         let (all, mut failed) = (grants.len(), Vec::new());
         if !grants.is_empty() {
-            let sid = container(&place.name)?;
+            let sid = made(&place.name)?;
             grants.retain(|g| {
                 // A folder that is gone has nothing left to take back.
                 if g.path.exists()
@@ -1048,11 +1144,16 @@ mod sys {
         1
     }
 
-    /// An inheritable copy of one of our standard handles.
+    /// An inheritable copy of one of our standard handles; null if it is none.
     #[allow(unsafe_code)]
     fn inheritable(which: u32) -> HANDLE {
         // SAFETY: GetStdHandle has no preconditions.
         let h = unsafe { GetStdHandle(which) };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            // The latter also means "this process": a copy of it would let the
+            // command do with this helper what it likes.
+            return std::ptr::null_mut();
+        }
         let mut dup: HANDLE = std::ptr::null_mut();
         // SAFETY: our own process and handle; the copy is closed by the
         // caller after CreateProcessW.
@@ -1109,40 +1210,51 @@ mod sys {
             Reserved: 0,
         };
 
-        // One attribute: the security capabilities.
+        // Two attributes: the security capabilities, and which handles it gets.
         let mut list_size = 0usize;
         // SAFETY: asking for the size only (the call fails by design).
-        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut list_size) };
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut list_size) };
         let mut list = vec![0usize; list_size.div_ceil(std::mem::size_of::<usize>()) + 1];
         let attrs: LPPROC_THREAD_ATTRIBUTE_LIST = list.as_mut_ptr().cast();
         // SAFETY: a buffer of at least `list_size` bytes, suitably aligned.
-        if unsafe { InitializeProcThreadAttributeList(attrs, 1, 0, &mut list_size) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(attrs, 2, 0, &mut list_size) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `sc` and what it points to outlive CreateProcessW below.
-        if unsafe {
-            UpdateProcThreadAttribute(
-                attrs,
-                0,
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-                (&raw const sc).cast(),
-                std::mem::size_of::<SECURITY_CAPABILITIES>(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        } == 0
-        {
-            let e = io::Error::last_os_error();
-            // SAFETY: initialised above.
-            unsafe { DeleteProcThreadAttributeList(attrs) };
-            return Err(e);
-        }
-
         let handles = [
             inheritable(STD_INPUT_HANDLE),
             inheritable(STD_OUTPUT_HANDLE),
             inheritable(STD_ERROR_HANDLE),
         ];
+        // Every other handle that is inheritable here would go with it: what
+        // this helper has from who started it, be it a file or a process.
+        let passed: Vec<HANDLE> = handles.into_iter().filter(|h| !h.is_null()).collect();
+        // SAFETY: a list for two attributes; `sc`, what it points to and
+        // `passed` outlive CreateProcessW below.
+        let set = |which: u32, value: *const std::ffi::c_void, size: usize| unsafe {
+            UpdateProcThreadAttribute(
+                attrs,
+                0,
+                which as usize,
+                value,
+                size,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        let mut ok = set(
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            (&raw const sc).cast(),
+            std::mem::size_of::<SECURITY_CAPABILITIES>(),
+        );
+        if ok != 0 && !passed.is_empty() {
+            ok = set(
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                passed.as_ptr().cast(),
+                std::mem::size_of_val(&passed[..]),
+            );
+        }
+        let refused = (ok == 0).then(io::Error::last_os_error);
+
         let mut si = STARTUPINFOEXW::default();
         si.StartupInfo.cb = u32::try_from(std::mem::size_of::<STARTUPINFOEXW>()).expect("small");
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -1164,13 +1276,13 @@ mod sys {
         let mut pi = PROCESS_INFORMATION::default();
         // SAFETY: a mutable command line, the attribute list and handles
         // prepared above, a valid environment block and folder.
-        let ok = unsafe {
+        let mut start = || unsafe {
             CreateProcessW(
                 std::ptr::null(),
                 cmdline.as_mut_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
-                1,
+                i32::from(!passed.is_empty()),
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                 block.as_ptr().cast(),
                 wcwd.as_ptr(),
@@ -1178,14 +1290,12 @@ mod sys {
                 &mut pi,
             )
         };
-        let spawn_error = (ok == 0).then(io::Error::last_os_error);
+        let spawn_error = refused.or_else(|| (start() == 0).then(io::Error::last_os_error));
         // SAFETY: initialised above and no longer needed.
         unsafe { DeleteProcThreadAttributeList(attrs) };
-        for h in handles {
-            if !h.is_null() {
-                // SAFETY: copies made for the child, which has its own now.
-                unsafe { CloseHandle(h) };
-            }
+        for h in passed {
+            // SAFETY: copies made for the child, which has its own now.
+            unsafe { CloseHandle(h) };
         }
         if let Some(e) = spawn_error {
             return Err(e);
@@ -1302,6 +1412,10 @@ mod tests {
             "AppData/Local/mise/shims",
             "tools",
             "other",
+            ".local/bin",
+            ".docker/bin",
+            "AppData/Roaming",
+            "elsewhere/bin",
         ] {
             std::fs::create_dir_all(profile.join(d)).expect("mkdir");
         }
@@ -1310,15 +1424,21 @@ mod tests {
             profile.join("AppData/Local/mise/shims"),
             profile.join("tools"),
             profile.clone(),
+            // Not all of `~/.local`, nor what every program keeps there.
+            profile.join(".local/bin"),
+            profile.join(".docker/bin"),
+            profile.join("AppData/Roaming"),
             dir.path().join("elsewhere"),
             PathBuf::from(r"C:\Windows\System32"),
         ];
         assert_eq!(
-            toolchain_folders(&path, &profile),
+            toolchain_folders(&path, &profile, &[profile.join(".docker")]),
             vec![
                 profile.join(".cargo"),
                 profile.join("AppData/Local/mise"),
                 profile.join("tools"),
+                profile.join(".local/bin"),
+                profile.join(".docker/bin"),
                 profile.join(".rustup"),
             ]
         );
@@ -1372,6 +1492,13 @@ mod tests {
         for g in [grant(Read, "/cargo/bin"), grant(List, "/other")] {
             assert!(is_missing(&granted, &g, same), "{g:?}");
         }
+        // `PATH` wrote it in another way the last time.
+        let names = grant(List, "/CARGO/");
+        assert!(!is_missing(&granted, &names, same) && is_missing(&granted, &names, new));
+        let git = grant(Read, "/WS//a");
+        assert!(!is_missing(&granted, &git, new));
+        let other = with(&granted, Read, Path::new("/CARGO/"));
+        assert!(other.len() == 4 && !other.contains(&granted[3]));
         // An earlier TermOS gave all of it: its names only from now on.
         let all = [grant(Read, "/cargo")];
         assert!(is_missing(&all, &grant(List, "/cargo"), same));
@@ -1379,6 +1506,15 @@ mod tests {
         let written = [grant(Write, "/cargo")];
         assert!(!is_missing(&written, &grant(List, "/cargo"), same));
         assert_eq!(parse_grants(&grant_line(&granted[3])), granted[3..]);
+        // While Windows is at it, nothing counts as granted; what is
+        // protected stays so.
+        let at_it = with(&granted, Access::Begun, Path::new("/set.json"));
+        assert!(is_missing(&at_it, &granted[0], same));
+        assert_eq!(at_it.len(), granted.len());
+        assert_eq!(with(&at_it, Read, Path::new("/set.json"))[3], granted[0]);
+        let git = with(&granted, Write, Path::new("/ws/.git"));
+        assert!(git.contains(&granted[2]) && git.len() == 5);
+        assert!(!with(&granted, List, Path::new("/set.json")).contains(&granted[0]));
         // One that was stopped halfway.
         let begun = parse_grants("b\t/py\n");
         assert_eq!(begun, [grant(Access::Begun, "/py")]);
@@ -1406,15 +1542,16 @@ mod tests {
         let around = |hidden: &[&str]| {
             let hidden: Vec<PathBuf> = hidden.iter().map(|h| dir.path().join(h)).collect();
             let mut out = Vec::new();
-            read_around(&cargo, &hidden, &mut out);
+            read_around(&cargo, &Hidden::new(&hidden), &mut out);
             let line = |g: &Grant| {
                 let p = g.path.strip_prefix(dir.path()).expect("in there");
                 format!("{:?} {}", g.access, p.display()).replace('\\', "/")
             };
             out.iter().map(line).collect::<Vec<_>>()
         };
-        // `PATH` may write it `.Cargo`.
-        let some = [".CARGO/credentials.toml", ".cargo/credentials", ".ssh"];
+        // `PATH` may write it `.Cargo`, and `C:\Users\me` with
+        // `.cargo/credentials.toml` has both kinds of separators in it.
+        let some = [".CARGO//credentials.toml", ".cargo/credentials", ".ssh"];
         let expected = [
             "List .cargo",
             "Read .cargo/bin",
@@ -1431,8 +1568,58 @@ mod tests {
                 "Read .cargo/registry"
             ]
         );
+        // Older ones gave all of it.
+        let grant = |access, path: PathBuf| Grant { access, path };
+        let older = [
+            grant(Access::Read, cargo.clone()),
+            grant(Access::Read, cargo.join("bin")),
+            grant(Access::Write, cargo.clone()),
+        ];
+        let hidden = [dir.path().join(".cargo/credentials.toml")];
+        assert_eq!(
+            given_too_much(&older, &Hidden::new(&hidden)),
+            [grant(Access::List, cargo.clone())]
+        );
         // Asked for by its name, or beside.
         assert_eq!(around(&[".cargo", ".cargo-old/x"]), ["Read .cargo"]);
+    }
+
+    /// Windows opens what a link leads to.
+    #[cfg(unix)]
+    #[test]
+    fn no_link_leads_to_what_is_hidden() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = canonical(dir.path());
+        for d in ["tool", "home/.ssh", "dots", "disk/registry"] {
+            std::fs::create_dir_all(dir.join(d)).expect("mkdir");
+        }
+        std::fs::write(dir.join("dots/key"), "").expect("write");
+        // The key itself is a link, as in a folder of settings under git.
+        symlink(dir.join("dots/key"), dir.join("tool/key")).expect("link");
+        symlink(dir.join("dots/key"), dir.join("tool/other")).expect("link");
+        symlink(dir.join("home/.ssh"), dir.join("tool/ssh")).expect("link");
+        symlink(dir.join("home"), dir.join("tool/up")).expect("link");
+        symlink(dir.join("disk/registry"), dir.join("tool/registry")).expect("link");
+        symlink(dir.join("tool"), dir.join("alias")).expect("link");
+        let hidden = Hidden::new(&[dir.join("tool/key"), dir.join("home/.ssh")]);
+        for name in ["tool", "alias"] {
+            let mut out = Vec::new();
+            read_around(&dir.join(name), &hidden, &mut out);
+            let grant = |access, p: &str| Grant {
+                access,
+                path: dir.join(name).join(p),
+            };
+            let expected = [
+                Grant {
+                    access: Access::List,
+                    path: dir.join(name),
+                },
+                grant(Access::Read, "registry"),
+                grant(Access::List, "up"),
+            ];
+            assert_eq!(out, expected);
+        }
     }
 
     #[test]
@@ -1469,12 +1656,18 @@ mod tests {
         assert_eq!(clock.lock, Place::agents(dir.path()).lock, "one for all");
         assert_eq!(plugins_with_grants(&root), Vec::<PathBuf>::new());
         std::fs::write(&clock.record, "").expect("write");
+        std::fs::write(clock.held(), "").expect("write");
+        assert_eq!(clock.held(), root.join("clock.held"));
         assert_eq!(plugins_with_grants(&root), [root.join("clock")]);
     }
 
     /// On Windows itself: what a container can read, by the access lists.
     #[cfg(windows)]
     mod here {
+        use std::os::windows::io::AsRawHandle as _;
+
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
         use super::*;
 
         /// The list of `p`, by another program than the one that is tested.
@@ -1505,11 +1698,8 @@ mod tests {
             let place = Place::agents(dir.path());
             let inside = Container::make(place.clone())
                 .unwrap_or_else(|e| panic!("step: making the container: {e}"));
-            // PowerShell in the container says whether it can read a file:
-            // `cmd` would look at the folders above first.
-            let reads = |step: &str, f: &Path| {
-                let line = format!("[IO.File]::ReadAllText('{}')", f.display());
-                let argv = ["powershell.exe", "-NoProfile", "-Command", &line];
+            let runs = |step: &str, line: &str| {
+                let argv = ["powershell.exe", "-NoProfile", "-Command", line];
                 let env = inside.variables(&|_| true);
                 let argv = argv.map(str::to_owned);
                 let code = inside.run(&Run {
@@ -1521,8 +1711,13 @@ mod tests {
                     begins: &|| {},
                 });
                 let code = code.unwrap_or_else(|e| panic!("step: {step}: PowerShell: {e}"));
-                println!("{step}: {}: PowerShell ended with {code:#x}", f.display());
+                println!("{step}: {line}: PowerShell ended with {code:#x}");
                 code == 0
+            };
+            // PowerShell in the container says whether it can read a file:
+            // `cmd` would look at the folders above first.
+            let reads = |step: &str, f: &Path| {
+                runs(step, &format!("[IO.File]::ReadAllText('{}')", f.display()))
             };
             // As TermOS did before.
             let all = Grant {
@@ -1537,11 +1732,41 @@ mod tests {
             give("all of it", std::slice::from_ref(&all));
             assert!(reads("all of it", &key), "{}", icacls(&key));
 
+            // A handle of ours that a child would get.
+            let open = std::fs::File::open(&config).expect("open");
+            let raw = open.as_raw_handle();
+            // SAFETY: our own open handle; only its flag changes.
+            #[allow(unsafe_code)]
+            let set =
+                unsafe { SetHandleInformation(raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+            assert_ne!(
+                set,
+                0,
+                "step: a handle: {}",
+                std::io::Error::last_os_error()
+            );
+            let line = format!(
+                "$h = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle ([IntPtr]{}), $false; \
+                 $f = New-Object IO.FileStream $h, ([IO.FileAccess]::Read); \
+                 if ($f.Length -ne 1) {{ exit 3 }}",
+                raw as isize
+            );
+            assert!(!runs("a handle of ours", &line), "it has our handle");
+            drop(open);
+
+            // As `sandbox::hidden` writes it: `C:\Users\me\.cargo/credentials.toml`.
+            let above = cargo.parent().expect("a folder");
+            let hidden = Hidden::new(&[above.join(".cargo/credentials.toml")]);
             let around = || {
                 let mut out = Vec::new();
-                read_around(&cargo, std::slice::from_ref(&key), &mut out);
+                read_around(&cargo, &hidden, &mut out);
                 out
             };
+            let record = || std::fs::read_to_string(&place.record).expect("a record");
+            let older = given_too_much(&parse_grants(&record()), &hidden);
+            assert_eq!(older.len(), 1, "{older:?}");
+            give("what an older one gave", &older);
+            assert!(!reads("older", &config), "{}", icacls(&config));
             give("around the key", &around());
             assert!(!reads("around", &key), "the key: {}", icacls(&key));
             assert!(reads("around", &config), "{}", icacls(&config));
@@ -1557,17 +1782,38 @@ mod tests {
             give("again", &around());
             assert!(!reads("again", &key), "{}", icacls(&key));
             assert!(reads("again", &config), "{}", icacls(&config));
-            let record = std::fs::read_to_string(&place.record).expect("a record");
-            assert!(!record.lines().any(|l| l.starts_with('b')), "{record}");
-            assert!(!is_in_use(&place), "nothing runs");
-            let open = std::fs::File::open(&place.record).expect("open");
-            assert!(is_in_use(&place), "a plugin's helper has it open");
-            drop(open);
+            let text = record();
+            assert!(!text.lines().any(|l| l.starts_with('b')), "{text}");
+            assert_eq!(text.lines().count(), 3, "each once: {text}");
             // Nothing is granted that is there already.
             inside
                 .grant(&around(), true, &|g| panic!("opened again: {g:?}"))
                 .expect("nothing to do");
 
+            // A link in what is granted opens nothing elsewhere.
+            let other = cargo.with_file_name("other");
+            let beside = other.join("key.txt");
+            write(&beside, "x");
+            let link = cargo.join("bin").join("link");
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([&link, &other])
+                .output();
+            assert!(link.exists(), "step: a junction: {made:?}");
+            give(
+                "again, with a link",
+                &[Grant {
+                    access: Access::Write,
+                    path: cargo.join("bin"),
+                }],
+            );
+            assert!(reads("again, with a link", &tool), "{}", icacls(&tool));
+            let through = link.join("key.txt");
+            assert!(!reads("through a link", &through), "{}", icacls(&beside));
+
+            assert!(is_in_use(&place), "a plugin's helper holds it");
+            drop(inside);
+            assert!(!is_in_use(&place), "nothing runs");
             let taken = take_back(&place, &|| true).expect("looks");
             assert_eq!(taken, 0, "somebody needs it");
             let taken = take_back(&place, &|| false);
@@ -1575,7 +1821,7 @@ mod tests {
             assert!(taken >= 3, "{taken}");
             let sid = container::sid(&place.name).expect("a SID");
             let sid = sid.expect("on Windows");
-            for p in [&cargo, &tool, &config] {
+            for p in [&cargo, &tool, &config, &beside] {
                 let list = sys::sddl(p).expect("a list");
                 assert!(!list.contains(sid.as_str()), "{}: {list}", p.display());
             }

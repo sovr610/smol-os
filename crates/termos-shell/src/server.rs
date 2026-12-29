@@ -1538,10 +1538,13 @@ impl Server {
                     tracing::warn!("plugin {plugin} exited ({status})");
                     self.close_windows(&closed);
                     self.push_plugin_ui();
-                    self.post_everywhere(
-                        Level::Warn,
-                        &format!("plugin {plugin} exited ({status})"),
-                    );
+                    let all = &self.plugins.plugins;
+                    if !all.get(&plugin).is_some_and(|st| st.refused) {
+                        self.post_everywhere(
+                            Level::Warn,
+                            &format!("plugin {plugin} exited ({status})"),
+                        );
+                    }
                 }
                 return;
             }
@@ -1580,6 +1583,12 @@ impl Server {
                     }
                     Said::Held => Holds::Full,
                     Said::NotHeld(why) => Holds::No(why),
+                    Said::Refused(why) => {
+                        st.refused = true;
+                        let text = format!("plugin {plugin} is not started: {why}.");
+                        self.post_everywhere(Level::Warn, &text);
+                        return;
+                    }
                 };
                 let notice = holds.notice(&[&plugin]);
                 st.holds = Some(holds);

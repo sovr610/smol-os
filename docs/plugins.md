@@ -262,6 +262,15 @@ Each plugin runs in an **AppContainer** of its own, Windows's own app sandbox:
   network and no servers on this computer. Without it, nothing.
 - When it stops, all that it has started stops too.
 
+**What stays open to it,** as to every app: what other programs let apps read, above all
+parts of the registry (variables that you saved with `setx`, keys too, can be among them),
+and perhaps the clipboard. Windows alone decides this, not TermOS. A plugin without
+`network` cannot send any of it over the network.
+
+**The program's folder** is the one it lies in, or the one around a `bin` or `shims`.
+Of folders where many programs keep things (Downloads, Documents, `AppData\Local` and
+the like) TermOS opens only the program's own file.
+
 **The first start takes longer.** Windows opens a folder by changing the permissions
 of every file in it: several seconds for Python's. TermOS says so, and does it
 once. When you take the plugin off the list, TermOS takes them back.
@@ -282,11 +291,16 @@ says why: Python from the Microsoft Store, a folder of another user's, a system 
 allows no containers. `plugin.list` then says `none`. A plugin that ends at once in
 its container leaves the reason in the server log.
 
+**A plugin that has run in its container is not started without one** later: it could
+have broken that itself. TermOS says why. To let it run all the same, take it off the
+list, save, and put it back.
+
 ### Without it
 
 `[plugins] sandbox = false` turns the sandbox off: plugins then run
 without one. `TERMOS_PLUGIN_DATA` is set (and the folder made) either
-way.
+way. On Windows what they have started still ends with them, and what was opened to
+them before stays so until `termos sandbox reset`.
 
 ## Security
 

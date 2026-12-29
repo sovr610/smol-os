@@ -39,7 +39,7 @@ use termos_plugin::{Line, Span};
 use termos_render::cell::{Attrs, Style};
 use termos_render::color::Color;
 use termos_render::theme::Theme;
-use tokio::io::AsyncBufReadExt as _;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
 use tokio::sync::{mpsc, oneshot};
 use unicode_width::UnicodeWidthStr;
 
@@ -187,6 +187,9 @@ fn kept_from(set: impl Iterator<Item = String>, named: &[String]) -> Vec<String>
     out
 }
 
+/// The longest line of a plugin's stderr; a longer one is more than one.
+const LONGEST: u64 = 8 * 1024;
+
 /// Writes what a plugin says on stderr into the log; gives the last line.
 /// `helper` hears what the sandbox's helper says before the plugin begins.
 async fn log_stderr(
@@ -198,8 +201,16 @@ async fn log_stderr(
     let Some(from) = from else {
         return last;
     };
-    let mut lines = tokio::io::BufReader::new(from).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let (mut from, mut read) = (tokio::io::BufReader::new(from), Vec::new());
+    loop {
+        read.clear();
+        let mut some = (&mut from).take(LONGEST);
+        // Not all write UTF-8: Python on Windows does not.
+        if !matches!(some.read_until(b'\n', &mut read).await, Ok(1..)) {
+            return last;
+        }
+        let line = String::from_utf8_lossy(&read);
+        let line = line.trim_end_matches(['\r', '\n']).to_owned();
         if let Some(said) = helper.as_ref().and(Said::parse(&line)) {
             let begins = !matches!(said, Said::Opens(_));
             helper.iter().for_each(|h| h(said.clone()));
@@ -211,15 +222,13 @@ async fn log_stderr(
         tracing::info!(plugin = %plugin, "{line}");
         last = line;
     }
-    last
 }
 
-/// Whether bubblewrap says that it could not start the plugin that has ended.
-/// (What that one leaves behind can keep its stderr open.)
-async fn not_begun(log: tokio::task::JoinHandle<String>) -> bool {
+/// The last line of a plugin that has ended, if what it leaves behind does not
+/// keep its stderr open.
+async fn last_line(log: tokio::task::JoinHandle<String>) -> Option<String> {
     const SOON: std::time::Duration = std::time::Duration::from_secs(1);
-    let last = tokio::time::timeout(SOON, log).await;
-    matches!(last, Ok(Ok(line)) if line.starts_with("bwrap: "))
+    tokio::time::timeout(SOON, log).await.ok()?.ok()
 }
 
 /// A plugin's process. On Windows with all that it starts, as `termos sandbox
@@ -240,8 +249,10 @@ impl Running {
 
     #[cfg(windows)]
     fn start(cmd: &mut tokio::process::Command) -> io::Result<Self> {
+        // With a console of its own, which nobody sees: in the server's it
+        // could send Ctrl+Break to the server, from its sandbox too.
         let child = cmd
-            .creation_flags(termos_core::job::CREATE_SUSPENDED)
+            .creation_flags(termos_core::job::CREATE_SUSPENDED | termos_core::job::CREATE_NO_WINDOW)
             .spawn()?;
         // Dropped on an error, the child is killed.
         let (process, pid) = child
@@ -515,6 +526,8 @@ pub(crate) struct PluginState {
     pub(crate) sandboxed: bool,
     /// How well, where that is known for each.
     pub(crate) holds: Option<Holds>,
+    /// The helper did not start it: the user knows why.
+    pub(crate) refused: bool,
     /// The connection: its id and the lines to send.
     pub(crate) conn: Option<(u64, mpsc::UnboundedSender<String>)>,
     pub(crate) status: Option<Cells>,
@@ -563,7 +576,7 @@ pub(crate) struct PluginHost {
     sandbox: Option<PluginSandbox>,
     /// It was asked how well the sandbox holds, and the answer.
     asked: bool,
-    /// What plugins had that are off the list was looked for.
+    /// What plugins were given that are off the list was looked for.
     tidied: bool,
     pub(crate) holds: Option<Holds>,
     pub(crate) plugins: BTreeMap<String, PluginState>,
@@ -673,6 +686,8 @@ impl PluginHost {
             .collect();
         for name in gone {
             if let Some(mut st) = self.plugins.remove(&name) {
+                // One that runs takes back what it was given when it has ended.
+                self.tidied &= st.running();
                 closed.extend(st.clear_ui());
                 tracing::info!("plugin {name} stopped (disabled)");
             }
@@ -685,8 +700,7 @@ impl PluginHost {
             }
             return (problems, closed);
         };
-        // One can be off the list since the last server. Those that stop now
-        // do it themselves, when they have ended.
+        // One can be off the list since the last server, or since it ended.
         if let Some(tidy) = self.takes_back().filter(|_| !self.tidied) {
             self.tidied = true;
             tokio::task::spawn_blocking(tidy);
@@ -730,6 +744,8 @@ impl PluginHost {
         };
         let sandbox = self.sandbox.clone();
         let sandboxed = sandbox.is_some() && own.is_some();
+        // Elsewhere nobody but the plugin says such things on stderr.
+        let is_said = sandboxed && sandbox.as_ref().is_some_and(|s| s.holds.is_none());
         // Its pipe is open to its container, which the helper makes later.
         let container = own.as_deref().filter(|_| sandboxed);
         let container = container.and_then(container::for_plugin).and_then(|c| {
@@ -811,7 +827,7 @@ impl PluginHost {
             let status = loop {
                 tries -= 1;
                 let said = running.child.stderr.take();
-                let helper = sandboxed.then(|| says.clone());
+                let helper = is_said.then(|| says.clone());
                 let log = tokio::spawn(log_stderr(said, plugin.clone(), helper));
                 let status = tokio::select! {
                     status = running.child.wait() => status,
@@ -823,8 +839,11 @@ impl PluginHost {
                         return;
                     }
                 };
+                // Also so that what the helper said is known before the end.
+                let last = last_line(log).await.unwrap_or_default();
                 let failed = matches!(&status, Ok(s) if s.code() == Some(1));
-                if tries > 0 && failed && not_begun(log).await {
+                // Bubblewrap says that it could not start it.
+                if tries > 0 && failed && last.starts_with("bwrap: ") {
                     match Running::start(&mut cmd) {
                         Ok(r) => {
                             running = r;
@@ -855,6 +874,7 @@ impl PluginHost {
             gate: Some(gate),
             sandboxed,
             holds: None,
+            refused: false,
             conn: None,
             status: None,
             commands: BTreeMap::new(),

@@ -1449,8 +1449,7 @@ fn spawn_daemon(cmd: &mut std::process::Command) -> std::io::Result<std::process
 }
 
 /// Starts the server so it outlives this terminal: with a hidden console
-/// of its own (no window pops up, and its plugins inherit the hidden
-/// console), in its own process group (Ctrl+C here never reaches it), and
+/// of its own (no window pops up, nor for what it starts), in its own process group (Ctrl+C here never reaches it), and
 /// outside our job object if allowed (SSH and some IDE terminals kill
 /// their job's processes when the session ends).
 #[cfg(windows)]

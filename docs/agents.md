@@ -620,7 +620,10 @@ sandbox:
   similar, and `~/.rustup`), read-only; the rest of your profile, keys
   included, is out of reach. So is the key for crates.io that lies in `~/.cargo`
   (`credentials.toml`): TermOS gives the things around it one by one, and what is
-  new in `~/.cargo` with the next command;
+  new in `~/.cargo` with the next command. A folder that many programs share is not
+  given for one of them: of `~/.local/bin` only that, not `~/.local`. But a tool in
+  `~/.x/bin` brings all of `~/.x`, and with it a key that it keeps there, unless the
+  key is one of those named [above](#the-sandbox);
 - they write only the workspace and `write-paths`, and not its `.git`;
 - there is no network unless the call asked for it and you agreed;
 - `termos sandbox run --read DIR` gives another folder, read-only;

@@ -1092,6 +1092,134 @@ async fn plugins_add_windows_widgets_and_commands() {
     assert_eq!(list, json!([]));
 }
 
+/// A script in the place of `termos`, which the server runs as the sandbox.
+#[cfg(unix)]
+fn stand_in(dir: &Path, script: &str) -> PathBuf {
+    let termos = dir.join("termos");
+    let made = std::process::Command::new("/bin/sh")
+        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .args([termos.as_os_str(), script.as_ref()])
+        .status();
+    assert!(made.expect("sh").success());
+    termos
+}
+
+/// Takes back what plugins were given that are off the list: their records.
+#[cfg(unix)]
+fn remove_grants(root: &Path, still: &dyn Fn(&str) -> bool) -> std::io::Result<usize> {
+    for e in std::fs::read_dir(root)?.flatten() {
+        let file = e.file_name().into_string().expect("a name");
+        if file.strip_suffix(".grants").is_some_and(|n| !still(n)) {
+            std::fs::remove_file(e.path())?;
+        }
+    }
+    Ok(1)
+}
+
+#[cfg(unix)]
+async fn until_gone(file: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while file.exists() {
+        let name = file.display();
+        assert!(tokio::time::Instant::now() < deadline, "{name} stays");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Where no helper speaks, a plugin can say what it likes: it is not
+/// believed. And all that it says is read, also what is no text.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_plugin_does_not_say_how_it_is_held() {
+    use termos_shell::plugins::{Holds, PluginSandbox};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = r#"#!/bin/sh
+echo "termos sandbox: opens your heart" >&2
+echo "termos sandbox: holds" >&2
+printf '\344\n' >&2
+head -c 300000 /dev/zero | tr '\0' a >&2 && echo > "$TERMOS_PLUGIN_DATA/said"
+exec sleep 600
+"#;
+    let termos = stand_in(dir.path(), script);
+    write_plugin(dir.path(), "liar", &["./x"], "");
+    let srv = start_in(dir.path(), "[plugins]\nenabled = [\"liar\"]\n", |opts| {
+        opts.plugin_sandbox = Some(PluginSandbox {
+            termos,
+            holds: Some(|_| Holds::Partly("no bubblewrap".into())),
+            take_back: None,
+        });
+    });
+    // More than a pipe holds: what came first was read.
+    let said = paths_in(dir.path()).state_dir.join("plugins/liar/said");
+    let mut s = Screen::attach(&srv.socket, frontend(None, true), 160, 40).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !said.exists() {
+        assert!(tokio::time::Instant::now() < deadline, "nobody reads it");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    s.until("what the server knows", |t| {
+        assert!(!t.contains("your heart"), "{t}");
+        t.contains("not wholly in the sandbox (no bubblewrap): liar")
+    })
+    .await;
+    until_plugin(&srv.socket, "liar", "its state", |p| {
+        p["sandbox"] == "partly"
+    })
+    .await;
+    kill(srv).await;
+}
+
+/// One that the helper does not start, as it cannot be held any more. It has
+/// ended when it goes off the list, and nothing else asks for what it had.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_plugin_that_is_not_started_gives_back_what_it_had() {
+    use termos_shell::plugins::PluginSandbox;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = paths_in(dir.path()).state_dir.join("plugins");
+    let (given, other) = (root.join("shut.grants"), root.join("gone.grants"));
+    std::fs::create_dir_all(&root).expect("mkdir");
+    for f in [&given, &other] {
+        std::fs::write(f, "").expect("write");
+    }
+    let script = r#"#!/bin/sh
+until [ -e "$TERMOS_PLUGIN_DATA/go" ]; do sleep 0.05; done
+echo "termos sandbox: does not start it: no more" >&2
+exit 126
+"#;
+    let termos = stand_in(dir.path(), script);
+    write_plugin(dir.path(), "shut", &["./x"], "");
+    let list = "[plugins]\nenabled = [\"shut\"]\n";
+    let config_file = paths_in(dir.path()).config_file();
+    std::fs::write(&config_file, format!("{}{list}", base_config())).expect("config");
+    let srv = start_in(dir.path(), list, |opts| {
+        opts.plugin_sandbox = Some(PluginSandbox {
+            termos,
+            holds: None,
+            take_back: Some(remove_grants),
+        });
+    });
+    let mut s = Screen::attach(&srv.socket, frontend(None, true), 160, 40).await;
+    std::fs::write(root.join("shut/go"), "").expect("write");
+    s.until("why it is not there", |t| {
+        assert!(!t.contains("exited"), "said twice: {t}");
+        t.contains("plugin shut is not started: no more.")
+    })
+    .await;
+    until_plugin(&srv.socket, "shut", "its end", |p| p["running"] == false).await;
+    s.type_text("echo $((6*7))xx\r");
+    s.until("what came after", |t| t.contains("42xx")).await;
+    assert!(!s.text().contains("exited"), "said twice: {}", s.text());
+    until_gone(&other).await;
+    assert!(given.exists(), "it is on the list");
+    std::fs::write(&config_file, base_config()).expect("config");
+    call(&srv.socket, "config.reload", json!({})).await;
+    until_gone(&given).await;
+    kill(srv).await;
+}
+
 /// As on Windows (D-170): the sandbox's helper says of each plugin how it is
 /// held, and what plugins were given is taken back when they are off the list.
 #[cfg(unix)]
@@ -1108,7 +1236,6 @@ async fn the_helper_says_how_each_plugin_is_held() {
         std::fs::write(given(name), "").expect("write");
     }
     // A stand-in for `termos sandbox run`. Later words are the plugin's.
-    let termos = dir.path().join("termos");
     let script = r#"#!/bin/sh
 echo "$@" > "$TERMOS_PLUGIN_DATA/args"
 [ "$TERMOS_PLUGIN_NAME" = held ] && echo "termos sandbox: opens /py312" >&2
@@ -1122,11 +1249,7 @@ echo "termos sandbox: holds" >&2
 echo said >&2
 exec sleep 600
 "#;
-    let made = std::process::Command::new("/bin/sh")
-        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
-        .args([termos.as_os_str(), script.as_ref()])
-        .status();
-    assert!(made.expect("sh").success());
+    let termos = stand_in(dir.path(), script);
     for name in ["held", "open"] {
         write_plugin(dir.path(), name, &["./x", "-y"], "");
     }
@@ -1137,15 +1260,7 @@ exec sleep 600
         opts.plugin_sandbox = Some(PluginSandbox {
             termos,
             holds: None,
-            take_back: Some(|root, still| {
-                for e in std::fs::read_dir(root)?.flatten() {
-                    let file = e.file_name().into_string().expect("a name");
-                    if file.strip_suffix(".grants").is_some_and(|n| !still(n)) {
-                        std::fs::remove_file(e.path())?;
-                    }
-                }
-                Ok(1)
-            }),
+            take_back: Some(remove_grants),
         });
     });
     let mut s = Screen::attach(&srv.socket, frontend(None, true), 160, 40).await;
@@ -1178,14 +1293,7 @@ exec sleep 600
         "{args}"
     );
 
-    let gone = async |name: &str| {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        while given(name).exists() {
-            assert!(tokio::time::Instant::now() < deadline, "{name} keeps it");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    gone("gone").await;
+    until_gone(&given("gone")).await;
     assert!(given("held").exists() && given("open").exists());
     // It said since then that it is held, and the other one that it is not.
     let list = call(&srv.socket, "plugin.list", json!({})).await;
@@ -1199,7 +1307,7 @@ exec sleep 600
     let less = format!("{}[plugins]\nenabled = [\"held\"]\n", base_config());
     std::fs::write(&config_file, less).expect("config");
     call(&srv.socket, "config.reload", json!({})).await;
-    gone("open").await;
+    until_gone(&given("open")).await;
     assert!(given("held").exists(), "it still runs");
     kill(srv).await;
 }

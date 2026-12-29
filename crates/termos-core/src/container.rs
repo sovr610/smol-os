@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::paths::fnv1a64;
 
@@ -28,6 +28,8 @@ pub fn for_plugin(data: &Path) -> Option<String> {
 }
 
 fn key(folder: &Path) -> u64 {
+    // However a variable writes it: with `/`, or one at the end.
+    let folder: PathBuf = folder.components().collect();
     fnv1a64(folder.to_string_lossy().to_lowercase().as_bytes())
 }
 
@@ -78,7 +80,7 @@ pub(crate) fn pipe_access(user: &str, container: Option<&Sid>) -> String {
 }
 
 /// What the helper says on stderr before a plugin runs. Whatever follows
-/// [`Said::Held`] or [`Said::NotHeld`] is the plugin's own.
+/// one that is not [`Said::Opens`] is the plugin's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Said {
     /// Windows changes the permissions of all that is in this folder.
@@ -87,11 +89,14 @@ pub enum Said {
     Held,
     /// It runs without one: why.
     NotHeld(String),
+    /// It does not run: why.
+    Refused(String),
 }
 
 const OPENS: &str = "termos sandbox: opens ";
 const HELD: &str = "termos sandbox: holds";
 const NOT_HELD: &str = "termos sandbox: does not hold: ";
+const REFUSED: &str = "termos sandbox: does not start it: ";
 
 impl fmt::Display for Said {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -99,6 +104,7 @@ impl fmt::Display for Said {
             Self::Opens(folder) => (OPENS, folder.as_str()),
             Self::Held => (HELD, ""),
             Self::NotHeld(why) => (NOT_HELD, why.as_str()),
+            Self::Refused(why) => (REFUSED, why.as_str()),
         };
         f.write_str(head)?;
         // One line, whatever is in it.
@@ -115,8 +121,12 @@ impl Said {
         if line == HELD {
             return Some(Self::Held);
         }
-        let opens = line.strip_prefix(OPENS).map(|f| Self::Opens(f.to_owned()));
-        opens.or_else(|| Some(Self::NotHeld(line.strip_prefix(NOT_HELD)?.to_owned())))
+        let after = |head| line.strip_prefix(head).map(str::to_owned);
+        let opens = after(OPENS).map(Self::Opens);
+        let not_held = || after(NOT_HELD).map(Self::NotHeld);
+        opens
+            .or_else(not_held)
+            .or_else(|| after(REFUSED).map(Self::Refused))
     }
 }
 
@@ -177,6 +187,7 @@ mod tests {
         assert_ne!(other("/s/plugins/clock"), other("/s/plugins/clock2"));
         assert_ne!(other("/s/plugins/clock"), other("/t/plugins/clock"));
         assert_eq!(other("/s/plugins/clock"), other("/S/Plugins/clock"));
+        assert_eq!(other("/s/plugins/clock"), other("/s/./plugins//clock"));
         for bad in [
             "/s/plugins/Clock",
             "/s/plugins/a.b",
@@ -230,7 +241,12 @@ mod tests {
     proptest! {
         #[test]
         fn what_the_helper_says_comes_back(text in "\\PC{0,60}") {
-            for said in [Said::Opens(text.clone()), Said::NotHeld(text.clone()), Said::Held] {
+            let with_text = [
+                Said::Opens(text.clone()),
+                Said::NotHeld(text.clone()),
+                Said::Refused(text),
+            ];
+            for said in with_text.into_iter().chain([Said::Held]) {
                 prop_assert_eq!(Said::parse(&said.to_string()), Some(said));
             }
         }
