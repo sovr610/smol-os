@@ -513,31 +513,46 @@ fn closed_here(root: &std::path::Path, port: u16) -> String {
     };
     let caps = sandbox::probe(Some(helper));
     let mode = termos_core::config::agents::SandboxMode::Required;
-    let mut out = format!("\n--- port {port}\n");
-    for ask in [
-        format!("python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}), 5)'"),
-        format!("nc -z -w 3 127.0.0.1 {port}"),
-        "python3 -m unittest -v test_net.T.test_this_computers".into(),
-        "python3 -m unittest -v".into(),
-    ] {
-        let inner = ["/bin/sh".to_owned(), "-c".into(), ask.clone()];
-        let argv = sandbox::wrap(&spec, caps, mode, Some(helper), &inner).expect("rules");
-        let rules = argv.iter().find(|a| a.starts_with("(version 1)"));
-        let of_ports = rules.expect("the rules").lines();
-        let of_ports: Vec<&str> = of_ports.filter(|l| l.contains("localhost:")).collect();
+    let ask = format!("nc -z -w 3 127.0.0.1 {port}");
+    let inner = ["/bin/sh".to_owned(), "-c".into(), ask];
+    let argv = sandbox::wrap(&spec, caps, mode, Some(helper), &inner).expect("rules");
+    let at = argv.iter().position(|a| a.starts_with("(version 1)"));
+    let at = at.expect("the rules");
+    let lines: Vec<String> = argv[at].lines().map(str::to_owned).collect();
+    let reached = |lines: &[String], argv: &[String]| {
+        let mut argv = argv.to_vec();
+        argv[at] = lines.join("\n");
         let ran = Command::new(&argv[0])
             .args(&argv[1..])
             .current_dir(root)
             .output();
-        let ran = ran.expect("sandbox-exec");
-        out += &format!(
-            "{ask}: {}\n{}\n{}\n",
-            ran.status,
-            text(&ran),
-            of_ports.join("\n")
-        );
+        ran.expect("sandbox-exec").status.success()
+    };
+    let mut out = format!("\n--- port {port}, all rules: {}\n", reached(&lines, &argv));
+    let closes = |l: &String| l.contains(&format!("localhost:{port}"));
+    let (mut last, own): (Vec<String>, Vec<String>) =
+        lines.iter().cloned().partition(|l| !closes(l));
+    last.extend(own);
+    out += &format!("the refusal last: {}\n", reached(&last, &argv));
+    let end = argv.iter().position(|a| a == "--").expect("an end");
+    let direct = [&argv[..=end], &inner[..]].concat();
+    out += &format!("without the helper: {}\n", reached(&lines, &direct));
+    for n in 1..lines.len() {
+        let mut fewer = lines.clone();
+        let gone = fewer.remove(n);
+        if !closes(&gone) && !reached(&fewer, &argv) {
+            out += &format!("closed without {gone}\n");
+        }
     }
-    out
+    // The shortest that still lets it through.
+    let mut least = lines.clone();
+    for n in (1..lines.len()).rev() {
+        let mut fewer = least.clone();
+        if !closes(&fewer.remove(n)) && reached(&fewer, &argv) {
+            least = fewer;
+        }
+    }
+    out + "the least that lets it through:\n" + &least.join("\n") + "\n"
 }
 
 /// `x` in the review window runs them in a window of their own, a second
