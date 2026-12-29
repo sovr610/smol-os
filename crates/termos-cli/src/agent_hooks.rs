@@ -232,7 +232,7 @@ pub(crate) fn in_background(env: impl Fn(&str) -> Option<String>) -> bool {
 
 /// The account `tool` runs as, or what stands in its place in a window on a
 /// model on this computer (D-160): the window comes back with that model.
-fn account_of(tool: Tool, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+pub(crate) fn account_of(tool: Tool, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let set = |k: &str| env(k).filter(|v| !v.is_empty());
     let local = || {
         let model = set(crate::codex_local::MODEL_VARIABLE).filter(|_| tool == Tool::Codex)?;

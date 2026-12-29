@@ -147,6 +147,50 @@ pub struct Pane {
     /// What its agent said when its last turn ended; gone when it works on
     /// (D-139).
     said: Option<std::sync::Arc<str>>,
+    /// The programs in it that are in the sandbox. More than one when the
+    /// first is suspended; the last one counts.
+    boxes: Vec<InBox>,
+}
+
+/// A program in the sandbox (D-166). What it says of itself could name another
+/// folder, where the next one would be let write: this is from outside.
+#[derive(Debug, Clone)]
+pub(crate) struct InBox {
+    pub(crate) gate: u64,
+    /// What it was started as, in the config: that says how it is held.
+    pub(crate) preset: String,
+    /// Where it was started, and writes.
+    pub(crate) folder: PathBuf,
+    pub(crate) ended: Option<Instant>,
+}
+
+impl InBox {
+    /// Whether what comes from the pane can be of this one: what it wrote last
+    /// is read after its end.
+    fn can_speak(&self) -> bool {
+        const LAST: Duration = Duration::from_secs(2);
+        self.ended.is_none_or(|t| t.elapsed() < LAST)
+    }
+}
+
+impl Pane {
+    /// The program in the sandbox that runs in it.
+    fn in_box(&self) -> Option<&InBox> {
+        self.boxes.iter().rfind(|b| b.ended.is_none())
+    }
+
+    /// Where the pane is while a program in the sandbox runs in it: that one's
+    /// folder, or its shell's when that has the terminal again.
+    fn boxed_in(&self) -> Option<PathBuf> {
+        let folder = self.in_box()?.folder.clone();
+        let shell = match &self.kind {
+            PaneKind::Term { pty, .. } if !self.own_program && pty.own_program_in_front() => {
+                pty.own_cwd()
+            }
+            _ => None,
+        };
+        Some(shell.unwrap_or(folder))
+    }
 }
 
 /// What runs in an agent CLI's window.
@@ -175,8 +219,10 @@ fn saved_agent(p: &Pane) -> Option<snapshot::SavedAgent> {
         });
     }
     let h = hooked.filter(|h| h.running)?;
+    let boxed = p.in_box().map(|b| &b.preset);
     Some(snapshot::SavedAgent {
-        cli: h.cli.clone(),
+        // Another preset of the same CLI can be without a sandbox.
+        cli: boxed.unwrap_or(&h.cli).clone(),
         account: h.account.clone(),
         conversation: h.conversation.clone(),
         window: false,
@@ -1076,7 +1122,10 @@ impl Desktop {
                     PaneSnapshot {
                         id: p.id.0,
                         kind: SavedKind::Terminal,
-                        cwd: pty.foreground_cwd().or_else(|| p.cwd.clone()),
+                        cwd: p
+                            .boxed_in()
+                            .or_else(|| pty.foreground_cwd())
+                            .or_else(|| p.cwd.clone()),
                         program,
                         argv: argv.filter(|a| snapshot::allowed(a, &cfg.restore_programs)),
                         title: p.title.clone(),
@@ -1309,6 +1358,31 @@ impl Desktop {
     /// A client's terminal size.
     pub fn client_size(&self, client: ClientId) -> Option<(u16, u16)> {
         self.ui_of(client).map(|u| (u.cols, u.rows))
+    }
+
+    /// `program` in the terminal pane `id` is in the sandbox from now on;
+    /// `false`: there is no such pane.
+    pub(crate) fn box_begins(&mut self, id: PaneId, program: InBox) -> bool {
+        if !self.is_term(id) {
+            return false;
+        }
+        let pane = self.panes.get_mut(&id).filter(|p| p.ended().is_none());
+        let Some(p) = pane else {
+            return false;
+        };
+        p.boxes.retain(InBox::can_speak);
+        p.boxes.push(program);
+        true
+    }
+
+    /// The one with `gate` has ended.
+    pub(crate) fn box_ends(&mut self, id: PaneId, gate: u64) {
+        let pane = self.panes.get_mut(&id);
+        for b in pane.into_iter().flat_map(|p| &mut p.boxes) {
+            if b.gate == gate {
+                b.ended = Some(Instant::now());
+            }
+        }
     }
 
     /// Every pane id in this session (for routing PTY events).
@@ -1552,6 +1626,7 @@ impl Desktop {
                 ran: None,
                 told: None,
                 said: None,
+                boxes: Vec::new(),
                 heard: listing::Heard::nothing(),
                 reported: reported::Reported::default(),
                 answering: false,
@@ -1725,6 +1800,7 @@ impl Desktop {
                 ran: None,
                 told: None,
                 said: None,
+                boxes: Vec::new(),
                 heard: listing::Heard::nothing(),
                 reported: reported::Reported::default(),
                 answering: false,
@@ -3396,7 +3472,8 @@ impl Desktop {
                 };
                 let (kind, cwd) = match &p.kind {
                     PaneKind::Term { pty, .. } => {
-                        ("terminal", p.cwd.clone().or_else(|| pty.foreground_cwd()))
+                        let own = p.boxed_in().or_else(|| p.cwd.clone());
+                        ("terminal", own.or_else(|| pty.foreground_cwd()))
                     }
                     PaneKind::App(_) => ("app", None),
                 };
@@ -4625,6 +4702,15 @@ impl Desktop {
                             self.outbox.push((None, ServerMsg::Clipboard(text.clone())));
                             self.paste_buffer = Some(text);
                         }
+                        // Whatever it says: it could be believed when it has
+                        // ended.
+                        VtEvent::Cwd(_) | VtEvent::RemoteCwd(..)
+                            if pane.boxes.iter().any(InBox::can_speak) =>
+                        {
+                            if let Some(shell) = pty.own_cwd().filter(|_| !pane.own_program) {
+                                pane.cwd = Some(shell);
+                            }
+                        }
                         VtEvent::Cwd(p) => {
                             pane.cwd = Some(p);
                             pane.remote = None;
@@ -5460,6 +5546,22 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a program in the sandbox wrote last can come after its end, and is
+    /// not the shell's word.
+    #[test]
+    fn a_box_is_heard_a_moment_longer() {
+        let boxed = |ended| InBox {
+            gate: 1,
+            preset: "codex".into(),
+            folder: "/w".into(),
+            ended,
+        };
+        let now = Instant::now();
+        assert!(boxed(None).can_speak() && boxed(Some(now)).can_speak());
+        let before = now.checked_sub(Duration::from_secs(10));
+        assert!(before.is_none() || !boxed(before).can_speak());
+    }
 
     #[test]
     fn program_paths_in_titles_become_names() {

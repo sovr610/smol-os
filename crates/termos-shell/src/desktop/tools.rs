@@ -368,7 +368,10 @@ impl Desktop {
         let dir_of = |id: PaneId| -> Option<PathBuf> {
             let p = self.panes.get(&id)?;
             match &p.kind {
-                PaneKind::Term { pty, .. } => pty.foreground_cwd().or_else(|| p.cwd.clone()),
+                PaneKind::Term { pty, .. } => p
+                    .boxed_in()
+                    .or_else(|| pty.foreground_cwd())
+                    .or_else(|| p.cwd.clone()),
                 PaneKind::App(_) => None,
             }
         };

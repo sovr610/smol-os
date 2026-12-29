@@ -41,17 +41,19 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::attention::EventKind;
 use crate::commands::{Command, CommandError};
-use crate::desktop::{Desktop, DesktopOptions, Opening, PaneKind, SessionRequest};
+use crate::desktop::{Desktop, DesktopOptions, InBox, Opening, PaneKind, SessionRequest};
 use crate::held::{Caller, On, Reply, Waits};
 use crate::images::ShownImage;
 use crate::notify::Level;
 use crate::permission::{Ask as Permission, Background};
 use crate::plugins::{
-    Cells, HostEvent, PluginHost, PluginView, PluginWindow, SharedView, to_cells, truncate_cells,
-    valid_command,
+    Cells, HostEvent, PluginHost, PluginSandbox, PluginView, PluginWindow, SharedView, to_cells,
+    truncate_cells, valid_command,
 };
 use crate::snapshot::{self, SessionSnapshot};
+use gate::{Admitted, Gate, Gates, Guest, Task};
 
+pub(crate) mod gate;
 mod outside;
 mod waiting;
 
@@ -85,9 +87,8 @@ pub struct ServerOptions {
     pub agents: Agents,
     /// Opens agent windows (see [`DesktopOptions::launcher`]).
     pub launcher: Option<std::sync::Arc<dyn termos_core::app::Launcher>>,
-    /// The `termos` binary that sandboxes plugins (`termos sandbox run`,
-    /// D-064); `None`: plugins run as they are.
-    pub plugin_sandbox: Option<PathBuf>,
+    /// The sandbox for plugins (D-064); `None`: they run as they are.
+    pub plugin_sandbox: Option<PluginSandbox>,
     /// Something here opens web pages (see [`DesktopOptions::browser`]).
     pub browser: bool,
 }
@@ -136,15 +137,33 @@ enum Event {
     },
     Control {
         caller: Caller,
+        /// `None`: from outside of any sandbox.
+        guest: Option<Arc<Guest>>,
         req: Request,
         reply: oneshot::Sender<Option<Response>>,
     },
+    /// `gate.open`, of a connection that holds the gate from then on.
+    GateOpen {
+        req: Request,
+        reply: oneshot::Sender<Result<Gate, RpcError>>,
+    },
+    /// The gate of the window `pane` has closed: its program has ended, or
+    /// its window.
+    GateClosed {
+        pane: PaneId,
+        gate: u64,
+        record: Option<String>,
+    },
+    /// What changed while programs were in the sandbox, for the user.
+    Changed(Vec<String>),
     /// The client that sent this request went away before its answer, or
     /// asked too much more to be noticed when it does.
     CallerLeft(Caller),
     /// The list of agents changed, and somebody waits for one of them.
     Agents,
     PluginHello {
+        /// At a plugin's own gate: whose it is.
+        name: Option<String>,
         token: String,
         reply: oneshot::Sender<Result<PluginConn, RpcError>>,
     },
@@ -405,6 +424,8 @@ fn hello_reply(kind: ConnKind, session: Option<String>) -> HelloReply {
 #[derive(Debug, Clone)]
 pub struct Connector {
     events: mpsc::UnboundedSender<Event>,
+    /// Who speaks through it, at a gate.
+    guest: Option<Arc<Guest>>,
 }
 
 impl Connector {
@@ -466,6 +487,7 @@ impl Connector {
         let (tx, rx) = oneshot::channel();
         let ev = Event::Control {
             caller,
+            guest: self.guest.clone(),
             req,
             reply: tx,
         };
@@ -484,10 +506,24 @@ impl Connector {
         }
     }
 
-    async fn plugin_hello(&self, token: String) -> Result<PluginConn, RpcError> {
+    /// Opens a gate, which is there as long as what this gives.
+    async fn open_gate(&self, req: Request) -> Result<Gate, RpcError> {
         let (tx, rx) = oneshot::channel();
         self.events
-            .send(Event::PluginHello { token, reply: tx })
+            .send(Event::GateOpen { req, reply: tx })
+            .map_err(|_| stopping())?;
+        rx.await.map_err(|_| stopping())?
+    }
+
+    async fn plugin_hello(&self, token: String) -> Result<PluginConn, RpcError> {
+        let (tx, rx) = oneshot::channel();
+        let name = match self.guest.as_deref() {
+            Some(Guest::Plugin(name)) => Some(name.clone()),
+            _ => None,
+        };
+        let reply = tx;
+        self.events
+            .send(Event::PluginHello { name, token, reply })
             .map_err(|_| stopping())?;
         rx.await.map_err(|_| stopping())?
     }
@@ -546,6 +582,8 @@ pub struct Server {
     waiting: waiting::Waiting,
     /// What agents without a pane ask.
     background: Background,
+    /// `None`: nothing listens, as in some tests.
+    gates: Option<Gates>,
 }
 
 impl std::fmt::Debug for Server {
@@ -654,6 +692,7 @@ impl Server {
             waits: Waits::default(),
             waiting: waiting::Waiting::default(),
             background,
+            gates: None,
         }
     }
 
@@ -675,6 +714,7 @@ impl Server {
     pub fn connector(&self) -> Connector {
         Connector {
             events: self.events_tx.clone(),
+            guest: None,
         }
     }
 
@@ -1131,7 +1171,13 @@ impl Server {
             })
         });
         if owns_socket {
-            self.plugins.set_socket(self.opts.socket_path.clone());
+            let allowed = self.opts.allowed_peer.clone();
+            let gates = Gates::new(self.opts.paths.clone(), self.connector(), allowed);
+            gates.sweep();
+            self.plugins.set_gates(gates.clone());
+            self.gates = Some(gates);
+            // Of a TermOS that was killed.
+            self.look_for_changes(None);
         }
         self.load_saved();
         #[cfg(windows)]
@@ -1318,6 +1364,73 @@ impl Server {
         }
     }
 
+    // ----- programs in the sandbox (D-166) --------------------------------
+
+    /// `gate.open {pane, preset, cli, account?, folder, record?}`: the program
+    /// that is about to start in a terminal pane is in the sandbox. `preset`:
+    /// its name in the config; `cli`: which CLI that is.
+    fn open_gate(&mut self, req: &Request) -> Result<Gate, RpcError> {
+        #[derive(Deserialize)]
+        struct P {
+            pane: u64,
+            preset: String,
+            cli: String,
+            #[serde(default)]
+            account: Option<String>,
+            folder: PathBuf,
+            #[serde(default)]
+            record: Option<String>,
+        }
+        let p: P = req.params_as()?;
+        let gates = self.gates.as_ref();
+        let gates = gates.ok_or_else(|| RpcError::not_found("this server has no socket"))?;
+        let pane = PaneId(p.pane);
+        let key = self.session_with(None, Some(p.pane))?;
+        let gate = gates
+            .open(Guest::Window(gate::Window {
+                pane,
+                cli: p.cli,
+                account: p.account,
+                folder: p.folder.clone(),
+            }))
+            .map_err(|e| RpcError::new(codes::INTERNAL_ERROR, e.to_string()))?;
+        let program = InBox {
+            gate: gate.n,
+            preset: p.preset,
+            folder: p.folder,
+            ended: None,
+        };
+        let desktop = self.sessions.get_mut(&key).map(|e| &mut e.desktop);
+        if !desktop.is_some_and(|d| d.box_begins(pane, program)) {
+            return Err(RpcError::invalid_params(format!(
+                "no program runs in {pane} that could have a gate"
+            )));
+        }
+        let events = self.events_tx.clone();
+        let record = p.record;
+        Ok(gate.tells(gate::Closed {
+            events,
+            pane,
+            record,
+        }))
+    }
+
+    /// Compares the files that a sandboxed program could change with what they
+    /// were: of the box `record`, or of all whose windows are gone.
+    fn look_for_changes(&self, record: Option<String>) {
+        let Some(launcher) = self.opts.launcher.clone() else {
+            return;
+        };
+        let events = self.events_tx.clone();
+        // It reads files, and waits for the box to be gone.
+        tokio::task::spawn_blocking(move || {
+            let said = launcher.boxes_ended(record.as_deref());
+            if !said.is_empty() {
+                let _ = events.send(Event::Changed(said));
+            }
+        });
+    }
+
     // ----- plugins (D-034) ------------------------------------------------
 
     /// Shows `text` in every session (or the next one created).
@@ -1427,6 +1540,18 @@ impl Server {
                         Level::Warn,
                         &format!("plugin {plugin} exited ({status})"),
                     );
+                }
+                return;
+            }
+            HostEvent::Holds(holds) => {
+                let all = self.plugins.plugins.iter();
+                let sandboxed = all.filter(|(_, st)| st.sandboxed);
+                let names: Vec<&str> = sandboxed.map(|(n, _)| n.as_str()).collect();
+                let notice = holds.notice(&names).filter(|_| !names.is_empty());
+                self.plugins.holds = Some(holds);
+                if let Some(text) = notice {
+                    tracing::warn!("{text}");
+                    self.post_everywhere(Level::Warn, &text);
                 }
                 return;
             }
@@ -1734,10 +1859,15 @@ impl Server {
                 }
             }
             Event::Disconnected { client } => self.remove_client(client),
-            Event::PluginHello { token, reply } => {
-                let result = self.plugins.connect(&token).ok_or_else(|| {
-                    RpcError::forbidden("unknown plugin token, or the plugin is already connected")
-                });
+            Event::PluginHello { name, token, reply } => {
+                let result = self
+                    .plugins
+                    .connect(name.as_deref(), &token)
+                    .ok_or_else(|| {
+                        RpcError::forbidden(
+                            "unknown plugin token, or the plugin is already connected",
+                        )
+                    });
                 if let Ok((name, _, _)) = &result {
                     tracing::info!("plugin {name} connected");
                 }
@@ -1766,31 +1896,68 @@ impl Server {
                 self.close_windows(&closed);
                 self.push_plugin_ui();
             }
-            Event::Control { caller, req, reply } if req.method == "agent.ask" => {
-                self.agent_asks(&req, Reply::new(caller, &req, reply));
+            Event::GateOpen { req, reply } => {
+                // Without somebody to hold it, it closes again.
+                let _ = reply.send(self.open_gate(&req));
+            }
+            Event::GateClosed { pane, gate, record } => {
+                for e in self.sessions.values_mut() {
+                    e.desktop.box_ends(pane, gate);
+                }
+                if record.is_some() {
+                    self.look_for_changes(record);
+                }
+            }
+            Event::Changed(said) => {
+                for text in said {
+                    tracing::warn!("{text}");
+                    self.post_everywhere(Level::Warn, &text);
+                }
             }
             Event::Act(act) => {
                 if let Act::Answer(id, answer) = act {
                     self.answer_in_background(id, answer);
                 }
             }
-            Event::Control { caller, req, reply } => {
-                let reply = Reply::new(caller, &req, reply);
-                match self.wait_for(&req) {
-                    Some(Ok((on, limit))) => {
-                        self.watch(&on);
-                        self.waits.add(on, limit, reply);
-                    }
-                    Some(Err(e)) => reply.send(Err(e)),
-                    None => {
-                        let result = self.control(&req);
-                        reply.send(result);
-                    }
-                }
-            }
+            Event::Control {
+                caller,
+                guest,
+                req,
+                reply,
+            } => self.answer_request(guest.as_deref(), req, |req| Reply::new(caller, req, reply)),
             Event::CallerLeft(caller) => self.waits.left(caller),
             // The list has changed: who waits for an agent is seen to next.
             Event::Agents => {}
+        }
+    }
+
+    /// Answers a request, or keeps it for later. What `guest` may not ask is
+    /// refused before anything looks at it.
+    fn answer_request(
+        &mut self,
+        guest: Option<&Guest>,
+        req: Request,
+        reply: impl FnOnce(&Request) -> Reply,
+    ) {
+        let reply = reply(&req);
+        let rules = &self.config.agents.termos_mcp;
+        let admitted = guest.map(|g| gate::admit(g, rules, req.clone()));
+        let (req, how) = match admitted {
+            None => (req, gate::Shown::AsIs),
+            Some(Ok(Admitted::Ask(req, how))) => (req, how),
+            Some(Ok(Admitted::Say(v))) => return reply.send(Ok(v)),
+            Some(Err(e)) => return reply.send(Err(e)),
+        };
+        if req.method == "agent.ask" {
+            return self.agent_asks(&req, reply);
+        }
+        match self.wait_for(&req) {
+            Some(Ok((on, limit))) => {
+                self.watch(&on);
+                self.waits.add(on, limit, reply);
+            }
+            Some(Err(e)) => reply.send(Err(e)),
+            None => reply.send(self.control(&req).map(|v| gate::shown(how, v))),
         }
     }
 
@@ -2351,6 +2518,12 @@ impl Server {
                             "description": st.manifest.description,
                             "running": st.running(),
                             "connected": st.conn.is_some(),
+                            // `null` until TermOS knows.
+                            "sandbox": if st.sandboxed {
+                                self.plugins.holds.as_ref().map(crate::plugins::Holds::word)
+                            } else {
+                                Some("none")
+                            },
                             "windows": st.windows.keys().map(|w| w.0).collect::<Vec<_>>(),
                             "commands": st.commands.keys().map(|c| format!("{name}.{c}")).collect::<Vec<_>>(),
                             "status": st.status.as_ref().map(|c| c.iter().map(|(t, _)| t.as_str()).collect::<String>()),
@@ -2529,6 +2702,11 @@ impl Server {
                 Ok(rows.iter().filter(here).map(|r| r.for_socket(now)).collect())
             }
             "pane.send-text" | "pane.send-keys" | "pane.kill" => self.pane_method(req),
+            // Where it can be, `control_loop` has taken it.
+            "gate.open" => Err(RpcError::new(
+                codes::INVALID_REQUEST,
+                "a gate is there as long as the connection that opened it: this has none",
+            )),
             "notify.send" => {
                 #[derive(Deserialize)]
                 struct P {
@@ -3101,8 +3279,8 @@ async fn write_response(write: &mut LocalWrite, resp: &Response) -> io::Result<(
     write.write_all(wire::to_line(resp).as_bytes()).await
 }
 
-/// One socket connection: peer check, handshake, then the frontend frame
-/// pump or the control request loop.
+/// One connection at the session's socket or at a gate: peer check, handshake,
+/// then the frontend frame pump or the control request loop.
 async fn handle_conn(stream: LocalStream, connector: Connector, allowed: PeerId) {
     let peer_ok = stream.peer().is_ok_and(|p| p == allowed);
     let (read, mut write) = stream.into_split();
@@ -3135,6 +3313,14 @@ async fn handle_conn(stream: LocalStream, connector: Connector, allowed: PeerId)
             return;
         }
     };
+    if let Some(Err(e)) = connector
+        .guest
+        .as_deref()
+        .map(|g| gate::welcomes(g, &hello))
+    {
+        let _ = write_response(&mut write, &Response::err(id, e)).await;
+        return;
+    }
     match hello.kind {
         ConnKind::Frontend => match connector.attach_raw(hello).await {
             Ok(att) => {
@@ -3260,7 +3446,7 @@ async fn plugin_loop(
     connector: &Connector,
 ) {
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<String>();
-    let writer = tokio::spawn(async move {
+    let _writer = Task(tokio::spawn(async move {
         loop {
             let line = tokio::select! {
                 Some(l) = notes.recv() => l,
@@ -3272,7 +3458,7 @@ async fn plugin_loop(
             }
         }
         let _ = write.shutdown().await;
-    });
+    }));
     while let Ok(Some(line)) = read_line(&mut reader).await {
         if line.trim().is_empty() {
             continue;
@@ -3288,7 +3474,6 @@ async fn plugin_loop(
             break;
         }
     }
-    writer.abort();
 }
 
 /// Newline-delimited JSON-RPC requests until the peer hangs up, one after
@@ -3305,7 +3490,7 @@ async fn control_loop(
     let (tx, mut lines) = mpsc::channel(AHEAD);
     let full = Arc::new(tokio::sync::Notify::new());
     let is_full = Arc::clone(&full);
-    let mut reading = tokio::spawn(async move {
+    let mut reading = Task(tokio::spawn(async move {
         while let Ok(Some(line)) = read_line(&mut reader).await {
             let sent = match tx.try_send(line) {
                 Err(mpsc::error::TrySendError::Full(line)) => {
@@ -3318,13 +3503,26 @@ async fn control_loop(
                 return;
             }
         }
-    });
+    }));
+    // The gates this client has opened: they go with it.
+    let mut gates = Vec::new();
     let mut left = false;
     while let Some(line) = lines.recv().await {
         if line.trim().is_empty() {
             continue;
         }
         let resp = match wire::parse_message(&line) {
+            Ok(Message::Request(req)) if req.method == "gate.open" && connector.guest.is_none() => {
+                let id = req.id.clone().unwrap_or(Value::Null);
+                Some(match connector.open_gate(req).await {
+                    Ok(gate) => {
+                        let socket = gate.endpoint.display().to_string();
+                        gates.push(gate);
+                        Response::ok(id, json!({ "socket": socket }))
+                    }
+                    Err(e) => Response::err(id, e),
+                })
+            }
             Ok(Message::Request(req)) => {
                 let caller = Caller::fresh();
                 let mut answer = connector.request(caller, req);
@@ -3339,7 +3537,7 @@ async fn control_loop(
                     }
                     tokio::select! {
                         r = &mut answer => break r.ok().flatten(),
-                        _ = &mut reading => left = true,
+                        _ = &mut reading.0 => left = true,
                         () = full.notified() => {}
                     }
                 }
@@ -3353,7 +3551,6 @@ async fn control_loop(
             break;
         }
     }
-    reading.abort();
 }
 
 #[cfg(test)]

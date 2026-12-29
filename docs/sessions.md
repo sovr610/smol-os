@@ -202,7 +202,8 @@ termos msg server.info
 | `agents.list` | `session?` | every agent TermOS knows, those that need you first: `kind`, `cli`, `account`, `session`, `pane`, `folder`, `state` (`asking`, `failed`, `finished`, `working`, `idle`, or `running` where nothing tells), `seconds` in it, in `asks` the kind of question (`permission`, `question`, `plan`, `sign-in`, `other`), and `progress` in percent where it says so. Not what it asks, and no method answers it |
 | `notify.send` | `text`, `level?`, `session?`, `outside?` | shows a notification; with `outside` also one of the system, where the terminal can and the settings allow it |
 | `command.run` | `command`, `session?` | runs a named command |
-| `plugin.list` | — | plugins, their windows, commands and widgets |
+| `plugin.list` | — | plugins, their windows, commands and widgets, and how well the sandbox holds each |
+| `gate.open` | `pane`, `preset`, `cli`, `folder`, `account?`, `record?` | an endpoint for a sandboxed program in a pane: see [below](#from-a-sandboxed-window). It is there as long as the connection that asked for it, so not with `termos msg` |
 
 `session` is a name or an id (`$1`). Without it, a method acts on the
 session used most recently.
@@ -219,6 +220,26 @@ JSON-RPC errors with these codes:
 1. Connect.
 2. Send `{"jsonrpc":"2.0","id":0,"method":"hello","params":{"version":1,"kind":"control"}}`.
 3. Then send one request per line.
+
+### From a sandboxed window
+
+An agent CLI's window [in the sandbox](agents.md#in-the-sandbox) does not reach the
+session's socket. `termos agent external` opens a gate for it: an endpoint of the
+window's own, which `$TERMOS` names in there. `termos` and `tos` use it by themselves.
+It answers:
+
+- `pane.list`, `pane.read` and `pane.wait`, for every pane. Keys in what they show are
+  masked, and `[agents.termos-mcp] deny` counts (`list_panes`, `read_pane`,
+  `wait_for_pane`);
+- `agent.event`, `agent.ask`, `agent.running` and `agent.not-kept`: what the CLI's hooks
+  report. Whatever they say of the pane, the CLI, the account and the folder, it counts
+  for this window;
+- `server.info`, without the path of the session's socket.
+
+Everything else is refused with `-32003`, and it takes no terminal: `tos panes` and
+`tos read 3` work in there, `tos split` does not. The gate goes when the window ends.
+Windows that were open before an update of TermOS keep the session's socket until you
+close them.
 
 ### Waiting for a pane
 

@@ -351,6 +351,15 @@ pub trait Launcher: Send + Sync {
         Err("there is no audit log here".into())
     }
 
+    /// A program in the sandbox has ended with its window: what it changed of
+    /// the files that are run or followed later, outside, in words for the
+    /// user. `record`: which one; `None`: every one whose window went without
+    /// a word, as when TermOS was killed (D-166). It reads files and waits, so
+    /// not in the server's loop.
+    fn boxes_ended(&self, _record: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
+
     /// What a new pane in `dir` gets when `dir` is in a worktree: its
     /// name, branch and ports (D-114). Empty elsewhere.
     fn worktree_env(

@@ -217,6 +217,9 @@ impl Desktop {
             };
             return app.works_in();
         };
+        if let Some(own) = p.boxed_in() {
+            return Some(own);
+        }
         // What an agent's hooks said, where the system does not know.
         let hooked = || p.hooked.as_ref().filter(|h| h.running)?.cwd.clone();
         // An agent works where it was started: `cd ../other && claude`.

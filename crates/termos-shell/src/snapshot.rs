@@ -186,9 +186,10 @@ impl ShellKind {
 
 /// The line that runs `argv` in a shell of kind `shell`, or `None` when an
 /// argument cannot be quoted safely for it (cmd.exe has no way to quote
-/// `"`, `%` or `!`).
+/// `"`, `%` or `!`). It is typed: a control character is a key, in quotes
+/// too, and Ctrl+C there would make the rest a command of its own.
 pub fn command_line(argv: &[String], shell: ShellKind) -> Option<String> {
-    if argv.is_empty() || argv.iter().any(|a| a.contains(['\r', '\n'])) {
+    if argv.is_empty() || argv.iter().any(|a| a.contains(char::is_control)) {
         return None;
     }
     Some(match shell {
@@ -453,6 +454,10 @@ mod tests {
             command_line(&argv(&["vim", "a\nb"]), ShellKind::Posix),
             None
         );
+        for key in ['\u{3}', '\t', '\u{f}', '\u{1b}', '\u{9b}'] {
+            let id = argv(&["tos", &format!("a{key}touch x #")]);
+            assert_eq!(command_line(&id, ShellKind::Posix), None, "{key:?}");
+        }
         assert_eq!(command_line(&[], ShellKind::Posix), None);
     }
 

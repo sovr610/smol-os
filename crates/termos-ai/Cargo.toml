@@ -49,6 +49,10 @@ unicode-width.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock.workspace = true
+# The call that switches the seccomp filter on (D-167).
+libc.workspace = true
+# The helper as the sandbox's process 1 waits for all that end there.
+rustix.workspace = true
 
 # The AppContainer sandbox (D-108).
 [target.'cfg(windows)'.dependencies]

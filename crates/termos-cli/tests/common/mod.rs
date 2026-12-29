@@ -79,7 +79,17 @@ impl Env {
 
     /// Like [`Env::new`], with more environment variables.
     pub fn with_vars(extra_config: &str, extra: Vec<(&'static str, PathBuf)>) -> Arc<Self> {
-        let dir = tempfile::tempdir().expect("tempdir");
+        Self::below(&std::env::temp_dir(), extra_config, extra)
+    }
+
+    /// Like [`Env::with_vars`], in a folder of `parent`: the sandbox has a
+    /// `/tmp` of its own.
+    pub fn below(
+        parent: &Path,
+        extra_config: &str,
+        extra: Vec<(&'static str, PathBuf)>,
+    ) -> Arc<Self> {
+        let dir = tempfile::tempdir_in(parent).expect("tempdir");
         let cfg = dir.path().join("config").join("termos");
         std::fs::create_dir_all(&cfg).expect("mkdir");
         // The server ignores $SHELL on Windows; name the shell explicitly.

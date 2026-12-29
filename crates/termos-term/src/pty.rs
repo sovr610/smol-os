@@ -440,7 +440,9 @@ impl PtyPane {
 
     /// The command line of the foreground program when it is not the
     /// pane's own program, e.g. `vim notes.md` started from the shell
-    /// (`None` at the shell prompt).
+    /// (`None` at the shell prompt). Nor that of one in a sandbox or a
+    /// container: it says what it likes there, and whoever runs it again does
+    /// so outside.
     pub fn foreground_command(&self) -> Option<Vec<String>> {
         #[cfg(any(target_os = "macos", windows))]
         {
@@ -454,6 +456,10 @@ impl PtyPane {
         {
             let pid = self.foreground_pid()?;
             if Some(pid) == self.pid {
+                return None;
+            }
+            #[cfg(target_os = "linux")]
+            if is_in_a_box(pid) {
                 return None;
             }
             // Between fork and exec it is not the user's program yet.
@@ -608,6 +614,30 @@ fn proc_comm(pid: u32) -> Option<String> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn proc_comm(_pid: u32) -> Option<String> {
     None
+}
+
+/// Whether the process `pid` is in a process namespace below ours. What cannot
+/// be read counts as that.
+#[cfg(target_os = "linux")]
+fn is_in_a_box(pid: u32) -> bool {
+    let depth = |of: &str| {
+        let status = std::fs::read(format!("/proc/{of}/status")).ok()?;
+        namespaces(&String::from_utf8_lossy(&status))
+    };
+    match (depth("self"), depth(&pid.to_string())) {
+        (Some(ours), Some(its)) => its > ours,
+        // A kernel without namespaces has no such line.
+        (None, _) => false,
+        (Some(_), None) => true,
+    }
+}
+
+/// In how many process namespaces a process is, by its `/proc/PID/status`: it
+/// has a number in each.
+#[cfg(target_os = "linux")]
+fn namespaces(status: &str) -> Option<usize> {
+    let line = status.lines().find_map(|l| l.strip_prefix("NSpid:"))?;
+    Some(line.split_whitespace().count())
 }
 
 #[cfg(target_os = "linux")]
@@ -802,6 +832,19 @@ mod os {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// (In a sandbox it is tried with bubblewrap, in `termos-cli`.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_in_a_box_has_a_number_more() {
+        assert_eq!(
+            namespaces("Name:\tvim\nNSpid:\t812\t5\nNSpgid:\t1\n"),
+            Some(2)
+        );
+        assert_eq!(namespaces("Name:\tvim\n"), None);
+        assert!(!is_in_a_box(std::process::id()));
+        assert!(is_in_a_box(u32::MAX), "what is not there is not believed");
+    }
 
     /// Collects output until the program exits. Answers cursor-position
     /// queries the way a terminal would: ConPTY asks one (`CSI 6n`) when it

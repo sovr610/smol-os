@@ -8,6 +8,10 @@
 //! `TERMOS_PLUGIN_TOKEN`; the plugin connects back, identifies itself with
 //! the token, and may then do what its manifest's `[permissions]` allow.
 //!
+//! `TERMOS_SOCKET` is an endpoint of its own ([`crate::server`]'s gates,
+//! D-166): at the session's socket it could ask for anything. Of the
+//! environment it gets no keys but those its manifest names in `env`.
+//!
 //! Plugin windows are in-process [`App`]s whose content the plugin draws
 //! remotely ([`PluginWindow`]); their input goes back to the plugin as
 //! notifications. A plugin that exits is not restarted (v1); the user is
@@ -25,6 +29,7 @@ use serde::Deserialize;
 use termos_core::app::{App, AppEffect, tui_style};
 use termos_core::ids::PaneId;
 use termos_core::input::{KeyEvent, MouseEvent, MouseKind};
+use termos_core::secret_env::secret_env_names;
 use termos_plugin::proto::env;
 use termos_plugin::{Line, Span};
 use termos_render::cell::{Attrs, Style};
@@ -35,6 +40,7 @@ use tokio::sync::{mpsc, oneshot};
 use unicode_width::UnicodeWidthStr;
 
 use crate::commands::Command;
+use crate::server::gate::{Gate, Gates, Guest};
 
 /// What a plugin may do.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -66,6 +72,54 @@ pub struct Manifest {
     pub exec: Vec<String>,
     #[serde(default)]
     pub permissions: Permissions,
+    /// Variables with keys that it gets all the same: others whose names look
+    /// like a secret's are kept from it.
+    #[serde(default)]
+    pub env: Vec<String>,
+}
+
+/// The sandbox plugins run in (D-064).
+#[derive(Debug, Clone)]
+pub struct PluginSandbox {
+    /// The `termos` binary, for `termos sandbox run`.
+    pub termos: PathBuf,
+    /// How well it holds here. It starts programs, so it is asked once, on a
+    /// thread that may wait.
+    pub holds: fn(&Path) -> Holds,
+}
+
+/// How well plugins are held; else why not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Holds {
+    Full,
+    /// They cannot write elsewhere, and that is all.
+    Partly(String),
+    No(String),
+}
+
+impl Holds {
+    /// For `plugin.list`.
+    pub(crate) fn word(&self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Partly(_) => "partly",
+            Self::No(_) => "none",
+        }
+    }
+
+    /// What the user is told where it is less than they were promised.
+    pub(crate) fn notice(&self, plugins: &[&str]) -> Option<String> {
+        let who = plugins.join(", ");
+        match self {
+            Self::Full => None,
+            Self::Partly(why) => Some(format!(
+                "Plugins are not wholly in the sandbox ({why}): {who} can read your files and control TermOS."
+            )),
+            Self::No(why) => Some(format!(
+                "Plugins run without the sandbox ({why}): {who} can do all that you can."
+            )),
+        }
+    }
 }
 
 /// Plugin names: lowercase letters, digits, `-` and `_`, at most 32.
@@ -101,7 +155,48 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
     if m.exec.first().is_none_or(String::is_empty) {
         return Err(format!("{}: exec must name a program", path.display()));
     }
+    if let Some(bad) = m.env.iter().find(|n| !valid_variable(n)) {
+        return Err(format!(
+            "{}: env cannot name \"{bad}\" (letters, digits and _; not TermOS's own)",
+            path.display()
+        ));
+    }
     Ok(m)
+}
+
+fn valid_variable(name: &str) -> bool {
+    let known = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    !name.is_empty() && name.bytes().all(known) && !name.to_ascii_uppercase().starts_with("TERMOS")
+}
+
+/// The variables of `set` that a plugin does not get. `named`: those its
+/// manifest asks for, whatever their case, as on Windows.
+fn kept_from(set: impl Iterator<Item = String>, named: &[String]) -> Vec<String> {
+    let mut out = secret_env_names(set.map(|k| (k, String::new())));
+    out.retain(|k| !named.iter().any(|n| n.eq_ignore_ascii_case(k)));
+    out
+}
+
+/// Writes what a plugin says on stderr into the log; gives the last line.
+async fn log_stderr(from: Option<tokio::process::ChildStderr>, plugin: String) -> String {
+    let mut last = String::new();
+    let Some(from) = from else {
+        return last;
+    };
+    let mut lines = tokio::io::BufReader::new(from).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        tracing::info!(plugin = %plugin, "{line}");
+        last = line;
+    }
+    last
+}
+
+/// Whether bubblewrap says that it could not start the plugin that has ended.
+/// (What that one leaves behind can keep its stderr open.)
+async fn not_begun(log: tokio::task::JoinHandle<String>) -> bool {
+    const SOON: std::time::Duration = std::time::Duration::from_secs(1);
+    let last = tokio::time::timeout(SOON, log).await;
+    matches!(last, Ok(Ok(line)) if line.starts_with("bwrap: "))
 }
 
 /// The per-launch token a plugin proves its identity with. Never printed.
@@ -223,6 +318,8 @@ pub(crate) enum HostEvent {
         generation: u64,
         status: String,
     },
+    /// How well the sandbox holds that they were started in.
+    Holds(Holds),
 }
 
 /// What a plugin window shows (shared between the window and the host).
@@ -341,6 +438,10 @@ pub(crate) struct PluginState {
     pub(crate) generation: u64,
     /// Stops the process (dropped: the process is killed).
     stop: Option<oneshot::Sender<()>>,
+    /// Its endpoint, which goes with it.
+    gate: Option<Gate>,
+    /// It was started in the sandbox, however well that holds.
+    pub(crate) sandboxed: bool,
     /// The connection: its id and the lines to send.
     pub(crate) conn: Option<(u64, mpsc::UnboundedSender<String>)>,
     pub(crate) status: Option<Cells>,
@@ -383,11 +484,13 @@ pub struct PluginCommand {
 #[derive(Debug)]
 pub(crate) struct PluginHost {
     dir: PathBuf,
-    socket: Option<PathBuf>,
+    gates: Option<Gates>,
     /// Where each plugin's own writable folder is made.
     data: Option<PathBuf>,
-    /// The `termos` binary that runs plugins in the sandbox.
-    sandbox: Option<PathBuf>,
+    sandbox: Option<PluginSandbox>,
+    /// It was asked how well the sandbox holds, and the answer.
+    asked: bool,
+    pub(crate) holds: Option<Holds>,
     pub(crate) plugins: BTreeMap<String, PluginState>,
     /// Plugins that could not start; tried again only after a reload.
     failed: BTreeSet<String>,
@@ -410,9 +513,11 @@ impl PluginHost {
     pub(crate) fn new(dir: PathBuf, events: mpsc::UnboundedSender<HostEvent>) -> Self {
         Self {
             dir,
-            socket: None,
+            gates: None,
             data: None,
             sandbox: None,
+            asked: false,
+            holds: None,
             plugins: BTreeMap::new(),
             failed: BTreeSet::new(),
             next_generation: 1,
@@ -425,17 +530,28 @@ impl PluginHost {
         self.events.clone()
     }
 
-    /// Each plugin gets a writable folder under `data`; with `sandbox`
-    /// (the `termos` binary), plugins started from now on run in the
-    /// agent sandbox through `termos sandbox run` (D-064).
-    pub(crate) fn set_sandbox(&mut self, data: PathBuf, sandbox: Option<PathBuf>) {
+    /// Each plugin gets a writable folder under `data`; with `sandbox`,
+    /// plugins started from now on run in the agent sandbox through
+    /// `termos sandbox run` (D-064).
+    pub(crate) fn set_sandbox(&mut self, data: PathBuf, sandbox: Option<PluginSandbox>) {
         self.data = Some(data);
         self.sandbox = sandbox;
     }
 
-    /// Plugins can run once the server listens on `socket`.
-    pub(crate) fn set_socket(&mut self, socket: PathBuf) {
-        self.socket = Some(socket);
+    /// Plugins can run once the server listens: each through a gate.
+    pub(crate) fn set_gates(&mut self, gates: Gates) {
+        self.gates = Some(gates);
+    }
+
+    /// Asks once how well the sandbox holds; [`HostEvent::Holds`] says it.
+    fn ask_how_it_holds(&mut self, sandbox: &PluginSandbox) {
+        if std::mem::replace(&mut self.asked, true) {
+            return;
+        }
+        let (sandbox, events) = (sandbox.clone(), self.events.clone());
+        tokio::task::spawn_blocking(move || {
+            let _ = events.send(HostEvent::Holds((sandbox.holds)(&sandbox.termos)));
+        });
     }
 
     /// Starts plugins newly enabled and stops those no longer enabled.
@@ -460,7 +576,7 @@ impl PluginHost {
                 tracing::info!("plugin {name} stopped (disabled)");
             }
         }
-        let Some(socket) = self.socket.clone() else {
+        let Some(gates) = self.gates.clone() else {
             if !enabled.is_empty() && retry {
                 problems.push(
                     "plugins need the session socket; they start with the server daemon".into(),
@@ -473,7 +589,7 @@ impl PluginHost {
             if self.plugins.contains_key(name) || self.failed.contains(name) {
                 continue;
             }
-            match self.start(name, &socket) {
+            match self.start(name, &gates) {
                 Ok(st) => {
                     self.plugins.insert(name.clone(), st);
                 }
@@ -486,7 +602,7 @@ impl PluginHost {
         (problems, closed)
     }
 
-    fn start(&mut self, name: &str, socket: &Path) -> Result<PluginState, String> {
+    fn start(&mut self, name: &str, gates: &Gates) -> Result<PluginState, String> {
         if !valid_name(name) {
             return Err("invalid plugin name (lowercase letters, digits, - and _)".into());
         }
@@ -505,12 +621,19 @@ impl PluginHost {
             }
             None => None,
         };
-        let mut cmd = match (&self.sandbox, &own) {
+        let gate = gates
+            .open(Guest::Plugin(name.to_owned()))
+            .map_err(|e| format!("no endpoint for it: {e}"))?;
+        let socket = &gate.endpoint;
+        let sandbox = self.sandbox.clone();
+        let sandboxed = sandbox.is_some() && own.is_some();
+        let mut cmd = match (sandbox, &own) {
             // The agent sandbox (D-064): the plugin's own data folder is
-            // its workspace, the session socket stays reachable, and its
-            // environment (its token) is kept.
-            (Some(termos), Some(own)) => {
-                let mut c = tokio::process::Command::new(termos);
+            // its workspace, its gate stays reachable, and the environment
+            // (its token) is kept, but for the keys taken out below.
+            (Some(sandbox), Some(own)) => {
+                self.ask_how_it_holds(&sandbox);
+                let mut c = tokio::process::Command::new(&sandbox.termos);
                 c.args(["sandbox", "run", "--keep-env", "--workspace"])
                     .arg(own)
                     .arg("--keep")
@@ -527,6 +650,18 @@ impl PluginHost {
                 c
             }
         };
+        let set = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok());
+        let not_its = kept_from(set, &manifest.env);
+        for k in &not_its {
+            cmd.env_remove(k);
+        }
+        if !not_its.is_empty() {
+            // Names only.
+            tracing::info!(
+                "plugin {name} does not get {} (`env` in its plugin.toml lets them in)",
+                not_its.join(", ")
+            );
+        }
         if let Some(own) = &own {
             cmd.env(env::DATA, own);
         }
@@ -541,31 +676,46 @@ impl PluginHost {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("cannot run {}: {e}", manifest.exec[0]))?;
-        if let Some(stderr) = child.stderr.take() {
-            let plugin = name.to_owned();
-            tokio::spawn(async move {
-                let mut lines = tokio::io::BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::info!(plugin = %plugin, "{line}");
-                }
-            });
-        }
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let events = self.events.clone();
         let plugin = name.to_owned();
         tokio::spawn(async move {
-            tokio::select! {
-                status = child.wait() => {
-                    let status = match status {
-                        Ok(s) => s.code().map_or_else(|| s.to_string(), |c| format!("status {c}")),
-                        Err(e) => e.to_string(),
-                    };
-                    let _ = events.send(HostEvent::Exited { plugin, generation, status });
+            // The sandbox does not start when a socket that it is to hide has
+            // gone just now: it is asked for again, with those that are there.
+            let mut tries = if sandboxed { 3 } else { 1 };
+            let status = loop {
+                tries -= 1;
+                let said = child.stderr.take();
+                let log = tokio::spawn(log_stderr(said, plugin.clone()));
+                let status = tokio::select! {
+                    status = child.wait() => status,
+                    _ = &mut stop_rx => {
+                        let _ = child.kill().await;
+                        return;
+                    }
+                };
+                let failed = matches!(&status, Ok(s) if s.code() == Some(1));
+                if tries > 0 && failed && not_begun(log).await {
+                    match cmd.spawn() {
+                        Ok(c) => {
+                            child = c;
+                            continue;
+                        }
+                        Err(e) => break e.to_string(),
+                    }
                 }
-                _ = stop_rx => {
-                    let _ = child.kill().await;
-                }
-            }
+                break match status {
+                    Ok(s) => s
+                        .code()
+                        .map_or_else(|| s.to_string(), |c| format!("status {c}")),
+                    Err(e) => e.to_string(),
+                };
+            };
+            let _ = events.send(HostEvent::Exited {
+                plugin,
+                generation,
+                status,
+            });
         });
         tracing::info!("plugin {name} started");
         Ok(PluginState {
@@ -573,6 +723,8 @@ impl PluginHost {
             token,
             generation,
             stop: Some(stop_tx),
+            gate: Some(gate),
+            sandboxed,
             conn: None,
             status: None,
             commands: BTreeMap::new(),
@@ -580,15 +732,18 @@ impl PluginHost {
         })
     }
 
-    /// The plugin a hello token belongs to, if it is not connected yet.
+    /// The plugin a hello token belongs to, if it is not connected yet, and is
+    /// `name` where only that one is let in.
     pub(crate) fn connect(
         &mut self,
+        name: Option<&str>,
         token: &str,
     ) -> Option<(String, u64, mpsc::UnboundedReceiver<String>)> {
         let conn_id = self.next_conn;
         let (name, st) = self
             .plugins
             .iter_mut()
+            .filter(|(n, _)| name.is_none_or(|name| name == *n))
             .find(|(_, st)| st.running() && st.token.matches(token))?;
         if st.conn.is_some() {
             return None;
@@ -607,6 +762,7 @@ impl PluginHost {
             return None;
         }
         st.stop = None;
+        st.gate = None;
         st.conn = None;
         Some(st.clear_ui())
     }
@@ -718,6 +874,38 @@ mod tests {
             assert!(err.contains(needle), "{dir}: {err}");
         }
         assert!(load_manifest(&root.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn a_manifest_names_the_keys_its_plugin_gets() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let with = |dir: &str, env: &str| {
+            let text = format!("name = \"{dir}\"\nexec = [\"x\"]\nenv = [{env}]\n");
+            load_manifest(&write_manifest(root.path(), dir, &text))
+        };
+        let m = with("weather", "\"weather_api_key\"").expect("valid");
+        for bad in ["", "A B", "A=B", "TERMOS", "termos_plugin_token"] {
+            let e = with("bad", &format!("{bad:?}")).expect_err(bad);
+            assert!(e.contains("env cannot name"), "{e}");
+        }
+        let set = ["PATH", "WEATHER_API_KEY", "OTHER_API_KEY", "SSH_AUTH_SOCK"];
+        let set = || set.iter().map(|k| (*k).to_owned());
+        let keys = ["OTHER_API_KEY", "SSH_AUTH_SOCK"];
+        assert_eq!(kept_from(set(), &m.env), keys);
+        assert_eq!(kept_from(set(), &[]).len(), 3);
+    }
+
+    #[test]
+    fn who_is_not_wholly_held_is_named() {
+        assert_eq!(Holds::Full.notice(&["clock"]), None);
+        let partly = Holds::Partly("bubblewrap is not installed".into());
+        assert_eq!(
+            partly.notice(&["clock", "hello"]).as_deref(),
+            Some(
+                "Plugins are not wholly in the sandbox (bubblewrap is not installed): clock, hello can read your files and control TermOS."
+            )
+        );
+        assert_eq!((partly.word(), Holds::Full.word()), ("partly", "full"));
     }
 
     #[test]

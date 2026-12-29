@@ -404,6 +404,10 @@ inside.
   there while they work, such as the scripts they run before each command, their
   sessions in the background and the key to your editor. Each run has folders of
   its own for these.
+- **Some calls to the system's kernel are refused** to all that runs in it: `perf`
+  does not work, for example, and nothing types into your terminal
+  ([the list](agents.md#the-sandbox)). Namespaces and mounts stay allowed, as
+  Claude Code's own sandbox needs them.
 - **`.claude.json` is a copy** for each run, which goes when the run ends. So
   what a run changes there, such as a new MCP server, is not kept. When you use
   the same account at the same time, a run can come to see the real file instead

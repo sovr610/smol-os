@@ -525,10 +525,12 @@ impl<'a> Folders<'a> {
 
 /// What in an account's folder is code or instructions, which the user's next
 /// Claude Code runs or follows, and nobody holds that one.
-const CODE: &[&str] = &[
+pub const CODE: &[&str] = &[
     "settings.json",
     // The home folder's, for who works there.
     "settings.local.json",
+    // Any key can be bound to a yes.
+    "keybindings.json",
     "CLAUDE.md",
     "hooks",
     "commands",
@@ -542,6 +544,8 @@ const CODE: &[&str] = &[
     "scripts",
     // Claude Code itself, as older versions installed it.
     "local",
+    // What the browser starts for it.
+    "chrome",
 ];
 
 /// A company's settings, hooks among them, as Claude Code last got them, and
@@ -550,24 +554,47 @@ const MANAGED_COPY: &[&str] = &["remote-settings.json", "remote-settings-consent
 
 /// What the Claude Codes that are at work keep there about themselves: the
 /// scripts that each runs before its commands, the key to an editor, sessions
-/// in the background. One inside would clear the others' away, as it does not
+/// in the background, messages to agents of a team. One inside would clear the others' away, as it does not
 /// see their processes; and nobody holds those. It gets folders of its own.
-const AT_WORK: &[&str] = &[
+pub const AT_WORK: &[&str] = &[
     "sessions",
     "shell-snapshots",
     "session-env",
     "ide",
     "jobs",
     "daemon",
+    "teams",
 ];
 
-/// [`CODE`] and [`MANAGED_COPY`] that are there, and the scripts and texts
-/// beside them that the settings can name.
-fn code_in(account: &Path) -> Vec<PathBuf> {
+/// [`CODE`] and [`MANAGED_COPY`] that are there, the scripts and texts beside
+/// them that the settings can name, and what links among them lead to.
+pub fn code_in(account: &Path) -> Vec<PathBuf> {
     let known = CODE.iter().chain(MANAGED_COPY).map(|n| account.join(n));
     let known = known.filter(|p| p.exists());
-    let all: BTreeSet<PathBuf> = known.chain(claude_named(account)).collect();
-    all.into_iter().collect()
+    let all = known.chain(claude_named(account)).collect();
+    with_links(all, account, None)
+}
+
+/// `all`, and what the links among them lead to where the agent writes: in
+/// its folder `own`, and in the `project`. Nothing can be mounted on a link,
+/// and the agent would write through it. In `own` also the links in a folder
+/// of `all`: each skill can be one.
+pub fn with_links(all: BTreeSet<PathBuf>, own: &Path, project: Option<&Path>) -> Vec<PathBuf> {
+    let leads = |p: &Path| p.is_symlink().then(|| canonical(p));
+    let mut out = all.clone();
+    for p in &all {
+        let to = leads(p).filter(|t| t.exists());
+        let into = |d: &Path| to.as_ref().is_some_and(|t| t.starts_with(d));
+        // The project itself is the user's to work on.
+        let holds = |d: &Path| to.as_ref().is_some_and(|t| d.starts_with(t));
+        if !holds(own) && (into(own) || project.is_some_and(|d| into(d) && !holds(d))) {
+            out.extend(to.clone());
+        }
+        let below = std::fs::read_dir(p).into_iter().flatten().flatten();
+        let below = below.filter_map(|e| leads(&e.path()));
+        out.extend(below.filter(|t| t.exists() && t.starts_with(own) && !own.starts_with(t)));
+    }
+    out.into_iter().collect()
 }
 
 /// The name of the copy.

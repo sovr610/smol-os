@@ -55,7 +55,8 @@ acc="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 say() { echo "$*" >> "$acc/report"; }
 try() { n=$1; shift; if "$@" > /dev/null 2>&1; then say "$n yes"; else say "$n no"; fi; }
 w() { try "$1" sh -c 'echo x >> "$0"' "$2"; }
-in_box() { [ "$(cat /proc/1/comm)" = bwrap ]; }
+# Before Linux 6.12 TermOS's helper stands in bubblewrap's place (D-167).
+in_box() { case "$(cat /proc/1/comm)" in bwrap | termos) ;; *) false ;; esac; }
 "#;
 
 impl Fixture {

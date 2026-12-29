@@ -1019,6 +1019,15 @@ fn system_prompt(
         std::env::consts::OS,
         std::env::consts::ARCH,
     );
+    // Their own messages name a setting of the kernel that would help
+    // elsewhere, and an agent would propose to change it (D-167).
+    if cfg!(target_os = "linux") && profile.sandbox != termos_core::config::agents::SandboxMode::Off
+    {
+        s.push_str(
+            " Profilers that count hardware events (perf, rr), containers and other sandboxes do not \
+             work there, whatever their error message suggests: do not change system settings for them.",
+        );
+    }
     if let Some(extra) = profile
         .instructions
         .as_deref()
@@ -2550,5 +2559,27 @@ fn push_message_items(v: &mut View, m: &Message, next: Option<&Message>) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termos_core::config::agents::SandboxMode;
+
+    /// perf says that a setting of the kernel keeps it from working, which an
+    /// agent would then ask to change.
+    #[test]
+    fn the_agent_is_told_what_the_sandbox_does_not_run() {
+        let said = |sandbox| {
+            let profile = ProfileConfig {
+                sandbox,
+                ..ProfileConfig::default()
+            };
+            system_prompt(std::path::Path::new("/ws"), "a line", &profile)
+                .contains("do not change system settings")
+        };
+        assert_eq!(said(SandboxMode::Auto), cfg!(target_os = "linux"));
+        assert!(!said(SandboxMode::Off));
     }
 }

@@ -145,4 +145,24 @@ mod tests {
             }
         }
     }
+
+    /// Without one of these the agents' sandbox is weaker or not there, and
+    /// nothing else would say so: the build checks Buildroot's settings only.
+    #[test]
+    fn the_kernel_gets_what_the_sandbox_needs() {
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/br2-external/board/common/linux.fragment"
+        );
+        let text = std::fs::read_to_string(file).expect("the kernel's settings");
+        for line in [
+            "CONFIG_USER_NS=y",
+            "CONFIG_SECURITY_LANDLOCK=y",
+            "CONFIG_SECCOMP=y",
+            "CONFIG_SECCOMP_FILTER=y",
+            "# CONFIG_LEGACY_TIOCSTI is not set",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}");
+        }
+    }
 }

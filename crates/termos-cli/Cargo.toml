@@ -40,6 +40,7 @@ futures-util.workspace = true
 jiff.workspace = true
 secrecy.workspace = true
 sha-crypt.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 termos-ai.workspace = true
 termos-apps.workspace = true
@@ -54,6 +55,7 @@ termos-shell.workspace = true
 termos-term.workspace = true
 signal-hook.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "net"] }
+toml.workspace = true
 tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -81,7 +83,6 @@ proptest.workspace = true
 ratatui-core.workspace = true
 reqwest.workspace = true
 sha1.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 vt100.workspace = true
 rmcp.workspace = true

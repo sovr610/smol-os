@@ -14,8 +14,9 @@
 //! **Landlock** ruleset before running the command: writes only beneath
 //! the writable folders, no TCP without the network, no signals or
 //! abstract sockets beyond the sandbox. It also drops environment
-//! variables that look like secrets. The helper is the same `termos`
-//! binary, so no code runs between `fork` and `exec` (D-061).
+//! variables that look like secrets, and last it limits which system calls
+//! are left ([`filter`], D-167). The helper is the same `termos` binary, so
+//! no code runs between `fork` and `exec` (D-061).
 //!
 //! Without bubblewrap the helper's Landlock layer still confines writes,
 //! but reads are not hidden and the network is only partly closed: every
@@ -40,6 +41,11 @@
 mod appcontainer;
 pub mod around;
 mod bwrap;
+// Only Linux has it; made, and tested, anywhere.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+mod filter;
+#[cfg(target_os = "linux")]
+mod init;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -179,7 +185,7 @@ pub fn probe(helper: Option<&Path>) -> &'static Capabilities {
 pub fn probe_now(helper: Option<&Path>) -> Capabilities {
     // Windows: the helper says whether it can make its AppContainer.
     if cfg!(windows) {
-        let appcontainer = says(helper).is_some_and(|said| appcontainer_in(&said));
+        let appcontainer = says(helper, "--probe").is_some_and(|said| appcontainer_in(&said));
         tracing::info!("sandbox probe: AppContainer {appcontainer}");
         return Capabilities {
             appcontainer,
@@ -202,7 +208,7 @@ pub fn probe_now(helper: Option<&Path>) -> Capabilities {
             },
         }
     }
-    let landlock = says(helper).map_or(Landlock::None, |said| landlock_in(&said));
+    let landlock = says(helper, "--probe").map_or(Landlock::None, |said| landlock_in(&said));
     tracing::info!(
         "sandbox probe: bwrap {bwrap:?} (refused: {refused:?}, masks: {masks}), landlock {landlock:?}"
     );
@@ -215,10 +221,10 @@ pub fn probe_now(helper: Option<&Path>) -> Capabilities {
     }
 }
 
-/// What `helper` says it can do here.
-fn says(helper: Option<&Path>) -> Option<String> {
+/// What `helper` says to one of its questions (`--probe…`).
+fn says(helper: Option<&Path>, question: &str) -> Option<String> {
     let out = Command::new(helper?)
-        .args(["sandbox-exec", "--probe"])
+        .args(["sandbox-exec", question])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -243,6 +249,21 @@ fn landlock_in(said: &str) -> Landlock {
         _ => None,
     };
     first_known(said, known).unwrap_or(Landlock::None)
+}
+
+/// Whether the sandbox limits system calls here ([`filter`]); else why not.
+/// Only for telling the user: it is no condition for anything, so no
+/// [`Capabilities`] has it.
+pub fn limits_calls(helper: Option<&Path>) -> Result<(), String> {
+    let said = says(helper, "--probe-calls").unwrap_or_default();
+    let known = |l: &str| match l.strip_prefix("calls: ")? {
+        "limited" => Some(Ok(())),
+        open => {
+            let why = open.strip_prefix("open (")?.strip_suffix(')')?;
+            Some(Err(why.to_owned()))
+        }
+    };
+    first_known(&said, known).unwrap_or_else(|| Err("the helper does not say".into()))
 }
 
 fn appcontainer_in(said: &str) -> bool {
@@ -434,10 +455,15 @@ pub(crate) fn build(
     if spec.git_writable {
         writable.extend(outside.iter().cloned());
     }
+    #[cfg(target_os = "linux")]
+    let first = helper.is_some() && init::needed(cli.is_some(), caps.landlock);
+    #[cfg(not(target_os = "linux"))]
+    let first = false;
     let job = Job {
         spec,
         binds,
         cli,
+        first,
         writable,
         protected,
         outside,
@@ -458,6 +484,8 @@ struct Job<'a> {
     spec: &'a Spec,
     binds: &'a [around::Bind],
     cli: Option<around::Cli>,
+    /// The helper is process 1, not bubblewrap (`init.rs` says when).
+    first: bool,
     /// The workspace, and what else the command may change.
     writable: Vec<PathBuf>,
     /// What stays read-only in there ([`protected`]).
@@ -626,7 +654,7 @@ pub(crate) fn container_sockets_here() -> Vec<PathBuf> {
     container_sockets(docker.as_deref(), runtime_dir().as_deref())
 }
 
-fn runtime_dir() -> Option<PathBuf> {
+pub(crate) fn runtime_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty());
     dir.map(PathBuf::from)
 }
@@ -646,6 +674,11 @@ pub fn listening_sockets(network: Network) -> Vec<PathBuf> {
             std::fs::symlink_metadata(p)
                 .is_ok_and(|m| me == 0 || m.uid() == me || m.mode() & 0o022 != 0)
         });
+        // Root has not its rights in there: another user's private folder is
+        // closed to it, and nothing can be put over what is in one.
+        let closed =
+            |d: &Path| std::fs::metadata(d).is_ok_and(|m| m.uid() != me && m.mode() & 0o011 == 0);
+        all.retain(|p| !p.ancestors().skip(1).any(closed));
         all.retain(|p| !answers_names(p, network));
         all
     }
@@ -749,12 +782,15 @@ pub fn private_from_clis(
 }
 
 /// `termos sandbox-exec [--probe] [--write PATH]… [--net] [--keep-env] -- PROGRAM ARGS…`:
-/// restricts itself with Landlock, drops secret-looking variables and
-/// runs the program in its place. Returns only on failure, with the exit
-/// code to use (`--probe` returns 0 after printing what is enforced).
+/// restricts itself with Landlock, drops secret-looking variables, limits its
+/// system calls and runs the program in its place. Returns the exit code to
+/// use: on failure, or as the sandbox's process 1 (`init.rs`) when the program
+/// is over (`--probe` returns 0 after printing what is enforced;
+/// `--probe-calls` the same for the system calls).
 ///
 /// `--scopes-only` is for a program that makes sandboxes of its own
-/// ([`around`]): of Landlock only the scopes, and the environment as it is.
+/// ([`around`]): of Landlock only the scopes, the calls such a program needs,
+/// and the environment as it is.
 /// `--tell`: say so on stderr just before it begins.
 pub fn helper_main(args: &[String]) -> i32 {
     let mut writable = Vec::new();
@@ -770,6 +806,14 @@ pub fn helper_main(args: &[String]) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "--probe" => probe = true,
+            // Not a second line of `--probe`: see `first_known`.
+            "--probe-calls" => {
+                match filter::limit(filter::Form::Command) {
+                    Ok(()) => println!("calls: limited"),
+                    Err(why) => println!("calls: open ({why})"),
+                }
+                return 0;
+            }
             "--net" => net = true,
             "--keep-env" => keep_env = true,
             "--scopes-only" => scopes_only = true,
@@ -863,7 +907,18 @@ fn unix_main(
         .filter_map(|(k, _)| k.into_string().ok())
         .filter(|k| !keep_env && is_secret_env(k))
         .collect();
+    limit_calls(filter::Form::Command);
     exec(rest, &drop, tmp)
+}
+
+/// The last thing before the program starts: the helper needs some of these
+/// calls itself. Where the kernel has no such filter, the program runs all the
+/// same, as before there was one: the files and the network are Landlock's and
+/// bubblewrap's, and a notice for each command would tell nobody anything.
+/// `termos sandbox status` says it.
+#[cfg(not(windows))]
+fn limit_calls(form: filter::Form) {
+    let _ = filter::limit(form);
 }
 
 /// The helper in the sandbox around an agent CLI ([`around`]).
@@ -873,6 +928,7 @@ fn scoped_main(tell: bool, rest: &[String]) -> i32 {
         eprintln!("termos sandbox-exec: Landlock failed: {e}");
         return 126;
     }
+    limit_calls(filter::Form::Cli);
     if tell {
         eprintln!("{}", around::STARTED);
     }
@@ -981,8 +1037,18 @@ fn command(argv: &[String], drop_env: &[String], tmp: Option<&Path>) -> Command 
 #[cfg(unix)]
 fn exec(argv: &[String], drop_env: &[String], tmp: Option<&Path>) -> i32 {
     use std::os::unix::process::CommandExt as _;
-    let err = command(argv, drop_env, tmp).exec();
-    eprintln!("{}{}: {err}", around::CANNOT_RUN, argv[0]);
+    let mut cmd = command(argv, drop_env, tmp);
+    #[cfg(target_os = "linux")]
+    if std::process::id() == 1 {
+        return init::run(cmd).unwrap_or_else(|e| cannot_run(&argv[0], &e));
+    }
+    cannot_run(&argv[0], &cmd.exec())
+}
+
+/// Says so; the exit code is the one a shell has for it.
+#[cfg(unix)]
+fn cannot_run(program: &str, err: &std::io::Error) -> i32 {
+    eprintln!("{}{}: {err}", around::CANNOT_RUN, program);
     if err.kind() == std::io::ErrorKind::NotFound {
         127
     } else {
@@ -1460,5 +1526,38 @@ nonsense
         assert!(landlock.describe(SandboxMode::Auto).contains(&why));
         assert!(landlock.missing().is_some_and(|m| m.contains(&why)));
         assert_eq!(bubblewrap().missing(), None);
+    }
+
+    /// The helper can be another TermOS than this one: after an update the
+    /// server that still runs asks the new one.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_for_calls_has_its_own_option() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Each says one thing, and only when asked with this option.
+        let helper = |name: &str, says: &str| {
+            let file = dir.path().join(name);
+            let script = "printf '#!/bin/sh\\n[ \"$*\" = \"sandbox-exec --probe-calls\" ] || exit 3\\n%s\\n' \"$2\" > \"$1\"; chmod 755 \"$1\"";
+            let made = Command::new("/bin/sh")
+                .args(["-c", script, "sh"])
+                .arg(&file)
+                .arg(says)
+                .status();
+            assert!(made.expect("sh").success());
+            limits_calls(Some(&file))
+        };
+        assert_eq!(helper("yes", "echo 'calls: limited'"), Ok(()));
+        assert_eq!(
+            helper("no", "echo 'calls: open (this kernel has none (yet))'"),
+            Err("this kernel has none (yet)".into())
+        );
+        assert_eq!(
+            helper("newer", "echo 'more: x'; echo 'calls: limited'"),
+            Ok(())
+        );
+        let silent = Err("the helper does not say".to_owned());
+        let old = "echo 'termos sandbox-exec: unknown option --probe-calls' >&2; exit 2";
+        assert_eq!(helper("old", old), silent);
+        assert_eq!(limits_calls(None), silent);
     }
 }

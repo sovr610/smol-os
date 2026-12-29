@@ -1226,7 +1226,8 @@ summaries = "auto"            # auto | ask | off: a full conversation goes on wi
 # [agents.mcp.tracker]        # `termos mcp login tracker` signs in (docs/agents.md)
 # url = "https://mcp.example.com/mcp"
 # External CLI agents in terminal windows (built in: claude, codex, gemini,
-# antigravity, aider, opencode). sandbox = true confines them to the workspace.
+# antigravity, aider, opencode). sandbox = true confines them to the workspace,
+# away from your desktop and from TermOS's own control (docs/agents.md).
 # [agents.external.claude]
 # command = ["claude"]
 # sandbox = true

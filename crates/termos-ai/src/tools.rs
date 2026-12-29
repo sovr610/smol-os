@@ -866,35 +866,42 @@ impl Toolbox {
             git_writable: shape.git_write,
         };
         let mode = self.policy.sandbox;
-        let argv = match sandbox::wrap(
-            &spec,
-            &self.sandbox.caps,
-            mode,
-            self.sandbox.helper.as_deref(),
-            &argv,
-        ) {
-            Ok(a) => a,
-            Err(e) => return Output::err(e.to_string()),
-        };
         let mut log = self
             .logs
             .as_ref()
             .map(|l| l.start(line, &self.policy.workspace, self.redactor.clone()));
-        let mut out = run_on_pty(
-            &argv,
-            env,
-            &self.policy.workspace,
-            timeout,
-            most,
-            &mut |bytes: &[u8]| {
-                if let Some(l) = &mut log {
-                    l.write(bytes);
-                }
-                on_output(bytes);
-            },
-            &self.redactor,
-        )
-        .await;
+        let mut tries = 3;
+        let mut out = loop {
+            tries -= 1;
+            let boxed = match sandbox::wrap(
+                &spec,
+                &self.sandbox.caps,
+                mode,
+                self.sandbox.helper.as_deref(),
+                &argv,
+            ) {
+                Ok(a) => a,
+                Err(e) => return Output::err(e.to_string()),
+            };
+            let out = run_on_pty(
+                &boxed,
+                env.clone(),
+                &self.policy.workspace,
+                timeout,
+                most,
+                &mut |bytes: &[u8]| {
+                    if let Some(l) = &mut log {
+                        l.write(bytes);
+                    }
+                    on_output(bytes);
+                },
+                &self.redactor,
+            )
+            .await;
+            if tries == 0 || self.sandbox.caps.bwrap.is_none() || !not_begun(&out) {
+                break out;
+            }
+        };
         if let Some(log) = log {
             // Kept only when the model has not seen it all.
             if out.text.contains(LEFT_OUT) {
@@ -918,6 +925,16 @@ impl Toolbox {
         }
         out
     }
+}
+
+/// bubblewrap did not start the command: a socket that it was to hide has gone
+/// since it was listed, with the program that listened there. All that is there
+/// is one line of bubblewrap's own, so nothing has run that could run twice (but
+/// for a command that prints just this, and that is its own doing).
+fn not_begun(out: &Output) -> bool {
+    out.is_error
+        && out.text.lines().count() == 2
+        && out.text.starts_with("exit code 1\nbwrap: Can't ")
 }
 
 /// The environment variable that carries a command line to `cmd.exe`.
@@ -1859,6 +1876,34 @@ mod tests {
                 std::path::MAIN_SEPARATOR
             )
         );
+    }
+
+    /// A socket that bubblewrap was to hide has gone before it came to it: the
+    /// command runs all the same, and once.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_socket_that_goes_does_not_keep_a_command_from_running() {
+        use std::os::unix::fs::PermissionsExt;
+        // Not in the workspace, where the command could change it.
+        let (_ws, mut tb) = ws();
+        let own = tempfile::tempdir().expect("tempdir");
+        let (bwrap, tries) = (own.path().join("bwrap"), own.path().join("tries"));
+        let text = format!(
+            "#!/bin/sh\necho x >> '{0}'\n[ $(wc -l < '{0}') = 3 ] || {{ echo \"bwrap: Can't mkdir parents for /a/new.sock: Read-only file system\" >&2; exit 1; }}\necho it ran\nexit 1\n",
+            tries.display()
+        );
+        std::fs::write(&bwrap, text).expect("write");
+        std::fs::set_permissions(&bwrap, PermissionsExt::from_mode(0o755)).expect("chmod");
+        tb.sandbox.caps.bwrap = Some(bwrap);
+        let out = run(&tb, "run_command", json!({"command": "true"})).await;
+        assert_eq!(out.text, "exit code 1\nit ran");
+        // Where that does not help it fails, and says why.
+        std::fs::write(&tries, "x\nx\nx\n").expect("write");
+        let out = run(&tb, "run_command", json!({"command": "true"})).await;
+        let start = "exit code 1\nbwrap: Can't mkdir";
+        assert!(out.text.starts_with(start), "{}", out.text);
+        let said = std::fs::read_to_string(&tries).expect("tries");
+        assert_eq!(said.lines().count(), 6);
     }
 
     #[cfg(unix)]

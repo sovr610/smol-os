@@ -1,7 +1,7 @@
 # Writing TermOS plugins
 
 A plugin is a separate program that TermOS starts and that talks to it
-over the session socket. It can:
+over a socket of its own. It can:
 
 - open **windows** and draw styled text in them, and receive the keys and
   clicks they get;
@@ -40,6 +40,11 @@ notify = true                   # notifications
 network = false                 # reach the network from the sandbox
 ```
 
+A plugin that needs a key from your environment names it, before `[permissions]`:
+`env = ["WEATHER_API_KEY"]`. Other variables whose names look like a secret's
+(`…KEY…`, `…TOKEN…`, `SSH_AUTH_SOCK`) are kept from it, in the sandbox or not; the
+server log says which. TermOS before this version refuses a manifest with `env`.
+
 A plugin runs **only** while it is listed in your config:
 
 ```toml
@@ -50,7 +55,9 @@ enabled = ["clock"]
 - Saving the config starts newly listed plugins and stops removed ones.
 - Plugins start with the server's first session.
 - `termos msg plugin.list` shows which are running, with their windows,
-  commands and widgets.
+  commands and widgets, and how well the [sandbox](#the-sandbox) holds each:
+  `"sandbox"` is `full`, `partly` or `none` (`null` for the moment until TermOS
+  knows).
 - A plugin's stderr goes to the server log
   (`~/.local/state/termos/log/server.log.*`; on Windows
   `%LOCALAPPDATA%\termos\log`).
@@ -122,7 +129,10 @@ fn main() -> Result<(), termos_plugin::Error> {
             "token": "<TERMOS_PLUGIN_TOKEN>"}}
 ```
 
-The token changes every time the server starts the plugin and admits one
+The endpoint is the plugin's own: only this `hello`, with this token, is let
+in, and it goes when the plugin ends. It is not the session's socket: the
+[control API](sessions.md#scripting-with-termos-msg) (`pane.open` and the like) is not
+there. The token changes every time the server starts the plugin and admits one
 connection at a time. Keep it secret.
 
 **Requests (plugin → server)** need a `"id"`. Each gets a result or an
@@ -221,20 +231,28 @@ On Linux, plugins run in the same sandbox as agents' commands (see
 - The system is read-only. The only folders a plugin can write are its own,
   `$TERMOS_PLUGIN_DATA` (`~/.local/state/termos/plugins/<name>/`), and a
   temporary one. Its own directory, where it starts, is read-only.
-- Credentials (`~/.ssh`, keyrings, cloud configs) and TermOS's runtime folder
-  are hidden; only the session socket is left reachable.
+- Credentials (`~/.ssh`, keyrings, cloud configs), the runtime folder and
+  the sockets of other programs are hidden; only the plugin's own endpoint is
+  left reachable.
 - There is no network unless the manifest asks for it (`network = true`).
-- Its environment is passed on unchanged (it carries the plugin's token).
+- Some calls to the system's kernel are refused, such as those for containers,
+  profilers and unusual sockets ([the list](agents.md#the-sandbox)).
 
-`[plugins] sandbox = false` turns this off. On macOS and Windows plugins run
-without a sandbox. `TERMOS_PLUGIN_DATA` is set (and the folder made) either
+**Without bubblewrap** Landlock alone keeps a plugin from writing elsewhere, and
+no more: it can read your files, and reach the session's socket and through it
+all of TermOS. With neither it can do all that you can. TermOS tells you so when it
+starts the first one.
+
+`[plugins] sandbox = false` turns the sandbox off. On macOS and Windows plugins run
+without one. `TERMOS_PLUGIN_DATA` is set (and the folder made) either
 way.
 
 ## Security
 
-- Plugins run as you. On Linux the sandbox keeps them to their own folder and
-  away from the network; elsewhere they have your files. Enable only plugins
-  you trust.
-- The manifest's permissions limit what a plugin can do *in TermOS*: no
-  windows without `windows`, and so on.
+- Plugins run as you. On Linux, where `plugin.list` says `full`, the sandbox
+  keeps them to their own folder, away from the network and from TermOS's control
+  API. Elsewhere they can do what you can: also open panes and type into them, by
+  way of the session's socket. Enable only plugins you trust.
+- The manifest's permissions limit what a plugin can do *in TermOS* through its
+  own endpoint: no windows without `windows`, and so on.
 - Plugins never see your keys unless one of their windows has focus.

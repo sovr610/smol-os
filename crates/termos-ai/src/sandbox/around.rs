@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The sandbox around a whole agent CLI (D-159), not around one command.
 //!
-//! Such a CLI makes sandboxes of its own inside, for its commands. Two
+//! Such a CLI makes sandboxes of its own inside, for its commands. Three
 //! things differ from [`super::wrap`]:
 //!
 //! - **No Landlock on files:** with it the kernel refuses every mount, so a
 //!   bubblewrap inside does not start. Only Landlock's scopes stay
 //!   (`sandbox-exec --scopes-only`): no signals to processes outside, and no
 //!   abstract sockets of theirs (Linux 6.12).
+//! - **Namespaces and mounts stay allowed** in the filter for system calls
+//!   (D-167).
 //! - **What is read-only inside a writable folder is no wall:** who may make
 //!   a user namespace can move such a mount aside, with what is below it.
 //!   What is hidden, and all that is outside of the writable folders, holds.

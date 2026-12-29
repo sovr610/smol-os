@@ -519,6 +519,12 @@ pub fn carry(c: &Conversation, from: &Path, to: &Path) -> io::Result<Conversatio
 
 /// The arguments that continue `c` (already in the account's folder).
 pub fn resume_args(c: &Conversation) -> Vec<String> {
+    // The id can be out of a file that an agent in the sandbox wrote, and this
+    // window outside of it: that must not become an option (D-166).
+    if c.id.starts_with('-') {
+        tracing::warn!("a conversation of {} has no id", c.tool.title());
+        return Vec::new();
+    }
     match c.tool {
         Tool::Claude => vec!["--resume".into(), c.path.display().to_string()],
         Tool::Codex => vec!["resume".into(), c.id.clone()],
@@ -530,6 +536,25 @@ pub fn resume_args(c: &Conversation) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sandboxed Codex writes in the folder where one outside looks for its
+    /// newest conversation.
+    #[test]
+    fn an_id_is_no_option() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sessions = dir.path().join("sessions/2026/12/29");
+        std::fs::create_dir_all(&sessions).expect("mkdir");
+        let work = dir.path().display().to_string();
+        for (id, args) in [("0199-ab", 2), ("--dangerous", 0)] {
+            let meta = serde_json::json!({
+                "type": "session_meta", "payload": { "id": id, "cwd": work },
+            });
+            let file = sessions.join("rollout-1.jsonl");
+            std::fs::write(file, format!("{meta}\n")).expect("write");
+            let c = latest(Tool::Codex, dir.path(), dir.path()).expect("one");
+            assert_eq!((c.id.as_str(), resume_args(&c).len()), (id, args));
+        }
+    }
 
     #[test]
     fn a_gemini_session_moves_to_the_other_accounts_project() {

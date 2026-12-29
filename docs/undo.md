@@ -110,6 +110,9 @@ Switching `undo` off does not delete what is there: that goes after
 `undo-days`, as before. `termos undo --forget-all` deletes it at once. A turn
 that is under way then is still kept to its end.
 
+In a [sandboxed window](agents.md#in-the-sandbox) nothing is kept: there an agent cannot
+write to `.git`, and neither can TermOS's part inside.
+
 ## In a shell
 
 ```bash

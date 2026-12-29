@@ -122,6 +122,23 @@ impl Paths {
         }
     }
 
+    /// The `n`th gate of the server process `pid`: an endpoint for one program
+    /// in the sandbox (D-166).
+    pub fn gate_path(&self, pid: u32, n: u64) -> PathBuf {
+        if cfg!(windows) {
+            let name = format!("gate-{pid}-{n}");
+            PathBuf::from(windows_pipe_name(&self.runtime_dir, &name))
+        } else {
+            // Short: macOS takes 104 bytes for the whole path.
+            self.gates_dir().join(format!("{pid}-{n}.sock"))
+        }
+    }
+
+    /// Where the gates of every server are; no such folder on Windows.
+    pub fn gates_dir(&self) -> PathBuf {
+        self.runtime_dir.join("gate")
+    }
+
     /// Session snapshots of server `name`.
     pub fn sessions_dir(&self, server: &str) -> PathBuf {
         self.state_dir.join("sessions").join(server)

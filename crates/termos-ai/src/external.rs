@@ -8,6 +8,10 @@
 //! agent's own settings folders writable, credentials hidden, the network
 //! on (they talk to their APIs). Their own keys and settings are theirs:
 //! the environment is passed on unchanged.
+//!
+//! The runtime folder and the sockets that programs listen on are hidden:
+//! behind them are the desktop, the user's keys and TermOS itself, which all
+//! start programs outside. TermOS answers at a [`Place::gate`] (D-166).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -144,6 +148,13 @@ pub struct Place<'a> {
     /// Of what is hidden, what the account shares, read-only: how it really
     /// is, and where.
     pub shared: &'a [(PathBuf, PathBuf)],
+    /// The endpoint where TermOS answers this window. It has to be there.
+    pub gate: Option<&'a Path>,
+    /// Read-only, though in a folder where the agent writes: what is run or
+    /// followed later, outside.
+    pub kept: &'a [PathBuf],
+    /// Hidden whatever `write_paths` says, and inside the agent's own folders.
+    pub out_of_sight: &'a [PathBuf],
     /// The agent makes a sandbox of its own for its commands, so without
     /// Landlock's rules for files ([`around`]).
     pub nested: bool,
@@ -174,36 +185,49 @@ pub fn command_line(
         .iter()
         .map(|p| crate::policy::expand_home(p, place.home))
         .collect();
+    let run = sandbox::runtime_dir();
     let hidden: Vec<PathBuf> = sandbox::credentials(place.home)
         .into_iter()
         .chain(sandbox::container_sockets_here())
+        .chain(run.clone())
         .chain(place.private.iter().cloned())
-        .filter(|h| {
-            !writable
-                .iter()
-                .any(|w| w.starts_with(h) || h.starts_with(w))
-        })
+        // Not what the user names. Where that is one thing in a folder, the
+        // others there stay hidden: `write-paths` can let one socket in.
+        .filter(|h| !writable.iter().any(|w| h.starts_with(w)))
+        .chain(place.out_of_sight.iter().cloned())
         .collect();
     let spec = sandbox::Spec {
         workspace: place.workspace.to_owned(),
         writable,
         readable: Vec::new(),
         hidden,
-        // TermOS's own among them, for its MCP server.
-        hide_sockets: false,
+        hide_sockets: true,
         network: sandbox::Network::full(preset.network),
         cwd: place.workspace.to_owned(),
         keep_env: true,
         git_writable: false,
     };
+    // Some keep their programs there: fnm has a folder for each shell in it,
+    // which leads to Node.js and what npm has installed.
+    let programs = programs_in(run.as_deref(), std::env::var_os("PATH").unwrap_or_default());
+    let read = |from: &PathBuf, to: &PathBuf| Bind {
+        from: from.clone(),
+        to: to.clone(),
+        write: false,
+    };
+    // Only a mount takes something away. An AppContainer has nothing that it
+    // was not given, and would be given these.
+    let kept = place.kept.iter().filter(|_| caps.bwrap.is_some());
     let binds: Vec<Bind> = place
         .shared
         .iter()
-        .map(|(from, to)| Bind {
-            from: from.clone(),
-            to: to.clone(),
-            write: false,
-        })
+        .map(|(from, to)| read(from, to))
+        .chain(kept.map(|p| read(p, p)))
+        .chain(programs.iter().map(|p| read(p, p)))
+        .chain(place.gate.map(|g| Bind {
+            write: true,
+            ..read(&g.to_owned(), &g.to_owned())
+        }))
         .collect();
     match helper.filter(|_| place.nested) {
         Some(helper) => {
@@ -216,9 +240,57 @@ pub fn command_line(
     .map_err(|e| e.to_string())
 }
 
+/// What leads to the folders of `path` that are in the runtime folder `run`:
+/// the first link on the way, else the folder itself.
+fn programs_in(run: Option<&Path>, path: std::ffi::OsString) -> Vec<PathBuf> {
+    let Some(run) = run else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(&path) {
+        if dir == run || !dir.starts_with(run) || !dir.is_dir() {
+            continue;
+        }
+        let on_the_way = dir.ancestors().take_while(|a| *a != run);
+        let link = on_the_way.filter(|a| a.is_symlink()).last();
+        let shown = link.unwrap_or(&dir).to_owned();
+        if !out.contains(&shown) {
+            out.push(shown);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_in_the_runtime_folder_stay_in_sight() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = dir.path().join("run");
+        let bin = run.join("fnm/1/bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        let all = [
+            run.clone(),
+            bin.clone(),
+            run.join("gone"),
+            dir.path().into(),
+        ];
+        let path = std::env::join_paths(all).expect("a PATH");
+        assert_eq!(
+            programs_in(Some(&run), path.clone()),
+            std::slice::from_ref(&bin)
+        );
+        #[cfg(unix)]
+        {
+            let link = run.join("fnm/2");
+            std::os::unix::fs::symlink(dir.path().join("run/fnm/1"), &link).expect("link");
+            let path = link.join("bin").into_os_string();
+            assert_eq!(programs_in(Some(&run), path), [link]);
+        }
+        assert!(programs_in(None, path).is_empty());
+    }
 
     #[test]
     fn built_in_and_configured_presets() {
@@ -255,6 +327,9 @@ mod tests {
             home: None,
             private: &[],
             shared: &[],
+            gate: None,
+            kept: &[],
+            out_of_sight: &[],
             nested: false,
         };
         let line = command_line(&p["codex"], &["--help".into()], place, &caps, None).expect("line");
@@ -285,6 +360,9 @@ mod tests {
             home: None,
             private: &[],
             shared: &shared,
+            gate: None,
+            kept: &[],
+            out_of_sight: &[],
             nested: false,
         };
         let helper = Some(Path::new("/t/termos"));
@@ -326,6 +404,9 @@ mod tests {
                 home: Some(&home),
                 private: &[],
                 shared: &shared,
+                gate: None,
+                kept: &[],
+                out_of_sight: &[],
                 nested,
             };
             let helper = Some(Path::new("/usr/bin/termos"));
@@ -337,5 +418,85 @@ mod tests {
             assert_eq!(line.contains("--scopes-only"), nested, "{line}");
             assert!(!line.contains("--new-session"), "{line}");
         }
+    }
+
+    /// One thing in a hidden folder that the user names is all that shows
+    /// there. What is out of sight stays so whatever they name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_named_path_does_not_show_what_is_beside_it() {
+        // Not in `/tmp`, which is another one inside.
+        let dir = tempfile::tempdir_in("/var/tmp").expect("tempdir");
+        let top = crate::policy::canonical(dir.path());
+        for d in ["run/termos/gate", "own/skills", "own/ide", "proj"] {
+            std::fs::create_dir_all(top.join(d)).expect("mkdir");
+        }
+        let sockets = ["run/pulse", "run/bus", "run/termos/gate/1-1.sock"];
+        let _open = sockets.map(|s| std::os::unix::net::UnixListener::bind(top.join(s)));
+        let caps = sandbox::Capabilities {
+            bwrap: Some("/usr/bin/bwrap".into()),
+            masks: true,
+            ..sandbox::Capabilities::none()
+        };
+        let preset = |writes: &[&str]| Preset {
+            name: "claude".into(),
+            command: vec!["/usr/bin/claude".into()],
+            description: String::new(),
+            sandbox: true,
+            network: true,
+            write_paths: writes.iter().map(|w| top.join(w)).collect(),
+            install: None,
+        };
+        let (gate, run) = (top.join("run/termos/gate/1-1.sock"), [top.join("run")]);
+        let kept = [top.join("own/skills")];
+        let never = [top.join("run/termos"), top.join("own/ide")];
+        let workspace = top.join("proj");
+        let place = Place {
+            workspace: &workspace,
+            home: Some(&top),
+            private: &run,
+            shared: &[],
+            gate: Some(&gate),
+            kept: &kept,
+            out_of_sight: &never,
+            nested: false,
+        };
+        let line = |writes: &[&str]| {
+            let helper = Some(Path::new("/usr/bin/termos"));
+            let line = command_line(&preset(writes), &[], place, &caps, helper);
+            line.expect("line").join(" ")
+        };
+        let at = |line: &str, how: &str, what: &str| {
+            let what = top.join(what).display().to_string();
+            let twice = if how == "--tmpfs" {
+                String::new()
+            } else {
+                format!("{what} ")
+            };
+            line.find(&format!("{how} {what} {twice}"))
+        };
+        let one = line(&["own", "run/pulse"]);
+        let hidden = at(&one, "--tmpfs", "run");
+        assert!(
+            hidden.is_some() && hidden < at(&one, "--bind", "run/pulse"),
+            "{one}"
+        );
+        assert!(hidden < at(&one, "--bind", "run/termos/gate/1-1.sock"));
+        // Over the folder it writes in.
+        let own = at(&one, "--bind", "own");
+        assert!(
+            own.is_some() && own < at(&one, "--ro-bind", "own/skills"),
+            "{one}"
+        );
+        assert!(own < at(&one, "--tmpfs", "own/ide"), "{one}");
+        // The whole folder: the other sockets in it are theirs to give.
+        let all = line(&["own", "run"]);
+        assert_eq!(at(&all, "--tmpfs", "run"), None, "{all}");
+        let ours = at(&all, "--tmpfs", "run/termos");
+        assert!(ours.is_some() && ours < at(&all, "--bind", "run/termos/gate/1-1.sock"));
+        // Without its gate it does not start.
+        std::fs::remove_file(&gate).expect("rm");
+        let helper = Some(Path::new("/usr/bin/termos"));
+        assert!(command_line(&preset(&["own"]), &[], place, &caps, helper).is_err());
     }
 }

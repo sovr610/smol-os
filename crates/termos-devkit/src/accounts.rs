@@ -444,14 +444,15 @@ pub fn claude_named(dir: &Path) -> Vec<PathBuf> {
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| e.path())
         // Another name cannot be on a command line of ours.
-        .filter(|f| f.to_str().is_some() && is_named(f));
+        .filter(|f| f.to_str().is_some() && is_script(f));
     let mut out: Vec<PathBuf> = known.into_iter().filter(|d| d.is_dir()).collect();
     out.extend(beside);
     out.sort();
     out
 }
 
-fn is_named(f: &Path) -> bool {
+/// Whether `f` is of a kind that settings name: a script or a text.
+pub fn is_script(f: &Path) -> bool {
     const KINDS: &[&str] = &[
         "sh", "bash", "zsh", "fish", "py", "js", "mjs", "cjs", "ts", "rb", "pl", "ps1", "md",
     ];

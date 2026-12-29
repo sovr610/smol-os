@@ -54,6 +54,7 @@ mod undo_cmd;
 mod update;
 mod waiting;
 mod wifi;
+mod window_box;
 mod worktree_cmd;
 
 use std::io::{IsTerminal, Write};
@@ -72,6 +73,7 @@ use termos_core::wire::{ConnKind, Hello};
 use termos_render::caps::Caps;
 use termos_shell::keys::KeyTables;
 use termos_shell::notify::Level;
+use termos_shell::plugins::{Holds, PluginSandbox};
 use termos_shell::server::{Server, ServerOptions};
 use termos_shell::snapshot::describe_time;
 use tokio::sync::mpsc;
@@ -1502,6 +1504,19 @@ fn keep_std_handles_to_ourselves() {
     }
 }
 
+/// How well the sandbox holds plugins here.
+fn holds(termos: &Path) -> Holds {
+    use termos_ai::policy::Confinement;
+    let caps = termos_ai::sandbox::probe(Some(termos));
+    let why = caps.missing().unwrap_or_default();
+    match caps.confinement(termos_core::config::agents::SandboxMode::Auto) {
+        Confinement::Full if caps.masks => Holds::Full,
+        Confinement::Full => Holds::Partly("bubblewrap is older than 0.5.0".into()),
+        Confinement::Partial => Holds::Partly(why),
+        Confinement::None => Holds::No(why),
+    }
+}
+
 /// Waits briefly for a stopping server to remove its socket.
 fn wait_gone(socket: &Path) {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1741,6 +1756,7 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
         )),
         answers: answers::Answers::new(paths.state_dir.clone(), std::sync::Arc::clone(&journal)),
         journal,
+        paths: paths.clone(),
         list: opts.agents.clone(),
         downloads: termos_center::downloads::Downloads::default(),
     }));
@@ -1753,7 +1769,9 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
     // Only Linux has one; elsewhere a wrapper would add nothing (and on
     // Windows it could not replace itself with the plugin).
     if cfg!(target_os = "linux") {
-        opts.plugin_sandbox = std::env::current_exe().ok();
+        opts.plugin_sandbox = std::env::current_exe()
+            .ok()
+            .map(|termos| PluginSandbox { termos, holds });
     }
     let mut server = Server::new(opts, config);
     if let Some(e) = config_error {

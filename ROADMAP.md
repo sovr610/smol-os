@@ -1169,12 +1169,12 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 **Status:** 🚧 in progress · Owner answers (D-163): Apple's `sandbox-exec` on macOS, with fewer questions where it holds; allowed addresses on Linux only, by themselves for the harness's Claude Code, in windows when switched on; the owner sets up GitHub's protections.
 
 **Deliverables**
-- [ ] Gaps in today's Linux sandbox for agent windows and plugins closed, before anything is built on it.
-- [ ] seccomp under the bubblewrap sandbox.
+- [x] Gaps in today's Linux sandbox for agent windows and plugins closed, before anything is built on it: a gate for each instead of the session's socket, what a CLI runs later read-only and compared, nothing from inside typed outside (D-166).
+- [x] A filter for system calls (seccomp) in the Linux sandbox, also without bubblewrap (D-167).
 - [ ] A sandbox for agents' commands, checks and plugins on macOS (Seatbelt).
 - [ ] A network allowlist on Linux: for the harness's Claude Code by itself, for Claude Code, Codex and Gemini CLI windows when switched on, with a question for each new address. (D-129: neither sandbox can reach a proxy on the machine's own address; it needs a socket handed out of the sandbox.)
 - [ ] Plugins sandboxed on Windows.
-- [ ] GitHub Actions pinned by commit, starting with the signing workflow, kept current by Dependabot; the release's rehearsal without the right to write; steps for the owner's settings.
+- [x] GitHub Actions pinned by commit, kept current by Dependabot; the release's rehearsal without the right to write, signing on a machine of its own (D-165). The owner's settings: [releasing.md](docs/releasing.md#protections-on-github-once).
 - [ ] All parts attacked together.
 
 ---

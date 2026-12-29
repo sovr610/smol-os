@@ -14,9 +14,11 @@ use termos_ai::secrets::{Backend, SecretError, SecretStore};
 use termos_ai::{audit, external, history, sandbox};
 use termos_core::config::Config;
 use termos_core::paths::Paths;
+use termos_devkit::cli_agents::Tool;
 
 use crate::codex_local;
 use crate::coding_agents::Resolved;
+use crate::window_box;
 
 const NO_PROVIDER: &str = "no providers are configured: “Get started” in the TermOS menu (AI agents) \
                            sets one up, or add one under [agents.providers.<name>] in config.toml \
@@ -1085,6 +1087,10 @@ fn external_command(
     let mut preset = preset.clone();
     let mut chosen = None;
     let mut program = preset.command.first().cloned().unwrap_or_default();
+    if preset.sandbox && window_box::shows_what_runs_outside(&program, args) {
+        preset.sandbox = false;
+        println!("termos: {}", window_box::RUNS_OUTSIDE);
+    }
     // Codex on a model on this computer (D-160).
     let is_here = |model: &str| {
         let all = crate::local_provider::models(config);
@@ -1133,14 +1139,12 @@ fn external_command(
         // The user just chose this account in TermOS: Claude Code would
         // ask the same again, with ways to sign in as someone else (since
         // 2.1.339, D-132). Not for restores, where nobody has.
-        if matches!(resume, Resume::From(_))
-            && program == termos_devkit::cli_agents::Tool::Claude.name()
-        {
+        if matches!(resume, Resume::From(_)) && program == Tool::Claude.name() {
             launch
                 .env
                 .push(("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG".into(), "1".into()));
         }
-        if let Some(tool) = termos_devkit::cli_agents::Tool::from_name(&program) {
+        if let Some(tool) = Tool::from_name(&program) {
             let given: Vec<std::ffi::OsString> = preset.command[1..]
                 .iter()
                 .chain(args)
@@ -1151,14 +1155,15 @@ fn external_command(
                 tool,
                 &launch.program,
                 &given,
-                // The shared server would have another window's address.
-                config.agents.codex_daemon && local.is_none(),
+                // The shared server would have another window's address, and
+                // it runs outside of the sandbox.
+                config.agents.codex_daemon && local.is_none() && !preset.sandbox,
             ) {
                 preset.command.insert(1, flag.to_owned());
             }
         }
         if config.agents.claude_lsp
-            && program == termos_devkit::cli_agents::Tool::Claude.name()
+            && program == Tool::Claude.name()
             && let Some(plugin) = claude_servers(paths, &here)
         {
             // As one word: before 2.1.76 the option took every word after
@@ -1188,7 +1193,13 @@ fn external_command(
     }
     // Its conversations and a renewed sign-in are kept there.
     preset.write_paths.extend(own.clone());
-    let claude = program == termos_devkit::cli_agents::Tool::Claude.name();
+    // Also by its whole path, or behind another program by the preset's name:
+    // its settings are run all the same.
+    let file = Path::new(&program).file_stem().and_then(|f| f.to_str());
+    let tool = file
+        .and_then(Tool::from_name)
+        .or_else(|| Tool::from_name(name));
+    let claude = tool == Some(Tool::Claude);
     if claude {
         // Sign-ins of the Console, renewed there.
         let profiles = crate::harness_cmd::anthropic_profiles(home.as_deref());
@@ -1217,47 +1228,78 @@ fn external_command(
     let shared = account
         .map(|a| a.shared(get, home.as_deref()))
         .unwrap_or_default();
+    let dir = match (account, tool) {
+        (Some(a), _) => a.home(get, home.as_deref()),
+        (None, Some(t)) => termos_devkit::accounts::default_home(t, get, home.as_deref()),
+        (None, None) => None,
+    };
+    let window = window_box::Window {
+        preset,
+        caps: &caps,
+        paths,
+        home: home.as_deref(),
+        here: &here,
+        tool,
+        folder: match tool {
+            // Its settings are in a folder of the one that it writes in.
+            Some(Tool::Antigravity) => dir.as_deref().and_then(Path::parent).map(Path::to_owned),
+            _ => dir.clone(),
+        },
+        state: match account {
+            Some(a) => a.claude_settings(get, home.as_deref()),
+            None => termos_devkit::cli_agents::claude_settings(get, home.as_deref()),
+        },
+        account: tool.and_then(|t| {
+            let own = |k: &str| {
+                let all = chosen.iter().flat_map(|l| &l.env);
+                all.rev().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+            };
+            crate::agent_hooks::account_of(t, &|k| own(k).or_else(|| get(k)))
+        }),
+    };
+    let around = window_box::Around::of(&window);
+    if preset.sandbox {
+        around.say(&window);
+    }
+    let read_only = around.read_only();
     let mut place = external::Place {
         workspace: &here,
         home: home.as_deref(),
         private: &private,
         shared: &shared,
+        gate: around.gate(),
+        kept: &read_only,
+        out_of_sight: &around.hidden,
         nested: false,
     };
-    if claude && preset.sandbox && caps.bwrap.is_some() {
-        let dir = match account {
-            Some(a) => a.home(get, home.as_deref()),
-            None => termos_devkit::accounts::default_home(
-                termos_devkit::cli_agents::Tool::Claude,
-                get,
-                home.as_deref(),
+    if claude
+        && preset.sandbox
+        && caps.bwrap.is_some()
+        && dir.is_some_and(|d| termos_harness::claude_sandbox::is_on(&d))
+    {
+        match nests(preset, place, &caps, helper.as_deref()) {
+            Ok(()) => place.nested = true,
+            Err(why) => println!(
+                "termos: Claude Code's own sandbox, which its settings switch on, does not start inside TermOS's ({why}): TermOS's alone holds its commands"
             ),
-        };
-        if dir.is_some_and(|d| termos_harness::claude_sandbox::is_on(&d)) {
-            match nests(preset, place, &caps, helper.as_deref()) {
-                Ok(()) => place.nested = true,
-                Err(why) => println!(
-                    "termos: Claude Code's own sandbox, which its settings switch on, does not start inside TermOS's ({why}): TermOS's alone holds its commands"
-                ),
-            }
         }
     }
-    let argv = external::command_line(preset, args, place, &caps, helper.as_deref())
-        .map_err(|e| anyhow::anyhow!(e))?;
-    if preset.sandbox {
-        println!(
-            "termos: {} ({})",
-            preset.description,
-            caps.describe(termos_core::config::agents::SandboxMode::Auto)
-        );
-    }
-    let mut cmd = std::process::Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
-    if let Some(launch) = &chosen {
-        launch.apply(&mut cmd);
-    }
+    let line = || {
+        external::command_line(preset, args, place, &caps, helper.as_deref())
+            .map_err(|e| anyhow::anyhow!(e))
+    };
+    let set = |cmd: &mut std::process::Command| {
+        if let Some(launch) = &chosen {
+            launch.apply(cmd);
+        }
+        around.apply(cmd);
+    };
     let since = Instant::now();
-    match cmd.status() {
+    // Only where sockets are hidden can one of them go meanwhile.
+    let boxed = preset.sandbox && caps.bwrap.is_some() && caps.masks;
+    let ended = window_box::run(&line, &set, boxed)?;
+    around.over();
+    match ended {
         Ok(s) if s.success() => Ok(ExitCode::SUCCESS),
         Ok(s) => {
             // It never ran: its window would be gone before anybody could
@@ -1270,7 +1312,7 @@ fn external_command(
         }
         Err(e) => {
             eprintln!("termos: cannot start {}: {e}", preset.command[0]);
-            if termos_devkit::cli_agents::Tool::from_name(name).is_some() {
+            if Tool::from_name(name).is_some() {
                 eprintln!("termos: install it with `termos agent install {name}`");
             } else if let Some(url) = preset.install {
                 eprintln!("termos: install {} first: {url}", preset.description);
@@ -1404,6 +1446,16 @@ pub(crate) fn sandbox_command(
             if let Some(h) = caps.refused.as_ref().and_then(|_| hint()) {
                 println!("{h}");
             }
+            // Only Linux has something like it. Last: scripts read the
+            // beginning.
+            if cfg!(target_os = "linux") {
+                match sandbox::limits_calls(helper.as_deref()) {
+                    Ok(()) => println!(
+                        "system calls: limited (perf, rr and other sandboxes do not work in it)"
+                    ),
+                    Err(why) => println!("system calls: not limited ({why})"),
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         SandboxCmd::Run {
@@ -1438,14 +1490,31 @@ pub(crate) fn sandbox_command(
                 keep_env: *keep_env,
                 git_writable: *git,
             };
-            let mut argv = sandbox::wrap(
-                &spec,
-                &caps,
-                termos_core::config::agents::SandboxMode::Auto,
-                helper.as_deref(),
-                command,
-            )
-            .map_err(|e| anyhow::anyhow!(e))?;
+            let line = || {
+                sandbox::wrap(
+                    &spec,
+                    &caps,
+                    termos_core::config::agents::SandboxMode::Auto,
+                    helper.as_deref(),
+                    command,
+                )
+                .map_err(|e| anyhow::anyhow!(e))
+            };
+            // A check is not to fail because some program ended just now. The
+            // server does the same for a plugin, whose process this becomes.
+            if cfg!(target_os = "linux") && caps.bwrap.is_some() && caps.masks && keep.is_empty() {
+                let ended = window_box::run(&line, &|_| {}, true)?;
+                let status = ended.context("cannot run bubblewrap")?;
+                #[cfg(unix)]
+                let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+                #[cfg(not(unix))]
+                let signal = None;
+                let code = status.code().or(signal.map(|s: i32| 128 + s));
+                return Ok(ExitCode::from(
+                    code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1),
+                ));
+            }
+            let mut argv = line()?;
             // Paths to keep reachable inside hidden folders (the session
             // socket for sandboxed plugins): bound again after the hiding.
             if caps.bwrap.is_some() && !keep.is_empty() {

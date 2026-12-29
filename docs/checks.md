@@ -110,6 +110,9 @@ run in, with one difference: they have a network of their own.
   finds only itself there: not the internet, not the servers on your computer,
   and not Docker.
 - **Nothing stays:** what they started ends with them.
+- **Profilers** (`perf`, `rr`), containers and other sandboxes
+  [do not work in it](agents.md#the-sandbox). A check that needs one needs
+  `--no-sandbox`.
 - **Variables:** `CI=true`, `LANGUAGE=en` (TermOS reads what they say), and none
   that look like a secret.
 

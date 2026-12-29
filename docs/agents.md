@@ -496,6 +496,23 @@ Inside it, TermOS adds a **Landlock** ruleset: writes only beneath the
 writable folders, no TCP without the network, no signals to or abstract
 sockets of processes outside.
 
+It also refuses some calls to the system's kernel (**seccomp**): those that type
+into your terminal, read the kernel's keyring, load code into the kernel, make
+namespaces and mounts, or open unusual sockets. What you may notice:
+
+| In the sandbox | What happens |
+| --- | --- |
+| `perf`, `cargo flamegraph`, `rr` | "Operation not permitted". They suggest changing a setting of the kernel; that does not help here |
+| containers, bubblewrap, `unshare`, Chromium's own sandbox | they do not start. Give Chromium `--no-sandbox` |
+| 32-bit programs on a 64-bit PC | most cannot open sockets, not even to themselves |
+| 32-bit programs on a 64-bit ARM board | they end at once: "Bad system call" |
+| io_uring | refused; most programs go on without it |
+
+gdb, lldb, strace, valgrind and the compilers' sanitizers work. To profile, run the
+command yourself in a pane. For an agent, `sandbox = "off"` in its profile takes the
+whole sandbox away, and every command asks. Around a Claude Code whose own sandbox is
+switched on, namespaces and mounts stay allowed: it needs them.
+
 ```sh
 termos sandbox status                  # what this machine offers
 termos sandbox run -- make test        # a command in the sandbox, this folder writable
@@ -504,7 +521,9 @@ termos sandbox run --git -- git commit -am x   # .git writable for this one
 ```
 
 Install bubblewrap (`apt install bubblewrap`, `dnf install bubblewrap`). Before
-version 0.5.0 it cannot hide sockets; `termos sandbox status` says so. A `bwrap`
+version 0.5.0 it cannot hide sockets; `termos sandbox status` says so. Its last line
+says whether calls to the kernel are limited: some old or small kernels cannot do that,
+and commands then run without this part. A `bwrap`
 in a git checkout, below the folder TermOS was started in, or in a folder that is
 on your `PATH` without its full path, is not used: an agent could have put it
 there.
@@ -1111,14 +1130,87 @@ command = ["my-agent", "--tui"]
 description = "My agent"
 ```
 
-In the sandbox they keep their environment (their own keys) but see the system
-read-only, can write only the workspace and their own settings folders, and do not
-see your other credentials and accounts, nor what TermOS keeps of your other work:
-conversations, recordings, saved sessions, its log, followed pull requests and where
-you are signed in. So `termos pr status` cannot tell them anything there: `gh`'s
-sign-in is hidden, too. TermOS's own tools only read there (list,
-read and wait for panes): what they do is written to an audit log, which the sandbox
-cannot write. `termos agent presets` lists them.
+`termos agent presets` lists them.
+
+### In the sandbox
+
+With `sandbox = true`, on Linux, the CLI keeps its environment (its own keys) and:
+
+- **can write** the project's folder, its own settings folder and `write-paths`;
+- **does not see** your other credentials and accounts, nor what TermOS keeps of
+  your other work: conversations, recordings, saved sessions, its log, followed pull
+  requests and where you are signed in;
+- **does not reach the programs of your desktop.** The runtime folder and the
+  sockets that programs listen on are hidden, for behind them any program can be
+  started outside;
+- **cannot control TermOS.** It has [an endpoint of its own](sessions.md#from-a-sandboxed-window)
+  there: its window shows what it does and asks you, and it can read other panes, with
+  keys masked, as far as `[agents.termos-mcp] deny` lets it. It cannot open a
+  pane, type into one, or read the clipboard. (It can copy to it, as any program in a
+  terminal can: look at what you paste.)
+
+**What runs later, outside, is read-only:** hooks, rules, skills, commands, plugins,
+the scripts that the CLI's settings name, and its instructions for every project; also
+where one of these is a link into that folder or into the project. Claude Code's
+settings are, too: change them (`/config`, `/hooks`, `/mcp`) in a window without the
+sandbox. So are TermOS's own settings, whose folder can be in your project. Codex and
+Gemini CLI keep your answers and their settings in one file, so that one stays
+writable. When the window has ended, TermOS compares the CLI's files and tells you when
+something changed in what it starts, allows or follows. It puts nothing back: you may
+have done it.
+
+**What the CLI's other windows have at work** is out of sight: the scripts and helper
+programs that a Claude Code or a Codex outside runs its commands with.
+
+**So this does not work in there:**
+
+- a commit, and taking back an agent's turn ([undo.md](undo.md)): `.git` is read-only;
+- keys from an ssh-agent or GPG, and sign-ins from the desktop's keyring (Codex keeps
+  those of MCP servers there where it can, Gemini CLI its key);
+- opening a page in your browser, pasting a picture, sound, the connection to your
+  editor;
+- sessions in the background: they end with the window. A window of the command center
+  for one of Claude Code's runs outside the sandbox, as that session does, and says so;
+- Codex's "don't ask again" for a command: it says that it could not save the rule, and
+  runs the command this once;
+- `termos pr status`, as `gh`'s sign-in is hidden, and the tools of TermOS's MCP server
+  that change something: they need its audit log.
+
+**To let one thing in,** name it in `write-paths`. The list takes the place of the
+default one, so repeat the CLI's own folders:
+
+```toml
+[agents.external.claude]
+sandbox = true
+write-paths = ["~/.claude", "~/.claude.json", "/run/user/1000/pulse/native"]   # sound
+```
+
+What is beside it stays hidden. Think about what is behind a socket first: an
+ssh-agent's lets the CLI use your keys, and Wayland's shows it the clipboard and on some
+desktops types for you. `bus`, `systemd`, Docker's and TermOS's own start any
+program: with one of these there is no sandbox. A file of the CLI's named here can be
+written again, such as `~/.claude/settings.json`.
+
+**What it does not hold:**
+
+- **The project itself.** What the CLI writes there can run later outside: `.claude/`,
+  `.codex/`, `.mcp.json`, a Makefile, a repository that it makes itself. Look at the changes first. In your home folder
+  everything is the project, `~/.bashrc` too: the window warns you.
+- **The network,** which is on: what the CLI can read, it can send, and it reaches
+  servers on this computer (`127.0.0.1`).
+- **Sockets** that are made after the window has started, in a folder that is not hidden,
+  those in the project's folder, and before Linux 6.12 those without a file (X11).
+- **Its memory and conversations:** the CLI can change the older ones, too, and a window
+  outside the sandbox can go on with them.
+- **Aider, opencode and CLIs of your own:** what they run from their settings folders is
+  neither read-only nor compared. Of Antigravity CLI TermOS only knows its MCP servers
+  and hooks.
+- **Without bubblewrap** (Ubuntu since 24.04 does not let it start, see
+  [above](#the-sandbox)) the window starts all the same, with Landlock alone, and says so
+  in the session: the CLI cannot change other files then, but it can read your keys and
+  control TermOS. With neither, and on macOS, it runs without a sandbox and says that.
+
+**More about it:**
 
 - **A window of another account** writes in that account's folder instead of the
   default one, which it does not see, apart from the settings and skills the two
@@ -1127,7 +1219,8 @@ cannot write. `termos agent presets` lists them.
 - **Claude Code's own sandbox** can start inside this one when your settings for
   Claude Code switch it on (`sandbox.enabled`). TermOS then leaves out its rules
   from inside (Landlock) for files, with which it could not start. When it cannot
-  start in there at all, the window says so.
+  start in there at all, the window says so. What is read-only is no wall then, as a
+  program inside can move it aside. TermOS notices it when the window has ended.
 
 ## Limits
 

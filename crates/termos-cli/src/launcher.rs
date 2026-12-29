@@ -71,6 +71,7 @@ pub(crate) struct Windows {
     pub(crate) journal: Arc<Journal>,
     pub(crate) list: Agents,
     pub(crate) answers: crate::answers::Answers,
+    pub(crate) paths: termos_core::paths::Paths,
     /// The model that is being downloaded: it outlives the start page.
     pub(crate) downloads: termos_center::downloads::Downloads,
 }
@@ -327,6 +328,10 @@ impl Launcher for Windows {
         }
     }
 
+    fn boxes_ended(&self, record: Option<&str>) -> Vec<String> {
+        crate::window_box::ended(&self.paths, record)
+    }
+
     fn note_answer(&self, row: &Row, answer: Answer) -> Result<(), String> {
         self.answers.note(row, answer)
     }
@@ -415,6 +420,7 @@ mod tests {
             agents: AgentLauncher::new(None, Some(at("config.toml")), None),
             answers: crate::answers::Answers::new(paths.state_dir.clone(), Arc::clone(&journal)),
             journal,
+            paths: paths.clone(),
             list,
             downloads: termos_center::downloads::Downloads::default(),
         };

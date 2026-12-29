@@ -23,6 +23,7 @@ pub(super) fn command_line(
         spec,
         binds,
         cli,
+        first,
         argv,
         ..
     } = *job;
@@ -31,6 +32,9 @@ pub(super) fn command_line(
         "--die-with-parent".into(),
         "--unshare-all".into(),
     ];
+    if first {
+        v.push("--as-pid-1".into());
+    }
     if cli.is_some_and(|c| c.headless) {
         // It could type into the terminal TermOS was started from.
         v.push("--new-session".into());
