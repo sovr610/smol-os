@@ -2,7 +2,7 @@
 
 TermOS installs the way other programs do: a package for your system, or
 the release's download. Every channel takes the same binary from the same
-signed release (D-125, D-126).
+release (D-125, D-126).
 
 > New in M13g. The `.deb` and `.rpm` are built and installed in CI with
 > each release; Homebrew, Scoop, winget, the AUR and Nix are filled in and
@@ -42,6 +42,11 @@ termos man > ~/.local/share/man/man1/termos.1
 
 PowerShell and elvish completions come the same way (`termos completions
 powershell`, `elvish`).
+
+**On Linux, install bubblewrap too:** `sudo apt install bubblewrap` or `sudo dnf install
+bubblewrap`. Without it agents, checks and plugins have half a [sandbox](sandbox.md) or
+none. The [harness](harness.md#claude-codes-sandbox) also wants `socat` for Claude Code.
+macOS and Windows have what TermOS needs.
 
 **TermOS as the whole system** (a PC, an Arm machine or a Raspberry Pi) is
 an image, not a package: see [bare-metal.md](bare-metal.md). Images update

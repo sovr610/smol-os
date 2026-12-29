@@ -29,6 +29,11 @@ is on the clipboard.
 
 You can use more than one, and add another later.
 
+**What can it do on my computer?** TermOS's own agent asks before it runs a command, and
+its commands run in a [sandbox](sandbox.md) where your system has one. Claude Code, Codex,
+Gemini and Antigravity ask by their own rules; TermOS can put them in a sandbox when you
+[switch it on](sandbox.md#switching-it-on-and-off).
+
 ## Claude Code, Codex, Gemini or Antigravity
 
 Each line says how the program stands here: not installed, not signed in, or

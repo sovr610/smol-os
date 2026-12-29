@@ -41,7 +41,7 @@ network = false                 # reach the network from the sandbox
 ```
 
 A plugin that needs a key from your environment names it, before `[permissions]`:
-`env = ["WEATHER_API_KEY"]`. Other variables whose names look like a secret's
+`env = ["WEATHER_API_KEY"]` (by default none). Other variables whose names look like a secret's
 (`…KEY…`, `…TOKEN…`, `SSH_AUTH_SOCK`) are kept from it, in the sandbox or not; the
 server log says which. TermOS before this version refuses a manifest with `env`.
 
@@ -225,6 +225,8 @@ The test suite runs a fuller version:
 
 ## The sandbox
 
+[What is protected on your system](sandbox.md) has it in a minute, also for agents.
+
 On Linux and macOS, plugins run in the same sandbox as agents' commands (see
 [agents.md](agents.md#the-sandbox)); on Linux when bubblewrap or Landlock is
 available:
@@ -288,17 +290,17 @@ What works, and what does not:
 
 **Where it cannot be had,** the plugin runs without a sandbox, as before, and TermOS
 says why: Python from the Microsoft Store, a folder of another user's, a system that
-allows no containers. `plugin.list` then says `none`. A plugin that ends at once in
-its container leaves the reason in the server log.
+allows no such sandbox. `plugin.list` then says `none`. A plugin that ends at once in
+its sandbox leaves the reason in the server log.
 
-**A plugin that has run in its container is not started without one** later: it could
+**A plugin that has run in its sandbox is not started without one** later: it could
 have broken that itself. TermOS says why. To let it run all the same, take it off the
-list, save, and put it back.
+list, save, put it back and save again.
 
 ### Without it
 
-`[plugins] sandbox = false` turns the sandbox off: plugins then run
-without one. `TERMOS_PLUGIN_DATA` is set (and the folder made) either
+`[plugins] sandbox = false` turns the sandbox off (`true` is the default): plugins that
+start from then on run without one. `TERMOS_PLUGIN_DATA` is set (and the folder made) either
 way. On Windows what they have started still ends with them, and what was opened to
 them before stays so until `termos sandbox reset`.
 

@@ -1706,7 +1706,7 @@ fn render_confirm(
             ));
             if *network {
                 body.push(Line::from(Span::styled(
-                    "with network access (the sandbox shares this machine's network)".to_owned(),
+                    "with network access: what it reads, it can send away".to_owned(),
                     fg(theme, |c| c.warn),
                 )));
             }

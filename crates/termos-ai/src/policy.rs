@@ -34,6 +34,17 @@ impl ToolClass {
             Self::Mcp => "mcp",
         }
     }
+
+    /// The same in a sentence.
+    fn doing(self) -> &'static str {
+        match self {
+            Self::Read => "reading files",
+            Self::Write => "changing files",
+            Self::Command => "running commands",
+            Self::Network => "using the network",
+            Self::Mcp => "using MCP servers",
+        }
+    }
 }
 
 /// What a tool call is about to do.
@@ -428,12 +439,12 @@ impl Policy {
 
 fn by_rule(rule: Rule, class: ToolClass) -> Decision {
     match rule {
-        Rule::Allow => Decision::Allow(format!("the profile allows {}", class.name())),
+        Rule::Allow => Decision::Allow(format!("the profile allows {}", class.doing())),
         Rule::Ask => Decision::Ask {
-            why: format!("the profile asks before {}", class.name()),
+            why: format!("the profile asks before {}", class.doing()),
             remember: true,
         },
-        Rule::Deny => Decision::Deny(format!("the profile denies {}", class.name())),
+        Rule::Deny => Decision::Deny(format!("the profile denies {}", class.doing())),
     }
 }
 

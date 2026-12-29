@@ -122,6 +122,11 @@ jobs:
       # matters most on the platform nobody tests locally.
       - name: test
         run: cargo test --workspace --all-features --locked --no-fail-fast
+      # What a plugin in its container finds of the clipboard and others is on
+      # stdout only: nobody promises it (D-170).
+      - name: What a plugin's sandbox lets through (Windows)
+        if: runner.os == 'Windows' && !cancelled()
+        run: cargo test --workspace --all-features --locked --test plugin_container -- --nocapture --test-threads=1
       - name: smoke
         run: cargo run --locked -p termos-cli -- --version
       # Releases also ship Intel macOS (release.yml), whose cfg combinations

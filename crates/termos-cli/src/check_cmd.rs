@@ -346,7 +346,12 @@ fn introduce(
         }
         return;
     }
-    say.line("termos: in the sandbox: they write in this checkout only, and have no internet");
+    say.line(if caps.appcontainer {
+        // There is one container, and what it was given stays.
+        "termos: in the sandbox: they write in this checkout and in projects where an agent or checks ran before, and have no internet"
+    } else {
+        "termos: in the sandbox: they write in this checkout only, and have no internet"
+    });
     if first {
         say.line(
             "termos: they can change files here that git ignores too (a .env, a local database)",

@@ -842,7 +842,7 @@ fn a_server_that_the_user_named_has_a_door() {
 
     let status = f.command(TERMOS).args(["harness", "status"]).output();
     let status = String::from_utf8_lossy(&status.expect("termos").stdout).into_owned();
-    let words = "in TermOS's sandbox, with 4 addresses of its own and 5 of yours";
+    let words = "in TermOS's sandbox; it reaches 4 addresses that it needs and 5 that you allowed";
     assert!(status.contains(words), "{status}");
     assert_eq!(f.copies(), 0);
 }

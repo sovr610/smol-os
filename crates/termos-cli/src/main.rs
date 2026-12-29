@@ -305,7 +305,7 @@ enum Cmd {
         #[command(subcommand)]
         action: agents::AuditCmd,
     },
-    /// The sandbox agents' commands run in.
+    /// The sandbox for agents' commands, checks and plugins (docs/sandbox.md).
     Sandbox {
         #[command(subcommand)]
         action: agents::SandboxCmd,

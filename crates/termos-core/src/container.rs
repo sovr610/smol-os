@@ -147,7 +147,7 @@ mod sys {
         let hr = unsafe { DeriveAppContainerSidFromAppContainerName(wide.as_ptr(), &raw mut sid) };
         if hr < 0 {
             return Err(io::Error::other(format!(
-                "Windows has no container for it ({hr:#x})"
+                "Windows has no sandbox for it ({hr:#x})"
             )));
         }
         let mut text: *mut u16 = std::ptr::null_mut();

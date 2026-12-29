@@ -60,7 +60,7 @@ profiles.
 │   ? edit src/lib.rs                                                   │
 │ ───────────────────────────────────────────────────────────────────── │
 │ Allow? edit src/lib.rs                                                │
-│ It asks because the profile asks before write.                        │
+│ It asks because the profile asks before changing files.               │
 │ -    a - b                                                            │
 │ +    a + b                                                            │
 │ y allow · a allow for this session · n refuse · Esc stop the turn     │
@@ -460,6 +460,9 @@ of an MCP server. Of those it sees the start. They are kept with
 
 ## The sandbox
 
+[What is protected on your system](sandbox.md) says the most important in a minute, also
+how to switch it on and off. Here are the details for the commands of TermOS's agent.
+
 On Linux, `run_command` runs under **bubblewrap** ([macOS](#on-macos) and
 [Windows](#on-windows) have their own):
 
@@ -564,8 +567,8 @@ Without bubblewrap, Landlock alone still confines writes and blocks TCP, but
 reads are not hidden and UDP is not blocked, so every command asks. Without
 either (kernels before 5.13) commands run as they are and every one
 asks, with a warning in the window. `sandbox = "required"` refuses to run
-commands without a sandbox; `sandbox = "off"` runs them unconfined (they still
-ask as the profile says).
+commands without a sandbox; `sandbox = "off"` runs them without one, and every one
+asks then, too.
 
 ### On macOS
 
@@ -590,13 +593,15 @@ Commands run under **Seatbelt**, macOS's own sandbox. There is nothing to instal
 | In the sandbox | What happens |
 | --- | --- |
 | `ps`, `sudo` and other programs with rights of their own | they do not start |
-| `swift build`, Homebrew, Bazel, Nix | they make a sandbox themselves, and macOS starts none inside another. Give `swift build` `--disable-sandbox`; the one of Xcode 27 fails all the same |
+| `swift build`, Bazel, Nix | they make a sandbox themselves, and macOS starts none inside another. Give `swift build` `--disable-sandbox`; the one of Xcode 27 fails all the same, as it wants `/tmp`. `swiftc` works |
+| Homebrew | answers questions (`brew --version`), but installs nothing: its folder is outside the project |
 | `docker`, `podman`, `colima` | they do not reach their virtual machine |
 | `git push`, `ssh` | no key and no password, also with the network: `~/.ssh`, the ssh-agent and the keychain are closed |
 | a signed commit (`commit.gpgsign`) | fails, as the keys are closed. `git commit --no-gpg-sign` works |
-| `pbcopy`, `pbpaste`, `open` | nothing is copied or opened |
+| `pbcopy`, `pbpaste`, `open` | nothing is copied, pasted or opened |
 | a development server | needs the network, also for `127.0.0.1` |
-| `xcodebuild`, the simulator | not tried. They write in `~/Library/Developer` and need other programs, so expect them to fail |
+| the simulator (`xcrun simctl`) | is out of reach |
+| `xcodebuild` | starts. We have not tried a whole build: it writes in `~/Library/Developer`, so expect it to fail |
 
 Run these yourself in a pane.
 
@@ -615,7 +620,8 @@ Commands run in an **AppContainer**, Windows's own app
 sandbox:
 
 - they read what Windows lets every app read (the system, Program Files)
-  and, of your own files, only the workspace, `write-paths`, and the
+  and, of your own files, only the workspace, `write-paths`, [what was opened
+  before](#what-stays-open-on-windows), and the
   toolchains on your `PATH` inside your profile (`~/.cargo`, mise's data and
   similar, and `~/.rustup`), read-only; the rest of your profile, keys
   included, is out of reach. So is the key for crates.io that lies in `~/.cargo`
@@ -624,18 +630,31 @@ sandbox:
   given for one of them: of `~/.local/bin` only that, not `~/.local`. But a tool in
   `~/.x/bin` brings all of `~/.x`, and with it a key that it keeps there, unless the
   key is one of those named [above](#the-sandbox);
-- they write only the workspace and `write-paths`, and not its `.git`;
-- there is no network unless the call asked for it and you agreed;
+- they write only the workspace, `write-paths` and what was opened before, and not a
+  workspace's `.git`;
+- there is no network unless the call asked for it and you agreed. Then it is the
+  internet: no devices in your own network, and no servers on this computer. A program
+  reaches a server on `127.0.0.1` that itself runs in the sandbox, with or without the network;
 - `termos sandbox run --read DIR` gives another folder, read-only;
-- the windows of agent CLIs with `sandbox = true` run in the same container. What
-  such a window needs, its account's folder and the settings that the account shares
-  with `~/.claude`, the commands of TermOS's own agent can read from then on, too.
+- the windows of agent CLIs with `sandbox = true` run in the same sandbox
+  ([more](#windows-on-windows)).
 
-Windows grants a folder by rewriting the permissions of every file in it, so
-the first command in a big workspace or toolchain takes a while. TermOS keeps
-each grant afterwards; it is for TermOS's own container only, so nothing else
-gains access. `termos sandbox reset` takes every grant back and deletes the
-container. [Plugins](plugins.md#on-windows) have containers of their own.
+| In the sandbox | What happens |
+| --- | --- |
+| node | does not begin with a script by itself, as it may not look at the folders above it: `node --preserve-symlinks --preserve-symlinks-main app.js` does. It does not hear from programs that it starts and waits for them, so `npm` scripts and test runners can hang |
+| Python | works, but not `multiprocessing`, nor `asyncio`'s subprocesses |
+| `git push`, `ssh`, Docker | no key and no way there |
+
+Run these yourself in a pane.
+
+#### What stays open on Windows
+
+Windows opens a folder to the sandbox by rewriting the permissions of every file in
+it, so the first command in a big workspace or toolchain takes a while. TermOS leaves it
+open afterwards. No other program gains anything by that, but **the commands of the next
+project can read and change the projects before it**, as there is one sandbox for all of
+them. `termos sandbox reset` closes everything that was opened.
+[Plugins](plugins.md#on-windows) each have a sandbox of their own.
 
 Commands run on a pseudo-terminal, so colours and progress bars look as they do
 in a pane; the window shows the output as it comes, the model gets it as plain
@@ -681,9 +700,12 @@ mcp-servers = ["files", "tracker", "other"]
 ```
 
 Only servers the profile lists start, when a session starts, and they stop
-with it. Local servers run in the sandbox, like commands. On macOS that refuses
-Unix sockets: name the one that a server needs, such as a database's, in its
-`write-paths`. Their tools appear
+with it. Local servers run in the sandbox, like commands, without the network unless
+`network = true`. `npx` and `uvx` download the server first: start it once in a pane, or
+give it the network and the cache in `write-paths` (`~/.npm`, `~/.cache/uv`). On macOS
+the sandbox refuses Unix sockets: name the one that a server needs, such as a
+database's, in its `write-paths`. On Windows [node](#on-windows) works only in part, and
+servers written for it may not start. Their tools appear
 to the model as `mcp__<server>__<tool>` and follow the `mcp` rule.
 
 The tools go to the model with every request. A server with many of them can take a
@@ -1177,14 +1199,16 @@ Change one or add your own:
 sandbox = true                        # the workspace and write-paths writable
 network = "ask"                       # true (everywhere) | false | "ask" | "record": see below
 hosts = ["crates.io"]                 # where it goes without a question
-write-paths = ["~/.claude", "~/.claude.json"]
+write-paths = ["~/.claude", "~/.claude.json"]   # what it changes besides the project
 
 [agents.external.mine]
 command = ["my-agent", "--tui"]
 description = "My agent"
 ```
 
-`termos agent presets` lists them.
+Without these lines there is no sandbox (`sandbox = false`), `network` is `true` and
+`hosts` is empty; `write-paths` are the CLI's own folders. `termos agent presets` lists
+them all.
 
 ### In the sandbox
 
@@ -1414,6 +1438,23 @@ TermOS's, as on Linux, with these differences:
 - a socket that `write-paths` names is let in, but not one in a folder that it names;
 - what the CLI leaves running when its window closes goes on, in the sandbox, and can
   still write in its folders. TermOS compares the files when the window has ended.
+
+### Windows on Windows
+
+With `sandbox = true` a CLI runs in the [same sandbox](#on-windows) as the commands of
+TermOS's agent. It reads and writes the project, its own settings folder and
+`write-paths`, and cannot control TermOS. Three things are less than on Linux:
+
+- **What it writes into its own settings** (hooks, skills, MCP servers) runs outside the
+  sandbox in the next window without one. This is neither read-only nor compared here.
+- **What was opened for the window stays open:** the account's folder, and the settings
+  that it shares with `~/.claude`. The commands of TermOS's own agent can read and
+  change them from then on, the CLI's sign-in too, until `termos sandbox reset`.
+- **The marks** that say that an agent needs you or has finished do not come from in
+  there, and TermOS's MCP server has no way to TermOS.
+
+With `network = false` the CLI does not reach its own service. `network = "ask"` is not
+possible here.
 
 ## Limits
 

@@ -1161,7 +1161,7 @@ index = "https://raw.githubusercontent.com/sovr610/termos-gallery/main/index.jso
 
 [plugins]
 enabled = []             # plugin directory names under ~/.config/termos/plugins
-sandbox = true           # in the agent sandbox where there is one (Linux, macOS)
+sandbox = true           # each runs in the sandbox where there is one (docs/sandbox.md)
 
 [center]
 # The command center's history: AI usage, tool calls and the machine's load.
@@ -1218,7 +1218,7 @@ summaries = "auto"            # auto | ask | off: a full conversation goes on wi
 # deny-commands = []
 # domains = ["docs.rs"]       # fetch_url; empty: any domain, after asking
 # mcp-servers = []
-# sandbox = "auto"            # auto | required | off
+# sandbox = "auto"            # auto | required | off (docs/sandbox.md)
 # MCP servers, started in the sandbox (command) or reached over HTTP (url).
 # [agents.mcp.files]
 # command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
@@ -1226,8 +1226,9 @@ summaries = "auto"            # auto | ask | off: a full conversation goes on wi
 # [agents.mcp.tracker]        # `termos mcp login tracker` signs in (docs/agents.md)
 # url = "https://mcp.example.com/mcp"
 # External CLI agents in terminal windows (built in: claude, codex, gemini,
-# antigravity, aider, opencode). sandbox = true confines them to the workspace,
-# away from your desktop and from TermOS's own control (docs/agents.md).
+# antigravity, aider, opencode). By themselves they are in no sandbox of TermOS's:
+# sandbox = true confines them to the workspace, away from your desktop and from
+# TermOS's own control (docs/sandbox.md).
 # [agents.external.claude]
 # command = ["claude"]
 # sandbox = true

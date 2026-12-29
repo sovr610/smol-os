@@ -348,6 +348,13 @@ known gaps listed below).
   Windows zip (`conpty.dll` and `OpenConsole.exe` beside `termos.exe`); see
   [graphics.md](graphics.md).
 
+## What is protected
+
+Agents, a project's checks and plugins run in a sandbox where your system has one.
+`termos sandbox status` says what you have, and [sandbox.md](sandbox.md) what that means:
+what is protected on your system, what is not, and what to do when something does not work
+in there.
+
 ## Differences from tmux
 
 - `termos` alone attaches to the session `main`, creating it if needed (like

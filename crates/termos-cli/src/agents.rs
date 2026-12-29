@@ -972,13 +972,7 @@ pub(crate) fn agent_command(
         }
         AgentCmd::Presets => {
             for p in external::presets(&config.agents.external).values() {
-                let sandbox = match (p.sandbox, p.network) {
-                    (false, _) => "not sandboxed",
-                    (true, AgentNetwork::Open) => "sandboxed",
-                    (true, AgentNetwork::Off) => "sandboxed, no network",
-                    (true, AgentNetwork::Ask) => "sandboxed, asks for new addresses",
-                    (true, AgentNetwork::Record) => "sandboxed, addresses written down",
-                };
+                let sandbox = how_it_runs(p);
                 println!(
                     "{:<12} {:<16} `{}` ({sandbox})",
                     p.name,
@@ -1035,6 +1029,25 @@ pub(crate) fn agent_command(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What `termos agent presets` says of the sandbox.
+fn how_it_runs(p: &external::Preset) -> &'static str {
+    let program = p.command.first().map(Path::new);
+    let program = program.and_then(Path::file_stem).and_then(|f| f.to_str());
+    match (p.sandbox, p.network) {
+        (false, _) => "not sandboxed",
+        (true, AgentNetwork::Ask | AgentNetwork::Record) if !cfg!(target_os = "linux") => {
+            "does not start: TermOS can watch its addresses on Linux only"
+        }
+        (true, _) if program.is_some_and(external::keeps_its_own) => {
+            "its own sandbox, for its commands only"
+        }
+        (true, AgentNetwork::Open) => "sandboxed",
+        (true, AgentNetwork::Off) => "sandboxed, no network",
+        (true, AgentNetwork::Ask) => "sandboxed, asks for new addresses",
+        (true, AgentNetwork::Record) => "sandboxed, addresses written down",
+    }
 }
 
 /// `termos agent hosts`: the text for the user.
@@ -1671,6 +1684,8 @@ pub(crate) fn sandbox_command(
             let hint = || sandbox::hint(&|f| std::fs::read_to_string(f).ok());
             if let Some(h) = caps.refused.as_ref().and_then(|_| hint()) {
                 println!("{h}");
+            } else if let Some(how) = caps.advice() {
+                println!("{how}");
             }
             // Only Linux has something like it. Last: scripts read the
             // beginning.
@@ -1782,5 +1797,32 @@ pub(crate) fn sandbox_command(
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `termos agent presets` promises no more than a window then does.
+    #[test]
+    fn a_preset_is_called_what_it_is() {
+        let text = |claude: &str| {
+            format!(
+                "[agents.external.claude]\n{claude}\n[agents.external.gemini]\nsandbox = true\n"
+            )
+        };
+        let of = |claude: &str, name: &str| {
+            let c = Config::parse(&text(claude), Path::new("config.toml")).expect("valid");
+            how_it_runs(&external::presets(&c.agents.external)[name])
+        };
+        assert_eq!(of("sandbox = false", "claude"), "not sandboxed");
+        assert_eq!(of("", "gemini"), "sandboxed");
+        let own = of("sandbox = true", "claude");
+        assert_eq!(own.starts_with("its own"), cfg!(target_os = "macos"));
+        let asks = of("sandbox = true\nnetwork = \"ask\"", "claude");
+        let linux = cfg!(target_os = "linux");
+        assert_eq!(asks == "sandboxed, asks for new addresses", linux);
+        assert_eq!(asks.starts_with("does not start"), !linux);
     }
 }

@@ -17,10 +17,19 @@ You reach TermOS in two ways:
   tools `list_panes`, `read_pane`, `read_output`, `open_pane`, `run_in_pane`,
   `wait_for_pane`, `send_to_pane`, `open_file`, `run_command`, `notify` and
   `copy_to_clipboard`. Prefer these: they work also when your shell is in a
-  sandbox.
+  sandbox of your own.
 - **The `tos` command**, in any shell inside TermOS. `tos --help` lists every
   verb; every `termos` subcommand works through it too. In a sandboxed shell it
-  cannot reach TermOS.
+  may not reach TermOS.
+
+The user can put all of you into TermOS's sandbox. Then only what lists, reads
+and waits for panes works, in both ways; the rest is refused with the reason.
+Tell the user what you need instead of looking for another way.
+
+In such a window TermOS can also stand between you and the network. A connection
+that ends with "403" or "is not allowed yet" may wait for the user, whom TermOS
+asks in the command center (Ctrl+B, then C). Say which address you need and what
+for, go on with something else, and try again after their answer.
 
 ## Long-running programs get their own pane
 

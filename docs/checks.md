@@ -92,7 +92,8 @@ them ([trust.md](trust.md)). Without that they are left out.
 
 The checks run the project's code, with tests an agent may have written a
 minute ago. They run in the [sandbox](agents.md#the-sandbox) agents' commands
-run in, with one difference: they have a network of their own.
+run in, with one difference: they have a network of their own. ([What is protected on your
+system](sandbox.md), in a minute.)
 
 - **Files:** they write in the checkout, but not in its `.git`, in a `/tmp`
   of their own, and in a cache folder that is deleted afterwards. They read the
@@ -149,7 +150,12 @@ The sandbox is [Seatbelt](agents.md#on-macos). It differs in this:
 
 The sandbox is an AppContainer:
 
-- It has no network of its own, so tests that start a server fail there.
+- **Network:** a test can start a server and connect to it on `127.0.0.1`. It does not
+  reach the servers outside, nor the internet.
+- **One sandbox for all projects:** the tests can also change projects in which an agent
+  or checks ran before ([more](agents.md#what-stays-open-on-windows)).
+- **node** works only in part in there ([more](agents.md#on-windows)): its test runners can
+  fail or hang. Such checks need `--no-sandbox`.
 - It does not reach what Gradle, Maven and .NET keep in your user folder
   (`~/.gradle`, `~/.m2`, `~/.nuget`), and nothing can be downloaded. Their checks
   fail there, and need `--no-sandbox`.

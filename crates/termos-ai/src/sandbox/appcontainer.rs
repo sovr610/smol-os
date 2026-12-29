@@ -552,12 +552,12 @@ mod sys {
             let hr = unsafe { DeriveAppContainerSidFromAppContainerName(wname.as_ptr(), &mut sid) };
             if hr < 0 {
                 return Err(io::Error::other(format!(
-                    "cannot find the container ({hr:#x})"
+                    "cannot find the sandbox ({hr:#x})"
                 )));
             }
         } else if hr < 0 {
             return Err(io::Error::other(format!(
-                "cannot make the container ({hr:#x})"
+                "cannot make the sandbox ({hr:#x})"
             )));
         }
         Ok(Sid(sid))

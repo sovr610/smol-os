@@ -62,6 +62,7 @@ That checks the latency, idle-CPU and memory budgets on a release build
 - [docs/tos.md](docs/tos.md): the `tos` command in every pane.
 - [docs/ai-start.md](docs/ai-start.md): the first AI agent: an agent CLI, an API key or a model on your computer.
 - [docs/agents.md](docs/agents.md): AI agents: providers, keys, permissions, the sandbox, audit logs; Claude Code and Codex in TermOS's windows.
+- [docs/sandbox.md](docs/sandbox.md): what is protected on your system and what is not, how to switch it on and off, what to do when something does not work in there.
 - [docs/skills.md](docs/skills.md): what TermOS teaches the coding CLIs that run in it.
 - [docs/installing.md](docs/installing.md): packages for each system, shell completions, moving your settings to another machine.
 - [docs/gallery.md](docs/gallery.md): themes, layouts and widgets to install, signed.

@@ -284,6 +284,8 @@ discard the others with `termos worktree discard NAME --yes`.
 
 ## What the agents may do
 
+(What is protected on your system, in a minute: [sandbox.md](sandbox.md).)
+
 Before the first plan in a repository that brings hooks, MCP servers or
 tasks of its own, TermOS asks whether they may run
 ([trust.md](trust.md)).
@@ -623,6 +625,8 @@ search = { tier = "fast", backends = ["anthropic"] }
   shell or other programs load code from.
 - `claude-env` takes the names of variables, not their values. A test that an agent
   wrote can read them.
+- What stands above for `checks`, `check-…` and `claude-…` is the default, but for
+  `claude-hosts`, `claude-writable` and `claude-env`: these are empty.
 - A route's `backends` list replaces the order for that kind.
 - A task you gave a backend in the window goes only there.
 

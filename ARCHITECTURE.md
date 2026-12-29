@@ -444,7 +444,7 @@ termos-devkit holds all of it; the CLI wires it in, and the desktop reaches it b
 
 ## 11. AI agent runtime (M6; D-058–D-064)
 
-termos-ai holds all of it; the CLI hands the server a launcher for its windows (§4), and `termos secret|agent|audit|sandbox` reach it from the shell. User guide: [docs/agents.md](docs/agents.md).
+termos-ai holds all of it; the CLI hands the server a launcher for its windows (§4), and `termos secret|agent|audit|sandbox` reach it from the shell. User guides: [docs/agents.md](docs/agents.md), and [docs/sandbox.md](docs/sandbox.md) for what is protected on which system.
 
 - **The command center (M10c, D-092, D-093):** sessions record each turn's tokens and cost, each tool decision and their start and end in `termos_core::journal` (one private JSON-lines file per UTC day under `<state>/center/`, numbers and names only, `[center] keep-days`), and are in the list of agents (below) while they run. `termos-center` holds the window (Overview, AI, System, History), its data gathered on its own thread every 2 s while visible (termos-hw, the server's control API, audit chains, the log, the model cache and router, MCP servers, CLI agents) and the sampler thread that records CPU, memory and network every minute (`[center] sample`). User guide: [docs/center.md](docs/center.md).
 

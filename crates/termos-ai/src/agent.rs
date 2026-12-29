@@ -1006,15 +1006,29 @@ async fn wait_for<T>(
 /// The system prompt: TermOS's instructions, then the profile's.
 fn system_prompt(
     workspace: &std::path::Path,
-    sandbox_line: &str,
-    seatbelt: bool,
+    caps: &sandbox::Capabilities,
     profile: &ProfileConfig,
 ) -> String {
-    // macOS has no `/tmp` for one command alone.
-    let tmp = if seatbelt {
-        "temporary files go into $TMPDIR (not /tmp)"
-    } else {
+    let sandbox_line = caps.describe(profile.sandbox);
+    let held = caps.confinement(profile.sandbox);
+    let seatbelt = caps.seatbelt && held == Confinement::Full;
+    // Only bubblewrap makes a `/tmp` for one command alone.
+    let tmp = if caps.appcontainer {
+        "temporary files go into %TEMP%"
+    } else if caps.bwrap.is_some() {
         "/tmp is private"
+    } else {
+        "temporary files go into $TMPDIR (not /tmp)"
+    };
+    let commands = match held {
+        Confinement::Full | Confinement::Partial => format!(
+            "Commands run in a sandbox ({sandbox_line}): the workspace is writable, {tmp}, and there is \
+             no network unless you set network=true on run_command, which the user must approve."
+        ),
+        Confinement::None => format!(
+            "Commands run without a sandbox ({sandbox_line}): they can change every file of the user's, so \
+             keep to the workspace. The user must approve each one; set network=true on those that need it."
+        ),
     };
     let mut s = format!(
         "You are an AI agent in TermOS, a terminal desktop, working on the user's project.\n\
@@ -1022,8 +1036,7 @@ fn system_prompt(
          Look before you change anything; keep changes small and say briefly what you did.\n\
          Every tool call goes through TermOS's permission engine, and the user may approve or refuse it. \
          If a call is refused, do not try to get around the refusal; ask the user instead.\n\
-         Commands run in a sandbox ({sandbox_line}): the workspace is writable, {tmp}, and there is \
-         no network unless you set network=true on run_command, which the user must approve.",
+         {commands}",
         workspace.display(),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -1042,7 +1055,16 @@ fn system_prompt(
             " Without the network no server there can be reached, not on 127.0.0.1 either. What is refused \
              says \"Operation not permitted\": files outside the workspace, Unix sockets (Docker, ssh-agent), \
              the keychain, keys to push or sign with, the clipboard, `open`, ps, and other sandboxes \
-             (Homebrew; `swift build` needs --disable-sandbox, and fails with Xcode 27). Leave these to the user.",
+             (Homebrew; `swift build` needs --disable-sandbox, and fails with Xcode 27), the simulator. \
+             Leave these to the user.",
+        );
+    }
+    if caps.appcontainer && held == Confinement::Full {
+        s.push_str(
+            " No server outside the sandbox can be reached on 127.0.0.1, also with the network. node \
+             needs --preserve-symlinks and --preserve-symlinks-main to begin with a script, and does not \
+             hear from programs that it starts, so npm scripts and test runners can hang. Python's \
+             multiprocessing fails. Leave these to the user.",
         );
     }
     if let Some(extra) = profile
@@ -1280,9 +1302,7 @@ impl Session {
             shared.error(p.clone());
         }
         let workspace = policy.workspace.clone();
-        let seatbelt =
-            caps.seatbelt && profile.sandbox != termos_core::config::agents::SandboxMode::Off;
-        let mut system = system_prompt(&workspace, &sandbox_line, seatbelt, &profile);
+        let mut system = system_prompt(&workspace, &caps, &profile);
         match &launch.headless {
             Headless::Off => {}
             Headless::ReadOnly => system.push_str(HEADLESS_NOTE),
@@ -2590,20 +2610,50 @@ mod tests {
     /// agent would then ask to change.
     #[test]
     fn the_agent_is_told_what_the_sandbox_does_not_run() {
-        let said = |sandbox| {
+        use crate::sandbox::{Capabilities, Landlock};
+        let said = |caps: &Capabilities, sandbox| {
             let profile = ProfileConfig {
                 sandbox,
                 ..ProfileConfig::default()
             };
-            system_prompt(std::path::Path::new("/ws"), "a line", false, &profile)
-                .contains("do not change system settings")
+            system_prompt(std::path::Path::new("/ws"), caps, &profile)
         };
-        assert_eq!(said(SandboxMode::Auto), cfg!(target_os = "linux"));
-        assert!(!said(SandboxMode::Off));
-        let ws = std::path::Path::new("/ws");
-        let on = |seatbelt| system_prompt(ws, "a line", seatbelt, &ProfileConfig::default());
-        assert!(on(false).contains("/tmp is private") && !on(false).contains("$TMPDIR"));
-        assert!(on(true).contains("$TMPDIR (not /tmp)") && !on(true).contains("is private"));
-        assert!(on(true).contains("--disable-sandbox"));
+        let none = Capabilities::none();
+        let bubblewrap = Capabilities {
+            bwrap: Some("/usr/bin/bwrap".into()),
+            ..none.clone()
+        };
+        let settings = "do not change system settings";
+        let auto = said(&bubblewrap, SandboxMode::Auto);
+        assert_eq!(auto.contains(settings), cfg!(target_os = "linux"));
+        assert!(auto.contains("/tmp is private") && !auto.contains("$TMPDIR"));
+        let landlock = Capabilities {
+            landlock: Landlock::Full,
+            ..none.clone()
+        };
+        let part = said(&landlock, SandboxMode::Auto);
+        assert!(part.contains("in a sandbox (") && part.contains("$TMPDIR (not /tmp)"));
+        // Nothing is called a sandbox where there is none.
+        for text in [
+            said(&bubblewrap, SandboxMode::Off),
+            said(&none, SandboxMode::Auto),
+        ] {
+            assert!(text.contains("Commands run without a sandbox ("), "{text}");
+            assert!(!text.contains("run in a sandbox"), "{text}");
+        }
+        assert!(!said(&bubblewrap, SandboxMode::Off).contains(settings));
+        let seatbelt = Capabilities {
+            seatbelt: true,
+            ..none.clone()
+        };
+        let mac = said(&seatbelt, SandboxMode::Auto);
+        assert!(mac.contains("$TMPDIR (not /tmp)") && !mac.contains("is private"));
+        assert!(mac.contains("--disable-sandbox"));
+        let appcontainer = Capabilities {
+            appcontainer: true,
+            ..none
+        };
+        let windows = said(&appcontainer, SandboxMode::Auto);
+        assert!(windows.contains("%TEMP%") && windows.contains("npm scripts"));
     }
 }

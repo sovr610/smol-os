@@ -82,10 +82,16 @@ impl Tutorial {
             (
                 "Make it yours".to_owned(),
                 format!(
-                    "Settings live in ~/.config/termos/config.toml. Run `termos config default` to see \
+                    "Settings live in {}. Run `termos config default` to see \
                      every option; changes apply as soon as you save.\n\n\
+                     `termos sandbox status` says what is protected here.\n\n\
                      Reopen this tutorial any time with {p} F1, or from the palette (Ctrl+Space, \"tutorial\").\n\n\
-                     Press q to start."
+                     Press q to start.",
+                    if cfg!(windows) {
+                        r"%APPDATA%\termos\config.toml"
+                    } else {
+                        "~/.config/termos/config.toml"
+                    }
                 ),
             ),
         ];

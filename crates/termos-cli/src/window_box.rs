@@ -457,6 +457,9 @@ fn said(w: &Window<'_>, kept: bool, ours: bool) -> (String, bool) {
                 line +=
                     " TermOS does not know what it runs from its own folders: that is not held.";
             }
+            if caps.appcontainer {
+                line += " What it changes in its own settings, such as its hooks, runs outside the sandbox later: TermOS does not look at that on Windows.";
+            }
             (line, !caps.masks && cfg!(target_os = "linux"))
         }
         Confinement::Partial => (
@@ -695,6 +698,15 @@ mod tests {
             "{line}"
         );
         assert!(line.ends_with("read your keys and control TermOS.") && less);
+        let windows = Capabilities {
+            appcontainer: true,
+            ..Capabilities::none()
+        };
+        let (line, _) = said(&windows, &project, false, false);
+        assert!(
+            line.ends_with("TermOS does not look at that on Windows."),
+            "{line}"
+        );
         let (line, less) = said(&Capabilities::none(), &project, false, false);
         assert!(
             line.starts_with("Codex CLI is NOT in a sandbox: ") && less,

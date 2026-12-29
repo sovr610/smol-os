@@ -204,7 +204,7 @@ termos msg server.info
 | `command.run` | `command`, `session?` | runs a named command |
 | `plugin.list` | — | plugins, their windows, commands and widgets, and how well the sandbox holds each |
 | `gate.open` | `pane`, `preset`, `cli`, `folder`, `account?`, `record?` | an endpoint for a sandboxed program in a pane: see [below](#from-a-sandboxed-window). It is there as long as the connection that asked for it, so not with `termos msg` |
-| `agent.reach` | `gate`, `who`, `host`, `port`, `leads_to?`, `is_here?`, `why?` | asks the user whether the program with this gate may go there ([more](agents.md#a-window-that-asks-before-a-new-address)). It answers when they have, with `allow`, `always` or `deny`; no method can. For `termos agent external` |
+| `agent.reach` | `gate`, `who`, `host`, `port`, `leads_to?`, `is_here?`, `why?` | asks the user whether the program with this endpoint (`gate`) may go there ([more](agents.md#a-window-that-asks-before-a-new-address)). It answers when they have, with `allow`, `always` or `deny`; no method can. For `termos agent external` |
 
 `session` is a name or an id (`$1`). Without it, a method acts on the
 session used most recently.
@@ -225,8 +225,8 @@ JSON-RPC errors with these codes:
 ### From a sandboxed window
 
 An agent CLI's window [in the sandbox](agents.md#in-the-sandbox) does not reach the
-session's socket. `termos agent external` opens a gate for it: an endpoint of the
-window's own, which `$TERMOS` names in there. `termos` and `tos` use it by themselves.
+session's socket. `termos agent external` opens an endpoint of the window's own for it
+(`gate.open`), which `$TERMOS` names in there. `termos` and `tos` use it by themselves.
 It answers:
 
 - `pane.list`, `pane.read` and `pane.wait`, for every pane. Keys in what they show are
@@ -238,7 +238,7 @@ It answers:
 - `server.info`, without the path of the session's socket.
 
 Everything else is refused with `-32003`, and it takes no terminal: `tos panes` and
-`tos read 3` work in there, `tos split` does not. The gate goes when the window ends.
+`tos read 3` work in there, `tos split` does not. The endpoint goes when the window ends.
 Windows that were open before an update of TermOS keep the session's socket until you
 close them.
 

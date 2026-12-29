@@ -157,7 +157,7 @@ impl Capabilities {
             }
             (None, Landlock::Full | Landlock::Partial) => {
                 format!(
-                    "sandbox: Landlock only ({missing}): writes confined, reads not hidden; every command asks"
+                    "sandbox: Landlock only ({missing}): commands cannot change your other files, but can read them; every command asks"
                 )
             }
             (None, Landlock::None) if self.refused.is_some() => {
@@ -168,6 +168,16 @@ impl Capabilities {
             }
             (None, Landlock::None) => "no sandbox on this system: every command asks".into(),
         }
+    }
+
+    /// What the user can do for a whole sandbox where bubblewrap is missing.
+    /// (Why one that is there does not start, [`hint`] may know.)
+    pub fn advice(&self) -> Option<&'static str> {
+        let missing = cfg!(target_os = "linux") && self.bwrap.is_none() && self.refused.is_none();
+        missing.then_some(
+            "For a whole one install bubblewrap: `sudo apt install bubblewrap`, `sudo dnf install \
+             bubblewrap` or as your system does it (docs/sandbox.md)",
+        )
     }
 
     /// Why commands cannot be fully confined here, for the question whether
@@ -1435,6 +1445,28 @@ mod landlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who has half a sandbox reads how to have a whole one, and nobody else.
+    #[test]
+    fn what_is_missing_comes_with_advice() {
+        let half = Capabilities {
+            landlock: Landlock::Full,
+            ..Capabilities::none()
+        };
+        let on_linux = cfg!(target_os = "linux");
+        assert_eq!(half.advice().is_some(), on_linux);
+        assert_eq!(Capabilities::none().advice().is_some(), on_linux);
+        let refused = Capabilities {
+            refused: Some("no".into()),
+            ..half.clone()
+        };
+        assert_eq!(refused.advice(), None);
+        let whole = Capabilities {
+            bwrap: Some("/usr/bin/bwrap".into()),
+            ..half
+        };
+        assert_eq!(whole.advice(), None);
+    }
 
     pub(super) fn spec(dir: &Path) -> Spec {
         Spec {

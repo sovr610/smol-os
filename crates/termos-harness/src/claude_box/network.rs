@@ -215,7 +215,7 @@ pub(super) fn describe(rules: &Rules) -> String {
         (Mode::Record, _) => "; its network is only written down (claude-network)".into(),
         (Mode::Listed, yours) => {
             let own = rules.own.needs.len();
-            format!(", with {own} addresses of its own and {yours} of yours")
+            format!("; it reaches {own} addresses that it needs and {yours} that you allowed")
         }
     }
 }
@@ -400,7 +400,7 @@ mod tests {
         );
         assert_eq!(
             describe(&l.rules),
-            ", with 4 addresses of its own and 8 of yours"
+            "; it reaches 4 addresses that it needs and 8 that you allowed"
         );
     }
 

@@ -83,7 +83,7 @@ impl Wanted {
     }
 }
 
-const NOT_HERE: &str = "TermOS has none on this system";
+const NOT_HERE: &str = "TermOS has that one on Linux only";
 const NO_ACCOUNT: &str = "its account's folder is not known";
 
 /// Whether there is anything to say where the box is not used: on a system

@@ -192,7 +192,7 @@ pub fn run(p: &Plugin<'_>) -> i32 {
         }
         Found::At(file) => Ok(file),
         Found::Store(file) => Err(format!(
-            "{} is the Microsoft Store's, which no container can start",
+            "{} is the Microsoft Store's, which cannot start in a sandbox",
             file.display()
         )),
     };
@@ -208,7 +208,7 @@ pub fn run(p: &Plugin<'_>) -> i32 {
             // Windows's own words for "could not begin", such as 0xc0000135
             // for a file that it may not read.
             if code >= 0xc000_0000 {
-                eprintln!("termos sandbox: {first} ended with {code:#x} in its container");
+                eprintln!("termos sandbox: {first} ended with {code:#x} in its sandbox");
             }
             code as i32
         }

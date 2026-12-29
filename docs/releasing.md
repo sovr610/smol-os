@@ -42,6 +42,9 @@ whose signature leads back to your CA (D-078). Make a CA and a signing
 certificate for code signing, and keep `ca.key` somewhere safe and offline:
 with it you can make a new signing certificate later.
 
+Do it in a new folder **outside** the repository, so that no key is ever committed. It
+needs `openssl`, which Linux and macOS have; on Windows use WSL.
+
 ```sh
 openssl req -x509 -newkey rsa:4096 -nodes -days 7300 \
   -subj "/O=TermOS/CN=TermOS update CA" \
@@ -87,8 +90,9 @@ only bundles made with them.
 
 ## Protections on GitHub (once)
 
-Three settings that only the owner of the repository can make (D-163). The
-workflows run without them, but then these doors are open:
+Three settings that only the owner of the repository can make (D-163). Make the first
+before the first tag; it needs the files from above. The
+workflows run without them, but then:
 
 1. The signing key is in reach of everybody who can push a workflow.
 2. An action can be used by a tag, which its owner, or who has taken it over,
@@ -342,7 +346,8 @@ the package channels do not get it.
 4. When everything is built and tested, it waits for you: **Review
    deployments** on the run's page, `release`, **Approve and deploy**. Then it
    signs the update bundles and makes the draft.
-5. Read the draft on GitHub's releases page, then publish it. TermOS
+5. Read the draft on GitHub's releases page. Its text says only how to install: write
+   above it what changes for users, and what may stop working. Then publish it. TermOS
    machines see it the next time someone runs `termos update check`.
 
 If a job fails for a reason outside (the network, a missing secret): **Re-run

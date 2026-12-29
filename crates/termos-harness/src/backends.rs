@@ -511,10 +511,7 @@ fn api_sandbox(api: &ApiContext) -> Result<(), String> {
         Confinement::Partial => {
             Err("bubblewrap does not work here, and Landlock alone hides nothing".into())
         }
-        Confinement::None => Err(match &caps.refused {
-            Some(_) => caps.missing().unwrap_or_default(),
-            None => "TermOS has no sandbox on this system".into(),
-        }),
+        Confinement::None => Err(caps.missing().unwrap_or_default()),
     }
 }
 

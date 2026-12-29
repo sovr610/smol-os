@@ -882,8 +882,8 @@ fn the_appcontainer_confines_writes_reads_and_the_network() {
         "read from the sandbox"
     );
 
-    // No network without --net (AppContainers never reach loopback, so a
-    // public address tells).
+    // No network without --net (AppContainers never reach a server outside on
+    // loopback, so a public address tells).
     let termos = env!("CARGO_BIN_EXE_termos");
     let out = run(&["--", termos, "debug", "connect", "1.1.1.1:443"]);
     assert!(

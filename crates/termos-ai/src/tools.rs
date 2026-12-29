@@ -1926,7 +1926,7 @@ mod tests {
         assert_eq!(
             tb.decide(&call, &SessionApprovals::default()),
             Decision::Ask {
-                why: "the profile asks before write".into(),
+                why: "the profile asks before changing files".into(),
                 remember: true,
             }
         );
