@@ -60,7 +60,6 @@ rustix.workspace = true
 # Seatbelt's probe reads another program's variables, or cannot (D-169).
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
-rustix.workspace = true
 
 # The AppContainer sandbox (D-108).
 [target.'cfg(windows)'.dependencies]

@@ -457,104 +457,88 @@ fn helper_line(helper: &Path, tmp: &Path, keep_env: bool, argv: &[String]) -> Ve
     v
 }
 
-/// The first port that macOS gives a program which asks for any.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-const ANY: u16 = 49152;
-
-/// The TCP ports on which something can listen now.
+/// Which TCP ports somebody listens on now, by two of Apple's programs: `lsof`
+/// knows the user's own servers, `nettop` those of others too. (`netstat` says
+/// nothing since macOS 27, and that all went well.)
 ///
-/// Each is tried, as Apple's `netstat` at times prints nothing and says that
-/// all went well (tried on macOS 15 to 27). Where a port can be taken nobody has
-/// it; it is let go at once, and nobody is spoken to.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// A list counts only if a server of our own is in it, which is there just for
+/// that.
 fn listening() -> std::io::Result<Vec<u16>> {
-    let until = Instant::now() + Duration::from_secs(20);
-    let mut found = Vec::new();
-    for port in 1..=u16::MAX {
-        // Up there most are ends of connections, and a test's own server can
-        // get such a number as soon as that one is over.
-        if patient(until, || is_taken(port))? && (port < ANY || patient(until, || answers(port))?) {
-            found.push(port);
-        }
+    let ours = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let ours = (ours.local_addr()?.port(), ours);
+    let lsof = ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fn"];
+    let nettop = ["-L", "1", "-m", "tcp", "-n", "-x"];
+    let all = listed(ours.0, &mut || said_by("/usr/sbin/lsof", &lsof), of_lsof);
+    let mut all = all.ok_or_else(|| Error::other("`lsof` does not name one of ours"))?;
+    match listed(
+        ours.0,
+        &mut || said_by("/usr/bin/nettop", &nettop),
+        of_nettop,
+    ) {
+        Some(others) => all.extend(others),
+        None => tracing::warn!("`nettop` names no servers: other users' stay open to checks"),
     }
-    Ok(found)
+    all.sort_unstable();
+    all.dedup();
+    all.retain(|p| *p != ours.0);
+    Ok(all)
 }
 
-/// macOS takes back what a socket had only after a while, and has none left
-/// meanwhile: tried on macOS 15 and 27.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn patient<T>(
-    until: Instant,
-    mut once: impl FnMut() -> rustix::io::Result<T>,
-) -> std::io::Result<T> {
-    use rustix::io::Errno;
-    loop {
-        match once() {
-            Err(Errno::NOBUFS | Errno::NOMEM | Errno::MFILE | Errno::NFILE)
-                if Instant::now() < until =>
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            done => return Ok(done?),
-        }
-    }
+/// The ports that `ports` finds in what is said, once `ours` is among them:
+/// three tries.
+fn listed(
+    ours: u16,
+    said: &mut dyn FnMut() -> std::io::Result<String>,
+    ports: fn(&str) -> Vec<u16>,
+) -> Option<Vec<u16>> {
+    (0..3).find_map(|_| Some(ports(&said().ok()?)).filter(|all| all.contains(&ours)))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn is_taken(port: u16) -> rustix::io::Result<bool> {
-    use rustix::io::Errno;
-    use rustix::net::{AddressFamily, SocketType, bind, socket, sockopt};
-    use std::net::Ipv6Addr;
-    // Every address of both kinds: so a port that a program has on a single
-    // one counts. Not by std, which may share a port (`SO_REUSEADDR`).
-    let (s, at) = match socket(AddressFamily::INET6, SocketType::STREAM, None) {
-        Ok(s) => {
-            sockopt::set_ipv6_v6only(&s, false)?;
-            (s, SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
-        }
-        // A computer without IPv6.
-        Err(Errno::AFNOSUPPORT) => (
-            socket(AddressFamily::INET, SocketType::STREAM, None)?,
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
-        ),
-        Err(e) => return Err(e),
+/// What `program` says on stdout, within ten seconds.
+fn said_by(program: &str, args: &[&str]) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut from = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+    let (done, came) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let read = from.read_to_end(&mut all);
+        let _ = done.send(read.map(|_| all));
+    });
+    let all = came.recv_timeout(Duration::from_secs(10));
+    // It has said all, or takes too long.
+    let _ = child.kill();
+    let _ = child.wait();
+    let all = all.map_err(|_| ErrorKind::TimedOut)??;
+    Ok(String::from_utf8_lossy(&all).into_owned())
+}
+
+/// The port at the end of `127.0.0.1:80`, `[::1]:80`, `*:80` or `::1.80`.
+fn port_of(address: &str) -> Option<u16> {
+    address.rsplit_once([':', '.'])?.1.parse().ok()
+}
+
+/// In `lsof -F n`: a line `n*:5432` for each server, and others for the
+/// programs.
+fn of_lsof(text: &str) -> Vec<u16> {
+    let names = text.lines().filter_map(|l| l.strip_prefix('n'));
+    names.filter_map(port_of).collect()
+}
+
+/// In `nettop -L 1`: `12:12:06.8,tcp4 127.0.0.1:5432<->*:*,lo0,Listen,…`.
+fn of_nettop(text: &str) -> Vec<u16> {
+    let port = |line: &str| {
+        let mut fields = line.split(',').skip(1);
+        let (ends, state) = (fields.next()?, fields.nth(1)?);
+        let (_, ends) = ends.split_once(' ').filter(|_| state == "Listen")?;
+        port_of(ends.split_once("<->")?.0)
     };
-    match bind(&s, &at) {
-        Ok(()) => Ok(false),
-        // The second: only the system's own programs may have it.
-        Err(Errno::ADDRINUSE | Errno::ACCESS) => Ok(true),
-        Err(e) => Err(e),
-    }
-}
-
-/// Whether a server is at `port` on this computer. Only a clear no is one.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn answers(port: u16) -> rustix::io::Result<bool> {
-    use rustix::io::Errno;
-    let at = [
-        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
-    ];
-    for a in at {
-        match TcpStream::connect_timeout(&a, Duration::from_millis(200)) {
-            // Both ends got the same number: that is ourselves.
-            Ok(s) if s.local_addr().ok() == s.peer_addr().ok() => {}
-            Ok(_) => return Ok(true),
-            Err(e) => match Errno::from_io_error(&e) {
-                Some(Errno::CONNREFUSED | Errno::ADDRNOTAVAIL | Errno::AFNOSUPPORT) => {}
-                Some(e @ (Errno::NOBUFS | Errno::NOMEM | Errno::MFILE | Errno::NFILE)) => {
-                    return Err(e);
-                }
-                _ => return Ok(true),
-            },
-        }
-    }
-    Ok(false)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn listening() -> std::io::Result<Vec<u16>> {
-    Err(ErrorKind::Unsupported.into())
+    text.lines().filter_map(port).collect()
 }
 
 /// The folder in `all` for the temporary files of commands in `workspace`.
@@ -1232,49 +1216,60 @@ mod tests {
         assert_eq!(text("a\"\\"), r#""a\"\\""#);
     }
 
-    /// macOS has no socket left for a moment; an error that stays is one.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn a_moment_without_sockets_is_waited_for() {
-        use rustix::io::Errno;
-        let soon = || Instant::now() + Duration::from_millis(500);
-        let mut left = 3;
-        let went = patient(soon(), || {
-            left -= 1;
-            if left > 0 { Err(Errno::NOBUFS) } else { Ok(7) }
-        });
-        assert_eq!(went.expect("in the end"), 7);
-        let other = patient(soon(), || Err::<(), _>(Errno::PERM));
-        assert_eq!(other.expect_err("no").kind(), ErrorKind::PermissionDenied);
-        let never = patient(soon(), || Err::<(), _>(Errno::NOBUFS));
-        assert!(never.is_err());
+    fn the_ports_of_servers_are_read() {
+        let lsof = "p712\nf6\nn*:22\np1262\nf3\nn127.0.0.1:49164\nf4\nn[::1]:5432\nnodd\nn*:*\n";
+        assert_eq!(of_lsof(lsof), [22, 49164, 5432]);
+        let nettop = "time,,interface,state,bytes_in,bytes_out,rx_dupe\n\
+            12:12:41.238550,Python.1262,,,0,0,0\n\
+            12:12:41.238550,tcp4 192.0.2.8:49172<->192.0.2.9:443,en0,Established,9022,2761,0\n\
+            12:12:41.238550,tcp4 127.0.0.1:49163<->*:*,lo0,Listen,,,\n\
+            12:12:41.238550,tcp6 ::1.8888<->*.*,lo0,Listen,,,\n\
+            12:12:41.238550,tcp6 *.22<->*.*,,Listen,,,\n\
+            12:12:41.238550,Listen\n";
+        assert_eq!(of_nettop(nettop), [49163, 8888, 22]);
+        assert!(of_nettop("").is_empty() && of_lsof("").is_empty());
     }
 
-    /// Of every kind of address, below and above; not the ends of a connection,
-    /// nor a port that was let go.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// One that says nothing, and that all went well, is not believed.
+    #[test]
+    fn a_list_without_our_own_server_does_not_count() {
+        let mut times = 0;
+        let mut say = |text: &'static str, from: i32| {
+            let mut said = || {
+                times += 1;
+                Ok(if times < from {
+                    "n*:22\n".into()
+                } else {
+                    text.into()
+                })
+            };
+            let all = listed(7, &mut said, of_lsof);
+            (all, std::mem::take(&mut times))
+        };
+        assert_eq!(say("n*:7\nn*:22\n", 0), (Some(vec![7, 22]), 1));
+        assert_eq!(say("n*:7\n", 3), (Some(vec![7]), 3));
+        assert_eq!(say("n*:22\n", 0), (None, 3));
+        let failed = listed(7, &mut || Err(ErrorKind::NotFound.into()), of_lsof);
+        assert_eq!(failed, None);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn who_listens_is_found() {
-        let at = |a: &str| TcpListener::bind(a);
-        let port = |l: &TcpListener| l.local_addr().expect("address").port();
-        let some = ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"].map(at);
-        let some: Vec<TcpListener> = some.into_iter().flatten().collect();
-        assert!(some.len() >= 2);
-        let low = (20_000..40_000).find_map(|p| at(&format!("127.0.0.1:{p}")).ok());
-        let low = low.expect("a free port");
-        // Only its server has a port on which one can listen.
-        let end = TcpStream::connect(some[0].local_addr().expect("address")).expect("connect");
-        let end = end.local_addr().expect("address").port();
-        let gone = port(&at("127.0.0.1:0").expect("bind"));
-
+        let at = ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"].map(TcpListener::bind);
+        let at: Vec<TcpListener> = at.into_iter().flatten().collect();
+        assert!(at.len() >= 2);
         let start = Instant::now();
         let found = listening().expect("the ports");
         println!("{} ports in {:?}", found.len(), start.elapsed());
-        for l in some.iter().chain([&low]) {
-            assert!(found.contains(&port(l)), "{l:?}: {found:?}");
+        for l in &at {
+            let port = l.local_addr().expect("address").port();
+            assert!(found.contains(&port), "{l:?}: {found:?}");
         }
-        assert!(end < ANY || !found.contains(&end), "{end}: {found:?}");
-        assert!(gone < ANY || !found.contains(&gone), "{gone}: {found:?}");
+        // How well each does alone.
+        let nettop = said_by("/usr/bin/nettop", &["-L", "1", "-m", "tcp", "-n", "-x"]);
+        println!("nettop: {:?}", nettop.map(|t| of_nettop(&t)));
     }
 
     #[test]
