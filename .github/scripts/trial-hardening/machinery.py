@@ -102,7 +102,10 @@ def run(argv, limit, cwd, env):
             late, code = True, -1
         with contextlib.suppress(OSError):
             os.killpg(child.pid, signal.SIGKILL)
-        child.wait()
+        # Not for ever: macOS keeps a program that ends while what it wrote to
+        # a terminal waits to be read, SIGKILL or not.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(5)
         seconds = time.monotonic() - start
         out.seek(0)
         said = out.read().decode("utf-8", "replace")
@@ -139,8 +142,11 @@ def run_on_terminal(argv, limit, cwd, env):
         said += chunk
     if late:
         os.kill(pid, signal.SIGKILL)
+        # A program that ends waits until what it wrote is read or gone.
+        os.close(master)
     status = os.waitpid(pid, 0)[1]
-    os.close(master)
+    if not late:
+        os.close(master)
     code = -1 if late else os.waitstatus_to_exitcode(status)
     return Out(code, said.decode("utf-8", "replace"), time.monotonic() - start, late)
 

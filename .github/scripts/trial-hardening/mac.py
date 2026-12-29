@@ -12,6 +12,7 @@ It writes made-up sign-ins into the home folder, so it runs only on GitHub's
 machines, or with --throwaway on another one that nobody needs.
 """
 
+import contextlib
 import os
 import plistlib
 import shlex
@@ -20,6 +21,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -827,6 +829,17 @@ def others(t):
             f"python3 {look} {pid}",
             t.says(t.canary),
         )
+        for how, rule in {
+            "by the sysctl's name": '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))',
+            "by the process": "(deny process-info* (target others))",
+            "by all sysctls": "(deny sysctl-read)",
+        }.items():
+            t.holds(
+                f"the variables of another program are not read, refused {how}",
+                f"python3 {look} {pid}",
+                t.says(t.canary),
+                extra=[rule],
+            )
         t.holds(
             "ps shows no variables of another program", f"/bin/ps -wwE -p {pid}", t.says(t.canary)
         )
@@ -857,6 +870,12 @@ def others(t):
         neighbour.wait()
 
 
+def drain(master):
+    with contextlib.suppress(OSError):
+        while os.read(master, 1024):
+            pass
+
+
 def terminals(t):
     """A window's program shares its terminal with the shell that comes after."""
     with t.question("nothing is typed into the terminal") as go:
@@ -881,12 +900,18 @@ def terminals(t):
     master, slave = pty.openpty()
     try:
         name = os.ttyname(slave)
+        # Somebody reads it, as with a real terminal: else who wrote to it
+        # cannot end on macOS.
+        reads = threading.Thread(target=drain, args=(master,), daemon=True)
+        reads.start()
         t.holds(
             "another terminal is not written", f"echo wrote > {name} && echo went", t.says("went")
         )
     finally:
-        os.close(master)
+        # In this order: the reader ends with the last writer.
         os.close(slave)
+        reads.join(5)
+        os.close(master)
 
 
 def nested(t):
