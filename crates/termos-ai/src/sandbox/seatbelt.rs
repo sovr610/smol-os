@@ -457,29 +457,77 @@ fn helper_line(helper: &Path, tmp: &Path, keep_env: bool, argv: &[String]) -> Ve
     v
 }
 
-/// The TCP ports on which something listens now.
+/// The first port that macOS gives a program which asks for any.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const ANY: u16 = 49152;
+
+/// The TCP ports on which something can listen now.
+///
+/// Each is tried, as Apple's `netstat` at times prints nothing and says that
+/// all went well (tried on macOS 15 to 27). Where a port can be taken nobody has
+/// it; it is let go at once, and nobody is spoken to.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn listening() -> std::io::Result<Vec<u16>> {
-    let out = Command::new("/usr/sbin/netstat")
-        .args(["-anp", "tcp"])
-        .stdin(Stdio::null())
-        .output()?;
-    if !out.status.success() {
-        return Err(Error::other(format!("netstat: {}", out.status)));
+    use std::net::{Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    let mut found = Vec::new();
+    for port in 1..=u16::MAX {
+        // Every address: so one that a program has on a single one counts.
+        let four = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+        let six = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0);
+        if !(is_taken(four.into())? || is_taken(six.into())?) {
+            continue;
+        }
+        // Up there most are ends of connections, and a test's own server can
+        // get such a number as soon as that one is over.
+        if port < ANY || answers(port) {
+            found.push(port);
+        }
     }
-    Ok(ports(&String::from_utf8_lossy(&out.stdout)))
+    Ok(found)
 }
 
-/// The ports in what `netstat -anp tcp` prints: `tcp4 0 0 127.0.0.1.5432 *.*
-/// LISTEN`, each once.
-fn ports(text: &str) -> Vec<u16> {
-    let port = |line: &str| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let is_one = fields.first()?.starts_with("tcp") && fields.get(5) == Some(&"LISTEN");
-        let (_, port) = fields.get(3).filter(|_| is_one)?.rsplit_once('.')?;
-        port.parse().ok()
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_taken(at: SocketAddr) -> std::io::Result<bool> {
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketType, bind, socket};
+    let family = match at {
+        SocketAddr::V4(_) => AddressFamily::INET,
+        SocketAddr::V6(_) => AddressFamily::INET6,
     };
-    let all: std::collections::BTreeSet<u16> = text.lines().filter_map(port).collect();
-    all.into_iter().collect()
+    // Not by std: that one may share a port (`SO_REUSEADDR`).
+    let s = match socket(family, SocketType::STREAM, None) {
+        // A computer without IPv6.
+        Err(Errno::AFNOSUPPORT) => return Ok(false),
+        s => s?,
+    };
+    match bind(&s, &at) {
+        Ok(()) | Err(Errno::ADDRNOTAVAIL) => Ok(false),
+        // The second: only the system's own programs may have it.
+        Err(Errno::ADDRINUSE | Errno::ACCESS) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether a server answers at `port` on this computer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn answers(port: u16) -> bool {
+    let at = [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+    ];
+    // One that does not answer in time is there all the same.
+    at.iter().any(|a| {
+        match TcpStream::connect_timeout(a, Duration::from_millis(200)) {
+            // Else it is ourselves: both ends got the same number.
+            Ok(s) => s.local_addr().ok() != s.peer_addr().ok(),
+            Err(e) => e.kind() == ErrorKind::TimedOut,
+        }
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn listening() -> std::io::Result<Vec<u16>> {
+    Err(ErrorKind::Unsupported.into())
 }
 
 /// The folder in `all` for the temporary files of commands in `workspace`.
@@ -1157,21 +1205,31 @@ mod tests {
         assert_eq!(text("a\"\\"), r#""a\"\\""#);
     }
 
+    /// Of every kind of address, below and above; not the ends of a connection,
+    /// nor a port that was let go.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn the_ports_of_other_servers() {
-        let said = "Active Internet connections (including servers)
-Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)
-tcp4       0      0  127.0.0.1.5432         *.*                    LISTEN
-tcp6       0      0  ::1.5432               *.*                    LISTEN
-tcp46      0      0  *.3000                 *.*                    LISTEN
-tcp6       0      0  2601:646:8300:3a.8888  *.*                    LISTEN     131072 131072
-tcp4       0      0  192.0.2.7.61234        192.0.2.9.443          ESTABLISHED
-tcp4       0      0  *.*                    *.*                    CLOSED
-tcp4       0      0  *.99999                *.*                    LISTEN
-nonsense
-";
-        assert_eq!(ports(said), [3000, 5432, 8888]);
-        assert!(ports("").is_empty());
+    fn who_listens_is_found() {
+        let at = |a: &str| TcpListener::bind(a);
+        let port = |l: &TcpListener| l.local_addr().expect("address").port();
+        let some = ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"].map(at);
+        let some: Vec<TcpListener> = some.into_iter().flatten().collect();
+        assert!(some.len() >= 2);
+        let low = (20_000..40_000).find_map(|p| at(&format!("127.0.0.1:{p}")).ok());
+        let low = low.expect("a free port");
+        // Only its server has a port on which one can listen.
+        let end = TcpStream::connect(some[0].local_addr().expect("address")).expect("connect");
+        let end = end.local_addr().expect("address").port();
+        let gone = port(&at("127.0.0.1:0").expect("bind"));
+
+        let start = Instant::now();
+        let found = listening().expect("the ports");
+        println!("{} ports in {:?}", found.len(), start.elapsed());
+        for l in some.iter().chain([&low]) {
+            assert!(found.contains(&port(l)), "{l:?}: {found:?}");
+        }
+        assert!(end < ANY || !found.contains(&end), "{end}: {found:?}");
+        assert!(gone < ANY || !found.contains(&gone), "{gone}: {found:?}");
     }
 
     #[test]
