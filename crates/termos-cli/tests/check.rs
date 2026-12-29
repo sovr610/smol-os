@@ -481,10 +481,62 @@ class T(unittest.TestCase):
     std::fs::write(root.join("test_net.py"), script).expect("write");
     std::fs::write(root.join("requirements.txt"), "").expect("write");
     let out = env.run_in(&root, &["check"]);
-    let said = text(&out);
+    let mut said = text(&out);
+    #[cfg(target_os = "macos")]
+    if code(&out) != Some(0) {
+        said += &closed_here(&root, port);
+    }
     assert_eq!(code(&out), Some(0), "{said}");
     assert!(said.contains("Ran 4 tests"), "{said}");
     assert!(said.contains("in the sandbox"), "{said}");
+}
+
+/// What the rules for a check say of ports, and what comes of one asked for in
+/// other ways: for the log.
+#[cfg(target_os = "macos")]
+fn closed_here(root: &std::path::Path, port: u16) -> String {
+    use std::path::Path;
+    use std::process::Command;
+    use termos_ai::sandbox::{self, Network, Spec};
+    let helper = Path::new(env!("CARGO_BIN_EXE_termos"));
+    let spec = Spec {
+        workspace: root.to_owned(),
+        writable: Vec::new(),
+        readable: Vec::new(),
+        hidden: Vec::new(),
+        hide_sockets: true,
+        network: Network::Local,
+        cwd: root.to_owned(),
+        keep_env: false,
+        git_writable: false,
+    };
+    let caps = sandbox::probe(Some(helper));
+    let mode = termos_core::config::agents::SandboxMode::Required;
+    let mut out = format!("\n--- port {port}\n");
+    for ask in [
+        format!("python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}), 5)'"),
+        format!("nc -z -w 3 127.0.0.1 {port}"),
+        "python3 -m unittest -v test_net.T.test_this_computers".into(),
+        "python3 -m unittest -v".into(),
+    ] {
+        let inner = ["/bin/sh".to_owned(), "-c".into(), ask.clone()];
+        let argv = sandbox::wrap(&spec, caps, mode, Some(helper), &inner).expect("rules");
+        let rules = argv.iter().find(|a| a.starts_with("(version 1)"));
+        let of_ports = rules.expect("the rules").lines();
+        let of_ports: Vec<&str> = of_ports.filter(|l| l.contains("localhost:")).collect();
+        let ran = Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(root)
+            .output();
+        let ran = ran.expect("sandbox-exec");
+        out += &format!(
+            "{ask}: {}\n{}\n{}\n",
+            ran.status,
+            text(&ran),
+            of_ports.join("\n")
+        );
+    }
+    out
 }
 
 /// `x` in the review window runs them in a window of their own, a second
