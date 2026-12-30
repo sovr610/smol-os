@@ -2504,6 +2504,12 @@ rewrite history.
   - **Gemini CLI did not start in that trial, and the trial called it started:** its message about an untrusted folder has a word that was taken for its first screen. The trial now trusts the folder, takes away `CI`, and counts a window whose program "ended at once" as not started.
 - **Known limits:** Nobody was signed in: work with an account, and a sign-in that is renewed behind the wall, were not seen. What a CLI asks for only after an answer does not show.
 
+## D-175: zbus 5.19.2, and no exception for it any more
+- **Status:** Accepted · 2026-12-30 · supersedes the exception of D-164
+- **Context:** RUSTSEC-2026-0740 and RUSTSEC-2026-0741, published on 2026-12-29: one message can use up gigabytes of memory, end the connection to D-Bus or cause a panic. On the system's bus, where Network and Bluetooth are, any local user can send one.
+- **Decision:** zbus 5.19.2 with zvariant 5.15.2, and at least that in `Cargo.toml`. In `Cargo.lock` only these two and their two helpers change. The exception for RUSTSEC-2026-0724 goes, as the advisory names 5.19.1 now.
+- **Alternatives:** an exception (the fix is there); zbus 6 (keyring 4 cannot take it).
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)
