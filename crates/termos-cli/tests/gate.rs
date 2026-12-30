@@ -341,6 +341,7 @@ done
 try own grep -q KEY "$CODEX_HOME/auth.json"
 w write "$CODEX_HOME/made"
 w usual "$HOME/.codex/made"
+try theirs grep -q KEY "$HOME/.codex/x"
 "#,
     );
     let home = f.env.path().to_owned();
@@ -364,9 +365,14 @@ w usual "$HOME/.codex/made"
     for file in hidden {
         assert_eq!(f.tried(file), "no", "{file}: {said}");
     }
-    for (what, answer) in [("own", "yes"), ("write", "yes"), ("usual", "no")] {
+    for (what, answer) in [("own", "yes"), ("write", "yes")] {
         assert_eq!(f.tried(what), answer, "{what}: {said}");
     }
+    // The folder that it does not use is out of sight: a write there is
+    // refused, or goes into an empty one that ends with the window.
+    assert_eq!(f.tried("theirs"), "no", "{said}");
+    assert!(home.join("codex/made").exists(), "{said}");
+    assert!(!home.join(".codex/made").exists(), "{said}");
 }
 
 #[test]
@@ -1186,13 +1192,15 @@ fn a_socket_that_goes_does_not_keep_the_window_from_starting() {
     if !usable() {
         return;
     }
-    let f = Fixture::with("codex", "", "exit 1", |path| path);
+    // One whose own sandbox is not tried first: the trial would meet it.
+    let f = Fixture::with("claude", "", "exit 1", |path| path);
     let bin = std::fs::read_link(f.env.path().join("bin")).expect("link");
     let open = a_socket_that_goes(&bin, f.env.path());
     let said = both(&f.alone().output().expect("termos"));
     drop(open);
     assert_eq!(read(&f.env.path().join("tries")), "x\n", "{said}");
-    assert!(said.contains("short.sock"), "it did not start: {said}");
+    let socket = f.env.path().join("short.sock").display().to_string();
+    assert!(said.contains(&socket), "it did not start: {said}");
     assert_eq!(f.out().matches("args").count(), 1, "{said}");
 }
 
@@ -1202,17 +1210,20 @@ fn a_socket_that_goes_says_nothing_about_the_inner_sandbox() {
     if !usable() {
         return;
     }
-    let f = Fixture::with("claude", "", "", |path| path);
-    let on = json!({ "sandbox": { "enabled": true } }).to_string();
-    write(&f.env.path().join(".claude/settings.json"), &on);
-    let bin = std::fs::read_link(f.env.path().join("bin")).expect("link");
-    let open = a_socket_that_goes(&bin, f.env.path());
-    let said = both(&f.alone().output().expect("termos"));
-    drop(open);
-    assert_eq!(read(&f.env.path().join("tries")), "x\n", "{said}");
-    // (Root's own reason is another one.)
-    assert!(!said.contains("short.sock"), "{said}");
-    assert_eq!(f.out().matches("args").count(), 1, "{said}");
+    for cli in ["claude", "codex"] {
+        let f = Fixture::with(cli, "", "", |path| path);
+        let on = json!({ "sandbox": { "enabled": true } }).to_string();
+        write(&f.env.path().join(".claude/settings.json"), &on);
+        let bin = std::fs::read_link(f.env.path().join("bin")).expect("link");
+        let open = a_socket_that_goes(&bin, f.env.path());
+        let said = both(&f.alone().output().expect("termos"));
+        drop(open);
+        assert_eq!(read(&f.env.path().join("tries")), "x\n", "{said}");
+        // (Root's own reason is another one.)
+        let socket = f.env.path().join("short.sock").display().to_string();
+        assert!(!said.contains(&socket), "{said}");
+        assert_eq!(f.out().matches("args").count(), 1, "{said}");
+    }
 }
 
 /// Nor a check: `termos sandbox run`, whose status is the command's.

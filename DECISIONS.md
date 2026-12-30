@@ -2504,6 +2504,16 @@ rewrite history.
   - **Gemini CLI did not start in that trial, and the trial called it started:** its message about an untrusted folder has a word that was taken for its first screen. The trial now trusts the folder, takes away `CI`, and counts a window whose program "ended at once" as not started.
 - **Known limits:** Nobody was signed in: work with an account, and a sign-in that is renewed behind the wall, were not seen. What a CLI asks for only after an answer does not show.
 
+## D-174: Codex's own sandbox starts in every window that is in TermOS's
+- **Status:** Accepted by the owner · 2026-12-30 · amends D-166 (Codex windows) and D-171 (the form was only for windows that ask)
+- **Context:** Codex makes a sandbox for each command. In a window with `sandbox = true` and no wall it could not start, because with Landlock's rules for files the kernel refuses every mount. Only TermOS's sandbox held those commands then, and Codex could refuse them or ask before each.
+- **Decision:**
+  - **On Linux with bubblewrap every Codex window in the sandbox has the form that D-171 gave to those that ask,** as Claude Code's has where its settings switch its own sandbox on: of Landlock only the scopes, and the filter for system calls that lets a sandbox be made.
+  - **It is tried first.** Where Codex's sandbox does not start inside, the window keeps the stricter form and says so.
+  - **CI runs a command in the real Codex's sandbox** in such windows, with and without the wall.
+- **Alternatives:** as it was (files firmly read-only, but no sandbox of Codex's own); looking at Codex's settings to see whether it uses one (it can be switched while the window is open).
+- **Known limits:** What is read-only in a folder where Codex may write can be moved aside from inside. TermOS notices it when the window has ended, names it, and gives Codex no task in a plan until the user has looked (D-172). What is hidden stays hidden.
+
 ## D-175: zbus 5.19.2, and no exception for it any more
 - **Status:** Accepted · 2026-12-30 · supersedes the exception of D-164
 - **Context:** RUSTSEC-2026-0740 and RUSTSEC-2026-0741, published on 2026-12-29: one message can use up gigabytes of memory, end the connection to D-Bus or cause a panic. On the system's bus, where Network and Bluetooth are, any local user can send one.

@@ -1468,10 +1468,10 @@ fn external_command(
         walled: None,
     };
     // Codex makes one for each command without being told to, and where it does
-    // not start it runs none. (Its other windows are as they were.)
+    // not start it runs none.
     let own_sandbox = match tool {
         Some(Tool::Claude) => dir.is_some_and(|d| termos_harness::claude_sandbox::is_on(&d)),
-        Some(Tool::Codex) => watched,
+        Some(Tool::Codex) => true,
         _ => false,
     };
     if own_sandbox && preset.sandbox && caps.bwrap.is_some() {

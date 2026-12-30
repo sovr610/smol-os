@@ -505,8 +505,8 @@ while True:
     f.ended();
 }
 
-/// Codex makes a sandbox for each command, with or without a setting: behind the
-/// wall it has to start.
+/// Codex makes a sandbox for each command, with or without a setting: it has to
+/// start, behind the wall and without one. What is hidden stays hidden there.
 #[test]
 fn codex_has_its_own_sandbox_in_there() {
     if !usable() {
@@ -516,22 +516,25 @@ fn codex_has_its_own_sandbox_in_there() {
         eprintln!("skipped: root cannot make a second sandbox in the first");
         return;
     }
-    let f = Fixture::of(
-        "codex",
-        ASK,
-        r#"
+    for network in [ASK, ""] {
+        let f = Fixture::of(
+            "codex",
+            network,
+            r#"
 bwrap --unshare-user --unshare-pid --unshare-net --ro-bind / / --dev /dev true 2> "$PROJ/why" && say inner yes || say inner no
+unshare --user --map-root-user --mount sh -c 'umount -l "$1"; cat "$1/id"' - "$HOME/.ssh" 2> /dev/null | grep -q KEY && say key seen || say key hidden
 want listed listed.example
 "#,
-    );
-    let said = f.alone();
-    assert_eq!(
-        f.got("inner"),
-        "yes",
-        "{said}{}",
-        read(&f.project.join("why"))
-    );
-    assert_eq!(f.got("listed"), OK);
+        );
+        write(&f.env.path().join(".ssh/id"), "KEY");
+        let said = f.alone();
+        let why = read(&f.project.join("why"));
+        assert_eq!(f.got("inner"), "yes", "{network}: {said}{why}");
+        assert_eq!(f.got("key"), "hidden", "{network}: {said}");
+        if network == ASK {
+            assert_eq!(f.got("listed"), OK);
+        }
+    }
 }
 
 /// Rather no window than one that only seems to ask.

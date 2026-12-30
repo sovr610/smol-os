@@ -1308,11 +1308,12 @@ written again, such as `~/.claude/settings.json`.
   default one, which it does not see, apart from the settings and skills the two
   share and the scripts and texts that these can name: these are read-only. Other folders of yours in `write-paths` count there
   too.
-- **Claude Code's own sandbox** can start inside this one when your settings for
-  Claude Code switch it on (`sandbox.enabled`). TermOS then leaves out its rules
-  from inside (Landlock) for files, with which it could not start. When it cannot
-  start in there at all, the window says so. What is read-only is no wall then, as a
-  program inside can move it aside. TermOS notices it when the window has ended.
+- **The CLI's own sandbox** for its commands starts inside this one: Codex's always,
+  Claude Code's when your settings for Claude Code switch it on (`sandbox.enabled`).
+  TermOS then leaves out its rules from inside (Landlock) for files, with which it could
+  not start. What is read-only is no wall then, as a program inside can move it aside.
+  TermOS notices it when the window has ended. What is hidden stays hidden. When the
+  CLI's sandbox cannot start in there at all, the window says so.
 
 ### A window that asks before a new address
 
@@ -1419,9 +1420,7 @@ page that comes back to `localhost`: sign in once in a window without it.
 **What it does not hold.** Nobody looks at what is sent to an address that you allowed.
 Started in your home folder, the CLI can write where other programs run it later,
 outside, and what you allowed for good stands in there, too: start it in a project's
-folder. For Codex TermOS leaves out its rules for files from inside (Landlock), as
-Codex's own sandbox could not start with them: what is read-only is no wall then, as
-[above](#in-the-sandbox).
+folder.
 What the account's settings say of addresses does not count any more when it changed
 while a sandboxed window of Claude Code was open: neither for the next window nor for
 the harness, until it says something else. TermOS names the file; put what is right into

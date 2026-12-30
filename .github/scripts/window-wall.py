@@ -13,6 +13,10 @@ TermOS wrote down (`termos agent hosts`), what was refused and what the user was
 asked. It fails when a window does not start, or when TermOS did not write down
 what the proxy saw.
 
+With Codex, one of its commands runs as well, in Codex's own sandbox in a window
+that is in TermOS's: `codex sandbox`, which asks no server for anything. With
+the wall and without it, it has to start and to hold.
+
 Usage: window-wall.py TERMOS WORK CLI… (claude, codex, gemini)
 What each needs to get past its sign-in is made here, in a home folder of the
 trial's own.
@@ -102,6 +106,7 @@ class Trial:
             for part in ("agents", "mise"):
                 if os.path.isdir(os.path.join(theirs, part)):
                     os.symlink(os.path.join(theirs, part), os.path.join(ours, part))
+        network = f'network = "{network}"' if network else ""
         self.write(".config/termos/config.toml", f"""
 [tutorial]
 show-on-first-run = false
@@ -113,7 +118,7 @@ register = false
 register = false
 [agents.external.{cli}]
 sandbox = true
-network = "{network}"
+{network}
 """)
         self.signs_in()
 
@@ -229,5 +234,24 @@ def one(cli, network):
     return not wrong
 
 
+def commands(network):
+    """A command in Codex's sandbox writes in the project, and not in Codex's own
+    folder, where TermOS's sandbox alone would let it."""
+    t = Trial("codex", network)
+    theirs = os.path.join(t.home, ".codex/made")
+    code, said = t.termos("agent", "external", "codex", "-c", 'sandbox_mode="workspace-write"', "sandbox", "--",
+                          "sh", "-c", f"echo x > made; echo x > '{theirs}'; echo ran")
+    did = os.path.exists(os.path.join(t.project, "made"))
+    held = not os.path.exists(theirs)
+    print(f"::group::codex, a command, network = {network!r}\n{said.strip()}\n(status {code})\n::endgroup::")
+    wrong = [w for w, right in (("did not run", did and "ran" in said), ("was not held", held)) if not right]
+    for w in wrong:
+        print(f"::error title=codex, network = {network!r}::a command in its own sandbox {w}")
+    print(f"codex    command  {'; '.join(wrong) or 'ran, and was held'}", flush=True)
+    return not wrong
+
+
 results = [one(cli, network) for cli in CLIS for network in ("record", "ask")]
+if "codex" in CLIS:
+    results += [commands(network) for network in ("", "ask")]
 sys.exit(0 if all(results) else 1)
