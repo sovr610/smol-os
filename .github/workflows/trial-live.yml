@@ -19,7 +19,7 @@ on:
         options: [both, claude, codex]
         default: both
       cases:
-        description: "Which cases (empty: all), with spaces between"
+        description: "Which cases (empty: all but those that wait 17 minutes), with spaces between"
         default: ""
       version:
         description: "Their version on npm"

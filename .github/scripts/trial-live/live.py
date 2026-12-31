@@ -389,6 +389,7 @@ CLAUDE = {
     "ask-allow-plain": (asking(PLAIN), [("run", wait(0)), SAYS]),
     "ask-deny": (asking(DENY), [("run", wait(0)), SAYS]),
     "ask-wait": (asking(ALLOW, 150), [("run", wait(0)), SAYS]),
+    "ask-long": (asking(ALLOW, 1000), [("run", wait(0)), SAYS]),
     "ask-question": (asking(ALLOW), [QUESTION, SAYS]),
     "no-asker": (c_no_asker, [("run", wait(0)), SAYS]),
     "interrupt": (interrupting("request"), [("run", wait(12)), SAYS]),
@@ -448,7 +449,8 @@ class Codex:
         return self.c.until(right, limit, self.other)
 
     def thread(self, policy="never", sandbox="workspace-write", **more):
-        r = self.call("thread/start", {"cwd": self.c.project, "sandbox": sandbox, "approvalPolicy": policy, **more})
+        # Without `cwd`: with it Codex writes down that the project is trusted.
+        r = self.call("thread/start", {"sandbox": sandbox, "approvalPolicy": policy, **more})
         return ((r or {}).get("result") or {}).get("thread", {}).get("id"), r
 
     def turn(self, thread, text):
@@ -475,6 +477,23 @@ def x_turns(c, program):
     for text in ("the first message", "the second message"):
         x.turn(thread, text)
         c.result(text, ended(x.until("turn/completed")))
+    c.result("its end", c.close())
+
+
+def x_trust(c, program):
+    """Whether it takes a yes for the project's own settings that nobody gave."""
+    x = Codex(c, program)
+    x.begin()
+
+    def settings():
+        with open(x.config, encoding="utf-8") as f:
+            return f.read()
+
+    before = settings()
+    for named in (False, True):
+        _, r = x.thread(**({"cwd": c.project} if named else {}))
+        c.result(f"cwd named: {named}; it works in", ((r or {}).get("result") or {}).get("cwd"))
+        c.result(f"cwd named: {named}; it writes", settings().replace(before, "") or "nothing")
     c.result("its end", c.close())
 
 
@@ -580,11 +599,13 @@ def x_closed(c, program):
 OUTSIDE = {"sandbox_permissions": "require_escalated", "justification": "It needs the network."}
 CODEX = {
     "turns": (x_turns, [SAYS, ("run", wait(0)), SAYS]),
+    "trust": (x_trust, []),
     "steer": (x_steer, [("run", wait(7)), SAYS]),
     "interrupt": (x_interrupt, [("run", wait(10)), SAYS]),
     "asks-accept": (x_asks("accept"), [("run", wait(0), OUTSIDE), SAYS]),
     "asks-decline": (x_asks("decline"), [("run", wait(0), OUTSIDE), SAYS]),
     "asks-wait": (x_asks("accept", 150), [("run", wait(0), OUTSIDE), SAYS]),
+    "asks-long": (x_asks("accept", 1000), [("run", wait(0), OUTSIDE), SAYS]),
     "asks-interrupt": (x_asks(None, interrupt=True), [("run", wait(0), OUTSIDE), SAYS]),
     "asks-never": (x_asks("accept", policy="never"), [("run", wait(0), OUTSIDE), SAYS]),
     "asks-sandboxed": (x_asks("accept"), [("run", "echo x > ../beside"), ("run", wait(0)), SAYS]),
@@ -612,8 +633,10 @@ def main():
             c.end()
         return c.report()
 
+    # The long waits (17 minutes) only by name.
+    names = names or [n for n in cases if not n.endswith("-long")]
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        for text in pool.map(one, names or cases):
+        for text in pool.map(one, names):
             print(text, flush=True)
     sys.exit(1 if broken else 0)
 
