@@ -65,6 +65,11 @@ pub(crate) fn took(d: Duration) -> String {
 
 impl Desktop {
     /// Where `id` is, for messages: `1:api`.
+    /// Where a pane is, for the user, and the folder it works in.
+    pub(crate) fn where_is(&self, id: PaneId) -> (String, Option<std::path::PathBuf>) {
+        (self.place_of(id), self.cwd_of(id))
+    }
+
     pub(super) fn place_of(&self, id: PaneId) -> String {
         self.session
             .workspaces

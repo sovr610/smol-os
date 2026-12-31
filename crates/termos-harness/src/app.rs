@@ -388,7 +388,8 @@ impl HarnessApp {
     }
 
     fn reviewing(&self) -> bool {
-        self.view.phase == Phase::Review
+        // A helper is as its agent asked for it: that is what is said yes to.
+        self.view.phase == Phase::Review && self.view.asked_by.is_none()
     }
 
     fn running(&self) -> bool {
@@ -736,6 +737,13 @@ impl HarnessApp {
                 c.warn,
             ),
             _ if let Some(q) = &self.view.question => (q.title().to_owned(), c.warn),
+            Phase::Review if self.view.approval.is_some() => (
+                format!(
+                    "{} asks for this helper: answer in the command center (a)",
+                    self.view.asked_by.as_deref().unwrap_or("An agent")
+                ),
+                c.warn,
+            ),
             Phase::Idle => (
                 "Say what should be done; a model plans it, you approve the plan.".to_owned(),
                 c.muted,
@@ -1437,6 +1445,7 @@ impl HarnessApp {
                 ("Not now n", Button::NotNow),
                 ("Stop it S", Button::StopAll),
             ],
+            (Phase::Review, _) if self.view.approval.is_some() => &[("Answer a", Button::Answer)],
             (Phase::Review, _) => &[
                 ("Run r", Button::Run),
                 ("Later w", Button::Later),
@@ -1739,7 +1748,9 @@ impl App for HarnessApp {
             KeyCode::Char('K') => return self.act(Button::Up),
             KeyCode::Char('J') => return self.act(Button::Down),
             KeyCode::Char('m') => return self.act(Button::Tell),
-            KeyCode::Char('a') if self.selects(|t| !t.asks.is_empty()) => {
+            KeyCode::Char('a')
+                if self.view.approval.is_some() || self.selects(|t| !t.asks.is_empty()) =>
+            {
                 return self.act(Button::Answer);
             }
             KeyCode::Char('s') => return self.act(Button::Stop),

@@ -15,6 +15,7 @@ use termos_core::config::harness::BackendKind;
 use termos_core::paths::Paths;
 use termos_harness::backends::{ApiContext, Program, Programs};
 use termos_harness::plan::Plan;
+use termos_harness::queue::Plans;
 use termos_harness::runner::{Context, Harness, Phase, RunView, TaskState};
 
 const T: Duration = Duration::from_secs(120);
@@ -61,9 +62,17 @@ fn until(h: &Harness, what: &str, ok: impl Fn(&RunView) -> bool) -> RunView {
     }
 }
 
-#[test]
-#[ignore = "needs the real CLIs: .github/scripts/live-plan.py"]
-fn a_real_one_listens_and_asks() {
+/// A plan of one task for the real one.
+struct One {
+    h: Harness,
+    list: Agents,
+    project: PathBuf,
+    /// Codex's settings, and what was in them.
+    settings: PathBuf,
+    before: String,
+}
+
+fn begins(plans: bool) -> One {
     let who = of("REAL_CLI");
     let (claude, port, python) = (who == "claude", of("REAL_PORT"), of("REAL_PYTHON"));
     // It says where, so that what the CLI keeps can be looked at.
@@ -89,6 +98,8 @@ fn a_real_one_listens_and_asks() {
             env("ANTHROPIC_BASE_URL", &format!("http://127.0.0.1:{port}")),
             env("ANTHROPIC_API_KEY", "fixture-key"),
             env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            // At a limit it would try again for minutes.
+            env("CLAUDE_CODE_MAX_RETRIES", "0"),
         ]
     } else {
         let text = format!(
@@ -105,7 +116,7 @@ fn a_real_one_listens_and_asks() {
         data_dir: at("d"),
     };
     let config = format!(
-        "[harness]\norder = [{who:?}]\nfallback = false\nworktrees = false\nclaude-sandbox = \"off\"\nallow-commands = [\"{python} wait.py 5\"]\n"
+        "[harness]\norder = [{who:?}]\nfallback = false\nworktrees = false\nclaude-sandbox = \"off\"\nallow-commands = [\"{python} wait.py 5\", \"{python} wait.py 1\"]\n"
     );
     let config = Config::parse(&config, Path::new("config.toml")).expect("config");
     let list = Agents::default();
@@ -136,7 +147,7 @@ fn a_real_one_listens_and_asks() {
         data_dir: Some(paths.data_dir.clone()),
         sandbox: None,
         list: Some(list.clone()),
-        plans: None,
+        plans: plans.then(|| Plans::new(&paths.state_dir)),
         journal: None,
         project: project.clone(),
     };
@@ -148,6 +159,60 @@ fn a_real_one_listens_and_asks() {
     .expect("plan");
     h.load(plan).expect("load");
     h.run();
+    One {
+        h,
+        list,
+        project,
+        settings,
+        before,
+    }
+}
+
+/// Both say when the limit resets, and take up the conversation after it.
+#[test]
+#[ignore = "needs the real CLIs: .github/scripts/live-plan.py"]
+fn a_real_one_goes_on_after_its_limit() {
+    let r = begins(true);
+    let paused = |v: &RunView| matches!(v.phase, Phase::Paused { .. });
+    let start = Instant::now();
+    // On Windows Codex asks before its first command.
+    let v = loop {
+        let v = r.h.view.lock().expect("view").clone();
+        if paused(&v) {
+            break v;
+        }
+        let over = matches!(v.phase, Phase::Finished { .. } | Phase::Failed(_));
+        assert!(!over && start.elapsed() < T, "no pause: {}", log(&v));
+        for q in r.list.rows().iter().filter_map(|r| r.question.clone()) {
+            let _ = r.list.answer(q.id(), Answer::Allow);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    println!("{:?}\n{}", v.phase, log(&v));
+    let Phase::Paused { until, waits, .. } = v.phase else {
+        unreachable!("paused");
+    };
+    assert!(waits && until.is_some(), "it did not say when");
+    let session = v.tasks[0].begun.as_ref().and_then(|b| b.session.clone());
+    assert!(session.is_some(), "no conversation to go on with");
+    let over = |v: &RunView| matches!(v.phase, Phase::Finished { .. });
+    let v = self::until(&r.h, "the end", over);
+    println!("{}", log(&v));
+    assert_eq!(v.tasks[0].state, TaskState::Done, "{:#?}", v.tasks[0]);
+    assert_eq!(v.tasks[0].session, session);
+    assert!(r.project.join("waited-1").exists());
+}
+
+#[test]
+#[ignore = "needs the real CLIs: .github/scripts/live-plan.py"]
+fn a_real_one_listens_and_asks() {
+    let One {
+        h,
+        list,
+        project,
+        settings,
+        before,
+    } = begins(false);
     // On Windows Codex has no sandbox here, and asks before the first one, too.
     let first = |v: &RunView| log(v).contains("wait.py 5") || !v.tasks[0].asks.is_empty();
     until(&h, "its first command", first);

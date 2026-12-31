@@ -37,6 +37,7 @@ use tokio::sync::mpsc;
 use crate::audit::{self, AuditLog, Event};
 use crate::redact::Redactor;
 
+mod helpers;
 mod protocol;
 mod tasks;
 mod waits;
@@ -759,7 +760,7 @@ impl Server {
     fn start_wait(&mut self, key: u64, mut call: Call, args: Value, terms: Terms) {
         let (stop, stopped) = AbortHandle::new_pair();
         call.stop = Some(stop);
-        let runs = call.tool == "run_in_pane";
+        let tool = call.tool;
         self.calls.insert(key, call);
         let desk = Rc::clone(&self.desk);
         let news = self.say.clone();
@@ -767,10 +768,15 @@ impl Server {
             let say = |n| {
                 let _ = news.send((key, n));
             };
-            let end = if runs {
-                waits::run_in_pane(&desk, &args, &terms, stopped, &say).await
-            } else {
-                waits::wait_for_pane(&desk, &args, &terms, stopped, &say).await
+            let end = match tool {
+                "run_in_pane" => waits::run_in_pane(&desk, &args, &terms, stopped, &say).await,
+                "delegate_task" => {
+                    helpers::delegate_task(&desk, &args, &terms, stopped, &say).await
+                }
+                "wait_for_task" => {
+                    helpers::wait_for_task(&desk, &args, &terms, stopped, &say).await
+                }
+                _ => waits::wait_for_pane(&desk, &args, &terms, stopped, &say).await,
             };
             (key, End::Waited(end))
         }));
@@ -1168,7 +1174,10 @@ struct Tool {
 impl Tool {
     /// It goes on beside the others ([`waits`]).
     fn waits(&self) -> bool {
-        matches!(self.name, "run_in_pane" | "wait_for_pane")
+        matches!(
+            self.name,
+            "run_in_pane" | "wait_for_pane" | "delegate_task" | "wait_for_task"
+        )
     }
 }
 
@@ -1306,6 +1315,54 @@ const TOOLS: &[Tool] = &[
                     "wait_seconds": waits::seconds_schema(),
                 },
                 "required": ["pane"],
+            })
+        },
+    },
+    Tool {
+        name: "delegate_task",
+        title: "Hand a task to another agent",
+        description: "Lets another agent CLI on this computer (Codex for Claude Code, and the \
+                      other way round) do a task and tells its answer: a review of your work by \
+                      somebody else, a second opinion, a search, or a change that you can go on \
+                      without. The user has to say yes to each in TermOS, and it uses up their \
+                      plan: ask for one only when it is worth that, or when the user wants it. \
+                      It knows nothing of your conversation: write all that it needs into \
+                      `task`. Kinds that only read work in your folder; those that change \
+                      files work in a copy made from the last commit, which the user reviews.",
+        read_only: false,
+        destructive: false,
+        // TermOS asks the user itself, for each: once is enough.
+        runs_programs: false,
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "All it needs to know: what to do, where, and what to answer" },
+                    "kind": { "type": "string", "enum": ["review", "search", "planning", "coding", "tests", "small-edits", "docs"], "description": "review (default), search and planning only read; the others change files" },
+                    "to": { "type": "string", "enum": ["claude", "codex"], "description": "Who (default: the one that you are not)" },
+                    "title": { "type": "string", "maxLength": 100, "description": "In a few words, for the user" },
+                    "wait_seconds": waits::seconds_schema(),
+                },
+                "required": ["task"],
+            })
+        },
+    },
+    Tool {
+        name: "wait_for_task",
+        title: "Wait for a task of another agent",
+        description: "Waits for a task that delegate_task started, and tells its answer. When \
+                      the time is up it says how it stands: call it again.",
+        read_only: true,
+        destructive: false,
+        runs_programs: false,
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "What delegate_task called it" },
+                    "wait_seconds": waits::seconds_schema(),
+                },
+                "required": ["task"],
             })
         },
     },

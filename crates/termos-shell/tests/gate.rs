@@ -228,6 +228,8 @@ async fn every_method_from_a_window() {
         "agent.event",
         "agent.not-kept",
         "agent.running",
+        "helper.ask",
+        "helper.wait",
         "pane.list",
         "pane.read",
         "pane.wait",

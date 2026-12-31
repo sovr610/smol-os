@@ -1028,6 +1028,8 @@ so they can work with your desktop:
 | `open_pane` | Runs a program in a new window beside the agent's (a dev server, a watcher) |
 | `run_in_pane` | Runs a command in a new window, [waits for its end](#commands-you-can-watch) and gets its exit status and last lines |
 | `wait_for_pane` | Waits for another window: the end of its command, a text it prints, or the end of another agent's turn |
+| `delegate_task` | [Hands a task to the other agent CLI](#agents-that-hand-tasks-to-each-other), once you allow it |
+| `wait_for_task` | Waits for such a task and tells its answer |
 | `open_file` | Shows a file in TermOS's viewer (images, Markdown, text) |
 | `run_command` | Runs a TermOS command, as from the palette (`layout.select tiled`, `monitor.open`) |
 | `notify` | Posts a notification on the desktop |
@@ -1140,6 +1142,35 @@ Only `command`, `args` and TermOS's names in `env_vars` are put right when they
 are not. A table of an older TermOS gets the rest when a Codex window opens.
 Codex starts the server without its own environment; `TERMOS_PANE` in
 `env_vars` tells the server which window it works for.
+
+### Agents that hand tasks to each other
+
+An agent in a window can hand a task to the other agent CLI: Claude Code asks Codex to
+review its work, or Codex lets Claude Code look something up. It uses `delegate_task`,
+and you can ask for it ("let Codex review this").
+
+- **You say yes to each.** The question stands in the [command center](center.md)
+  (`C-b C`) with who asks, for whom, everything that the helper is told, and what it may
+  do. Without an answer in `[harness] ask-minutes` (15) it does not start. What is too
+  long to be shown whole is refused.
+- **What it may do.** Reviews, searches and planning read the agent's folder and change
+  nothing. The other kinds change files in a copy of the project (a worktree, made from
+  the last commit: what is not committed is not in it). The result stays on a branch until
+  you review it: `plans.open`, `R`. In a folder without git only reading is possible.
+- **What it costs.** A helper runs on your Claude or Codex subscription, on the account in
+  use, never on a paid API. When it reaches a limit it ends and says so; it neither waits
+  nor goes to somebody else. At most three are at work or wait for your yes at once.
+- **No chains.** A helper is in no window, and so cannot hand anything on.
+- **Where it shows:** in the list of agents while it asks and works, in **Plans** as "for
+  claude in 1:api", and in the audit log with your answer.
+
+```toml
+[harness]
+helpers = "ask"     # ask, allow (without a question) or off
+```
+
+With `"allow"`, an agent that TermOS keeps [in a sandbox](#in-the-sandbox) still asks: its
+helper works outside of that one, under the rules for [tasks of a plan](harness.md#what-the-agents-may-do).
 
 ### Skills
 

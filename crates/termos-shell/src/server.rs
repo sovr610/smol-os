@@ -1989,6 +1989,8 @@ impl Server {
         match req.method.as_str() {
             "agent.ask" => return self.agent_asks(&req, reply),
             "agent.reach" => return self.asks_to_reach(&req, reply),
+            "helper.ask" => return self.helper_asked(&req, reply),
+            "helper.wait" => return self.helper_waited(&req, reply),
             _ => {}
         }
         match self.wait_for(&req) {
@@ -2436,6 +2438,107 @@ impl Server {
             Ok(None) => reply.send(Ok(json!({ "state": "not-held" }))),
             Err(e) => reply.send(Err(e)),
         }
+    }
+
+    /// `helper.ask {pane, prompt, kind, title?, to?, cwd?}`: the agent in a
+    /// pane hands a task to another CLI (D-179). The user is asked by who runs
+    /// it.
+    fn helper_asked(&mut self, req: &Request, reply: Reply) {
+        #[derive(Deserialize)]
+        struct P {
+            pane: u64,
+            prompt: String,
+            kind: String,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            to: Option<String>,
+            #[serde(default)]
+            cwd: Option<PathBuf>,
+            /// Said by its gate ([`gate`]).
+            #[serde(default)]
+            boxed: bool,
+        }
+        let asked = req.params_as::<P>().and_then(|p| {
+            let pane = PaneId(p.pane);
+            let key = self.session_with(None, Some(p.pane))?;
+            let e = self.sessions.get(&key);
+            let e = e.ok_or_else(|| RpcError::not_found("no such session"))?;
+            let (place, folder) = e.desktop.where_is(pane);
+            let folder = p.cwd.filter(|d| d.is_absolute()).or(folder);
+            let folder =
+                folder.ok_or_else(|| RpcError::invalid_params("that pane is in no folder"))?;
+            let rows = self.opts.agents.rows();
+            let here = rows.iter().find(|r| {
+                !matches!(r.kind, termos_core::agents::Kind::Task { .. })
+                    && r.place.as_ref().is_some_and(|at| at.pane == pane)
+            });
+            Ok(termos_core::app::HelperAsk {
+                pane,
+                place,
+                cli: here.map(|r| r.who.clone()),
+                boxed: p.boxed,
+                folder,
+                to: p.to,
+                kind: p.kind,
+                title: p.title,
+                prompt: p.prompt,
+            })
+        });
+        match asked {
+            Ok(ask) => self.aside(reply, move |l| {
+                l.ask_helper(&ask).map(|id| json!({ "task": id }))
+            }),
+            Err(e) => reply.send(Err(e)),
+        }
+    }
+
+    /// `helper.wait {pane, task, timeout}`: how that one stands, once it is over
+    /// or the time is.
+    fn helper_waited(&mut self, req: &Request, reply: Reply) {
+        #[derive(Deserialize)]
+        struct P {
+            pane: u64,
+            task: String,
+            #[serde(default)]
+            timeout: f64,
+        }
+        /// As long as a client that fetches the result later may wait.
+        const MOST: f64 = 3600.0;
+        match req.params_as::<P>() {
+            Ok(p) => {
+                let limit = Duration::try_from_secs_f64(p.timeout.clamp(0.0, MOST));
+                let limit = limit.unwrap_or_default();
+                self.aside(reply, move |l| {
+                    l.wait_for_helper(PaneId(p.pane), &p.task, limit)
+                });
+            }
+            Err(e) => reply.send(Err(e)),
+        }
+    }
+
+    /// Answers with what the launcher says, which can take long.
+    fn aside(
+        &self,
+        reply: Reply,
+        work: impl FnOnce(&dyn termos_core::app::Launcher) -> Result<Value, String> + Send + 'static,
+    ) {
+        /// So many at once; a client that went away is still one for a while.
+        const MOST: usize = 32;
+        static AT_IT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(launcher) = self.opts.launcher.clone() else {
+            return reply.send(Err(RpcError::not_found("nobody here can do that")));
+        };
+        if AT_IT.fetch_add(1, Relaxed) >= MOST {
+            AT_IT.fetch_sub(1, Relaxed);
+            return reply.send(Err(RpcError::forbidden("too many wait already")));
+        }
+        std::thread::spawn(move || {
+            let said = work(launcher.as_ref());
+            AT_IT.fetch_sub(1, Relaxed);
+            reply.send(said.map_err(RpcError::invalid_params));
+        });
     }
 
     /// `agent.reach {gate, who, host, port, leads_to?}`: a program in the

@@ -21,7 +21,7 @@ const MOST: u64 = 280;
 /// The same for a client that fetches the result later.
 const MOST_AS_TASK: u64 = 3600;
 /// TermOS answers at the limit by itself; after so long more it hangs.
-const GRACE: Duration = Duration::from_secs(10);
+pub(super) const GRACE: Duration = Duration::from_secs(10);
 
 /// What of the output comes with the answer; the rest is a run's.
 const LINES: usize = 100;
@@ -44,7 +44,7 @@ pub(super) struct Terms {
     /// The time it asks for, as far as it can be had.
     pub(super) limit: Duration,
     /// The client can fetch a result later: it is told to after so long.
-    hand_over: Option<Duration>,
+    pub(super) hand_over: Option<Duration>,
 }
 
 impl Terms {
@@ -85,10 +85,12 @@ pub(super) enum Waited {
 /// An answer for the model: a word it can rely on first, then the facts,
 /// what it can do next, and the last lines.
 pub(super) struct Report {
-    state: String,
-    facts: Vec<(&'static str, String)>,
-    next: String,
-    lines: Option<String>,
+    pub(super) state: String,
+    pub(super) facts: Vec<(&'static str, String)>,
+    pub(super) next: String,
+    /// What the lines are.
+    pub(super) heading: &'static str,
+    pub(super) lines: Option<String>,
 }
 
 impl Report {
@@ -97,6 +99,7 @@ impl Report {
             state: state.to_owned(),
             facts: vec![("pane", pane.to_string())],
             next: String::new(),
+            heading: "The last lines",
             lines: None,
         }
     }
@@ -112,7 +115,7 @@ impl Report {
         match self.lines.as_deref() {
             None => {}
             Some("") => out.push_str("\n(no output)"),
-            Some(lines) => out.push_str(&format!("\nThe last lines:\n{lines}")),
+            Some(lines) => out.push_str(&format!("\n{}:\n{lines}", self.heading)),
         }
         out
     }

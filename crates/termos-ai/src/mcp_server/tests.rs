@@ -347,7 +347,13 @@ fn handshake_lists_tools_and_negotiates_the_version() {
     assert_eq!(says("openWorldHint"), programs);
     assert_eq!(
         says("readOnlyHint"),
-        ["list_panes", "read_pane", "read_output", "wait_for_pane"]
+        [
+            "list_panes",
+            "read_pane",
+            "read_output",
+            "wait_for_pane",
+            "wait_for_task"
+        ]
     );
     assert!(tools.iter().all(|t| t.get("_meta").is_none()));
 }

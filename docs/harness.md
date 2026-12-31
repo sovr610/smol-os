@@ -698,6 +698,7 @@ max-tasks = 8                # the most tasks a plan may have
 task-minutes = 30            # a task running longer is stopped
 talk = true                  # tell Claude Code and Codex something while they work, and let them ask
 ask-minutes = 15             # how long a question waits for you, then it is refused (0: at once)
+helpers = "ask"              # agents in windows hand tasks to each other: ask, allow or off (agents.md)
 budget-usd = 2.0             # what API backends may spend on one plan (0: no limit)
 auto-run = 0                 # plans of up to this many tasks start without asking
 allow-commands = ["make check", "npm run lint *"]

@@ -139,15 +139,17 @@ pub(super) async fn settle(
     choices: Vec<(TaskKind, Choice)>,
     checked: bool,
 ) -> Option<Vec<String>> {
+    if shared.read(|v| v.asked_by.is_some()) == Some(true) {
+        // One question for a helper is enough: without what nobody has allowed.
+        return Some(Vec::new());
+    }
     let own = Arc::clone(ctx);
     let found = tokio::task::spawn_blocking(move || question(&own, &choices, checked)).await;
     let Ok(Some(q)) = found else {
         return Some(Vec::new());
     };
     shared.update(|v| v.question = Some(q));
-    if let Some(p) = &ctx.plans {
-        p.changed();
-    }
+    shared.told_plans();
     let answer = loop {
         match rx.recv().await {
             Some(Command::Answer(a)) => break a,

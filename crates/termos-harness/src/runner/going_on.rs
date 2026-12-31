@@ -44,7 +44,6 @@ pub(super) struct Keeper {
     created: i64,
     branch: Option<String>,
     base: Option<String>,
-    asked_by: Option<String>,
     set_up: Option<SetUp>,
     /// It could not be written, which was said.
     lost: bool,
@@ -63,7 +62,6 @@ impl Keeper {
             created: kept::now(),
             branch: None,
             base: None,
-            asked_by: None,
             set_up: None,
             lost: false,
         }
@@ -78,7 +76,6 @@ impl Keeper {
             created: k.created,
             branch: k.branch.clone(),
             base: k.base.clone(),
-            asked_by: k.asked_by.clone(),
             set_up: k.set_up.clone(),
             lost: false,
         }
@@ -252,7 +249,7 @@ impl Shared {
                 set_up: k.set_up.clone(),
                 waited: v.waited,
                 spent: v.spent,
-                asked_by: k.asked_by.clone(),
+                asked_by: v.asked_by.clone(),
                 tasks: v.tasks.iter().map(kept_task).collect(),
             };
             let failed = k.plans.store().save(&kept).err();
@@ -269,7 +266,7 @@ impl Shared {
 
     /// Whoever shows the plans, or tells of them, looks again.
     pub(super) fn told_plans(&self) {
-        if let Some(p) = self.keeper(|k| k.plans.clone()) {
+        if let Some(p) = &self.plans {
             p.changed();
         }
     }

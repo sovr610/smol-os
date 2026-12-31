@@ -2580,6 +2580,19 @@ rewrite history.
 - **Alternatives:** a database (one more dependency for some dozens of files); keeping the CLIs' process alive in a daemon of its own (another program to secure and update); going on in a new conversation always (loses what the agent knew, and pays for it again); a fixed retry every hour at a limit (asks the vendor for nothing); starting TermOS by the system's scheduler (needs rights and an entry on three systems).
 - **Known limits:** TermOS has to run when a plan's time comes. A clock is looked at every ten minutes while a plan waits, as a computer that slept does not say so.
 
+## D-181: M12f: how an agent hands a task to another CLI
+- **Status:** Accepted · 2026-12-31 · carries out D-179; adds to D-094 and D-146 (the tools of TermOS's MCP server)
+- **Decision:**
+  - **Two tools,** `delegate_task` and `wait_for_task`. The first answers at once if the agent likes, so that it can go on; TermOS answers a wait when something has happened, as for `wait_for_pane`.
+  - **A helper is a plan of one task** in the harness: the same sandboxes, limits, records and list. What differs is fixed, whatever the settings say: its CLI alone (never an API, no fallback, no waiting at a limit: who asked decides), a worktree for all that changes files, no project checks, no question but the first.
+  - **The user's yes is TermOS's question, not the CLI's:** in the list of agents, with everything that the helper is told, for one helper once. So the tool does not ask Codex to ask as well. What is too long to be shown whole is refused; silence is a no.
+  - **`[harness] helpers`:** `ask`, `allow`, `off`. An agent that TermOS keeps in a sandbox always asks: its helper works outside of that one. Its gate says that it is one, not the agent (D-166).
+  - **One level:** the tool needs a window, and a helper has none. At most three helpers at once.
+  - **Only the window that asked** hears how it went, and only since TermOS started. The answer is marked as another agent's words.
+  - **Reading kinds work in the agent's folder,** as a review of a copy would miss what is not committed; the others say so when something is not in their copy.
+- **Alternatives:** the vendors' own ways (OpenAI's plugin for Claude Code, `codex mcp-server`, `claude mcp serve`): one direction each, outside of TermOS's sandboxes, records and list; `termos agent ask` for this, which is for API and local models; a window for each helper (more to look at, and it could ask for helpers); the answer pushed into the agent's prompt when it is done (types into somebody's window).
+- **Known limits:** A program outside of any sandbox can name another pane as its own; the question says which one, and only the user can answer it. With `allow` nobody is asked.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

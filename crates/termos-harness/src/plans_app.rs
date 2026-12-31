@@ -629,7 +629,12 @@ mod tests {
             goal: goal.into(),
             order,
             stand,
-            project: "/home/me/shop".into(),
+            project: if cfg!(windows) {
+                "C:\\shop"
+            } else {
+                "/home/me/shop"
+            }
+            .into(),
             ..kept(id)
         };
         let far = 32_503_680_000;

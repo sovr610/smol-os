@@ -1262,6 +1262,7 @@ summaries = "auto"            # auto | ask | off: a full conversation goes on wi
 # check-minutes = 15            # checks running longer are stopped
 # talk = true                   # tell Claude Code and Codex something while they work, and let them ask
 # ask-minutes = 15              # how long an agent's question waits for you, then it is refused (0: at once)
+# helpers = "ask"               # ask | allow | off: agents in windows hand tasks to Claude Code or Codex
 # claude-sandbox = "auto"       # auto | required | off: Claude Code's sandbox for its commands
 # claude-hosts = []             # hosts it and its commands may reach, e.g. ["registry.npmjs.org"]
 # claude-writable = []          # folders they may write to besides the project (they must exist)

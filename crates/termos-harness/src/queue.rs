@@ -20,6 +20,7 @@ use termos_devkit::lock::{self, Held};
 use termos_devkit::worktrees;
 use tokio::sync::mpsc;
 
+use crate::helper::Known;
 use crate::kept::{self, Kept, Stand, Start, Store};
 use crate::runner::{Context, Harness, Phase, reaches};
 
@@ -42,6 +43,7 @@ struct Inner {
     /// Tells the user of one without a window, and what they were told of each.
     tell: OnceLock<Tell>,
     told: Mutex<BTreeMap<String, AppAttention>>,
+    helpers: Mutex<Vec<Known>>,
 }
 
 /// Tells the user something; whether it is that they are needed.
@@ -130,6 +132,7 @@ impl Plans {
             watched: Mutex::default(),
             tell: OnceLock::new(),
             told: Mutex::default(),
+            helpers: Mutex::default(),
         }))
     }
 
@@ -218,7 +221,9 @@ impl Plans {
     pub(crate) fn release(&self, id: &str) {
         // Dropped outside of the lock: its end can ask for something here.
         let gone = self.0.open.lock().ok().and_then(|mut o| o.remove(id));
-        drop(gone);
+        if let Some(h) = gone {
+            self.ended(&h);
+        }
         self.wake();
     }
 
@@ -289,14 +294,10 @@ impl Plans {
         if base.is_some() {
             k.base = base;
         }
-        let make = self.0.make.get().ok_or("no plan can run here")?;
         if !k.project.is_dir() {
             return Err(format!("{} is not there", k.project.display()));
         }
-        let ctx = Context {
-            plans: Some(self.clone()),
-            ..make(&k.project)?
-        };
+        let ctx = self.context(&k.project)?;
         let h = Harness::pick_up(ctx, &k, held).map_err(|e| e.to_string())?;
         // Before its own thread does it: whose turn it is depends on it.
         self.hold(h.clone());
@@ -304,6 +305,20 @@ impl Plans {
             h.go_on();
         }
         Ok(h)
+    }
+
+    /// What a plan of `project` runs with.
+    pub(crate) fn context(&self, project: &Path) -> Result<Context, String> {
+        let make = self.0.make.get().ok_or("no plan can run here")?;
+        Ok(Context {
+            plans: Some(self.clone()),
+            ..make(project)?
+        })
+    }
+
+    pub(crate) fn helpers(&self) -> std::sync::MutexGuard<'_, Vec<Known>> {
+        let helpers = self.0.helpers.lock();
+        helpers.unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Lets plans of this program run without a window, by `make`.

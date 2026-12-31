@@ -55,8 +55,8 @@ impl Listed {
         let seat = agents.seat_with(move |act| {
             let key = match act {
                 Act::Stop(key) => key,
-                // Of a task's agent. The plan's own questions are not answered
-                // from the list.
+                // Of a task's agent, or whether a helper may start. The plan's
+                // own questions are not answered from the list.
                 Act::Answer(id, answer) => {
                     let lines = lines.upgrade();
                     let all = lines.and_then(|l| Some(l.lock().ok()?.values().cloned().collect()));
@@ -156,6 +156,10 @@ impl Listed {
             let same = plan.question.take().filter(|q| q.text() == new.text());
             same.unwrap_or(new)
         });
+        if let Some(q) = &v.approval {
+            // This one is answered in the list.
+            plan.question = Some(q.clone());
+        }
         plan.conversation = Some(v.id.clone()).filter(|id| !id.is_empty());
         plan.place.clone_from(&place);
         plan.folder = Some(self.folder.clone());

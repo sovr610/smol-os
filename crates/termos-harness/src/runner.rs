@@ -53,8 +53,8 @@ use crate::backends::{self, ApiContext, Attempt, Outcome, Programs, Progress, Re
 use crate::checks::{Cache, Policy};
 use crate::events::{self, Tokens};
 use crate::kept::{Begun, Kept, SetUp, Stand, Start};
-use crate::line::Line;
-use crate::live::MessageId;
+use crate::line::{Line, Settled};
+use crate::live::{MessageId, Shown};
 use crate::plan::{self, Plan, Task};
 use crate::queue::Plans;
 use crate::route::{self, Availability, Backend, Choice, Route};
@@ -366,6 +366,8 @@ pub struct RunView {
     pub waited: u32,
     /// The agent that asked for it (`delegate_task`).
     pub asked_by: Option<String>,
+    /// Whether that helper may start, while the user is asked.
+    pub approval: Option<agents::Question>,
     /// The name of its worktree, in an earlier run of it too.
     pub(crate) tree: Option<String>,
     /// Bumped on every change.
@@ -403,6 +405,7 @@ impl RunView {
             asks_trust: false,
             waited: 0,
             asked_by: None,
+            approval: None,
             tree: None,
             generation: 0,
         }
@@ -463,11 +466,19 @@ impl RunView {
         if self.asks_trust {
             return you("asks about what this project brings".into());
         }
+        if self.approval.is_some() {
+            let who = self.asked_by.as_deref().unwrap_or("an agent");
+            return you(format!(
+                "{who} asks for this helper: answer in the command center"
+            ));
+        }
         let n = self.tasks.len();
         match &self.phase {
             _ if self.question.is_some() => {
                 you("asks whether this project's commands may run without a sandbox".into())
             }
+            // It is about to be asked about.
+            Phase::Review if self.asked_by.is_some() => None,
             Phase::Review => you(format!("a plan of {n} tasks waits for you")),
             _ if self.to_compare() => you("the attempts are ready to compare".into()),
             Phase::Finished { failed: 0 } if self.failing() => {
@@ -550,6 +561,9 @@ enum Command {
     Leave,
     /// Keeps the plan under review for later.
     Queue(Start),
+    /// Runs the plan under review, which an agent asked for, once the user has
+    /// said yes to this within that time (`None`: they need not).
+    Help(Shown, Option<Duration>),
 }
 
 /// The window's (or the command line's) end of the harness.
@@ -578,6 +592,7 @@ struct Shared {
     listed: Option<Arc<Listed>>,
     lines: Lines,
     keeper: Slot,
+    plans: Option<Plans>,
     project: PathBuf,
 }
 
@@ -728,6 +743,7 @@ impl Harness {
             listed: listed.clone(),
             lines: Arc::clone(&lines),
             keeper: keeper.clone(),
+            plans: ctx.plans.clone(),
             project: ctx.project.clone(),
         };
         // For the list of agents.
@@ -788,6 +804,11 @@ impl Harness {
         self.listed.as_ref()?.place()
     }
 
+    /// Runs the helper under review once the user has said yes to `shown`.
+    pub(crate) fn help(&self, shown: Shown, limit: Option<Duration>) {
+        let _ = self.tx.send(Command::Help(shown, limit));
+    }
+
     /// Its window is gone; it goes on without one.
     pub fn unplaced(&self) {
         if let Ok(mut g) = self.waker.lock() {
@@ -811,6 +832,7 @@ impl Harness {
             listed: self.listed.clone(),
             lines: Arc::clone(&self.lines),
             keeper: self.keeper.clone(),
+            plans: self.ctx.plans.clone(),
             project: self.ctx.project.clone(),
         }
     }
@@ -918,12 +940,19 @@ impl Harness {
 
     /// Uses `plan` as it is (`termos harness run --plan`), for review.
     pub fn load(&self, plan: Plan) -> Result<(), String> {
+        self.load_for(plan, None)
+    }
+
+    /// `who`: the agent that asks for it ([`crate::helper`]). It is never seen
+    /// without that.
+    pub(crate) fn load_for(&self, plan: Plan, who: Option<&str>) -> Result<(), String> {
         plan.check(self.ctx.config.harness.max_tasks)
             .map_err(|e| e.to_string())?;
         let routes = planned_routes(&self.ctx, &plan.tasks);
         self.shared().update(|v| {
             *v = RunView::fresh(&self.ctx.config);
             v.id = termos_ai::history::new_id();
+            v.asked_by = who.map(str::to_owned);
             v.goal.clone_from(&plan.goal);
             v.summary.clone_from(&plan.summary);
             v.tasks = plan
@@ -1283,6 +1312,11 @@ async fn worker(
                 }
             }
             Command::Queue(start) => queue(&ctx, &shared, &mut rx, start).await,
+            Command::Help(shown, limit) => {
+                if may_help(&ctx, &shared, &mut rx, &shown, limit).await {
+                    execute(&ctx, &shared, &mut rx, &hold).await;
+                }
+            }
             Command::Stop(None) if shared.read(paused) == Some(true) => {
                 give_up(&ctx, &shared).await;
             }
@@ -1342,6 +1376,74 @@ async fn queue(
     shared.let_go();
     shared.update(|v| *v = RunView::fresh(&ctx.config));
     plans.poke();
+}
+
+/// Whether the helper may start. Without a yes it is over.
+async fn may_help(
+    ctx: &Context,
+    shared: &Shared,
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+    shown: &Shown,
+    limit: Option<Duration>,
+) -> bool {
+    /// Its line, beside those of tasks.
+    const APPROVAL: &str = "";
+    let (id, who) = shared
+        .read(|v| (v.id.clone(), v.asked_by.clone().unwrap_or_default()))
+        .unwrap_or_default();
+    let records = open_records(ctx, shared, &id);
+    records.note(format!(
+        "{who} asks for a helper: {}",
+        events::masked_line(&shown.text, 300)
+    ));
+    let Some(limit) = limit else {
+        records.note("allowed by [harness] helpers".into());
+        return true;
+    };
+    let line = Line::new(Some(limit).filter(|l| !l.is_zero() && ctx.list.is_some()));
+    if let Ok(mut l) = shared.lines.lock() {
+        l.insert(APPROVAL.into(), line.clone());
+    }
+    let own = shared.clone();
+    let show = move |p: Progress| {
+        own.update(|v| match p {
+            Progress::Asks(q) => v.approval = Some(*q),
+            _ => v.approval = None,
+        });
+        own.told_plans();
+    };
+    let stopped = async {
+        loop {
+            if matches!(rx.recv().await, Some(Command::Stop(None)) | None) {
+                return;
+            }
+        }
+    };
+    let settled = tokio::select! {
+        s = line.ask(Some(shown), &show) => Some(s),
+        () = stopped => None,
+    };
+    if let Ok(mut l) = shared.lines.lock() {
+        l.remove(APPROVAL);
+    }
+    let why = match settled {
+        Some(Settled::Allowed) => {
+            records.note("you said yes".into());
+            return true;
+        }
+        Some(Settled::Unanswered) => format!(
+            "the user did not answer within {} minutes",
+            limit.as_secs().div_ceil(60)
+        ),
+        Some(Settled::NotAsked(why)) => format!("the user could not be asked: {why}"),
+        Some(Settled::Refused) | Some(Settled::Withdrawn) | None => "the user said no".into(),
+    };
+    records.note(format!("it does not start: {why}"));
+    if let Some(p) = &ctx.plans {
+        p.refuse(&id, &why);
+    }
+    shared.update(|v| *v = RunView::fresh(&ctx.config));
+    false
 }
 
 /// The user does not want the rest of a paused plan.
@@ -3348,6 +3450,7 @@ async fn execute(
                     | Command::Wait
                     | Command::Leave
                     | Command::Queue(_)
+                    | Command::Help(..)
                     | Command::Answer(_),
                 ) => {}
             },

@@ -238,12 +238,19 @@ say "descriptors $(ls -l /proc/self/fd /proc/$PPID/fd | grep -c socket:)"
     let open: Vec<&str> = said
         .lines()
         .filter_map(|l| l.strip_prefix("method "))
+        // It was let in, and wants more than all of them are asked with.
+        .map(|l| {
+            l.split_once(": termos: missing field")
+                .map_or(l, |(m, _)| m)
+        })
         .collect();
     let may = [
         "agent.ask",
         "agent.event",
         "agent.not-kept",
         "agent.running",
+        "helper.ask",
+        "helper.wait",
         "pane.list",
         "pane.read",
         "pane.wait",

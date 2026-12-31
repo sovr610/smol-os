@@ -1202,7 +1202,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 - [x] Plans are kept: approved plans, what each task has done and where its work is, across a closed window and a restart.
 - [x] A queue: plans that wait for each other, for a time, or for a plan's limit to reset, with a list to see, reorder, hold and drop them.
 - [x] At a plan's limit the harness waits for the reset that the CLI named and goes on, on the same account.
-- [ ] `delegate_task` in TermOS's MCP server: an agent in a window hands a sub-task to another CLI, with the user's yes in the command center; edits in a worktree, reviewed as others are; one level deep.
+- [x] `delegate_task` in TermOS's MCP server: an agent in a window hands a sub-task to another CLI, with the user's yes in the command center; edits in a worktree, reviewed as others are; one level deep.
 - [ ] Tests, CI with the real CLIs, adversarial review, documents, demo.
 
 **Later, not planned:** agents whose vendor ships the shared Agent Client Protocol (Gemini CLI, opencode), once the live sessions have proven themselves (D-176).

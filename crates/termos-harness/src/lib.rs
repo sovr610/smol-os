@@ -20,6 +20,7 @@
 //! - [`live`]: what is said to a CLI while it works (D-176);
 //! - [`asks`]: how Claude Code's questions come out of its sandbox;
 //! - [`wants`]: what a tool of a CLI would do, for a person to judge;
+//! - [`helper`]: a task that an agent in a window hands to another CLI;
 //! - [`kept`]: plans as files, which outlive their window and a restart;
 //! - [`left`]: agents that outlived TermOS, and their end;
 //! - [`own_code`]: what in a CLI's folder runs later, and whether a program in
@@ -36,6 +37,7 @@ pub mod checks;
 pub mod claude_box;
 pub mod claude_sandbox;
 pub mod events;
+pub mod helper;
 pub mod kept;
 pub mod left;
 pub mod line;

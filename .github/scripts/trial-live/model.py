@@ -4,7 +4,8 @@ OpenAI's Responses API, each answer from the case's script. What a program sent
 is kept: whether a message came into the turn at work is only seen here.
 
 A step of a script is `("say", text)`, `("run", command)`, `("tool", name, input)`,
-`("slow", seconds, text)` or `("limit",)`. When the script is over it says "done".
+`("slow", seconds, text)` or `("limit", seconds)`: the plan's limit is reached, which
+resets so late. When the script is over it says "done".
 """
 
 import http.server
@@ -85,9 +86,11 @@ class Model:
             def log_message(self, *args):
                 pass
 
-            def json(self, status, value):
+            def json(self, status, value, headers=()):
                 body = json.dumps(value).encode()
                 self.send_response(status)
+                for name, text in headers:
+                    self.send_header(name, str(text))
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -113,12 +116,21 @@ class Model:
                 # Small things beside the conversation have no tools.
                 step = model.next(tools, said) if tools else ("say", "ok")
                 if step[0] == "limit":
+                    at = int(time.time()) + (step[1] if len(step) > 1 else 3600)
                     if claude:
+                        unified = "anthropic-ratelimit-unified-"
                         return self.json(429, {"type": "error", "error": {
-                            "type": "rate_limit_error", "message": "This request would exceed your account's rate limit."}})
+                            "type": "rate_limit_error", "message": "This request would exceed your account's rate limit."}}, [
+                            (unified + "status", "rejected"), (unified + "reset", at),
+                            (unified + "representative-claim", "five_hour"),
+                            (unified + "5h-status", "rejected"), (unified + "5h-reset", at),
+                            (unified + "5h-utilization", "1.0")])
                     return self.json(429, {"error": {
                         "type": "usage_limit_reached", "message": "The usage limit has been reached",
-                        "plan_type": "plus", "resets_in_seconds": 3600}})
+                        "plan_type": "plus", "resets_at": at}}, [
+                        ("x-codex-primary-used-percent", 100), ("x-codex-primary-window-minutes", 300),
+                        ("x-codex-primary-reset-at", at), ("x-codex-secondary-used-percent", 40),
+                        ("x-codex-secondary-window-minutes", 10080), ("x-codex-secondary-reset-at", at + 99999)])
                 events = anthropic(step) if claude else openai(step, tools)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")

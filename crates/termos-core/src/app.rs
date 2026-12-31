@@ -360,6 +360,23 @@ pub trait Launcher: Send + Sync {
         Vec::new()
     }
 
+    /// Asks the user for a helper; its id. It reads files and starts programs,
+    /// so not in the server's loop.
+    fn ask_helper(&self, _ask: &HelperAsk) -> Result<String, String> {
+        Err("helpers are not part of this build".into())
+    }
+
+    /// How the helper `id` of `pane` stands, once it is over or after `limit`:
+    /// it waits.
+    fn wait_for_helper(
+        &self,
+        _pane: crate::ids::PaneId,
+        _id: &str,
+        _limit: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        Err("helpers are not part of this build".into())
+    }
+
     /// What a new pane in `dir` gets when `dir` is in a worktree: its
     /// name, branch and ports (D-114). Empty elsewhere.
     fn worktree_env(
@@ -368,6 +385,32 @@ pub trait Launcher: Send + Sync {
         _ctx: &LaunchContext<'_>,
     ) -> Vec<(String, String)> {
         Vec::new()
+    }
+}
+
+/// A task that an agent in a window hands to another CLI (`helper.ask`, D-179).
+#[derive(Clone)]
+pub struct HelperAsk {
+    pub pane: crate::ids::PaneId,
+    /// Its place, for the user: `1:api`.
+    pub place: String,
+    /// The agent there, if TermOS knows one: `claude`.
+    pub cli: Option<String>,
+    /// TermOS keeps it in a sandbox.
+    pub boxed: bool,
+    pub folder: std::path::PathBuf,
+    pub to: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub prompt: String,
+}
+
+/// What an agent wrote is for no log.
+impl std::fmt::Debug for HelperAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelperAsk")
+            .field("pane", &self.pane)
+            .finish_non_exhaustive()
     }
 }
 

@@ -141,6 +141,8 @@ pub const TERMOS_MCP_TOOLS: &[&str] = &[
     "open_pane",
     "run_in_pane",
     "wait_for_pane",
+    "delegate_task",
+    "wait_for_task",
     "open_file",
     "run_command",
     "notify",

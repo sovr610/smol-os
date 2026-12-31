@@ -10,7 +10,7 @@ use termos_ai::ui::AgentLauncher;
 use termos_center::data::{Gather, Live};
 use termos_core::agents::{Agents, Answer, Row};
 use termos_core::app::WorktreeLayout;
-use termos_core::app::{AccountInfo, App, LaunchContext, LaunchKind, Launcher};
+use termos_core::app::{AccountInfo, App, HelperAsk, LaunchContext, LaunchKind, Launcher};
 use termos_core::config::Config;
 use termos_core::config::worktrees::WorktreeAgent;
 use termos_core::journal::Journal;
@@ -330,6 +330,30 @@ impl Launcher for Windows {
             }
             _ => self.agents.open(kind, arg, ctx),
         }
+    }
+
+    fn ask_helper(&self, ask: &HelperAsk) -> Result<String, String> {
+        let who = ask.cli.as_deref().unwrap_or("a program");
+        self.plans.ask_helper(&termos_harness::helper::Wanted {
+            who: format!("{who} in {}", ask.place),
+            cli: ask.cli.clone(),
+            pane: ask.pane.0,
+            boxed: ask.boxed,
+            to: ask.to.clone(),
+            kind: ask.kind.clone(),
+            title: ask.title.clone(),
+            prompt: ask.prompt.clone(),
+            folder: ask.folder.clone(),
+        })
+    }
+
+    fn wait_for_helper(
+        &self,
+        pane: termos_core::ids::PaneId,
+        id: &str,
+        limit: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.plans.wait_for_helper(pane.0, id, limit)
     }
 
     fn worktree(&self, name: &str, ctx: &LaunchContext<'_>) -> Result<WorktreeLayout, String> {

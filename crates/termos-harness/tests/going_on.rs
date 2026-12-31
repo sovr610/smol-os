@@ -40,17 +40,22 @@ fn kept(plans: &Plans, id: &str) -> Kept {
     plans.store().load(id).expect("kept")
 }
 
-/// The file of a plan that is over: written just after the window shows it.
-fn kept_over(plans: &Plans, id: &str) -> Kept {
+/// The file of a plan once it is so: it is written just after the window shows
+/// it.
+fn kept_when(plans: &Plans, id: &str, ok: impl Fn(&Kept) -> bool) -> Kept {
     let start = std::time::Instant::now();
     loop {
         let k = kept(plans, id);
-        if k.is_over() && plans.get(id).is_none() {
+        if ok(&k) {
             return k;
         }
         assert!(start.elapsed() < common::T, "{k:?}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn kept_over(plans: &Plans, id: &str) -> Kept {
+    kept_when(plans, id, |k| k.is_over() && plans.get(id).is_none())
 }
 
 fn paused(h: &Harness) -> RunView {
@@ -80,9 +85,13 @@ fn can_run(f: &Fixture, plans: &Plans) {
 
 #[test]
 fn at_a_limit_it_waits_and_goes_on_where_it_was() {
-    let (f, plans) = keeping(HALF, CLAUDE);
-    // With the margin: in two seconds.
-    resets(&f, now() - 28);
+    let (f, plans) = keeping("", CLAUDE);
+    // With the margin: two seconds after each.
+    let soon = format!(
+        "echo $(($(date +%s) - 28)) > '{}'\n{HALF}",
+        f.bin.join("resets").display()
+    );
+    common::script(&f.bin.join("do"), &soon);
     let h = f.start(json!([coding("t1", &[]), coding("t2", &["t1"])]));
     let v = paused(&h);
     assert_eq!(
@@ -92,8 +101,7 @@ fn at_a_limit_it_waits_and_goes_on_where_it_was() {
     let t = &v.tasks[0];
     assert_eq!(t.state, TaskState::Waiting);
     assert_eq!(t.pause.as_ref().expect("pause").who, "Claude Code");
-    let k = kept(&plans, &v.id);
-    assert!(matches!(k.stand, Stand::Waits { .. }), "{k:?}");
+    let k = kept_when(&plans, &v.id, |k| matches!(k.stand, Stand::Waits { .. }));
     let begun = k.tasks[0].begun.clone().expect("begun");
     assert_eq!(begun.session.as_deref(), Some("s-t1"));
     assert!(begun.limit && begun.worktree.is_some());
@@ -142,7 +150,7 @@ fn a_far_reset_is_asked_about_and_a_plan_can_be_left_for_later() {
     // Not now: the window is free, and the plan is still there.
     h.leave();
     until(&h, "nothing", |v| v.phase == Phase::Idle);
-    let k = kept(&plans, &id);
+    let k = kept_when(&plans, &id, |k| k.held.is_some());
     assert_eq!(k.held.as_deref(), Some("you said not now"));
     assert!(!plans.store().is_held(&id));
     drop(h);
@@ -226,7 +234,14 @@ fn what_was_cut_off_asks_and_goes_on() {
     let there = || {
         let trees = git(&f.project, &["worktree", "list", "--porcelain"]);
         let mut trees = trees.lines().filter_map(|l| l.strip_prefix("worktree "));
-        trees.any(|t| std::path::Path::new(t).join("work").exists())
+        let began = trees.any(|t| std::path::Path::new(t).join("work").exists());
+        let known = |k: &Kept| k.tasks[1].begun.as_ref()?.session.clone();
+        began
+            && plans
+                .store()
+                .all()
+                .first()
+                .is_some_and(|k| known(k).is_some())
     };
     while !there() {
         assert!(start.elapsed() < common::T, "it does not begin");

@@ -97,6 +97,19 @@ impl TaskKind {
     }
 }
 
+/// Whether agents in windows may hand a task to another CLI (`delegate_task`,
+/// D-179).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Helpers {
+    /// The user is asked for each.
+    #[default]
+    Ask,
+    /// Without a question; those that TermOS keeps in a sandbox still ask.
+    Allow,
+    Off,
+}
+
 /// How capable (and costly) a model a task gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -262,6 +275,8 @@ pub struct HarnessConfig {
     /// own time stands still meanwhile (D-176).
     #[serde(deserialize_with = "de_ask_minutes")]
     pub ask_minutes: u64,
+    /// Whether an agent in a window may hand a task to Claude Code or Codex.
+    pub helpers: Helpers,
     /// Commands the agents may run without asking, besides the project's
     /// build, test and lint tasks (patterns; `*` matches anything).
     pub allow_commands: Vec<String>,
@@ -321,6 +336,7 @@ impl Default for HarnessConfig {
             task_minutes: 30,
             talk: true,
             ask_minutes: 15,
+            helpers: Helpers::Ask,
             allow_commands: Vec::new(),
             allow_project_tasks: true,
             checks: true,

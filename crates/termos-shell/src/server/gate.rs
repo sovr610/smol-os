@@ -249,6 +249,16 @@ pub(super) fn admit(
             allows("list_panes")?;
             Shown::Panes
         }
+        // Whatever the settings say, the user is asked for each of these: who
+        // helps works outside of this sandbox.
+        "helper.ask" => {
+            allows("delegate_task")?;
+            Shown::AsIs
+        }
+        "helper.wait" => {
+            allows("wait_for_task")?;
+            Shown::AsIs
+        }
         "pane.wait" => {
             allows("wait_for_pane")?;
             Shown::AsIs
@@ -269,13 +279,16 @@ pub(super) fn admit(
     }
     if matches!(
         req.method.as_str(),
-        "agent.event" | "agent.ask" | "agent.not-kept"
+        "agent.event" | "agent.ask" | "agent.not-kept" | "helper.ask" | "helper.wait"
     ) {
         let params = req.params.get_or_insert_with(|| json!({}));
         let Value::Object(params) = params else {
             return Err(RpcError::invalid_params("parameters are an object"));
         };
         window.sign(params);
+        if req.method.starts_with("helper.") {
+            params.insert("boxed".into(), Value::from(true));
+        }
     }
     Ok(Admitted::Ask(req, how))
 }
@@ -418,7 +431,7 @@ mod tests {
 
     /// All that a window may ask. Whoever adds a method here has to say why a
     /// sandboxed program can have it.
-    const MAY: [&str; 8] = [
+    const MAY: [&str; 10] = [
         "server.info",
         "pane.list",
         "pane.read",
@@ -427,12 +440,16 @@ mod tests {
         "agent.ask",
         "agent.running",
         "agent.not-kept",
+        // Nothing starts without the user's yes, whatever the settings say; and
+        // only its own come back.
+        "helper.ask",
+        "helper.wait",
     ];
 
     proptest! {
         #[test]
         fn a_gate_admits_only_what_is_listed(
-            method in "(pane|agent|server|session|gate|clipboard|command)[.](read|open|event|kill|get|run|[a-z-]{1,12})",
+            method in "(pane|agent|server|session|gate|clipboard|command|helper)[.](read|open|event|kill|get|run|ask|wait|[a-z-]{1,12})",
             pane in proptest::option::of(0u64..20),
         ) {
             let got = ask(&method, json!({ "pane": pane, "lines": 5 }));
@@ -441,6 +458,30 @@ mod tests {
             let rules = TermosMcpConfig::default();
             let req = Request::new(1, &method, None);
             prop_assert!(admit(&plugin, &rules, req).is_err());
+        }
+
+        #[test]
+        fn a_helper_is_asked_for_from_inside_the_sandbox(
+            method in "helper[.](ask|wait)",
+            pane in any::<u64>(),
+            boxed in proptest::option::of(any::<bool>()),
+        ) {
+            let outside = json!({
+                "pane": pane, "boxed": boxed, "cwd": "/", "session": "other", "cli": "codex",
+            });
+            let (req, how) = asked(&method, outside);
+            let params = req.params.expect("parameters");
+            prop_assert_eq!(&params["pane"], 7);
+            prop_assert_eq!(&params["boxed"], true);
+            prop_assert_eq!(&params["cwd"], &json!(window().folder));
+            prop_assert_eq!(&params["cli"], "claude");
+            prop_assert_eq!(how, Shown::AsIs);
+            let rules = TermosMcpConfig {
+                deny: vec!["delegate_task".into(), "wait_for_task".into()],
+                ..TermosMcpConfig::default()
+            };
+            let req = Request::new(1, &method, Some(json!({})));
+            prop_assert!(admit(&guest(), &rules, req).is_err());
         }
 
         #[test]
