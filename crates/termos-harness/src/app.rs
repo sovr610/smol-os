@@ -787,16 +787,16 @@ impl HarnessApp {
             }
             Phase::Finished { failed: 0 } if self.view.failing() => (
                 format!(
-                    "! All {} tasks finished, but the checks fail{}",
-                    self.view.tasks.len(),
+                    "! Done: {} finished, but the checks fail{}",
+                    crate::runner::all_tasks(self.view.tasks.len()),
                     self.result_on()
                 ),
                 c.warn,
             ),
             Phase::Finished { failed: 0 } => (
                 format!(
-                    "✓ Done: all {} tasks finished{}{}",
-                    self.view.tasks.len(),
+                    "✓ Done: {} finished{}{}",
+                    crate::runner::all_tasks(self.view.tasks.len()),
                     self.not_checked(),
                     self.result_on()
                 ),

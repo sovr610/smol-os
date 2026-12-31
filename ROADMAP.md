@@ -39,7 +39,7 @@ questions (DECISIONS.md, "Open questions").
 | M12c | Remote access: a web client with share links, remote attach with local rendering, approvals on the phone (D-111) | ⏳ |
 | M12d | Hardening: pinned Actions, seccomp, a macOS sandbox, a network allowlist for agent CLIs (D-111, D-163 to D-174) | ✅ |
 | M12e | Talking with agents while they work: live sessions with Claude Code and Codex in plans, steering, questions that come to the user, better hand-overs (D-111, D-176 to D-178) | ✅ |
-| M12f | Queued work that survives a restart, and agents that hand tasks to each other (D-176, D-179) | 🚧 |
+| M12f | Queued work that survives a restart, and agents that hand tasks to each other (D-176, D-179) | 🔍 |
 | M13a | Links, hints, search and finished commands: programs' links and paths clickable, hint mode, search across panes, alerts when a long command finishes (D-117, D-118) | 🔍 |
 | M13b | Layouts and workspace tools: layout files, a drop-down terminal, typing into several panes, saved commands, SSH hosts, pane recording (D-117, D-119, D-120) | 🔍 |
 | M13c | Processes and files: a process manager; bookmarks, two panes, search, archives, git status, bulk rename and disk usage in Files (D-117, D-121, D-122) | 🔍 |
@@ -1196,14 +1196,14 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M12f — Queued work and agents that delegate
-**Status:** 🚧 in progress · Owner answers (D-179): approved plans that only waited start by themselves after a restart, cut-off ones ask once; at a plan's limit the work waits for the reset and goes on, and asks when that is more than a day away; helpers read, or edit in a copy, each with the user's yes, on subscriptions only.
+**Status:** 🔍 ready for owner review · Owner answers (D-179): approved plans that only waited start by themselves after a restart, cut-off ones ask once; at a plan's limit the work waits for the reset and goes on, and asks when that is more than a day away; helpers read, or edit in a copy, each with the user's yes, on subscriptions only.
 
 **Deliverables**
 - [x] Plans are kept: approved plans, what each task has done and where its work is, across a closed window and a restart.
 - [x] A queue: plans that wait for each other, for a time, or for a plan's limit to reset, with a list to see, reorder, hold and drop them.
 - [x] At a plan's limit the harness waits for the reset that the CLI named and goes on, on the same account.
 - [x] `delegate_task` in TermOS's MCP server: an agent in a window hands a sub-task to another CLI, with the user's yes in the command center; edits in a worktree, reviewed as others are; one level deep.
-- [ ] Tests, CI with the real CLIs, adversarial review, documents, demo.
+- [x] Tests, CI with the real CLIs (both reach a limit, wait for its reset and go on in their conversation), adversarial review (D-182), documents, demo.
 
 **Later, not planned:** agents whose vendor ships the shared Agent Client Protocol (Gemini CLI, opencode), once the live sessions have proven themselves (D-176).
 

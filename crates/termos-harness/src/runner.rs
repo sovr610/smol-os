@@ -479,15 +479,19 @@ impl RunView {
             }
             // It is about to be asked about.
             Phase::Review if self.asked_by.is_some() => None,
-            Phase::Review => you(format!("a plan of {n} tasks waits for you")),
+            Phase::Review => {
+                let tasks = if n == 1 { "task" } else { "tasks" };
+                you(format!("a plan of {n} {tasks} waits for you"))
+            }
             _ if self.to_compare() => you("the attempts are ready to compare".into()),
             Phase::Finished { failed: 0 } if self.failing() => {
-                you(format!("all {n} tasks finished, but the checks fail"))
+                you(format!("{} finished, but the checks fail", all_tasks(n)))
             }
             Phase::Finished { failed: 0 } => {
                 let but = self.not_checked().map(|n| format!(", {n}"));
                 Some(AppAttention::Done(format!(
-                    "all {n} tasks finished{}",
+                    "{} finished{}",
+                    all_tasks(n),
                     but.unwrap_or_default()
                 )))
             }
@@ -1486,6 +1490,14 @@ async fn end_left(ctx: &Context, id: &str) -> Result<(), String> {
     let (store, id) = (plans.store().clone(), id.to_owned());
     let ended = tokio::task::spawn_blocking(move || crate::left::end(&store, &id));
     ended.await.unwrap_or(Ok(()))
+}
+
+/// The tasks of a plan, when all of them are done.
+pub(crate) fn all_tasks(n: usize) -> String {
+    match n {
+        1 => "its task".into(),
+        n => format!("all {n} tasks"),
+    }
 }
 
 /// The plan cannot go on now, and says why.
