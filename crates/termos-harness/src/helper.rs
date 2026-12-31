@@ -19,8 +19,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use termos_core::config::harness::{BackendKind, Helpers, TaskKind};
-use termos_devkit::worktrees::Repo;
+use termos_core::config::harness::{BackendKind, HarnessConfig, Helpers, TaskKind};
+use termos_devkit::worktrees::{self, Repo};
 
 use crate::live::Shown;
 use crate::plan::{Plan, Task};
@@ -50,6 +50,8 @@ pub struct Wanted {
     pub title: String,
     pub prompt: String,
     pub folder: PathBuf,
+    /// Where a sandboxed agent may be: no link in there leads anywhere else.
+    pub within: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Wanted {
@@ -70,6 +72,17 @@ pub(crate) struct Known {
     asks: bool,
     /// How it ended.
     end: Option<Value>,
+}
+
+/// What holds for every helper, whatever the settings say, and also when it goes
+/// on after a restart.
+pub(crate) fn fixed(h: &mut HarnessConfig, kind: TaskKind) {
+    // It ends when its CLI cannot do it: who asked goes on then.
+    h.fallback = false;
+    h.wait_for_limits = false;
+    // Nobody is asked about the project's checks for it.
+    h.checks = false;
+    h.worktrees = kind.writes();
 }
 
 /// How it stands, for the agent; the flag: it is over. `asks`: it does not begin
@@ -124,6 +137,16 @@ impl Plans {
             .ok()
             .filter(|f| f.is_dir())
             .ok_or_else(|| format!("{} is not a folder", folder.display()))?;
+        let outside = |own: &PathBuf| {
+            let own = own.canonicalize();
+            !own.is_ok_and(|own| project.starts_with(own))
+        };
+        if w.boxed && w.within.as_ref().is_none_or(outside) {
+            return Err(format!(
+                "{} is outside of the folder you work in",
+                project.display()
+            ));
+        }
         let kind = TaskKind::ALL.into_iter().find(|k| k.name() == w.kind);
         let kind = kind.ok_or_else(|| {
             let all: Vec<&str> = TaskKind::ALL.iter().map(|k| k.name()).collect();
@@ -145,17 +168,20 @@ impl Plans {
             Helpers::Allow | Helpers::Ask => true,
         };
         let limit = Duration::from_secs(h.ask_minutes * 60);
-        // It ends when its CLI cannot do it: who asked goes on then.
-        h.fallback = false;
-        h.wait_for_limits = false;
-        // Nobody is asked about the project's checks for it.
-        h.checks = false;
-        h.worktrees = kind.writes();
-        if kind.writes() && (ctx.data_dir.is_none() || Repo::find(&project).is_err()) {
-            return Err(format!(
-                "a helper changes files only in a copy that git makes, and {} is in no git repository",
-                project.display()
-            ));
+        fixed(h, kind);
+        let no_copy = |why: &str| {
+            let at = project.display();
+            Err(format!(
+                "a helper changes files only in a copy that git makes, and {at} {why}"
+            ))
+        };
+        if kind.writes() {
+            if ctx.data_dir.is_none() || Repo::find(&project).is_err() {
+                return no_copy("is in no git repository");
+            }
+            if worktrees::git(&project, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
+                return no_copy("has no commit yet");
+            }
         }
         let to = match w.to.as_deref() {
             None => None,
@@ -187,14 +213,11 @@ impl Plans {
             t if t.is_empty() => crate::events::masked_line(&w.prompt, 60),
             t => t,
         };
-        let name = project.file_name().map_or_else(
-            || project.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
+        let at = project.display();
         let may = if kind.writes() {
-            format!("change files in a copy of {name}, which you review")
+            format!("change files in a copy of {at}, which you review")
         } else {
-            format!("read {name}, and change nothing")
+            format!("read {at}, and change nothing")
         };
         let shown = Shown {
             text: format!(

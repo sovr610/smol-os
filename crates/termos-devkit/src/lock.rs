@@ -63,6 +63,18 @@ pub fn hold(file: &Path) -> io::Result<Option<Held>> {
     Ok(None)
 }
 
+/// Holds `file` once nobody else does: it waits, and costs nothing meanwhile.
+pub fn wait_for(file: &Path) -> io::Result<Held> {
+    termos_core::paths::ensure_private_dir(file.parent().unwrap_or(Path::new(".")))?;
+    let held = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(file)?;
+    held.lock()?;
+    Ok(Held { file: held })
+}
+
 /// Since when `file` is held (Unix milliseconds); `None`: nobody holds it.
 pub fn since(file: &Path) -> Option<i64> {
     let file = std::fs::File::open(file).ok()?;

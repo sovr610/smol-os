@@ -288,6 +288,8 @@ pub(super) fn admit(
         window.sign(params);
         if req.method.starts_with("helper.") {
             params.insert("boxed".into(), Value::from(true));
+            let own = window.folder.display().to_string();
+            params.insert("within".into(), Value::from(own));
         }
     }
     Ok(Admitted::Ask(req, how))
@@ -467,12 +469,13 @@ mod tests {
             boxed in proptest::option::of(any::<bool>()),
         ) {
             let outside = json!({
-                "pane": pane, "boxed": boxed, "cwd": "/", "session": "other", "cli": "codex",
+                "pane": pane, "boxed": boxed, "within": "/", "cwd": "/", "session": "other", "cli": "codex",
             });
             let (req, how) = asked(&method, outside);
             let params = req.params.expect("parameters");
             prop_assert_eq!(&params["pane"], 7);
             prop_assert_eq!(&params["boxed"], true);
+            prop_assert_eq!(&params["within"], &json!(window().folder));
             prop_assert_eq!(&params["cwd"], &json!(window().folder));
             prop_assert_eq!(&params["cli"], "claude");
             prop_assert_eq!(how, Shown::AsIs);

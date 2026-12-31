@@ -965,6 +965,8 @@ pub fn private_from_clis(
         paths.log_dir(),
         paths.state_dir.join("sessions"),
         crate::history::dir(&paths.state_dir),
+        // Goals, prompts and answers of every project's plans.
+        paths.state_dir.join("plans"),
         // Comments and logs of other projects' pull requests, and who is
         // signed in where.
         paths.state_dir.join("follows"),

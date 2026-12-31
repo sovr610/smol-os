@@ -15,10 +15,10 @@ use termos_devkit::lock::Held;
 use termos_devkit::worktrees::{self, Repo, Store as Trees, Worktree};
 
 use super::{
-    Author, BEFORE, Context, Phase, RESULT, RunView, Shared, TaskState, TaskView, Told, blocking,
-    nth_name,
+    Author, BEFORE, Context, Phase, RESULT, Records, RunView, Shared, TaskState, TaskView, Told,
+    blocking, nth_name,
 };
-use crate::backends::Resume;
+use crate::backends::{Outcome, Resume};
 use crate::kept::{self, Begun, Kept, KeptTask, SetUp, Stand, Start};
 use crate::queue::Plans;
 use crate::route::{self, Choice};
@@ -82,8 +82,8 @@ impl Keeper {
     }
 }
 
-fn stand(v: &RunView) -> Option<Stand> {
-    Some(match &v.phase {
+fn stand(phase: &Phase) -> Option<Stand> {
+    Some(match phase {
         Phase::Running => Stand::Running,
         Phase::Paused {
             until: Some(until),
@@ -208,10 +208,36 @@ impl Shared {
 
     /// Writes the plan's file as things stand.
     pub(super) fn keep(&self) {
-        let Some(stand) = self.read(stand).flatten() else {
+        let Some(stand) = self.read(|v| stand(&v.phase)).flatten() else {
             return;
         };
         self.keep_as(stand, None);
+    }
+
+    /// The plan is there now. Its file says so before the window does: a command
+    /// ends when it sees that a plan is over.
+    pub(super) fn becomes(&self, phase: Phase) {
+        if let Some(stand) = stand(&phase) {
+            self.keep_as(stand, None);
+        }
+        if let Some(p) = &self.plans {
+            p.poke();
+        }
+        self.update(|v| v.phase = phase);
+        self.told_plans();
+    }
+
+    /// The conversation `was` has gone on: what it has used so far counts for
+    /// whoever takes it up next.
+    pub(super) fn went_on(&self, was: &str, out: &Outcome) {
+        self.update(|v| {
+            for b in v.tasks.iter_mut().filter_map(|t| t.begun.as_mut()) {
+                if b.session.as_deref() == Some(was) {
+                    b.has_used(out);
+                }
+            }
+        });
+        self.keep();
     }
 
     pub(super) fn keep_as(&self, stand: Stand, start: Option<Start>) {
@@ -293,6 +319,21 @@ impl Shared {
     pub(super) fn begun(&self, index: usize, f: impl FnOnce(&mut Begun)) {
         self.update(|v| f(v.tasks[index].begun.get_or_insert_default()));
         self.keep();
+    }
+}
+
+impl Begun {
+    /// The conversation as it stands after an attempt.
+    pub(super) fn has_used(&mut self, out: &Outcome) {
+        if out.session.is_some() {
+            self.session.clone_from(&out.session);
+        }
+        self.tokens = out.session_tokens;
+        self.cost = out.session_cost;
+        self.limit = out.limit;
+        if out.account.is_some() {
+            self.account.clone_from(&out.account);
+        }
     }
 }
 
@@ -393,10 +434,17 @@ pub(crate) async fn reaches(until: Option<i64>) {
 }
 
 /// The plan's worktrees that somebody left when TermOS ended, but for those that
-/// a task goes on in. What an agent had done is kept as when a task fails.
-pub(super) async fn clear_left(store: &Trees, repo: &Repo, plan: &Worktree, wanted: Vec<String>) {
+/// are `wanted`. What an agent had done is kept as when a task fails. What there
+/// is to say of that.
+pub(super) async fn clear_left(
+    store: &Trees,
+    repo: &Repo,
+    plan: &Worktree,
+    wanted: Vec<String>,
+) -> Vec<String> {
     let (store, repo, plan) = (store.clone(), repo.clone(), plan.clone());
     let done = blocking(move || {
+        let mut said = Vec::new();
         for w in store.list()? {
             let of_plan = w.origin == plan.origin && worktrees::same_path(&w.repo, &repo.root);
             if !of_plan || !w.active() || w.name == plan.name || wanted.contains(&w.name) {
@@ -405,24 +453,82 @@ pub(super) async fn clear_left(store: &Trees, repo: &Repo, plan: &Worktree, want
             let looks = [BEFORE, RESULT].map(|own| nth_name(&plan.name, own, 0));
             if looks.iter().any(|own| w.name.starts_with(own)) {
                 store.forget(&store.discard(&w)?)?;
-            } else {
-                put_by(&store, &w)?;
+            } else if let Put::Stays(why) = put_by(&store, &w)? {
+                said.push(format!(
+                    "The worktree {} of an earlier run stays: {why}",
+                    w.name
+                ));
             }
         }
-        Ok(())
+        Ok(said)
     });
-    if let Err(e) = done.await {
-        tracing::warn!("harness: a worktree of an earlier run stays: {e}");
+    done.await
+        .unwrap_or_else(|e| vec![format!("A worktree of an earlier run stays: {e}")])
+}
+
+/// Puts by what the tasks that are over have left in their worktrees: those that
+/// waited when the plan was stopped.
+pub(super) async fn put_left(ctx: &Context, shared: &Shared, records: &Records) {
+    let names = shared.update(|v| {
+        let over = v.tasks.iter_mut().filter(|t| t.state.is_final());
+        let left = over.filter_map(|t| t.begun.as_mut()?.worktree.take());
+        left.collect::<Vec<String>>()
+    });
+    let names = names.unwrap_or_default();
+    let Some(data) = ctx.data_dir.as_ref().filter(|_| !names.is_empty()) else {
+        return;
+    };
+    let (store, project) = (Trees::new(data, &ctx.config.worktrees), ctx.project.clone());
+    let said = blocking(move || {
+        let repo = Repo::find(&project)?;
+        let mut said = Vec::new();
+        for name in names {
+            let put = match store.get(Some(&repo), &name) {
+                Ok(w) if w.active() => put_by(&store, &w),
+                _ => continue,
+            };
+            match put {
+                Ok(Put::Nothing) => {}
+                Ok(Put::ToRestore) => said.push(format!(
+                    "What a stopped task had done: `termos worktree restore {name}`"
+                )),
+                Ok(Put::Stays(why)) => said.push(format!("The worktree {name} stays: {why}")),
+                Err(e) => said.push(format!("The worktree {name} stays: {e}")),
+            }
+        }
+        Ok(said)
+    });
+    let said = said
+        .await
+        .unwrap_or_else(|e| vec![format!("What a stopped task had done is still there: {e}")]);
+    for line in said {
+        shared.say(records, line);
     }
 }
 
+/// What became of the worktree of a task that is not finished.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Put {
+    Nothing,
+    /// It is gone, and can be brought back with its work.
+    ToRestore,
+    /// Not all of it can be kept elsewhere: why.
+    Stays(String),
+}
+
 /// Takes away the worktree of a task that is not finished; what it did can be
-/// brought back (`termos worktree restore`). Whether there was something.
-pub(super) fn put_by(store: &Trees, wt: &Worktree) -> worktrees::Result<bool> {
-    let some = worktrees::commit_all(wt, "not finished")
-        .and_then(|_| worktrees::moved(wt))
-        .unwrap_or(false);
-    store.discard(wt).map(|_| some)
+/// brought back (`termos worktree restore`). What cannot be committed is not
+/// removed.
+pub(super) fn put_by(store: &Trees, wt: &Worktree) -> worktrees::Result<Put> {
+    if let Err(e) = worktrees::commit_all(wt, "not finished") {
+        return Ok(Put::Stays(e.to_string()));
+    }
+    if !worktrees::checked_out_inside(wt)?.is_empty() {
+        return Ok(Put::Stays("there is a repository inside".into()));
+    }
+    let some = worktrees::moved(wt)?;
+    store.discard(wt)?;
+    Ok(if some { Put::ToRestore } else { Put::Nothing })
 }
 
 /// The worktree `name` with somebody's work, if it is still there.

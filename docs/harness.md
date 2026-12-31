@@ -369,7 +369,8 @@ held, and the list says why.
 
 In the list: `K` and `J` move a plan, `h` holds it back, `g` starts it at once, `d` drops
 it (twice). **TermOS has to run** when the time comes; it does not start your computer or
-itself.
+itself. A plan that cannot start just now (its folder is not there, the settings have a
+mistake) says so and is tried again every ten minutes.
 
 ### At a plan's limit
 
@@ -387,6 +388,10 @@ instead. `[harness] wait-for-limits = false` lets the task fail, as it was befor
 - A plan that was **cut off in its work** asks first. What was done stays; the task that
   was at work goes on in its conversation and its worktree. An agent that is still at work
   from before, because TermOS was killed, is ended first.
+
+Stopping a plan that waits (`S`) puts the work of its unfinished tasks by; the plan's notes
+say how to bring it back. A worktree with something that TermOS cannot commit, such as
+credentials or a repository inside, stays where it is.
 
 A best-of-N is not kept. Keys and passwords in goals, prompts and answers are masked in the
 file, so a prompt that has one goes on without it: name the variable instead. Finished

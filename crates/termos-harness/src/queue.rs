@@ -77,6 +77,9 @@ impl std::fmt::Debug for Plans {
 /// Why a plan does not go on when the user said "not now".
 const NOT_NOW: &str = "you said not now";
 
+/// What cannot start just now is tried again after so many seconds.
+const AGAIN: i64 = 600;
+
 /// What the queue does next.
 #[derive(Debug, PartialEq, Eq)]
 enum Next {
@@ -88,12 +91,35 @@ enum Next {
     Sleep(Option<i64>),
 }
 
-/// Whose turn it is. `all` in the queue's order.
-fn next(all: &[Kept], busy: bool, now: i64) -> Next {
+/// Whether a plan can build on another one.
+enum After {
+    /// On top of its branch, or none where that says nothing.
+    On(Option<String>),
+    NotYet,
+    Never(String),
+}
+
+fn after(k: &Kept, other: &Kept) -> After {
+    match other.stand {
+        Stand::Finished { failed: 0 } if other.project == k.project => {
+            After::On(other.branch.clone())
+        }
+        Stand::Finished { failed: 0 } => After::On(None),
+        Stand::Finished { .. } => After::Never(format!(
+            "the plan {} did not finish all of its tasks",
+            other.id
+        )),
+        _ => After::NotYet,
+    }
+}
+
+/// Whose turn it is. `all` in the queue's order; `skip`: those that cannot start
+/// just now.
+fn next(all: &[Kept], skip: &[String], busy: bool, now: i64) -> Next {
     let mut soonest: Option<i64> = None;
     for k in all
         .iter()
-        .filter(|k| k.stand == Stand::Queued && k.held.is_none())
+        .filter(|k| k.stand == Stand::Queued && k.held.is_none() && !skip.contains(&k.id))
     {
         let base = match &k.start {
             Start::Turn => None,
@@ -104,14 +130,10 @@ fn next(all: &[Kept], busy: bool, now: i64) -> Next {
             }
             Start::After(id) => match all.iter().find(|o| o.id == *id) {
                 None => return Next::Hold(k.id.clone(), format!("the plan {id} is gone")),
-                Some(o) => match o.stand {
-                    Stand::Finished { failed: 0 } if o.project == k.project => o.branch.clone(),
-                    Stand::Finished { failed: 0 } => None,
-                    Stand::Finished { .. } => {
-                        let why = format!("the plan {id} did not finish all of its tasks");
-                        return Next::Hold(k.id.clone(), why);
-                    }
-                    _ => continue,
+                Some(o) => match after(k, o) {
+                    After::On(base) => base,
+                    After::NotYet => continue,
+                    After::Never(why) => return Next::Hold(k.id.clone(), why),
                 },
             },
         };
@@ -180,8 +202,10 @@ impl Plans {
             .unwrap_or_default();
         for (id, h) in open {
             // A window says it itself.
+            // Asked first: the list of agents holds that while it reads the view.
+            let shown = h.place().is_some();
             let says = h.view.lock().ok().and_then(|v| {
-                let what = v.attention().filter(|_| h.place().is_none());
+                let what = v.attention().filter(|_| !shown);
                 Some((v.goal.clone(), what?))
             });
             let Ok(mut told) = self.0.told.lock() else {
@@ -207,6 +231,22 @@ impl Plans {
         }
     }
 
+    /// Tells the user why the plan `id` does not start, once for each reason.
+    fn tell_stuck(&self, id: &str, why: &str) {
+        tracing::warn!("harness: the plan {id} does not start: {why}");
+        let what = AppAttention::Failed(why.to_owned());
+        let Ok(mut told) = self.0.told.lock() else {
+            return;
+        };
+        if told.insert(id.to_owned(), what.clone()) == Some(what) {
+            return;
+        }
+        drop(told);
+        if let Some(tell) = self.0.tell.get() {
+            tell(format!("A plan does not start: {why} (plans.open)"), true);
+        }
+    }
+
     pub(crate) fn changed(&self) {
         self.tell();
         let all = self.0.watched.lock();
@@ -224,7 +264,7 @@ impl Plans {
         if let Some(h) = gone {
             self.ended(&h);
         }
-        self.wake();
+        self.poke();
     }
 
     /// The user does not want it to go on now.
@@ -258,6 +298,15 @@ impl Plans {
         }
     }
 
+    /// Whether another program is at a plan.
+    fn others_work(&self, all: &[Kept]) -> bool {
+        all.iter().any(|k| {
+            matches!(k.stand, Stand::Running | Stand::Waits { .. })
+                && self.get(&k.id).is_none()
+                && self.0.store.is_held(&k.id)
+        })
+    }
+
     /// Whether a plan is at work here: what waits by itself for a limit is.
     fn busy(&self) -> bool {
         let open = self.0.open.lock();
@@ -279,7 +328,34 @@ impl Plans {
             }
             return Ok(h);
         }
-        self.pick_up(id, None, now)
+        let k = self.0.store.load(id).map_err(|e| e.to_string())?;
+        let base = match &k.start {
+            Start::After(other) if k.stand == Stand::Queued => {
+                let other = self.0.store.load(other).ok();
+                match other {
+                    None => None,
+                    Some(o) => match after(&k, &o) {
+                        After::On(base) => self.there(&k, base),
+                        After::NotYet => {
+                            return Err("it builds on a plan that is not done yet".into());
+                        }
+                        After::Never(why) => return Err(why),
+                    },
+                }
+            }
+            _ => None,
+        };
+        self.pick_up(id, base, now)
+    }
+
+    /// `branch`, if it is still there: merged and deleted by now, its work is
+    /// where the project is.
+    fn there(&self, k: &Kept, branch: Option<String>) -> Option<String> {
+        branch.filter(|b| {
+            let name = format!("refs/heads/{b}");
+            let args = ["rev-parse", "--verify", "--quiet", &name];
+            worktrees::git(&k.project, &args).is_ok()
+        })
     }
 
     fn pick_up(&self, id: &str, base: Option<String>, now: bool) -> Result<Harness, String> {
@@ -297,7 +373,12 @@ impl Plans {
         if !k.project.is_dir() {
             return Err(format!("{} is not there", k.project.display()));
         }
-        let ctx = self.context(&k.project)?;
+        let mut ctx = self.context(&k.project)?;
+        if k.asked_by.is_some()
+            && let Some(t) = k.tasks.first()
+        {
+            crate::helper::fixed(&mut ctx.config.harness, t.task.kind);
+        }
         let h = Harness::pick_up(ctx, &k, held).map_err(|e| e.to_string())?;
         // Before its own thread does it: whose turn it is depends on it.
         self.hold(h.clone());
@@ -337,6 +418,26 @@ impl Plans {
         if let Ok(mut w) = self.0.wake.lock() {
             *w = Some(tx);
         }
+        // The first TermOS starts what waits; the next one waits for its end.
+        let owner: Arc<Mutex<Option<std::io::Result<Held>>>> = Arc::default();
+        let (mine, file, told) = (
+            Arc::clone(&owner),
+            store.dir().join("queue.lock"),
+            self.clone(),
+        );
+        std::thread::Builder::new()
+            .name("termos-queue".into())
+            .spawn(move || {
+                let held = lock::wait_for(&file);
+                if let Err(e) = &held {
+                    tracing::warn!("harness: no plan starts by itself: {e}");
+                }
+                told.0.store.tidy();
+                if let Ok(mut o) = mine.lock() {
+                    *o = Some(held);
+                }
+                told.wake();
+            })?;
         let plans = self.clone();
         std::thread::Builder::new()
             .name("termos-plans".into())
@@ -346,30 +447,24 @@ impl Plans {
                     .enable_all()
                     .build();
                 match rt {
-                    Ok(rt) => rt.block_on(plans.queue(rx)),
+                    Ok(rt) => rt.block_on(plans.queue(rx, owner)),
                     Err(e) => tracing::warn!("harness: no plan starts by itself: {e}"),
                 }
             })?;
         Ok(())
     }
 
-    async fn queue(self, mut rx: mpsc::UnboundedReceiver<()>) {
-        let mut owner: Option<Held> = None;
+    async fn queue(
+        self,
+        mut rx: mpsc::UnboundedReceiver<()>,
+        owner: Arc<Mutex<Option<std::io::Result<Held>>>>,
+    ) {
         loop {
             while rx.try_recv().is_ok() {}
-            if owner.is_none() {
-                let file = self.0.store.dir().join("queue.lock");
-                owner = lock::hold(&file).ok().flatten();
-                if owner.is_some() {
-                    self.0.store.tidy();
-                }
-            }
+            let owns = owner.lock().is_ok_and(|o| matches!(*o, Some(Ok(_))));
             // Another program can have changed something.
             self.changed();
-            let until = match owner {
-                Some(_) => self.look(),
-                None => None,
-            };
+            let until = if owns { self.look() } else { None };
             tokio::select! {
                 told = rx.recv() => if told.is_none() { return },
                 () = reaches(until), if until.is_some() => {}
@@ -380,6 +475,8 @@ impl Plans {
     /// Takes up what was cut off or waits for a limit, and starts what has its
     /// turn; when to look again.
     fn look(&self) -> Option<i64> {
+        let soon = kept::now() + AGAIN;
+        let mut again: Option<i64> = None;
         for k in self.0.store.all() {
             let left = matches!(
                 k.stand,
@@ -393,41 +490,49 @@ impl Plans {
                 continue;
             }
             if let Err(why) = self.pick_up(&k.id, None, false) {
-                self.keep_back(&k.id, why);
+                self.tell_stuck(&k.id, &why);
+                again = Some(soon);
             }
         }
+        let mut skip = Vec::new();
         loop {
-            match next(&self.0.store.all(), self.busy(), kept::now()) {
-                Next::Sleep(until) => return until,
+            let all = self.0.store.all();
+            let others = self.others_work(&all);
+            match next(&all, &skip, others || self.busy(), kept::now()) {
+                Next::Sleep(until) => {
+                    // One that is killed tells nobody.
+                    let queued = all.iter().any(|k| k.stand == Stand::Queued);
+                    let again = again.or((others && queued).then_some(soon));
+                    return until.into_iter().chain(again).min();
+                }
                 Next::Hold(id, why) => {
                     if !self.keep_back(&id, why) {
-                        return None;
+                        skip.push(id);
+                        again = Some(soon);
                     }
                 }
                 Next::Start(id, base) => {
-                    // Merged and deleted by now, its work is where the project is.
-                    let there = |b: &String| {
-                        let k = self.0.store.load(&id).ok();
-                        k.is_some_and(|k| {
-                            let name = format!("refs/heads/{b}");
-                            let args = ["rev-parse", "--verify", "--quiet", &name];
-                            worktrees::git(&k.project, &args).is_ok()
-                        })
+                    let base = match all.iter().find(|k| k.id == id) {
+                        Some(k) => self.there(k, base),
+                        None => None,
                     };
-                    let base = base.filter(there);
-                    if let Err(why) = self.pick_up(&id, base, true)
-                        && !self.keep_back(&id, why)
-                    {
-                        return None;
+                    if let Err(why) = self.pick_up(&id, base, true) {
+                        // The settings are broken just now, a disk is not there,
+                        // or somebody else is about to start it.
+                        if !self.0.store.is_held(&id) {
+                            self.tell_stuck(&id, &why);
+                        }
+                        skip.push(id);
+                        again = Some(soon);
                     }
                 }
             }
         }
     }
 
-    /// It does not start by itself; whether that could be written.
+    /// It does not start by itself any more; whether that could be written.
     fn keep_back(&self, id: &str, why: String) -> bool {
-        tracing::warn!("harness: the plan {id} does not start: {why}");
+        self.tell_stuck(id, &why);
         let done = self.0.store.change(id, |k| k.held = Some(why));
         self.changed();
         matches!(done, Ok(Some(_)))
@@ -458,24 +563,24 @@ mod tests {
     #[test]
     fn one_after_the_other_in_order() {
         let mut all = [plan("a", Start::Turn), plan("b", Start::Turn)];
-        assert_eq!(next(&all, false, 0), starts("a", None));
-        assert_eq!(next(&all, true, 0), Next::Sleep(None));
+        assert_eq!(next(&all, &[], false, 0), starts("a", None));
+        assert_eq!(next(&all, &[], true, 0), Next::Sleep(None));
         all[0].held = Some("x".into());
-        assert_eq!(next(&all, false, 0), starts("b", None));
+        assert_eq!(next(&all, &[], false, 0), starts("b", None));
         all[1].stand = Stand::Running;
-        assert_eq!(next(&all, false, 0), Next::Sleep(None));
+        assert_eq!(next(&all, &[], false, 0), Next::Sleep(None));
     }
 
     #[test]
     fn a_time_is_waited_for_and_then_it_is_its_turn() {
         let all = [plan("a", Start::At(90)), plan("b", Start::At(50))];
-        assert_eq!(next(&all, false, 10), Next::Sleep(Some(50)));
-        assert_eq!(next(&all, false, 50), starts("b", None));
-        assert_eq!(next(&all, true, 60), Next::Sleep(Some(90)));
-        assert_eq!(next(&all, false, 100), starts("a", None));
+        assert_eq!(next(&all, &[], false, 10), Next::Sleep(Some(50)));
+        assert_eq!(next(&all, &[], false, 50), starts("b", None));
+        assert_eq!(next(&all, &[], true, 60), Next::Sleep(Some(90)));
+        assert_eq!(next(&all, &[], false, 100), starts("a", None));
         // Who has to wait does not hold up the others.
         let all = [plan("a", Start::At(90)), plan("b", Start::Turn)];
-        assert_eq!(next(&all, false, 10), starts("b", None));
+        assert_eq!(next(&all, &[], false, 10), starts("b", None));
     }
 
     #[test]
@@ -485,19 +590,22 @@ mod tests {
             stand: Stand::Running,
             ..kept("a")
         };
-        assert_eq!(next(&[at_work, after()], false, 0), Next::Sleep(None));
+        assert_eq!(next(&[at_work, after()], &[], false, 0), Next::Sleep(None));
         let done = [over("a", 0), after()];
-        assert_eq!(next(&done, false, 0), starts("b", Some("termos/plan-a")));
+        assert_eq!(
+            next(&done, &[], false, 0),
+            starts("b", Some("termos/plan-a"))
+        );
         let elsewhere = Kept {
             project: "/elsewhere".into(),
             ..after()
         };
         assert_eq!(
-            next(&[over("a", 0), elsewhere], false, 0),
+            next(&[over("a", 0), elsewhere], &[], false, 0),
             starts("b", None)
         );
         for all in [vec![over("a", 2), after()], vec![after()]] {
-            assert!(matches!(next(&all, false, 0), Next::Hold(id, _) if id == "b"));
+            assert!(matches!(next(&all, &[], false, 0), Next::Hold(id, _) if id == "b"));
         }
     }
 }

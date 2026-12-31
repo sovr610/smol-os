@@ -96,7 +96,14 @@ fn begins(plans: bool) -> One {
         vec![
             env("CLAUDE_CONFIG_DIR", &account.display().to_string()),
             env("ANTHROPIC_BASE_URL", &format!("http://127.0.0.1:{port}")),
-            env("ANTHROPIC_API_KEY", "fixture-key"),
+            // Only who is signed in with a plan has a limit that resets. This
+            // is no sign-in, and leads nowhere but to the model here.
+            match plans {
+                true => env("CLAUDE_CODE_OAUTH_TOKEN", "fixture-token"),
+                false => env("ANTHROPIC_API_KEY", "fixture-key"),
+            },
+            env("HTTPS_PROXY", "http://127.0.0.1:9"),
+            env("NO_PROXY", "127.0.0.1,localhost"),
             env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             // At a limit it would try again for minutes.
             env("CLAUDE_CODE_MAX_RETRIES", "0"),

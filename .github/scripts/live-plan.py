@@ -23,11 +23,13 @@ bad = False
 
 
 def plan(test, model):
-    """Runs one test of `real.rs` against this model."""
-    shutil.rmtree(work, ignore_errors=True)
-    os.makedirs(work)
+    """Runs one test of `real.rs` against this model, in a folder of its own: a CLI
+    can still hold a file of the last one on Windows."""
+    at = os.path.join(work, test)
+    shutil.rmtree(at, ignore_errors=True)
+    os.makedirs(at)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC", "CODEX", "OPENAI"))}
-    env.update(REAL_CLI=who, REAL_PATH=os.path.abspath(path), REAL_HELPER=os.path.abspath(termos), REAL_WORK=work,
+    env.update(REAL_CLI=who, REAL_PATH=os.path.abspath(path), REAL_HELPER=os.path.abspath(termos), REAL_WORK=at,
                REAL_PORT=str(model.port), REAL_PYTHON=python, DISABLE_AUTOUPDATER="1")
     return subprocess.run(["cargo", "test", "--locked", "-p", "termos-harness", "--no-default-features", "--test", "real", "--",
                            "--exact", test, "--ignored", "--nocapture"], env=env, check=False).returncode

@@ -399,6 +399,8 @@ pub struct HelperAsk {
     /// TermOS keeps it in a sandbox.
     pub boxed: bool,
     pub folder: std::path::PathBuf,
+    /// Then, the folder that it has there.
+    pub within: Option<std::path::PathBuf>,
     pub to: Option<String>,
     pub kind: String,
     pub title: String,

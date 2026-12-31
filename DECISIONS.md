@@ -2593,6 +2593,18 @@ rewrite history.
 - **Alternatives:** the vendors' own ways (OpenAI's plugin for Claude Code, `codex mcp-server`, `claude mcp serve`): one direction each, outside of TermOS's sandboxes, records and list; `termos agent ask` for this, which is for API and local models; a window for each helper (more to look at, and it could ask for helpers); the answer pushed into the agent's prompt when it is done (types into somebody's window).
 - **Known limits:** A program outside of any sandbox can name another pane as its own; the question says which one, and only the user can answer it. With `allow` nobody is asked.
 
+## D-182: M12f: what the attack on kept plans and helpers changed
+- **Status:** Accepted · 2026-12-31 · adds to D-180 and D-181
+- **Context:** Somebody who had not written them attacked both before the review. Each finding is a test now (`termos-harness/tests/attacked.rs`).
+- **Decision:**
+  - **Work is removed only when it is kept elsewhere.** A worktree whose changes cannot be committed (credentials), or with a repository inside, stays when its plan is stopped, cleared or fails, and the plan says so.
+  - **A plan that goes on, waits its turn or is a helper never works in the project itself** because its worktree could not be made: it does not run.
+  - **What holds for a helper holds after a restart, too.** A helper that writes needs a commit to copy. A sandboxed agent's helper stays within that agent's folder, links followed; the question shows the whole path.
+  - **The file says that a plan is over before the window does,** as a command ends when it sees it. Every end is told to other TermOS processes, whose plans count as at work.
+  - **The next TermOS takes over the queue** when the first one ends: a thread waits for the lock. What cannot start just now (settings that cannot be read, a disk that is not there) is told once and tried again every ten minutes, and holds up no other.
+  - **Agents in the sandbox do not see the plans' folder,** and cannot write whom TermOS ends after a crash.
+  - **A conversation counts once,** whoever takes it up; a review never gets the author's.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

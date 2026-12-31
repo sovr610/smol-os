@@ -62,7 +62,10 @@ impl Mark {
     #[cfg(unix)]
     #[allow(unsafe_code)]
     pub fn with(&self, cmd: &mut tokio::process::Command) -> io::Result<()> {
-        let file = self.file.try_clone()?;
+        // One of its own, to read: what stands there says whom to end, and is not
+        // for an agent to write.
+        let file = std::fs::File::open(&self.path)?;
+        file.lock_shared()?;
         // SAFETY: between fork and exec it makes one system call, which is
         // async-signal-safe, and allocates nothing.
         unsafe {

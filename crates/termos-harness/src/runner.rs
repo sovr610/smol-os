@@ -1343,10 +1343,11 @@ async fn worker(
 fn leave(ctx: &Context, shared: &Shared) {
     shared.let_go();
     let id = shared.read(|v| v.id.clone()).unwrap_or_default();
-    shared.update(|v| *v = RunView::fresh(&ctx.config));
+    // Before the window shows it: a command may end then.
     if let Some(p) = &ctx.plans {
         p.put_off(&id);
     }
+    shared.update(|v| *v = RunView::fresh(&ctx.config));
 }
 
 /// Keeps the plan under review for its turn, once what a run would ask is
@@ -1374,8 +1375,8 @@ async fn queue(
     records.note("approved, and kept for later".into());
     shared.keep_as(Stand::Queued, Some(start));
     shared.let_go();
-    shared.update(|v| *v = RunView::fresh(&ctx.config));
     plans.poke();
+    shared.update(|v| *v = RunView::fresh(&ctx.config));
 }
 
 /// Whether the helper may start. Without a yes it is over.
@@ -1449,45 +1450,50 @@ async fn may_help(
 /// The user does not want the rest of a paused plan.
 async fn give_up(ctx: &Arc<Context>, shared: &Shared) {
     let id = shared.read(|v| v.id.clone()).unwrap_or_default();
-    let records = open_records(ctx, shared, &id);
-    let names = shared.update(|v| {
-        let left = v.tasks.iter_mut().filter(|t| !t.state.is_final());
-        let names: Vec<String> = left
-            .filter_map(|t| {
-                t.state = TaskState::Stopped;
-                t.pause = None;
-                t.begun.as_mut()?.worktree.take()
-            })
-            .collect();
-        names
-    });
-    records.note("stopped by the user".into());
-    if let Some(data) = &ctx.data_dir {
-        let store = Store::new(data, &ctx.config.worktrees);
-        let project = ctx.project.clone();
-        let put_by = blocking(move || {
-            let repo = Repo::find(&project)?;
-            for name in names.into_iter().flatten() {
-                going_on::put_by(&store, &store.get(Some(&repo), &name)?)?;
-            }
-            Ok(())
-        });
-        if let Err(e) = put_by.await {
-            shared.say(
-                &records,
-                format!("What a task had done is still there: {e}"),
-            );
-        }
+    // An agent that is still at work there first.
+    if let Err(why) = end_left(ctx, &id).await {
+        shared.becomes(stuck(why));
+        return;
     }
+    let records = open_records(ctx, shared, &id);
+    records.note("stopped by the user".into());
     shared.update(|v| {
-        let failed = v.tasks.iter().filter(|t| t.state != TaskState::Done);
-        v.phase = Phase::Finished {
-            failed: failed.count(),
-        };
+        let left = v.tasks.iter_mut().filter(|t| !t.state.is_final());
+        for t in left {
+            t.state = TaskState::Stopped;
+            t.pause = None;
+        }
     });
-    shared.keep();
+    going_on::put_left(ctx, shared, &records).await;
+    let failed = shared.read(|v| {
+        let failed = v.tasks.iter().filter(|t| t.state != TaskState::Done);
+        failed.count()
+    });
+    shared.becomes(Phase::Finished {
+        failed: failed.unwrap_or(0),
+    });
     if let Some(p) = &ctx.plans {
         p.release(&id);
+    }
+}
+
+/// Ends the agents that an earlier run of the plan has left: two must not work in
+/// one folder. `Err`: some are still there.
+async fn end_left(ctx: &Context, id: &str) -> Result<(), String> {
+    let Some(plans) = &ctx.plans else {
+        return Ok(());
+    };
+    let (store, id) = (plans.store().clone(), id.to_owned());
+    let ended = tokio::task::spawn_blocking(move || crate::left::end(&store, &id));
+    ended.await.unwrap_or(Ok(()))
+}
+
+/// The plan cannot go on now, and says why.
+fn stuck(why: String) -> Phase {
+    Phase::Paused {
+        why,
+        until: None,
+        waits: false,
     }
 }
 
@@ -1668,6 +1674,8 @@ struct Go<'a> {
     /// Goes on with this conversation.
     resume: Option<Resume>,
     stop: watch::Receiver<bool>,
+    /// It is the task's own agent, not the author of what a review is about.
+    own: bool,
 }
 
 /// What the user said about the project's rules for agents.
@@ -1721,6 +1729,7 @@ async fn one_attempt(
     go: Go<'_>,
 ) -> Outcome {
     let (index, task_id, kind, project) = (go.index, go.task_id, go.kind, go.at.folder);
+    let own = go.own;
     let progress_shared = shared.clone();
     let (progress_records, progress_id) = (records.clone(), task_id.to_owned());
     let progress: Arc<dyn Fn(Progress) + Send + Sync> = Arc::new(move |p| {
@@ -1783,10 +1792,12 @@ async fn one_attempt(
                             a.account.clone_from(&account);
                         }
                     });
-                    progress_shared.begun(i, |b| {
-                        b.session = Some(session);
-                        b.account = account;
-                    });
+                    if own {
+                        progress_shared.begun(i, |b| {
+                            b.session = Some(session);
+                            b.account = account;
+                        });
+                    }
                 }
                 return;
             }
@@ -2048,18 +2059,11 @@ async fn attempt_all(
             at,
             resume,
             stop: stop.clone(),
+            own: true,
         };
         let out = one_attempt(ctx, shared, records, &choice, go).await;
         if let Some(i) = index {
-            shared.begun(i, |b| {
-                b.session.clone_from(&out.session);
-                b.tokens = out.session_tokens;
-                b.cost = out.session_cost;
-                b.limit = out.limit;
-                if out.account.is_some() {
-                    b.account.clone_from(&out.account);
-                }
-            });
+            shared.begun(i, |b| b.has_used(&out));
         }
         let account = out.account.clone();
         if out.ok || out.stopped {
@@ -2296,11 +2300,15 @@ async fn plan_trees(
     id: &str,
     goal: &str,
     records: &Records,
-) -> Option<PlanTrees> {
+    // Nobody is there to see that it would work in the project itself.
+    alone: bool,
+) -> Result<Option<PlanTrees>, ()> {
     if !ctx.config.harness.worktrees {
-        return None;
+        return Ok(None);
     }
-    let data_dir = ctx.data_dir.clone()?;
+    let Some(data_dir) = ctx.data_dir.clone() else {
+        return Ok(None);
+    };
     let project = ctx.project.clone();
     let config = ctx.config.worktrees.clone();
     let earlier = shared.read(|v| v.tree.clone()).flatten();
@@ -2326,6 +2334,12 @@ async fn plan_trees(
         }
         let dirty = base.is_none() && worktrees::has_changes(&project);
         let from = base.or_else(|| worktrees::current_branch_at(&project));
+        // One that TermOS was making when it ended is in nobody's list.
+        let taken = |n: &String| repo.branch_exists(&format!("{}{n}", config.branch_prefix));
+        let name = std::iter::once(name.clone())
+            .chain((2..10).map(|n| format!("{name}-{n}")))
+            .find(|n| !taken(n))
+            .unwrap_or(name);
         let plan = store.create(
             &repo,
             &NewWorktree {
@@ -2353,8 +2367,18 @@ async fn plan_trees(
                     let begun = begun.filter_map(|t| t.begun.as_ref());
                     begun.filter_map(|b| b.worktree.clone()).collect()
                 };
-                let wanted = shared.read(wanted).unwrap_or_default();
-                going_on::clear_left(&store, &repo, &plan, wanted).await;
+                let mut wanted = shared.read(wanted).unwrap_or_default();
+                // What a task that is over has left was left on purpose.
+                let over = |v: &RunView| -> Vec<String> {
+                    let over = v.tasks.iter().filter(|t| t.state.is_final());
+                    over.map(|t| t.task.id.clone()).collect()
+                };
+                for id in shared.read(over).unwrap_or_default() {
+                    wanted.extend((0..10).map(|n| tree_name(&plan.name, &id, n)));
+                }
+                for line in going_on::clear_left(&store, &repo, &plan, wanted).await {
+                    shared.say(records, line);
+                }
             }
             if dirty {
                 let line = format!(
@@ -2377,7 +2401,7 @@ async fn plan_trees(
                 all.filter_map(|t| Some((t.task.id.clone(), going_on::author_of(ctx, t)?)))
                     .collect()
             });
-            Some(PlanTrees {
+            Ok(Some(PlanTrees {
                 store,
                 repo,
                 plan,
@@ -2386,22 +2410,29 @@ async fn plan_trees(
                 below: checked::below(&top, &ctx.project),
                 by: Mutex::new(by.unwrap_or_default()),
                 made: None,
-            })
+            }))
         }
         // Not a repository: in place, as always.
-        Err(WorktreeError::NotARepo(_)) if !goes_on => None,
+        Err(WorktreeError::NotARepo(_)) if !goes_on => Ok(None),
         // What its tasks have done is in there.
         Err(e) if goes_on => {
             let line = format!("Its worktree is not there any more ({e}): it cannot go on.");
             shared.say(records, line);
-            None
+            Err(())
+        }
+        Err(e) if alone => {
+            let line = format!(
+                "The plan's worktree could not be made ({e}). It does not work in the project itself instead."
+            );
+            shared.say(records, line);
+            Err(())
         }
         Err(e) => {
             let line = format!(
                 "The plan's worktree could not be made ({e}); its tasks edit the project in place."
             );
             shared.say(records, line);
-            None
+            Ok(None)
         }
     }
 }
@@ -2577,6 +2608,7 @@ async fn rounds(
             at,
             resume: Some(author.resume(instead)),
             stop: stop.clone(),
+            own: r.go_on.is_none(),
         };
         let next = go_on(r, &author, go).await;
         out.add(&next);
@@ -2591,7 +2623,6 @@ async fn rounds(
             .filter(|n| n.limit)
             .and_then(|_| r.pause_of(&author))
         {
-            r.shared.begun(r.index, |b| b.limit = true);
             out.ok = false;
             out.paused = Some(p);
             return;
@@ -2633,8 +2664,11 @@ async fn go_on(r: &TreeRun<'_>, author: &Author, go: Go<'_>) -> Outcome {
         "started",
         "goes on with its own work",
     );
+    let was = author.resume.session.as_str();
     let out = one_attempt(r.ctx, r.shared, r.records, choice, go).await;
     exhaust(r.exhausted, choice, &out);
+    // Whoever takes it up later must not count this again.
+    r.shared.went_on(was, &out);
     let how = match (out.ok, out.stopped) {
         (true, _) => "done",
         (false, true) => "stopped",
@@ -2678,6 +2712,10 @@ async fn run_in_tree(
             Some(name) => going_on::tree_of(&trees.store, &trees.repo, name).await,
             None => None,
         };
+        if let (None, Some(b)) = (&there, &mut picked) {
+            // Its agent would look for work that is not there.
+            b.session = None;
+        }
         let grown = match there {
             // The scripts of the setup as it made them: somebody has written
             // there since.
@@ -2727,6 +2765,7 @@ async fn run_in_tree(
                     at,
                     resume: Some(author.resume(whole.clone())),
                     stop: stop.clone(),
+                    own: false,
                 };
                 let out = go_on(r, author, go).await;
                 (out, Some(author.choice.clone()))
@@ -2778,7 +2817,10 @@ async fn run_in_tree(
             clear();
             let gone = wt.clone();
             let left = blocking(move || going_on::put_by(&store, &gone)).await;
-            if left.is_ok_and(|some| some) {
+            if let Ok(going_on::Put::Stays(why)) = &left {
+                note(format!("the worktree {} stays: {why}", wt.name));
+            }
+            if matches!(left, Ok(going_on::Put::ToRestore)) {
                 note(format!(
                     "what it did so far: `termos worktree restore {}`",
                     wt.name
@@ -3142,21 +3184,9 @@ async fn execute(
         shared.update(|v| v.notes.push(why));
         return;
     }
-    if let (true, Some(plans)) = (goes_on, &ctx.plans) {
-        // Two agents must not work in one folder.
-        let (store, id) = (plans.store().clone(), id.clone());
-        let ended = tokio::task::spawn_blocking(move || crate::left::end(&store, &id));
-        if let Ok(Err(why)) = ended.await {
-            shared.update(|v| {
-                v.phase = Phase::Paused {
-                    why,
-                    until: None,
-                    waits: false,
-                };
-            });
-            shared.keep();
-            return;
-        }
+    if goes_on && let Err(why) = end_left(ctx, &id).await {
+        shared.becomes(stuck(why));
+        return;
     }
     hold();
     let before = shared.update(|v| {
@@ -3185,11 +3215,11 @@ async fn execute(
     for line in said {
         shared.say(&records, line);
     }
-    let had_tree = shared.read(|v| v.tree.is_some()) == Some(true);
-    let mut trees = plan_trees(ctx, shared, &id, &goal, &records).await;
+    let alone = goes_on || shared.read(|v| v.asked_by.is_some()) == Some(true);
+    let trees = plan_trees(ctx, shared, &id, &goal, &records, alone).await;
     shared.keep();
-    // Without the worktree that has its work there is nothing to go on with.
-    let mut stopping = had_tree && trees.is_none();
+    let mut stopping = trees.is_err();
+    let mut trees = trees.unwrap_or_default();
     if let Some(t) = trees.as_mut().filter(|_| writes) {
         let (stopper, stop) = watch::channel(false);
         let work = setup::run(ctx, shared, &records, t, stop);
@@ -3438,6 +3468,8 @@ async fn execute(
                     if let Some(i) = found {
                         let _ = stops[i].send(true);
                         stop_waiting(shared, &task);
+                        // Nobody waits for its limit any more.
+                        paused.remove(&i);
                     }
                 }
                 // Planning or running again waits for this run.
@@ -3462,26 +3494,24 @@ async fn execute(
         if let Some(c) = checks {
             c.close();
         }
-        let phase = shared.update(|v| {
+        let waited = shared.update(|v| {
             let done = v.tasks.iter().filter(|t| t.state == TaskState::Done);
             v.waited = if Some(done.count()) > before {
                 1
             } else {
                 v.waited + 1
             };
-            v.phase = going_on::pause_phase(pause, v.waited, kept::now());
-            v.phase.clone()
+            v.waited
         });
-        if let Some(Phase::Paused { why, until, .. }) = phase {
+        let phase = going_on::pause_phase(pause, waited.unwrap_or(1), kept::now());
+        if let Phase::Paused { why, until, .. } = &phase {
             let until = until.map(|t| format!("; it can go on at {}", crate::when::at(t)));
             records.note(format!("paused: {why}{}", until.unwrap_or_default()));
         }
-        shared.keep();
-        if let Some(p) = &ctx.plans {
-            p.poke();
-        }
+        shared.becomes(phase);
         return;
     }
+    going_on::put_left(ctx, shared, &records).await;
     let unchecked = checks.is_none() && some_work(shared, trees.as_deref()).await;
     if let (Some(t), Some(c)) = (&trees, checks) {
         if !stopping {
@@ -3518,9 +3548,8 @@ async fn execute(
     shared.update(|v| {
         v.unchecked = unchecked;
         v.waited = 0;
-        v.phase = Phase::Finished { failed };
     });
-    shared.keep();
+    shared.becomes(Phase::Finished { failed });
     if let Some(p) = &ctx.plans {
         p.release(&id);
     }

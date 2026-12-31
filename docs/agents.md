@@ -1156,7 +1156,8 @@ and you can ask for it ("let Codex review this").
 - **What it may do.** Reviews, searches and planning read the agent's folder and change
   nothing. The other kinds change files in a copy of the project (a worktree, made from
   the last commit: what is not committed is not in it). The result stays on a branch until
-  you review it: `plans.open`, `R`. In a folder without git only reading is possible.
+  you review it: `plans.open`, `R`. In a folder without git, or without a commit yet, only reading is
+  possible.
 - **What it costs.** A helper runs on your Claude or Codex subscription, on the account in
   use, never on a paid API. When it reaches a limit it ends and says so; it neither waits
   nor goes to somebody else. At most three are at work or wait for your yes at once.

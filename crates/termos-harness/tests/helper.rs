@@ -52,6 +52,7 @@ impl World {
             title: "Look at it".into(),
             prompt: "Look at all of main.rs.".into(),
             folder: self.f.project.clone(),
+            within: None,
         }
     }
 
@@ -84,13 +85,9 @@ fn it_starts_with_a_yes_and_who_asked_hears_the_answer() {
             .starts_with("a helper, Codex CLI: Look at it\nLook at all of main.rs.")
     );
     let more: Vec<String> = q.more().iter().map(|(l, t)| format!("{l}: {t}")).collect();
-    assert_eq!(
-        more,
-        [
-            "asked by: claude in 1:api",
-            "it may: read project, and change nothing"
-        ]
-    );
+    let at = w.f.project.canonicalize().expect("path");
+    let may = format!("it may: read {}, and change nothing", at.display());
+    assert_eq!(more, ["asked by: claude in 1:api", &may]);
     let now = w.plans.wait_for_helper(7, &id, NOW).expect("known");
     assert_eq!(now["state"], "asking");
     assert_eq!(w.f.calls(), "", "nothing runs before the answer");
@@ -168,6 +165,7 @@ fn a_sandboxed_agent_always_asks() {
     let w = world("echo x\n", "[harness]\nhelpers = \"allow\"\n");
     let boxed = Wanted {
         boxed: true,
+        within: Some(w.f.project.clone()),
         ..w.wanted("review")
     };
     let id = w.plans.ask_helper(&boxed).expect("asked");

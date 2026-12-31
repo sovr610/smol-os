@@ -2458,6 +2458,8 @@ impl Server {
             /// Said by its gate ([`gate`]).
             #[serde(default)]
             boxed: bool,
+            #[serde(default)]
+            within: Option<PathBuf>,
         }
         let asked = req.params_as::<P>().and_then(|p| {
             let pane = PaneId(p.pane);
@@ -2479,6 +2481,7 @@ impl Server {
                 cli: here.map(|r| r.who.clone()),
                 boxed: p.boxed,
                 folder,
+                within: p.within,
                 to: p.to,
                 kind: p.kind,
                 title: p.title,

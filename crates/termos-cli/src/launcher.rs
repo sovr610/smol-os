@@ -344,6 +344,7 @@ impl Launcher for Windows {
             title: ask.title.clone(),
             prompt: ask.prompt.clone(),
             folder: ask.folder.clone(),
+            within: ask.within.clone(),
         })
     }
 

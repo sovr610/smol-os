@@ -261,7 +261,12 @@ impl PlansApp {
             Button::Open => self.say("It opens when it runs (g starts it now)", false),
             Button::GoOn if i.kept.is_over() => self.say("It is over", false),
             Button::GoOn => match self.plans.take(&id, true) {
-                Ok(_) => return AppEffect::Command(format!("plans.show {id}")),
+                Ok(h) => {
+                    return match h.place() {
+                        Some(place) => AppEffect::GoTo(place),
+                        None => AppEffect::Command(format!("plans.show {id}")),
+                    };
+                }
                 Err(why) => self.say(why, true),
             },
             Button::Hold if i.kept.stand == Stand::Queued => {
