@@ -43,6 +43,9 @@ pub struct Fixture {
     pub env: Vec<(String, String)>,
 }
 
+/// Its task: a line where more can come, else all that there is.
+const READS: &str = "case \" $* \" in *' --input-format '*) head -n 1;; *) cat;; esac";
+
 /// What each stand-in can use: `w NAME FILE` tries to write, `try NAME
 /// COMMAND…` to run something; `say` tells the test.
 pub const TOOLS: &str = r#"
@@ -115,7 +118,8 @@ impl Fixture {
         self.write(&self.top.join("does"), does);
     }
 
-    /// The stand-in. `early`: what it does before it says that it began.
+    /// The stand-in, which can be talked with: it reads its task, and no message.
+    /// `early`: what it does before it says that it began.
     pub fn claude(&self, version: &str, early: &str) {
         let init = json!({"type": "system", "subtype": "init", "session_id": "cs-1",
             "mcp_servers": [{"name": "notes", "status": "failed"}, {"name": "termos", "status": "failed"}]});
@@ -126,7 +130,7 @@ impl Fixture {
             &self.top.join("bin/claude"),
             &format!(
                 "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo '{version} (Claude Code)'; exit; }}\n\
-                 {TOOLS}\ncat > \"$acc/prompt\"\nprintf '%s\\n' \"$@\" > \"$acc/args\"\necho x >> \"$acc/starts\"\n\
+                 {TOOLS}\n{READS} > \"$acc/prompt\"\nprintf '%s\\n' \"$@\" > \"$acc/args\"\necho x >> \"$acc/starts\"\n\
                  {early}\nprintf '%s\\n' '{init}'\n. '{}'\nprintf '%s\\n' '{done}'\n",
                 self.top.join("does").display()
             ),

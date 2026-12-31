@@ -1067,7 +1067,10 @@ fn codex_meta(row: &Value) -> CodexMeta {
         id: field("id"),
         folder: field("cwd"),
         own: codex_own(row.pointer("/payload/source")),
-        automatic: field("source").is_some_and(|s| s == "exec" || s == "mcp"),
+        automatic: field("source").is_some_and(|s| s == "exec" || s == "mcp")
+            // The harness's tasks (D-176): on a live connection Codex takes
+            // every program for an editor.
+            || field("originator").as_deref() == Some("termos_harness"),
     }
 }
 
@@ -2097,6 +2100,12 @@ mod tests {
             let found = w.day(Tool::Codex, &["me"]).talks;
             assert_eq!(found.first().map(|t| t.automatic), listed, "{source}");
         }
+        let mut ours = meta(json!("vscode"));
+        ours["payload"]["originator"] = json!("termos_harness");
+        let w = World::new();
+        w.codex("t-1", &[ours, said]);
+        let found = w.day(Tool::Codex, &["me"]).talks;
+        assert_eq!(found.first().map(|t| t.automatic), Some(true));
     }
 
     #[test]

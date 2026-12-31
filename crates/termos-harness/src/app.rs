@@ -21,7 +21,7 @@ use termos_render::icons::Icon;
 use termos_render::theme::Theme;
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
-use crate::runner::{Answer, CheckResult, Checked, Harness, Phase, RunView, TaskState};
+use crate::runner::{Answer, CheckResult, Checked, Harness, Phase, RunView, TaskState, TaskView};
 
 /// A one-line text field.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -91,6 +91,8 @@ enum Focus {
     Tasks,
     /// Editing the selected task's prompt.
     Prompt,
+    /// Writing to the agent of a task at work (D-176).
+    Tell,
 }
 
 /// Something clickable.
@@ -106,6 +108,13 @@ enum Button {
     Down,
     Stop,
     StopAll,
+    /// Write to the selected task's agent.
+    Tell,
+    /// Say what was written.
+    Send,
+    /// To the command center, where a question of an agent is answered: only
+    /// there, so that what guards an answer is in one place.
+    Answer,
     New,
     Copy,
     /// The plan's worktree, or the selected attempt's, in the review
@@ -143,6 +152,9 @@ pub struct HarnessApp {
     view: RunView,
     goal: Field,
     prompt: Field,
+    /// What the user writes to the agent of this task.
+    tell: Field,
+    tells: String,
     focus: Focus,
     selected: usize,
     /// Lines the detail pane is scrolled down.
@@ -268,6 +280,8 @@ impl HarnessApp {
             h,
             goal: Field::with(goal.trim()),
             prompt: Field::default(),
+            tell: Field::default(),
+            tells: String::new(),
             focus: Focus::Goal,
             selected: 0,
             scroll: 0,
@@ -482,6 +496,32 @@ impl HarnessApp {
                     self.edited(r);
                 }
             }
+            Button::Tell if self.view.phase == Phase::Running => {
+                let Some(t) = self.view.tasks.get(i) else {
+                    return AppEffect::None;
+                };
+                match self.cannot_tell(t) {
+                    None => {
+                        self.tells.clone_from(&t.task.id);
+                        self.tell = Field::default();
+                        self.focus = Focus::Tell;
+                        self.message = None;
+                    }
+                    Some(why) => self.say(why, true),
+                }
+            }
+            Button::Send if self.focus == Focus::Tell => {
+                let text = self.tell.text.replace(" ⏎ ", "\n");
+                match self.h.tell(&self.tells, &text) {
+                    Ok(()) => {
+                        self.focus = Focus::Tasks;
+                        self.message = None;
+                    }
+                    // What was written stays, to be copied.
+                    Err(why) => self.say(why, true),
+                }
+            }
+            Button::Answer => return AppEffect::Command("center.open".into()),
             Button::Stop if self.view.phase == Phase::Running => {
                 if let Some(t) = self.view.tasks.get(i) {
                     self.h.stop(Some(&t.task.id));
@@ -547,6 +587,21 @@ impl HarnessApp {
         AppEffect::Redraw
     }
 
+    /// Why nothing can be told to the agent of `t`, if so.
+    fn cannot_tell(&self, t: &TaskView) -> Option<&'static str> {
+        match t.state {
+            TaskState::Running if t.listens => None,
+            TaskState::Running if !self.h.config().harness.talk => {
+                Some("Agents are not talked with while they work ([harness] talk = false)")
+            }
+            TaskState::Running => Some(
+                "Its agent cannot be told anything right now (its log says why, or its checks run)",
+            ),
+            TaskState::Waiting => Some("It has not begun yet"),
+            _ => Some("That task is over"),
+        }
+    }
+
     /// Draws the window from `view` (the window's latest copy) as at
     /// `now`.
     fn draw(&mut self, area: TuiRect, buf: &mut Buffer, theme: &Theme, now: Instant) {
@@ -568,27 +623,37 @@ impl HarnessApp {
         }
         let right = area.right();
         // The goal line.
-        let label = "Goal › ";
+        let tells = self.focus == Focus::Tell;
+        let label = if tells {
+            format!("Tell {} › ", self.tells)
+        } else {
+            "Goal › ".to_owned()
+        };
         let mut x = area.x + 1;
         buf.set_string(
             x,
             area.y,
-            label,
+            &label,
             tui_style(Style::new().fg(c.accent).attrs(Attrs::BOLD)),
         );
         x += label.width() as u16;
         let plan_label = "[Plan ⏎]";
         let room = right.saturating_sub(x + plan_label.width() as u16 + 2);
-        let field = if self.focus == Focus::Prompt {
-            &self.prompt
-        } else {
-            &self.goal
+        let field = match self.focus {
+            Focus::Prompt => &self.prompt,
+            Focus::Tell => &self.tell,
+            _ => &self.goal,
         };
-        let editing = matches!(self.focus, Focus::Goal | Focus::Prompt);
+        let editing = matches!(self.focus, Focus::Goal | Focus::Prompt | Focus::Tell);
         self.draw_field(buf, x, area.y, room, field, editing, theme);
-        if self.focus == Focus::Prompt {
+        if matches!(self.focus, Focus::Prompt | Focus::Tell) {
             let bx = right.saturating_sub(plan_label.width() as u16 + 10);
-            self.button(buf, bx, area.y, "[Save ⏎]", Button::Save, theme);
+            let (label, b) = if tells {
+                ("[Send ⏎]", Button::Send)
+            } else {
+                ("[Save ⏎]", Button::Save)
+            };
+            self.button(buf, bx, area.y, label, b, theme);
             self.button(buf, bx + 9, area.y, "[Esc]", Button::Cancel, theme);
         } else {
             let bx = right.saturating_sub(plan_label.width() as u16 + 1);
@@ -927,6 +992,7 @@ impl HarnessApp {
             let y = r.y + row as u16;
             let (glyph, colour) = match &t.state {
                 TaskState::Waiting => ("○", c.muted),
+                TaskState::Running if !t.asks.is_empty() => ("?", c.warn),
                 TaskState::Running => (spin, c.accent),
                 TaskState::Done if t.failing() => ("!", c.warn),
                 TaskState::Done => ("✓", c.accent),
@@ -968,6 +1034,9 @@ impl HarnessApp {
                     _ => format!("checks ✗ {}", t.checked.as_ref().map_or(0, |c| c.rounds)),
                 };
                 tail = format!("{how}  {tail}");
+            }
+            if !t.asks.is_empty() {
+                tail = format!("asks you  {tail}");
             }
             if self.view.best {
                 // What each attempt did, side by side (D-114).
@@ -1109,6 +1178,43 @@ impl HarnessApp {
                     ),
                     _ => {}
                 }
+                if let Some((q, _)) = t.asks.first() {
+                    lines.push((String::new(), text));
+                    // Without its model.
+                    let who = t.by.as_deref().and_then(|b| b.split(['·', '(']).next());
+                    let who = who.map_or("Its agent", str::trim);
+                    lines.push(head(&format!("{who} asks whether it may")));
+                    push_wrapped(&mut lines, q.text(), Style::new().fg(c.warn));
+                    for (label, more) in q.more() {
+                        let all = match more.is_empty() {
+                            true => format!("· {label}"),
+                            false => format!("· {label}: {more}"),
+                        };
+                        push_wrapped(&mut lines, &all, muted);
+                    }
+                    if let Some(left) = q.until().map(|u| u.saturating_duration_since(now)) {
+                        let left = left.as_secs().div_ceil(60);
+                        push_wrapped(
+                            &mut lines,
+                            &format!(
+                                "Answer in the command center (a). Without an answer it is refused in {left} min."
+                            ),
+                            muted,
+                        );
+                    }
+                }
+                if !t.told.is_empty() {
+                    lines.push((String::new(), text));
+                    lines.push(head("You told it"));
+                    for told in &t.told {
+                        let how = match (told.read, t.state.is_final()) {
+                            (true, _) => "read",
+                            (false, false) => "not read yet",
+                            (false, true) => "never read",
+                        };
+                        push_wrapped(&mut lines, &format!("{} ({how})", told.text), text);
+                    }
+                }
                 lines.push((String::new(), text));
                 lines.push(head(match (&t.state, &t.by) {
                     (TaskState::Running, _) => "Running on",
@@ -1196,6 +1302,10 @@ impl HarnessApp {
         }
     }
 
+    fn selects(&self, is: impl Fn(&TaskView) -> bool) -> bool {
+        self.view.tasks.get(self.selected).is_some_and(is)
+    }
+
     fn draw_footer(&mut self, buf: &mut Buffer, r: TuiRect, theme: &Theme) {
         let y = r.y;
         let mut x = r.x + 1;
@@ -1230,6 +1340,7 @@ impl HarnessApp {
                 ("Do not run Esc", Button::Cancel),
             ],
             (_, Focus::Prompt) => &[("Save ⏎", Button::Save), ("Cancel Esc", Button::Cancel)],
+            (_, Focus::Tell) => &[("Send ⏎", Button::Send), ("Cancel Esc", Button::Cancel)],
             (Phase::Review, _) => &[
                 ("Run r", Button::Run),
                 ("Edit e", Button::Edit),
@@ -1239,6 +1350,17 @@ impl HarnessApp {
                 ("↑ K", Button::Up),
                 ("↓ J", Button::Down),
                 ("New n", Button::New),
+            ],
+            (Phase::Running, _) if self.selects(|t| !t.asks.is_empty()) => &[
+                ("Answer a", Button::Answer),
+                ("Tell it m", Button::Tell),
+                ("Stop task s", Button::Stop),
+                ("Stop all S", Button::StopAll),
+            ],
+            (Phase::Running, _) if self.selects(|t| t.listens) => &[
+                ("Tell it m", Button::Tell),
+                ("Stop task s", Button::Stop),
+                ("Stop all S", Button::StopAll),
             ],
             (Phase::Running | Phase::Planning(_), _) => &[
                 ("Stop task s", Button::Stop),
@@ -1382,6 +1504,14 @@ impl App for HarnessApp {
         match self.focus {
             Focus::Goal => self.goal.insert(&one_line),
             Focus::Prompt => self.prompt.insert(&one_line),
+            // Lines count here: what is pasted can be an error, or code.
+            Focus::Tell => {
+                let lines = text
+                    .trim_end()
+                    .replace("\r\n", "\n")
+                    .replace(['\r', '\n'], " ⏎ ");
+                self.tell.insert(&lines);
+            }
             Focus::Tasks => {
                 self.focus = Focus::Goal;
                 self.goal.insert(&one_line);
@@ -1440,6 +1570,17 @@ impl App for HarnessApp {
                     };
                 }
             },
+            Focus::Tell => match k.code {
+                KeyCode::Enter => return self.act(Button::Send),
+                KeyCode::Esc => return self.act(Button::Cancel),
+                _ => {
+                    return if self.tell.key(k) {
+                        AppEffect::Redraw
+                    } else {
+                        AppEffect::None
+                    };
+                }
+            },
             Focus::Tasks => {}
         }
         let n = self.view.tasks.len();
@@ -1465,6 +1606,10 @@ impl App for HarnessApp {
             KeyCode::Char('d') => return self.act(Button::Drop),
             KeyCode::Char('K') => return self.act(Button::Up),
             KeyCode::Char('J') => return self.act(Button::Down),
+            KeyCode::Char('m') => return self.act(Button::Tell),
+            KeyCode::Char('a') if self.selects(|t| !t.asks.is_empty()) => {
+                return self.act(Button::Answer);
+            }
             KeyCode::Char('s') => return self.act(Button::Stop),
             KeyCode::Char('S') => return self.act(Button::StopAll),
             KeyCode::Char('n') => return self.act(Button::New),
@@ -1919,6 +2064,81 @@ mod tests {
 
     /// What was not checked, or not set up, is there without selecting
     /// anything.
+    /// A task that asks, one that listens, and what was said to it.
+    #[test]
+    fn a_task_can_be_told_something_and_asks() {
+        use termos_core::agents::{Asks, Question};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut a = app(dir.path());
+        let task = |id: &str| crate::plan::Task {
+            id: id.into(),
+            kind: TaskKind::Coding,
+            title: format!("Do {id}"),
+            prompt: "Do it.".into(),
+            depends_on: Vec::new(),
+            backend: None,
+        };
+        let tasks = ["t1", "t2"].map(task);
+        let routes = tasks.iter().map(|t| crate::route::Route {
+            kind: t.kind,
+            tier: termos_core::config::harness::Tier::Balanced,
+            choices: Vec::new(),
+            skipped: Vec::new(),
+        });
+        let routes: Vec<_> = routes.collect();
+        a.focus = Focus::Tasks;
+        a.view.phase = Phase::Running;
+        a.view.tasks = tasks
+            .into_iter()
+            .zip(routes)
+            .map(|(t, r)| TaskView::new(t, r))
+            .collect();
+        let now = Instant::now();
+        let t = &mut a.view.tasks[0];
+        t.state = TaskState::Running;
+        t.listens = true;
+        t.by = Some("Codex CLI".into());
+        let q = Question::new(Asks::Permission, "cargo add serde")
+            .answerable(Some(now + Duration::from_secs(14 * 60 + 30)))
+            .with("runs outside of Codex's sandbox", "")
+            .with("the agent says why", "It needs the network.");
+        t.asks.push((q, now));
+        t.told = vec![
+            crate::runner::Told {
+                id: 1,
+                text: "use tabs".into(),
+                read: true,
+            },
+            crate::runner::Told {
+                id: 2,
+                text: "and tests".into(),
+                read: false,
+            },
+        ];
+        insta::assert_snapshot!(render(&mut a));
+        // It leads to where questions are answered.
+        assert_eq!(
+            a.act(Button::Answer),
+            AppEffect::Command("center.open".into())
+        );
+        a.act(Button::Tell);
+        a.handle_paste("one\ntwo\n");
+        let shown = render(&mut a);
+        assert!(
+            shown.contains("Tell t1 › one ⏎ two") && shown.contains("[Send ⏎]"),
+            "{shown}"
+        );
+        // The run of this view is not there: what was written is kept.
+        a.act(Button::Send);
+        assert_eq!(a.focus, Focus::Tell);
+        assert!(a.message.is_some());
+        a.act(Button::Cancel);
+        a.selected = 1;
+        a.act(Button::Tell);
+        assert_eq!(a.focus, Focus::Tasks);
+        assert!(render(&mut a).contains("It has not begun yet"));
+    }
+
     #[test]
     fn a_plan_that_was_not_checked_says_so() {
         let dir = tempfile::tempdir().expect("tempdir");

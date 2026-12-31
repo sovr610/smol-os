@@ -16,6 +16,11 @@
 //! - **API:** TermOS's own agent ([`termos_ai::agent::ask`]), unattended:
 //!   edits in the project and the allowed commands, or read-only.
 //!
+//! With a [`Line`] to the user both CLIs are talked with while they work
+//! ([`crate::live`]): `claude -p --input-format stream-json` and
+//! `codex app-server`. A version that does not speak that gets its task as above,
+//! and the log says so.
+//!
 //! An attempt can go on in the session of an earlier one ([`Resume`]): as
 //! the same account, and with every flag again, as none is kept.
 //!
@@ -34,6 +39,7 @@ use termos_ai::sandbox;
 use termos_ai::sandbox::around::{CANNOT_RUN, STARTED};
 use termos_ai::tools::Headless;
 use termos_ai::wall::Found;
+use termos_core::agents::{Question, QuestionId};
 use termos_core::config::Config;
 use termos_core::config::agents::{AgentsConfig, SandboxMode};
 use termos_core::config::harness::{BackendKind, ClaudeNetwork, Tier};
@@ -43,9 +49,12 @@ use termos_core::rules::{ForAgents, MOST, Rules};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::watch;
 
+use crate::asks;
 use crate::claude_box::{self, Around, Boxed};
 use crate::claude_sandbox::{self, How};
 use crate::events::{self, Event, Failure, Tokens};
+use crate::line::Line;
+use crate::live::{self, MessageId, Talk, Wish};
 use crate::own_code;
 use crate::route::Choice;
 
@@ -177,7 +186,12 @@ pub struct Attempt {
     pub rules: Option<bool>,
     /// Go on in an earlier session.
     pub resume: Option<Resume>,
+    /// Not counting how long it waited for the user.
     pub timeout: Duration,
+    /// To the user, while it works. `None`: it gets its prompt and that is all.
+    pub line: Option<Line>,
+    /// Where its questions come out of the sandbox ([`crate::asks`]).
+    pub door: Option<PathBuf>,
 }
 
 /// What came of an attempt.
@@ -269,15 +283,25 @@ pub enum Progress {
         account: Option<String>,
     },
     /// A tool it used: its name and what on.
-    Tool { name: String, detail: String },
+    Tool {
+        name: String,
+        detail: String,
+    },
     /// Text from the model (its latest message).
     Text(String),
     /// Something TermOS says about the run: a sandbox, a new session.
     Note(String),
+    /// Whether it can be told something now.
+    Listens(bool),
+    /// The agent has read this message of the user's.
+    Read(MessageId),
+    /// It asks for something, until this question is settled.
+    Asks(Box<Question>),
+    Settled(QuestionId),
 }
 
-/// Reads one line a CLI printed.
-type LineReader = fn(&str) -> Vec<Event>;
+/// The most of a wait at the end of a CLI that is talked with, for each step.
+const LEAVE: Duration = Duration::from_secs(3);
 
 /// The tools Claude Code may not use in a read-only task.
 const CLAUDE_EDIT_TOOLS: &[&str] = &[
@@ -367,10 +391,19 @@ pub fn claude_args(
     trusted: bool,
     settings: Option<&str>,
     resume: Option<&str>,
+    listens: Option<&Listens>,
 ) -> Vec<String> {
     let mut a: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
         .map(String::from)
         .to_vec();
+    if let Some(l) = listens {
+        a.extend(live::claude::LISTENS.iter().map(|o| (*o).to_owned()));
+        if let Some(servers) = &l.servers {
+            a.extend(["--mcp-config".into(), servers.clone()]);
+            a.extend(["--permission-prompt-tool".into(), asks::TOOL.into()]);
+        }
+    }
+    let asks = listens.is_some_and(|l| l.servers.is_some());
     if let Some(m) = model {
         a.extend(["--model".into(), m.to_owned()]);
     }
@@ -397,7 +430,20 @@ pub fn claude_args(
         a.push("--disallowedTools".into());
         a.extend(CLAUDE_EDIT_TOOLS.iter().map(|t| (*t).to_owned()));
     }
+    if asks {
+        // It gets this one only because there is somebody to ask. Nobody can
+        // choose an answer in the list of agents.
+        a.push("AskUserQuestion".into());
+    }
     a
+}
+
+/// How Claude Code is talked with.
+#[derive(Debug, Clone, Default)]
+pub struct Listens {
+    /// The server that its questions go to ([`asks::config`]); `None`: it asks
+    /// nothing.
+    pub servers: Option<String>,
 }
 
 /// `settings` for `--settings` with these variables in them, which then win
@@ -561,7 +607,8 @@ pub async fn run(
     match a.choice.backend.kind {
         kind @ (BackendKind::Claude | BackendKind::Codex) => match programs.cli(kind, account(a)) {
             Ok(p) => {
-                let out = with_cli(a, &p, &progress, stop).await;
+                let ask = api.and_then(|x| Some((x.helper.as_deref()?, &x.paths)));
+                let out = with_cli(a, &p, ask, &progress, stop).await;
                 Outcome {
                     account: p.account,
                     ..out
@@ -694,6 +741,7 @@ async fn boxed(
 async fn with_cli(
     a: &Attempt,
     program: &Program,
+    ask: Option<(&Path, &Paths)>,
     progress: &Show,
     stop: watch::Receiver<bool>,
 ) -> Outcome {
@@ -747,7 +795,34 @@ async fn with_cli(
     // From then on no run goes without that limit: whoever wants past it must
     // not get there by ending early.
     let mut refused = Found::default();
+    let mut talks = Talks::No;
+    if a.line.is_some() && !unheard(program) {
+        let p2 = program.clone();
+        match aside(move || too_old(claude, &p2)).await {
+            Ok(None) => talks = Talks::Yes,
+            Ok(Some(why)) | Err(why) => note(not_heard(&why)),
+        }
+    }
+    let mut tried_without = false;
+    let mut asks_it = a.line.as_ref().is_some_and(Line::asks);
     let mut ran = loop {
+        let live = matches!(talks, Talks::Yes);
+        let line = a.line.as_ref().filter(|_| live);
+        let door = match (line, ask) {
+            (Some(_), Some((_, paths))) if claude && asks_it => match asks::Door::open(paths) {
+                Ok(d) => Some(d),
+                Err(why) => {
+                    note(format!("it cannot ask you: {why}"));
+                    asks_it = false;
+                    None
+                }
+            },
+            _ => None,
+        };
+        let a = &Attempt {
+            door: door.as_ref().map(|d| d.endpoint().to_owned()),
+            ..a.clone()
+        };
         let id = resume.map(|r| r.session.as_str());
         let settings = how.as_ref().and_then(|h| h.settings.as_deref());
         // For each run anew: what it hides can have changed.
@@ -777,23 +852,57 @@ async fn with_cli(
             let commands = how.as_ref().map_or(&[][..], |h| &h.commands);
             let with_env = around.as_ref().and_then(|b| with_env(settings, &b.env));
             let these = with_env.as_deref().or(settings);
-            claude_args(model, a.writes, commands, trusted, these, id)
+            let servers = a.door.as_deref().zip(ask);
+            let listens = line.map(|_| Listens {
+                servers: servers.map(|(door, (helper, _))| asks::config(helper, door)),
+            });
+            claude_args(
+                model,
+                a.writes,
+                commands,
+                trusted,
+                these,
+                id,
+                listens.as_ref(),
+            )
+        } else if live {
+            live::codex::ARGS.iter().map(|a| (*a).to_owned()).collect()
         } else {
             codex_args(model, a.writes, &a.project, id)
         };
+        let talk = match (live, claude) {
+            (false, _) => live::once(claude, prompt),
+            (true, true) => Talk::Claude(live::claude::Talk::new(prompt)),
+            (true, false) => Talk::codex(live::codex::Wanted {
+                prompt,
+                model: a.choice.model.clone(),
+                writes: a.writes,
+                // What it asks for runs outside of its sandbox: never for a task
+                // that only reads.
+                asks: a.writes && asks_it,
+                resume: id.map(str::to_owned),
+            }),
+        };
+        let served = door.zip(a.line.clone()).map(|(d, l)| {
+            let mut about = Vec::new();
+            if settings.is_none() && around.is_none() {
+                about.push(("no sandbox is around it".to_owned(), String::new()));
+            }
+            // Else a yes to a download that then fails is hard to understand.
+            if settings.is_some() || around.as_ref().is_some_and(Boxed::has_wall) {
+                let hosts = &a.claude_sandbox.hosts;
+                let all = match hosts.is_empty() {
+                    true => "none are listed".to_owned(),
+                    false => hosts.join(", "),
+                };
+                about.push(("it reaches only addresses in claude-hosts".to_owned(), all));
+            }
+            d.serve(l, Arc::clone(progress), about)
+        });
         let wall = around.as_mut().and_then(Boxed::serve);
         let box_ref = around.as_ref();
-        let mut ran = run_cli(
-            program,
-            &args,
-            a,
-            prompt,
-            id,
-            box_ref,
-            progress,
-            stop.clone(),
-        )
-        .await;
+        let mut ran = run_cli(program, &args, a, talk, id, box_ref, progress, stop.clone()).await;
+        drop(served);
         let walled = wall.is_some();
         let found = wall.map(|w| w.found()).unwrap_or_default();
         claude_box::network::afterwards(&found)
@@ -839,6 +948,30 @@ async fn with_cli(
             }
             note(claude_box::without(&why));
             in_box = InBox::No;
+            continue;
+        }
+        // Before the box is given up: to be talked with is less than to be held.
+        if let Some(why) = ran.not_heard(live).filter(|_| !tried_without) {
+            // Whether it was for that, the run without tells; once.
+            tried_without = true;
+            talks = Talks::Tell(why);
+            continue;
+        }
+        if let Talks::Tell(why) = &talks {
+            if ran.began {
+                note(not_heard(&format!("this version does not do that ({why})")));
+                never_heard(program);
+                talks = Talks::No;
+            } else {
+                talks = Talks::Yes;
+            }
+        }
+        if live && asks_it && ran.nothing_done() && ran.out.text.contains(NO_ASKER) {
+            note(format!(
+                "it cannot ask you, and refuses what you have not allowed ({})",
+                events::one_line(&ran.out.text, 200)
+            ));
+            asks_it = false;
             continue;
         }
         if is_boxed && ran.began_nothing() {
@@ -946,6 +1079,63 @@ async fn with_cli(
     ran.out
 }
 
+/// Whether the next run of a CLI is talked with while it works.
+enum Talks {
+    Yes,
+    No,
+    /// It did not begin so (why): the run without tells whether it was for that.
+    Tell(String),
+}
+
+/// The first versions that were tried (`.github/scripts/trial-live`). An older one
+/// may read its input to the end before it begins, and wait for ever.
+const CLAUDE_LISTENS: (u32, u32, u32) = (2, 1, 214);
+const CODEX_LISTENS: (u32, u32, u32) = (0, 148, 0);
+
+/// Why the CLI at `p` is not talked with, if not: by its version. Can start it.
+fn too_old(claude: bool, p: &Program) -> Option<String> {
+    let least = if claude {
+        CLAUDE_LISTENS
+    } else {
+        CODEX_LISTENS
+    };
+    let need = format!("that needs version {}.{}.{}", least.0, least.1, least.2);
+    match claude_sandbox::version(p) {
+        Some(v) if termos_devkit::cli_agents::at_least(&v, least) => None,
+        Some(v) => Some(format!("{need}, this is {v}")),
+        None => Some(format!("{need}, and it does not say which it is")),
+    }
+}
+
+fn not_heard(why: &str) -> String {
+    format!(
+        "you cannot talk with it while it works, and it refuses what you have not allowed: {why}"
+    )
+}
+
+/// What Claude Code says when the tool that it is to ask is not there
+/// ("MCP tool … (passed via --permission-prompt-tool) not found").
+const NO_ASKER: &str = "permission-prompt-tool";
+
+/// The programs that cannot be talked with, as they are now: by path, and when
+/// they changed last.
+static UNHEARD: Mutex<Vec<(PathBuf, Option<std::time::SystemTime>)>> = Mutex::new(Vec::new());
+
+fn this_one(p: &Program) -> (PathBuf, Option<std::time::SystemTime>) {
+    let changed = std::fs::metadata(&p.path).and_then(|m| m.modified());
+    (p.path.clone(), changed.ok())
+}
+
+fn unheard(p: &Program) -> bool {
+    UNHEARD.lock().is_ok_and(|u| u.contains(&this_one(p)))
+}
+
+fn never_heard(p: &Program) {
+    if let Ok(mut u) = UNHEARD.lock() {
+        u.push(this_one(p));
+    }
+}
+
 /// Why a Claude Code that did not begin in the box is not run without it, or
 /// `None` when it can be: there it would get what was kept from it.
 async fn stays(refused: &Found, p: &Program) -> Option<String> {
@@ -1000,9 +1190,20 @@ struct Ran {
     started: bool,
     /// What it wrote to stderr.
     errors: Vec<String>,
+    /// It does not speak what [`Talk`] does: why.
+    cannot: Option<String>,
 }
 
 impl Ran {
+    /// Why a run that was to be talked with did not begin, if it did not.
+    fn not_heard(&self, live: bool) -> Option<String> {
+        let nothing = live && (self.cannot.is_some() || self.began_nothing());
+        nothing.then(|| {
+            let why = self.cannot.as_ref().unwrap_or(&self.out.text);
+            events::one_line(why, 200)
+        })
+    }
+
     /// It ended by itself before it did anything.
     fn nothing_done(&self) -> bool {
         !self.out.ok && !self.worked && !self.cut
@@ -1037,6 +1238,9 @@ fn tail(lines: &[String]) -> String {
     lines[start..].join(" / ")
 }
 
+/// For Claude Code: a day. The question itself is over long before.
+const ASKING_MS: &str = "86400000";
+
 /// Runs a CLI once. `resume`: the session it is to go on in; `boxed`: the
 /// sandbox around it.
 #[allow(clippy::too_many_arguments)]
@@ -1044,18 +1248,14 @@ async fn run_cli(
     program: &Program,
     args: &[String],
     a: &Attempt,
-    prompt: String,
+    mut talk: Talk,
     resume: Option<&str>,
     boxed: Option<&Boxed>,
     progress: &Show,
     stop: watch::Receiver<bool>,
 ) -> Ran {
     let claude = a.choice.backend.kind == BackendKind::Claude;
-    let parse: LineReader = if claude {
-        events::claude_line
-    } else {
-        events::codex_line
-    };
+    let line_to = a.line.as_ref().filter(|_| talk.is_live());
     let mut cmd = match boxed.map(|b| b.around(args)).as_deref() {
         Some([first, rest @ ..]) => {
             let mut cmd = tokio::process::Command::new(first);
@@ -1080,6 +1280,10 @@ async fn run_cli(
         .env_remove("TERMOS_PANE")
         // It opens Claude Code's sandbox.
         .env_remove(claude_sandbox::SCRUB);
+    if a.door.is_some() {
+        // A question can be open for longer than a tool may take.
+        cmd.env("MCP_TOOL_TIMEOUT", ASKING_MS);
+    }
     if claude {
         cmd.env(claude_sandbox::NO_UPDATES, "1")
             // Its way to the windows of TermOS, which are in no sandbox.
@@ -1123,12 +1327,21 @@ async fn run_cli(
     };
     #[cfg(not(windows))]
     let job = ();
+    // Written beside, as it reads when it likes. Its input ends with `input`.
+    let (input, mut to_write) = tokio::sync::mpsc::unbounded_channel::<String>();
     if let Some(mut stdin) = child.stdin.take() {
         tokio::spawn(async move {
-            let _ = stdin.write_all(prompt.as_bytes()).await;
+            while let Some(text) = to_write.recv().await {
+                if stdin.write_all(text.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = stdin.flush().await;
+            }
             let _ = stdin.shutdown().await;
         });
     }
+    let _ = input.send(talk.begin());
+    let mut input = talk.is_live().then_some(input);
     let errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let started = Arc::new(AtomicBool::new(boxed.is_none()));
     let mut reads_errors = None;
@@ -1170,10 +1383,17 @@ async fn run_cli(
     let cut = async {
         tokio::select! {
             () = stopped(stop) => "stopped",
-            () = tokio::time::sleep(a.timeout) => "timed out",
+            () = time_is_over(a) => "timed out",
         }
     };
     tokio::pin!(cut);
+    // Its questions that wait for the user (Codex; Claude Code's come through
+    // its door), and what it was told and has not read.
+    let mut wishes = Wishes::default();
+    let mut unread: Vec<(MessageId, String)> = Vec::new();
+    if line_to.is_some() {
+        progress(Progress::Listens(true));
+    }
     let mut lines = child.stdout.take().map(|s| BufReader::new(s).lines());
     let mut ended_early: Option<&str> = None;
     if let Some(lines) = lines.as_mut() {
@@ -1185,7 +1405,29 @@ async fn run_cli(
                     if claude && !ran.began {
                         ran.began = events::claude_began(&line);
                     }
-                    for e in parse(&line) {
+                    let step = talk.line(&line);
+                    if let Some(input) = &input {
+                        for text in step.send {
+                            let _ = input.send(text);
+                        }
+                    }
+                    for id in step.read {
+                        unread.retain(|(i, _)| *i != id);
+                        progress(Progress::Read(id));
+                    }
+                    for key in step.gone {
+                        wishes.gone(&key);
+                    }
+                    if let Some(l) = line_to {
+                        for w in step.wishes {
+                            wishes.put(w, l, progress);
+                        }
+                    }
+                    if step.over && input.take().is_some() {
+                        progress(Progress::Listens(false));
+                    }
+                    ran.cannot = step.cannot.or(ran.cannot);
+                    for e in step.events {
                         match e {
                             Event::Started { session, .. } => {
                                 ran.began = true;
@@ -1243,8 +1485,23 @@ async fn run_cli(
                             }
                         }
                     }
-                    if ran.other_session {
+                    if ran.other_session || ran.cannot.is_some() {
                         break;
+                    }
+                }
+                (id, text) = told(line_to), if input.is_some() => {
+                    for text in talk.say(id, &text) {
+                        if let Some(input) = &input {
+                            let _ = input.send(text);
+                        }
+                    }
+                    unread.push((id, text));
+                }
+                Some((key, yes)) = wishes.settled() => {
+                    for text in talk.answer(&key, yes) {
+                        if let Some(input) = &input {
+                            let _ = input.send(text);
+                        }
                     }
                 }
                 why = &mut cut => {
@@ -1253,6 +1510,52 @@ async fn run_cli(
                 }
             }
         }
+        // It is asked first: then its session is whole, and says what it used.
+        if ended_early.is_some()
+            && let Some(input) = input.take()
+        {
+            for text in talk.interrupt() {
+                let _ = input.send(text);
+            }
+            let ends = async {
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let step = talk.line(&line);
+                    for e in step.events {
+                        match e {
+                            Event::Usage(t) => ran.total = Some(t),
+                            Event::Result { cost, tokens, .. } => {
+                                out.tokens.add(tokens);
+                                out.estimate = cost.or(out.estimate);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if step.over {
+                        return true;
+                    }
+                }
+                true
+            };
+            // Before it has begun there is nothing to end.
+            if ran.began && tokio::time::timeout(LEAVE, ends).await.unwrap_or(false) {
+                drop(input);
+                let _ = tokio::time::timeout(LEAVE, child.wait()).await;
+            }
+        }
+    }
+    if line_to.is_some() {
+        progress(Progress::Listens(false));
+    }
+    drop(wishes);
+    if let Some(l) = line_to {
+        // The next one gets them.
+        for (id, text) in unread {
+            l.give_back(id, text);
+        }
+    }
+    if ran.cannot.is_some() {
+        stop_child(&mut child, &job, boxed.is_some()).await;
+        return ran;
     }
     if ran.other_session {
         // Its prompt is not the whole task: it would work on nothing.
@@ -1370,6 +1673,73 @@ async fn run_cli(
     ran.out = out;
     ran.errors = errors;
     ran
+}
+
+/// The user's next message; never one without a line.
+async fn told(line: Option<&Line>) -> (MessageId, String) {
+    match line {
+        Some(l) => l.message().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Ends when the time of `a` is over. What it waited for the user is not its
+/// time.
+async fn time_is_over(a: &Attempt) {
+    let waited = || a.line.as_ref().map_or(Duration::ZERO, Line::waited);
+    let (began, before) = (tokio::time::Instant::now(), waited());
+    let mut end = began + a.timeout;
+    loop {
+        tokio::time::sleep_until(end).await;
+        let new = began + a.timeout + waited().saturating_sub(before);
+        if new <= end {
+            return;
+        }
+        end = new;
+    }
+}
+
+/// What a CLI asked for and what is not settled yet. They are taken back with
+/// this.
+#[derive(Default)]
+struct Wishes {
+    open: tokio::task::JoinSet<(String, bool)>,
+    by_key: Vec<(String, tokio::task::AbortHandle)>,
+}
+
+impl Wishes {
+    fn put(&mut self, w: Wish, line: &Line, progress: &Show) {
+        let (line, progress, key) = (line.clone(), Arc::clone(progress), w.key.clone());
+        let task = self.open.spawn(async move {
+            let settled = line.ask(w.shown.as_ref(), progress.as_ref()).await;
+            progress(Progress::Note(asks::in_the_log(
+                "more than its sandbox lets it",
+                settled,
+            )));
+            (w.key, settled.is_yes())
+        });
+        self.by_key.push((key, task));
+    }
+
+    fn gone(&mut self, key: &str) {
+        self.by_key.retain(|(k, t)| {
+            if k == key {
+                t.abort();
+            }
+            k != key
+        });
+    }
+
+    /// The next one that is settled; `None`: there is none.
+    async fn settled(&mut self) -> Option<(String, bool)> {
+        loop {
+            // One that was taken back says nothing.
+            if let Ok(done) = self.open.join_next().await? {
+                self.by_key.retain(|(k, _)| *k != done.0);
+                return Some(done);
+            }
+        }
+    }
 }
 
 /// What is said of the MCP servers `names`, which did not start; TermOS's own
@@ -1732,6 +2102,7 @@ mod tests {
             true,
             None,
             None,
+            None,
         );
         assert_eq!(
             w,
@@ -1750,7 +2121,15 @@ mod tests {
                 "mcp__termos"
             ]
         );
-        let r = claude_args(None, false, &["cargo test*".into()], false, None, None);
+        let r = claude_args(
+            None,
+            false,
+            &["cargo test*".into()],
+            false,
+            None,
+            None,
+            None,
+        );
         assert!(r.windows(2).any(|w| w == ["--setting-sources", "user"]));
         assert!(r.contains(&"mcp__*".to_owned()));
         assert!(r.windows(2).any(|w| w == ["--permission-mode", "default"]));
@@ -1768,7 +2147,15 @@ mod tests {
     /// word after them.
     #[test]
     fn a_session_gone_on_with_gets_every_flag_again() {
-        let new = claude_args(Some("m"), true, &["make".into()], false, Some("{}"), None);
+        let new = claude_args(
+            Some("m"),
+            true,
+            &["make".into()],
+            false,
+            Some("{}"),
+            None,
+            None,
+        );
         let again = claude_args(
             Some("m"),
             true,
@@ -1776,6 +2163,7 @@ mod tests {
             false,
             Some("{}"),
             Some("s-1"),
+            None,
         );
         let without: Vec<&String> = again
             .iter()
@@ -1792,6 +2180,7 @@ mod tests {
                 false,
                 Some("{}"),
                 Some("s-1"),
+                None,
             );
             let at = |f: &str| args.iter().position(|a| a == f).expect("a flag");
             assert!(at("--resume") < at(list) && at("--settings") < at(list));

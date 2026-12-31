@@ -63,6 +63,13 @@ on:
       - ".github/scripts/claude-box.sh"
       - ".github/scripts/claude-box.py"
       - ".github/scripts/window-wall.py"
+      - ".github/scripts/live-plan.py"
+      - ".github/scripts/trial-live/model.py"
+      - "crates/termos-harness/src/live.rs"
+      - "crates/termos-harness/src/live/**"
+      - "crates/termos-harness/src/asks.rs"
+      - "crates/termos-harness/src/backends.rs"
+      - "crates/termos-harness/tests/real.rs"
       - "crates/termos-cli/src/window_box.rs"
       - "crates/termos-cli/src/window_wall.rs"
       - "crates/termos-cli/src/window_wall/**"
@@ -103,7 +110,7 @@ jobs:
   install:
     name: ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 50
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -404,6 +411,26 @@ jobs:
           if grep -q "mcp_servers.termos" "$CODEX_HOME/config.toml"; then
             echo "still registered"; exit 1
           fi
+      # Each is told something while it works on a task of a plan, and asks for
+      # what is not allowed (M12e, D-176). When this fails, a vendor has changed
+      # what a live connection rests on: `trial-live.yml` says what.
+      - name: Claude Code and Codex are talked with while they work
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          termos=target/debug/termos
+          py=$(command -v python3 || command -v python)
+          ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          fi
+          bad=0
+          for cli in claude codex; do
+            $termos agent install "$cli"
+            it=$(find "$XDG_DATA_HOME/termos/agents/$cli" -type f -name "$cli$ext" | sort | tail -1)
+            echo "$it"
+            "$py" .github/scripts/live-plan.py "$cli" "$it" "$termos$ext" "$RUNNER_TEMP/live-$cli" || bad=1
+          done
+          exit $bad
       # The windows of the real CLIs in the sandbox, behind the wall (D-171).
       # Nothing of theirs reaches a server. Also when a step before it failed:
       # what it finds out is about something else.

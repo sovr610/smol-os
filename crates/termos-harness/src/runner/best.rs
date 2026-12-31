@@ -182,6 +182,8 @@ pub(super) async fn run(
         tasks.iter().map(|_| watch::channel(false).0).collect();
     let mut running: tokio::task::JoinSet<(usize, Outcome, Option<route::Choice>)> =
         tokio::task::JoinSet::new();
+    let ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+    let lines = shared.open_lines(ctx, tasks.iter());
     for (i, task) in tasks.into_iter().enumerate() {
         shared.update(|v| {
             v.tasks[i].state = super::TaskState::Running;
@@ -214,6 +216,7 @@ pub(super) async fn run(
         tokio::select! {
             joined = running.join_next() => {
                 let Some(Ok((i, out, choice))) = joined else { continue };
+                shared.hang_up(&ids[i]);
                 shared.update(|v| {
                     let t = &mut v.tasks[i];
                     t.finished = Some(Instant::now());
@@ -253,6 +256,7 @@ pub(super) async fn run(
         }
     }
     stops.clear();
+    drop(lines);
     let failed = shared
         .read(|v| {
             v.tasks

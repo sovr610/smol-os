@@ -507,6 +507,29 @@ fn resolve_target(cli: &Cli, paths: &Paths) -> anyhow::Result<Target> {
     })
 }
 
+fn plan_ask(endpoint: &std::path::Path) -> ExitCode {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let served = rt.and_then(|rt| {
+        let out = rt.block_on(termos_harness::asks::serve(
+            endpoint,
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+        ));
+        // Reading standard input cannot be given up.
+        rt.shutdown_background();
+        out
+    });
+    match served {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("termos plan-ask: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // Started through the `tos` link in a pane (D-085).
     if tos::invoked_as_tos() {
@@ -522,6 +545,13 @@ fn main() -> ExitCode {
     if args.get(1).is_some_and(|a| a == "sandbox-exec") {
         let code = termos_ai::sandbox::helper_main(&args[2..]);
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
+    // The other end of a question of an agent in a plan (D-176): in its sandbox,
+    // where TermOS's folders and settings are not.
+    if let [_, word, endpoint] = args.as_slice()
+        && word == termos_harness::asks::COMMAND
+    {
+        return plan_ask(std::path::Path::new(endpoint));
     }
     match run_cli(args) {
         Ok(code) => code,

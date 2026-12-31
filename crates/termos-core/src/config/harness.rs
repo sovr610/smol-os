@@ -249,6 +249,15 @@ pub struct HarnessConfig {
     pub budget_usd: f64,
     /// Minutes a task may run before it is stopped.
     pub task_minutes: u64,
+    /// Talk with Claude Code and Codex while they work on a task: they read what
+    /// the user tells them, and can ask (D-176). `false`: each gets its task and
+    /// is on its own.
+    pub talk: bool,
+    /// Minutes that a question of an agent in a plan waits for the user in the
+    /// command center; then it is refused (0: it is refused at once). The agent's
+    /// own time stands still meanwhile (D-176).
+    #[serde(deserialize_with = "de_ask_minutes")]
+    pub ask_minutes: u64,
     /// Commands the agents may run without asking, besides the project's
     /// build, test and lint tasks (patterns; `*` matches anything).
     pub allow_commands: Vec<String>,
@@ -305,6 +314,8 @@ impl Default for HarnessConfig {
             max_tasks: 8,
             budget_usd: 0.0,
             task_minutes: 30,
+            talk: true,
+            ask_minutes: 15,
             allow_commands: Vec::new(),
             allow_project_tasks: true,
             checks: true,
@@ -336,6 +347,17 @@ fn de_rounds<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
         0 => Err(serde::de::Error::custom(
             "check-rounds is at least 1 (`checks = false` turns the checks off)",
         )),
+        n => Ok(n),
+    }
+}
+
+fn de_ask_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    // A day. More is as good as no end, which a plan must not have.
+    const MOST: u64 = 24 * 60;
+    match u64::deserialize(d)? {
+        n if n > MOST => Err(serde::de::Error::custom(format!(
+            "ask-minutes is at most {MOST} (a day); 0 refuses at once"
+        ))),
         n => Ok(n),
     }
 }
@@ -440,6 +462,7 @@ review = { tier = "frontier", backends = ["codex"] }
         assert_eq!(h, HarnessConfig::default());
         assert!(h.checks);
         assert_eq!((h.check_rounds, h.check_minutes), (3, 15));
+        assert_eq!(h.ask_minutes, 15);
         assert_eq!(h.claude_sandbox, SandboxMode::Auto);
         assert!(h.claude_hosts.is_empty() && h.claude_writable.is_empty());
         assert_eq!(h.claude_box, SandboxMode::Auto);
@@ -472,6 +495,7 @@ claude-env = ["GITHUB_TOKEN", "_x1"]"#,
         for (body, why) in [
             ("check-rounds = 0", "checks = false"),
             ("check-minutes = 0", "at least 1"),
+            ("ask-minutes = 1441", "a day"),
             ("claude-sandbox = \"on\"", "unknown variant"),
             (
                 "claude-hosts = [\"https://example.com\"]",

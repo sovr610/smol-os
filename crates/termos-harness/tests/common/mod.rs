@@ -37,8 +37,16 @@ impl Programs for StandIns {
             path,
             env: vec![("STAND_IN_ACCOUNT".into(), account.clone())],
             account: Some(account),
-            // Too old for its sandbox, and nobody has to ask it.
-            version: Some("2.1.100".into()),
+            // Too old for its sandbox and to be talked with, and nobody has to
+            // ask it.
+            version: Some(
+                if name == "claude" {
+                    "2.1.100"
+                } else {
+                    "0.100.0"
+                }
+                .into(),
+            ),
             ..Program::default()
         })
     }

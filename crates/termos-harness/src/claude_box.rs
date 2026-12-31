@@ -281,7 +281,8 @@ fn make_it(
         let made = termos_core::paths::ensure_private_dir(account);
         made.map_err(|e| format!("{} cannot be made: {e}", account.display()))?;
     }
-    let folders = Folders::of(p, around, project, a.writes, &a.claude_sandbox.writable)?;
+    let mut folders = Folders::of(p, around, project, a.writes, &a.claude_sandbox.writable)?;
+    folders.door.clone_from(&a.door);
     let state = copy_state(around, &folders.account)?;
     let kept = Kept::of(p, around, a.writes.then_some(project), &state);
     let mut in_reach: Vec<PathBuf> = SETTINGS.iter().map(|n| folders.account.join(n)).collect();
@@ -773,6 +774,8 @@ struct Folders<'a> {
     writes: bool,
     /// `[harness] claude-writable`, as far as it is there and counts.
     more: Vec<PathBuf>,
+    /// Where its questions go ([`Attempt::door`]).
+    door: Option<PathBuf>,
 }
 
 impl<'a> Folders<'a> {
@@ -795,6 +798,7 @@ impl<'a> Folders<'a> {
             account: canonical(p.config_dir.as_deref().ok_or(NO_ACCOUNT)?),
             writes,
             more: more.collect(),
+            door: None,
         })
     }
 
@@ -884,6 +888,11 @@ impl<'a> Folders<'a> {
             from: s.dir.path().join(STATE),
             to: s.at.clone(),
             write: true,
+        }));
+        // Its questions go out there. Hidden with the others it would be.
+        binds.extend(self.door.clone().map(|d| Bind {
+            write: true,
+            ..read(d.clone(), d)
         }));
         let program = [p.path.display().to_string()];
         let cli = Cli { headless: true };
@@ -1706,6 +1715,7 @@ mod tests {
         );
         assert_eq!(told, ["AWS_PROFILE", "GITHUB_TOKEN"]);
         let folders = |writes| Folders {
+            door: None,
             project: &home,
             account: home.join("account"),
             writes,

@@ -376,7 +376,7 @@ jobs:
             fi
           }
           export -f one
-          for name in vt_advance config_parse keyspec_parse input_decode proto_decode caps_reply sixel_decode apc_dcs_intercept osc_signals program_status markdown_layout sse_parse provider_errors responses_events codex_responses gguf_parse ppm_parse mcp_message plan_parse cli_events link_detect layout_parse ssh_config uevent_parse gallery_index wpctl_parse command_line repo_text skill_file task_files talks git_changes snapshots check_failures forge_replies oauth_replies proxy_request host_rule; do
+          for name in vt_advance config_parse keyspec_parse input_decode proto_decode caps_reply sixel_decode apc_dcs_intercept osc_signals program_status markdown_layout sse_parse provider_errors responses_events codex_responses gguf_parse ppm_parse mcp_message plan_parse cli_events live_talk link_detect layout_parse ssh_config uevent_parse gallery_index wpctl_parse command_line repo_text skill_file task_files talks git_changes snapshots check_failures forge_replies oauth_replies proxy_request host_rule; do
             echo "$name"
           done | xargs -P "$(nproc)" -I{} bash -c 'one {}'
 

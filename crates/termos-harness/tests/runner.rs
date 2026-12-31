@@ -59,7 +59,11 @@ fn paths(dir: &Path) -> Paths {
 }
 
 fn config(toml: &str) -> Config {
-    Config::parse(toml, Path::new("config.toml")).expect("config")
+    let mut c = Config::parse(toml, Path::new("config.toml")).expect("config");
+    // The stand-ins here read their task to the end of their input. Those that
+    // can be talked with are in `live.rs`.
+    c.harness.talk = false;
+    c
 }
 
 /// Stand-in CLIs in a folder: `claude` and `codex` scripts (shell
@@ -1382,6 +1386,8 @@ fn attempt(
         .find(|b| b.kind == kind)
         .expect("backend");
     let a = backends::Attempt {
+        line: None,
+        door: None,
         choice: route::Choice {
             backend,
             model: None,

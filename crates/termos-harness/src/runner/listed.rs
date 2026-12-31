@@ -9,11 +9,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use termos_core::agents::{Act, Agents, Asks, Key, Kind, Place, Question, Row, Seat, State, Used};
+use termos_core::agents::{
+    Act, Agents, Answer, Asks, Key, Kind, Place, Question, Row, Seat, State, Used,
+};
 use termos_core::app::AppAttention;
 use tokio::sync::mpsc;
 
-use super::{Command, Phase, RunView, TaskState, TaskView};
+use super::{Command, Lines, Phase, RunView, TaskState, TaskView};
+use crate::line::Line;
 
 /// The tasks' keys, for who says stop.
 type Keys = Arc<Mutex<BTreeMap<String, Key>>>;
@@ -43,13 +46,25 @@ impl Listed {
     pub(super) fn new(
         agents: &Agents,
         tx: &mpsc::UnboundedSender<Command>,
+        lines: &Lines,
         folder: &std::path::Path,
     ) -> Self {
         let keys = Keys::default();
         let (tx, known) = (tx.downgrade(), Arc::clone(&keys));
+        let lines = Arc::downgrade(lines);
         let seat = agents.seat_with(move |act| {
-            let (Act::Stop(key), Some(tx)) = (act, tx.upgrade()) else {
-                // None of its questions is answered from the list.
+            let key = match act {
+                Act::Stop(key) => key,
+                // Of a task's agent. The plan's own questions are not answered
+                // from the list.
+                Act::Answer(id, answer) => {
+                    let lines = lines.upgrade();
+                    let all = lines.and_then(|l| Some(l.lock().ok()?.values().cloned().collect()));
+                    let all: Vec<Line> = all.unwrap_or_default();
+                    return all.iter().any(|l| l.reply(id, answer == Answer::Allow));
+                }
+            };
+            let Some(tx) = tx.upgrade() else {
                 return false;
             };
             let task = known
@@ -97,7 +112,7 @@ impl Listed {
         let Ok(v) = view.lock() else {
             return;
         };
-        let said = v.attention();
+        let said = v.attention_of_plan();
         if said != now.said {
             now.said.clone_from(&said);
             now.seen = false;
@@ -159,13 +174,16 @@ impl Listed {
 
     fn task(&self, key: Key, plan: Key, t: &TaskView, place: Option<Place>) -> Row {
         let agent = t.agent.as_ref();
+        let asks = t.asks.first();
+        let since = asks.map(|(_, since)| *since).or(t.started);
         let mut row = Row::new(
             key,
             Kind::Task { plan },
             agent.map_or("harness", |a| a.who),
-            State::WORKING,
-            t.started.unwrap_or_else(Instant::now),
+            asks.map_or(State::WORKING, |_| State::Asks),
+            since.unwrap_or_else(Instant::now),
         );
+        row.question = asks.map(|(q, _)| q.clone());
         row.account = agent.and_then(|a| a.account.clone());
         row.model = agent.and_then(|a| a.model.clone()).unwrap_or_default();
         row.conversation = agent.and_then(|a| a.session.clone());

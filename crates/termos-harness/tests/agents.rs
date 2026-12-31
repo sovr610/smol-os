@@ -207,12 +207,18 @@ fn run_seen(
 }
 
 fn config(toml: &str) -> Config {
-    Config::parse(toml, Path::new("config.toml")).expect("config")
+    let mut c = Config::parse(toml, Path::new("config.toml")).expect("config");
+    // The stand-ins here read their task to the end of their input. Those that
+    // can be talked with are in `live.rs`.
+    c.harness.talk = false;
+    c
 }
 
 /// A task that changes files, for the backend named `name`.
 fn attempt(name: &str, config: &Config, project: &Path) -> Attempt {
     Attempt {
+        line: None,
+        door: None,
         choice: route::Choice {
             backend: route::backends(config)
                 .into_iter()

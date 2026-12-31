@@ -54,7 +54,7 @@ termos-render.workspace = true
 termos-shell.workspace = true
 termos-term.workspace = true
 signal-hook.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "net"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "net", "io-std"] }
 toml.workspace = true
 tracing.workspace = true
 

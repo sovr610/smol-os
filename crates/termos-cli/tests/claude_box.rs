@@ -507,7 +507,8 @@ fn one_that_does_not_begin_in_it_runs_without() {
     f.claude("2.1.358", early);
     let (ok, said) = f.run(&["coding", "coding"]);
     assert!(ok, "{said}");
-    assert_eq!(f.starts(), 3, "{said}");
+    // The second one is not talked with: it could have been for that.
+    assert_eq!(f.starts(), 4, "{said}");
     let why = "around it: Claude Code did not start in it (EROFS: read-only file system)";
     assert_eq!(said.matches(why).count(), 2, "{said}");
     assert_eq!(f.report("outside"), "yes");
@@ -517,7 +518,7 @@ fn one_that_does_not_begin_in_it_runs_without() {
     f.claude("2.1.358", "echo 'no such model' >&2; exit 1");
     let (ok, said) = f.run(&["coding"]);
     assert!(!ok && said.contains("no such model"), "{said}");
-    assert_eq!(f.starts(), 2, "{said}");
+    assert_eq!(f.starts(), 3, "{said}");
 }
 
 /// Of the two, the one that holds what an agent wrote is kept.

@@ -2530,6 +2530,22 @@ rewrite history.
   - **No other agents for now.** The shared Agent Client Protocol stays possible later.
 - **Alternatives:** one long milestone; the queue first; live connections to Codex only; no fallback (a vendor's change would stop that agent in plans); waiting without an end (a plan left overnight stands still); refusing at once, as before; Gemini CLI or opencode in plans now.
 
+## D-177: M12e: how the harness talks with Claude Code and Codex
+- **Status:** Accepted · 2026-12-31 · carries out D-176; amends D-100 (one run for each task), D-141 and D-159 (what Claude Code is started with), D-144 (tasks of a plan can ask)
+- **Context:** Both CLIs were tried on GitHub's machines against a stand-in for the model before anything was built (`trial-live.yml`): Claude Code 2.1.214 to 2.1.358 and Codex 0.148.0 to 0.180.0, on Linux, macOS and Windows. A message during a tool is read after it, in the same turn, and both say when. Both wait more than 16 minutes for an answer. Claude Code does not document how the program itself treats such a message; the trial shows it. Codex, when a client names the folder in `thread/start`, writes into the user's settings that the project is trusted, and by default can let a model of its own decide about leaving the sandbox.
+- **Decision:**
+  - **`live::Talk` is pure:** lines in, lines and events out. So recorded sessions of the real CLIs are played to it in tests, and it is fuzzed (`live_talk`). What a line means goes into the same events as before.
+  - **From the first version that was tried;** the version is asked before. An older one could read its input to the end first, and wait for ever. One that does not begin so is started once more as before, and that is remembered for this program until it changes. `[harness] talk = false` switches it off.
+  - **Codex never gets `cwd`,** and is told that the user decides (`approvalsReviewer: "user"`). When it does not confirm that, it is not used so. Whatever else it asks for is refused.
+  - **Claude Code's questions leave its sandbox through one socket,** made for that run: `termos plan-ask`, an MCP server that decides nothing, hands them to the harness. Others in the sandbox can knock there as well and gain nothing by a yes. `AskUserQuestion` stays taken away: nobody can choose an answer in the list of agents.
+  - **Codex asks only for tasks that change files,** as a yes means outside of its sandbox. Claude Code may ask in read-only ones, whose tools for changing things are gone.
+  - **Questions are in the list of agents** (D-144) with their end, and answered there only: by a person's key or click. The harness window shows them and leads there. Waiting does not count as the task's time. After one without an answer the task asks no more, until the user tells it something.
+  - **A stop asks first** (an interrupt, then the end of its input, 3 seconds each), then ends the program as before: Codex leaves a command running after an interrupt.
+  - **The hand-over** when a task moves on is at most 6000 characters, masked, and says of itself that it is a record.
+  - **Each day CI runs a plan with the real ones,** which are told something and ask (`agents.yml`, `live-plan.py`).
+- **Alternatives:** Anthropic's Agent SDK (its terms, D-111); Claude Code's `PermissionRequest` hook (would need the user's settings or a second set, and is not told when nobody waits any more); an HTTP server on this computer for the questions (any program could reach it); answers in the harness window, too (what guards an answer would be there twice); questions that wait for ever; a yes "for this task" (nobody can see what it would cover).
+- **Known limits:** An API model cannot be told anything while it works. In a terminal (`termos harness run`) nothing is asked. A yes to a download does not open an address: `claude-hosts` does. On Windows, where Codex's sandbox is not set up, it asks before each command. The interrupt of Claude Code is not documented for the program; when it stops working, the stop only takes longer. Nobody has tried it with an account signed in.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

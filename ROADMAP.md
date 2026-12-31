@@ -1184,12 +1184,12 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 **Status:** 🚧 in progress · Owner answers (D-176): split from the queue (M12f); live connections to Claude Code and Codex, with today's way as the fallback; a question waits 15 minutes for the user, then it is refused; no other agents for now.
 
 **Deliverables**
-- [ ] Live sessions for the harness's tasks: Codex through `codex app-server` (threads, turns, `turn/steer`, `turn/interrupt`, approvals), Claude Code through its stream-json input and permission tool. Where a version does not speak them, the task runs as before and the log says so.
-- [ ] Steering: a message to a task at work, from the harness window and the command center, which the agent reads in the same turn.
-- [ ] What an agent asks for in a plan comes to the user in the command center and waits for a limited time (15 minutes, a setting); without an answer it is refused, as today. Nothing is allowed without a person's key or click.
-- [ ] A record of what each backend can do (steering, questions, going on in a session), which routing, fallbacks and the window read instead of the backend's name.
-- [ ] A bounded hand-over when a task moves to another backend: what was done and said, capped, and what changed since.
-- [ ] A stop with a time limit: the agent is asked to end its turn first, then it is ended.
+- [x] Live sessions for the harness's tasks: Codex through `codex app-server` (threads, turns, `turn/steer`, `turn/interrupt`, approvals), Claude Code through its stream-json input and permission tool. Where a version does not speak them, the task runs as before and the log says so.
+- [x] Steering: a message to a task at work, from the harness window, which the agent reads in the same turn.
+- [x] What an agent asks for in a plan comes to the user in the command center and waits for a limited time (15 minutes, a setting); without an answer it is refused, as today. Nothing is allowed without a person's key or click.
+- [x] What an agent can do is asked of the agent, not of its name: whether it listens now, by its version and by how it began (D-177). (Routing needs no more: every backend can take every task.)
+- [x] A bounded hand-over when a task moves to another backend: what was done and said, capped, and what changed since.
+- [x] A stop with a time limit: the agent is asked to end its turn first, then it is ended.
 - [ ] Tests that replay recorded sessions through the real adapters; CI runs both with the real CLIs; the daily check names what a vendor changed.
 - [ ] Documents, demo.
 

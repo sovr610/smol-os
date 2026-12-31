@@ -15,18 +15,26 @@
 //! - [`checks`]: running the project's checks in the sandbox (D-140);
 //! - [`claude_sandbox`]: the sandbox Claude Code runs a task's commands in;
 //! - [`claude_box`]: TermOS's own around all of Claude Code (D-159);
+//! - [`line`]: the user's messages to a task at work, and its questions;
+//! - [`live`]: what is said to a CLI while it works (D-176);
+//! - [`asks`]: how Claude Code's questions come out of its sandbox;
+//! - [`wants`]: what a tool of a CLI would do, for a person to judge;
 //! - [`own_code`]: what in a CLI's folder runs later, and whether a program in
 //!   the sandbox changed it (D-166);
 //! - [`runner`]: the [`runner::Harness`]: planning, approval and the run;
 //! - [`app`]: its window.
 
 pub mod app;
+pub mod asks;
 pub mod backends;
 pub mod checks;
 pub mod claude_box;
 pub mod claude_sandbox;
 pub mod events;
+pub mod line;
+pub mod live;
 pub mod own_code;
 pub mod plan;
 pub mod route;
 pub mod runner;
+pub mod wants;

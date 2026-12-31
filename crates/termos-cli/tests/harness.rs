@@ -208,7 +208,9 @@ fn best_of_n_lists_attempts_side_by_side() {
     let codex_done = serde_json::json!({"type": "item.completed", "item": {"type": "agent_message", "text": "Wrote it too."}});
     script(
         &bin.path().join("codex"),
-        &format!("cat > /dev/null\necho bad > a.txt\nprintf '%s\\n' '{codex_done}'\n"),
+        &format!(
+            "[ \"$1\" = --version ] && {{ echo 'codex-cli 0.100.0'; exit; }}\ncat > /dev/null\necho bad > a.txt\nprintf '%s\\n' '{codex_done}'\n"
+        ),
     );
     let path = std::env::join_paths(std::iter::once(bin.path().to_owned()).chain(
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),

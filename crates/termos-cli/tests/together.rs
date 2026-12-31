@@ -181,7 +181,7 @@ fn a_plan_does_not_start_the_codex_that_a_window_changed() {
         f.tool(
             "codex",
             &format!(
-                "[ \"$1\" = --version ] && {{ echo 'codex-cli 9.9.9'; exit; }}\n\
+                "[ \"$1\" = --version ] && {{ echo 'codex-cli 0.100.0'; exit; }}\n\
                  [ \"$1\" = login ] && exit 0\n{does}\n"
             ),
         );

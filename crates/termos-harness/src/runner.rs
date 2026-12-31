@@ -30,7 +30,7 @@
 //!   (`harness-<plan>` in the audit folder) and in the command center's
 //!   journal.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -50,6 +50,8 @@ use tokio::sync::{mpsc, watch};
 use crate::backends::{self, ApiContext, Attempt, Outcome, Programs, Progress, Resume};
 use crate::checks::{Cache, Policy};
 use crate::events::{self, Tokens};
+use crate::line::Line;
+use crate::live::MessageId;
 use crate::plan::{self, Plan, Task};
 use crate::route::{self, Availability, Backend, Choice, Route};
 use crate::{claude_box, claude_sandbox, own_code};
@@ -57,6 +59,7 @@ use crate::{claude_box, claude_sandbox, own_code};
 mod asking;
 pub mod best;
 mod checked;
+mod handover;
 mod listed;
 mod setup;
 
@@ -160,6 +163,29 @@ pub struct TaskView {
     pub check: Option<Check>,
     /// The project's checks on its work, before it was merged (D-141).
     pub checked: Option<Checked>,
+    /// Whether its agent can be told something now.
+    pub listens: bool,
+    /// What its agent asks for, the oldest first, and since when.
+    pub asks: Vec<(agents::Question, Instant)>,
+    /// What the user told it.
+    pub told: Vec<Told>,
+}
+
+/// Something the user told an agent at work.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Told {
+    pub id: MessageId,
+    pub text: String,
+    /// It has read it.
+    pub read: bool,
+}
+
+impl std::fmt::Debug for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Told")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The project's test task, run on an attempt (best-of-N).
@@ -225,6 +251,9 @@ impl TaskView {
             held: None,
             check: None,
             checked: None,
+            listens: false,
+            asks: Vec::new(),
+            told: Vec::new(),
         }
     }
 
@@ -384,6 +413,17 @@ impl RunView {
 
     /// What it wants the user for.
     pub fn attention(&self) -> Option<AppAttention> {
+        let asks = || {
+            let t = self.tasks.iter().find(|t| !t.asks.is_empty())?;
+            let what = format!("{} asks for permission", t.task.id);
+            Some(AppAttention::NeedsYou(what))
+        };
+        self.attention_of_plan().or_else(asks)
+    }
+
+    /// The same without its tasks, which have rows of their own in the list of
+    /// agents.
+    fn attention_of_plan(&self) -> Option<AppAttention> {
         let you = |m: String| Some(AppAttention::NeedsYou(m));
         if self.asks_trust {
             return you("asks about what this project brings".into());
@@ -472,6 +512,7 @@ pub struct Harness {
     tx: mpsc::UnboundedSender<Command>,
     waker: Arc<Mutex<Option<AppWaker>>>,
     listed: Option<Arc<Listed>>,
+    lines: Lines,
 }
 
 impl std::fmt::Debug for Harness {
@@ -486,7 +527,11 @@ struct Shared {
     view: Arc<Mutex<RunView>>,
     waker: Arc<Mutex<Option<AppWaker>>>,
     listed: Option<Arc<Listed>>,
+    lines: Lines,
 }
+
+/// The lines to the tasks of this run, by their ids (D-176).
+type Lines = Arc<Mutex<BTreeMap<String, Line>>>;
 
 impl Shared {
     fn update<T>(&self, f: impl FnOnce(&mut RunView) -> T) -> Option<T> {
@@ -510,6 +555,44 @@ impl Shared {
         self.view.lock().ok().map(|v| f(&v))
     }
 
+    /// Lines to these tasks, for as long as their run lasts.
+    fn open_lines<'a>(&self, ctx: &Context, tasks: impl Iterator<Item = &'a Task>) -> OpenLines {
+        // Only where somebody can see a question, and the agent's program can put
+        // one.
+        let somebody = ctx.list.is_some() && ctx.api.as_ref().is_some_and(|a| a.helper.is_some());
+        let limit = Duration::from_secs(ctx.config.harness.ask_minutes * 60);
+        let talk = ctx.config.harness.talk;
+        let new = tasks
+            .filter(|_| talk)
+            .map(|t| (t.id.clone(), Line::new(somebody.then_some(limit))));
+        if let Ok(mut l) = self.lines.lock() {
+            *l = new.collect();
+        }
+        OpenLines(Arc::clone(&self.lines))
+    }
+
+    fn line(&self, task: &str) -> Option<Line> {
+        self.lines.lock().ok()?.get(task).cloned()
+    }
+
+    /// The task is over: what its agent was told and never read.
+    fn hang_up(&self, task: &str) {
+        let line = self.lines.lock().ok().and_then(|mut l| l.remove(task));
+        let left = line.map(|l| l.left().len()).unwrap_or_default();
+        self.update(|v| {
+            if let Some(t) = v.tasks.iter_mut().find(|t| t.task.id == task) {
+                t.listens = false;
+                t.asks.clear();
+                if left > 0 {
+                    t.note(match left {
+                        1 => "it ended before it read what you told it last".to_owned(),
+                        n => format!("it ended before it read the last {n} things you told it"),
+                    });
+                }
+            }
+        });
+    }
+
     /// Tells the user something about the run as a whole, once, and keeps it
     /// in the audit log.
     fn say(&self, records: &Records, line: String) {
@@ -526,6 +609,17 @@ impl Shared {
     }
 }
 
+/// Hangs up when the run is over.
+struct OpenLines(Lines);
+
+impl Drop for OpenLines {
+    fn drop(&mut self) {
+        if let Ok(mut l) = self.0.lock() {
+            l.clear();
+        }
+    }
+}
+
 impl Harness {
     /// Starts the worker.
     pub fn start(ctx: Context) -> std::io::Result<Self> {
@@ -533,14 +627,16 @@ impl Harness {
         let view = Arc::new(Mutex::new(RunView::new()));
         let waker: Arc<Mutex<Option<AppWaker>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::unbounded_channel();
+        let lines = Lines::default();
         let listed = ctx
             .list
             .as_ref()
-            .map(|a| Arc::new(Listed::new(a, &tx, &ctx.project)));
+            .map(|a| Arc::new(Listed::new(a, &tx, &lines, &ctx.project)));
         let shared = Shared {
             view: Arc::clone(&view),
             waker: Arc::clone(&waker),
             listed: listed.clone(),
+            lines: Arc::clone(&lines),
         };
         shared.update(|v| *v = RunView::fresh(&ctx.config));
         let worker_ctx = Arc::clone(&ctx);
@@ -568,6 +664,7 @@ impl Harness {
             tx,
             waker,
             listed,
+            lines,
         })
     }
 
@@ -582,7 +679,47 @@ impl Harness {
             view: Arc::clone(&self.view),
             waker: Arc::clone(&self.waker),
             listed: self.listed.clone(),
+            lines: Arc::clone(&self.lines),
         }
+    }
+
+    /// Tells the agent of a task something while it works. It reads it as soon
+    /// as it can; [`TaskView::told`] says when.
+    pub fn tell(&self, task: &str, text: &str) -> Result<(), String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("there is nothing to say".into());
+        }
+        let line = self.lines.lock().ok().and_then(|l| l.get(task).cloned());
+        let line = line.ok_or("only a task of a running plan can be told something")?;
+        self.shared()
+            .update(|v| {
+                let t = v.tasks.iter_mut().find(|t| t.task.id == task);
+                let t = t.filter(|t| !t.state.is_final());
+                let t = t.ok_or("that task is over")?;
+                // Under the lock: it must not be read before it is there.
+                let id = line.tell(text);
+                t.told.push(Told {
+                    id,
+                    text: text.to_owned(),
+                    read: false,
+                });
+                t.note(format!("you: {}", events::one_line(text, 200)));
+                Ok(())
+            })
+            .unwrap_or(Err("the plan is gone"))
+            .map_err(str::to_owned)
+    }
+
+    /// Answers what an agent asks for: only for a person's key or click.
+    pub fn allow(&self, question: agents::QuestionId, yes: bool) -> Result<(), agents::Gone> {
+        let list = self.ctx.list.as_ref().ok_or(agents::Gone)?;
+        let answer = if yes {
+            agents::Answer::Allow
+        } else {
+            agents::Answer::Deny
+        };
+        list.answer(question, answer)
     }
 
     /// The window's pane, for the list of agents.
@@ -1167,6 +1304,8 @@ fn attempt_for(
         rules: rules_answer(ctx),
         resume: None,
         timeout: Duration::from_secs(h.task_minutes.max(1) * 60),
+        line: None,
+        door: None,
     }
 }
 
@@ -1199,6 +1338,39 @@ async fn one_attempt(
             Progress::Tool { name, detail } => format!("· {name} {detail}"),
             Progress::Text(t) => format!("  {t}"),
             Progress::Note(t) => t,
+            Progress::Listens(yes) => {
+                if let Some(i) = index {
+                    progress_shared.update(|v| v.tasks[i].listens = yes);
+                }
+                return;
+            }
+            Progress::Read(id) => {
+                if let Some(i) = index {
+                    progress_shared.update(|v| {
+                        let told = v.tasks[i].told.iter_mut().find(|t| t.id == id);
+                        let text = told.map(|t| {
+                            t.read = true;
+                            events::one_line(&t.text, 80)
+                        });
+                        if let Some(text) = text {
+                            v.tasks[i].note(format!("it has read: {text}"));
+                        }
+                    });
+                }
+                return;
+            }
+            Progress::Asks(q) => {
+                if let Some(i) = index {
+                    progress_shared.update(|v| v.tasks[i].asks.push((*q, Instant::now())));
+                }
+                return;
+            }
+            Progress::Settled(id) => {
+                if let Some(i) = index {
+                    progress_shared.update(|v| v.tasks[i].asks.retain(|(q, _)| q.id() != id));
+                }
+                return;
+            }
             Progress::Started { session, account } => {
                 if let Some(i) = index {
                     progress_shared.update(|v| {
@@ -1239,6 +1411,8 @@ async fn one_attempt(
     let attempt = Attempt {
         prompt: go.prompt,
         resume: go.resume.clone(),
+        // Who makes the plan is not talked with: there is no task yet.
+        line: index.and_then(|_| shared.line(task_id)),
         ..attempt_for(ctx, project, choice, kind, trusted)
     };
     let mut out = backends::run(
@@ -1296,6 +1470,8 @@ async fn attempt_all(
         text: "no backend can take it".into(),
         ..Outcome::default()
     };
+    // What there is to tell the next one ([`handover`]).
+    let mut begun: Option<String> = None;
     // The route is worked out afresh before each try: an earlier try
     // may have spent the budget or reached a plan limit.
     loop {
@@ -1372,7 +1548,10 @@ async fn attempt_all(
             index,
             task_id,
             kind,
-            prompt: prompt.clone(),
+            prompt: match &begun {
+                Some(b) => format!("{prompt}\n\n{b}"),
+                None => prompt.clone(),
+            },
             at,
             resume: None,
             stop: stop.clone(),
@@ -1399,6 +1578,15 @@ async fn attempt_all(
             choice.backend.title(),
             events::one_line(&out.text, 200)
         );
+        if let Some(i) = index {
+            let t = shared.read(|v| v.tasks[i].clone());
+            let (who, why) = (choice.backend.title(), out.text.clone());
+            let folder = at.folder.to_owned();
+            let told =
+                blocking(move || Ok(t.and_then(|t| handover::text(&t, &who, &why, &folder))));
+            // One that did nothing takes nothing away from who came before it.
+            begun = told.await.ok().flatten().or(begun);
+        }
         if let Some(i) = index {
             shared.update(|v| {
                 v.tasks[i].tried.push(line.clone());
@@ -2336,6 +2524,7 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
         _ => None,
     };
     let exhausted = Arc::new(Mutex::new(BTreeSet::new()));
+    let lines = shared.open_lines(ctx, tasks.iter());
     let parallel = ctx.config.harness.parallel.max(1);
     let mut stops: Vec<watch::Sender<bool>> =
         tasks.iter().map(|_| watch::channel(false).0).collect();
@@ -2511,6 +2700,7 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
         tokio::select! {
             joined = running.join_next() => {
                 let Some(Ok((i, out, choice))) = joined else { continue };
+                shared.hang_up(&tasks[i].id);
                 shared.update(|v| {
                     let t = &mut v.tasks[i];
                     t.finished = Some(Instant::now());
@@ -2567,6 +2757,7 @@ async fn execute(ctx: &Arc<Context>, shared: &Shared, rx: &mut mpsc::UnboundedRe
         }
     }
     stops.clear();
+    drop(lines);
     let unchecked = checks.is_none() && some_work(shared, trees.as_deref()).await;
     if let (Some(t), Some(c)) = (&trees, checks) {
         if !stopping {

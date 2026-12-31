@@ -147,6 +147,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "live_talk"
+path = "fuzz_targets/live_talk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "command_line"
 path = "fuzz_targets/command_line.rs"
 test = false

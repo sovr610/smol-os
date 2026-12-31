@@ -61,8 +61,9 @@ The project is the folder of the pane you open it from.
   - `K` and `J` move it up and down (as long as it stays after the tasks
     it needs);
   - `n` starts over.
-- **While it runs:** `s` stops the selected task, `S` stops everything.
-  The CLIs and the programs they started are stopped.
+- **While it runs:** `m` [tells the selected task's agent something](#talking-with-an-agent-while-it-works),
+  `a` leads to its question when it asks one, `s` stops the task, `S` stops
+  everything. The CLIs and the programs they started are stopped.
 - **When it is done:** `R` opens the result in the review window (the plan's
   worktree, or the selected attempt of a best-of-N), `c` copies the
   selected task's answer, `n` starts a new plan. In a best-of-N, Enter keeps
@@ -282,6 +283,63 @@ From a terminal, `termos harness best` lists the attempts with their
 worktrees; keep one with `termos worktree merge NAME` (or `pr`) and
 discard the others with `termos worktree discard NAME --yes`.
 
+## Talking with an agent while it works
+
+You see an agent go the wrong way, or forgot to say something: tell it, without
+stopping the task. Select the task, press `m`, write, press Enter. (What you paste
+keeps its lines; they show as `⏎`.)
+
+The agent reads it as soon as the tool that it uses at that moment is done, and goes
+on in the same piece of work. The task's details show under "You told it" whether it
+has **read** it. When its answer comes first, it reads your message after it and
+works on. A message that no agent has read goes to the next one that gets the task,
+and that one also learns what you told the first.
+
+This works with Claude Code from 2.1.214 and Codex from 0.148.0. With an older one, with
+an API model, and while the task's checks run, `m` says that it does not. `[harness]
+talk = false` switches it off: then each agent gets its task and is on its own.
+
+### When an agent asks
+
+An agent that wants to do more than [it may](#what-the-agents-may-do) asks you: Claude
+Code before a command that is not on the list, a page on the web or a change outside
+the project, Codex before a command or a change outside of its sandbox. The task shows
+`?` and "asks you", the harness window gets the mark of a window that needs you, and
+the question stands in the [command center](center.md) (`C-b C`, or `a` in the
+harness window). There you say **Allow** or **Deny**, to this one thing, this once.
+
+- **Read what stands below the command.** "runs outside of Codex's sandbox" and "no
+  sandbox is around it" mean: as you, with your files and your network. "it reaches only
+  addresses in claude-hosts" means that a download from elsewhere fails in spite of your
+  yes.
+- **15 minutes,** then it is refused and the agent goes on without it. `[harness]
+  ask-minutes` changes that; with 0 it is refused at once. The waiting does not count for
+  `task-minutes`, and other tasks go on.
+- **After one that nobody answered** the task asks no more: an agent that is refused
+  tries the next way, and each would wait as long. It asks again when you tell it
+  something.
+- **Only you can say yes,** by a key or a click in the command center. No command, plugin
+  or agent can.
+- **Read-only tasks** of Claude Code can ask to read a page on the web; those of Codex ask
+  nothing.
+- **What cannot be shown whole** is refused without a question.
+- `termos harness run` in a terminal has no command center: there nothing is asked, and
+  the rest is refused as before.
+
+### When a task moves on
+
+When an agent fails or reaches its limit, the next one is told in short who began, why
+they stopped, which files in its folder are changed and not committed, what it did last,
+and what you had told it. Secrets are masked in it, as this can go to another provider.
+
+### What it rests on
+
+Codex runs as `codex app-server` for this, Claude Code with `--input-format stream-json`
+and `--permission-prompt-tool`. When a version does not speak them, the task runs as
+before (`codex exec`, `claude -p`), and its log says so. TermOS does not name the folder
+to Codex, because Codex would then write down that you trust the project; and it uses
+Codex so only when Codex confirms that you decide, not a model of its own.
+
 ## What the agents may do
 
 (What is protected on your system, in a minute: [sandbox.md](sandbox.md).)
@@ -295,8 +353,7 @@ its skills, when a backend would get them from TermOS: an API backend, or Claude
 where you do not trust the repository
 ([trust.md](trust.md#rules-and-skills-for-agents)). Both questions come once.
 
-No one is there to approve anything while a plan runs, so the harness gives
-each backend a fixed set of permissions:
+Each backend gets a fixed set of permissions, so that a plan can work alone:
 
 | Backend | Tasks that change files | Read-only tasks |
 | --- | --- | --- |
@@ -307,8 +364,8 @@ each backend a fixed set of permissions:
 On Linux, all of Claude Code also runs in
 [TermOS's own sandbox](#termoss-sandbox-around-claude-code), for both kinds of task.
 
-Anything else the agent tries is refused and shown in the task's log ("not
-allowed: …").
+For anything else Claude Code and Codex [ask you](#when-an-agent-asks). Without an
+answer it is refused and shown in the task's log ("not allowed: …").
 
 The allowed commands are the project's own build, test, lint, check and
 format tasks (`termos task`, [languages.md](languages.md#build-run-and-test)),
@@ -324,6 +381,7 @@ plus any in `[harness] allow-commands`.
 - **Claude Code** gets the list as its permission rules, and runs the commands
   in its own sandbox where there is one. Where there is none it runs them as
   you, so do not put `git push *` in `allow-commands`.
+- **What you allow once** is not added to the list.
 - This list keeps an agent to its task; it is no wall. An agent that may change
   files and run the tests can have the tests run any program. The sandbox is
   what holds that program.
@@ -584,6 +642,8 @@ parallel = 3                 # tasks at the same time (editing ones only in work
 worktrees = true             # in git: each edit in a worktree, the result on a branch
 max-tasks = 8                # the most tasks a plan may have
 task-minutes = 30            # a task running longer is stopped
+talk = true                  # tell Claude Code and Codex something while they work, and let them ask
+ask-minutes = 15             # how long a question waits for you, then it is refused (0: at once)
 budget-usd = 2.0             # what API backends may spend on one plan (0: no limit)
 auto-run = 0                 # plans of up to this many tasks start without asking
 allow-commands = ["make check", "npm run lint *"]

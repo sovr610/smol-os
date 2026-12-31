@@ -5896,6 +5896,7 @@ dependencies = [
 name = "termos-harness"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.4.3",
  "insta",
  "jiff 0.2.38",
  "ratatui-core",

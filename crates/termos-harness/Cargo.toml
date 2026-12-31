@@ -17,6 +17,7 @@ default = ["tls"]
 tls = ["termos-ai/tls"]
 
 [dependencies]
+getrandom.workspace = true
 jiff.workspace = true
 ratatui-core.workspace = true
 secrecy.workspace = true
@@ -39,6 +40,7 @@ rustix.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

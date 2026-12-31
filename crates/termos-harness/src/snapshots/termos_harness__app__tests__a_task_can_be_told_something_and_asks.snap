@@ -1,0 +1,28 @@
+---
+source: crates/termos-harness/src/app.rs
+expression: render(&mut a)
+---
+ Goal › add retries to the client                                                          [Plan ⏎]
+ ◐ Running: 0 of 2 finished
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ? t1  coding      Do t1                │ t1 · coding · Do t1
+ ○ t2  coding      Do t2   no backend   │ changes files
+                                        │
+                                        │ Codex CLI asks whether it may
+                                        │ cargo add serde
+                                        │ · runs outside of Codex's sandbox
+                                        │ · the agent says why: It needs the network.
+                                        │ Answer in the command center (a). Without an answer it is
+                                        │ refused in 15 min.
+                                        │
+                                        │ You told it
+                                        │ use tabs (read)
+                                        │ and tests (not read yet)
+                                        │
+                                        │ Running on
+                                        │ Codex CLI
+                                        │
+                                        │ Prompt
+                                        │ Do it.
+                                        │
+ [Answer a] [Tell it m] [Stop task s] [Stop all S]                             Tab: goal · q: close
