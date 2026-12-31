@@ -139,7 +139,7 @@ jobs:
           cat "$GITHUB_OUTPUT"
       - name: The tasks are in order
         run: python3 "$TRIAL/check.py"
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - name: Codex's own base prompt in place of ours
         if: inputs.prompt == 'its own'
         env:
