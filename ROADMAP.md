@@ -38,7 +38,7 @@ questions (DECISIONS.md, "Open questions").
 | M12b | Agent attention and resume: "needs you" badges, jump to the waiting agent, agent panes resumed after restore, command blocks (D-111, D-115, D-116) | 🔍 |
 | M12c | Remote access: a web client with share links, remote attach with local rendering, approvals on the phone (D-111) | ⏳ |
 | M12d | Hardening: pinned Actions, seccomp, a macOS sandbox, a network allowlist for agent CLIs (D-111, D-163 to D-174) | ✅ |
-| M12e | Talking with agents while they work: live sessions with Claude Code and Codex in plans, steering, questions that come to the user, better hand-overs (D-111, D-176) | 🔍 |
+| M12e | Talking with agents while they work: live sessions with Claude Code and Codex in plans, steering, questions that come to the user, better hand-overs (D-111, D-176 to D-178) | ✅ |
 | M12f | Queued work that survives a restart, and agents that hand tasks to each other (D-176) | ⏳ |
 | M13a | Links, hints, search and finished commands: programs' links and paths clickable, hint mode, search across panes, alerts when a long command finishes (D-117, D-118) | 🔍 |
 | M13b | Layouts and workspace tools: layout files, a drop-down terminal, typing into several panes, saved commands, SSH hosts, pane recording (D-117, D-119, D-120) | 🔍 |
@@ -1181,7 +1181,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M12e — Talking with agents while they work
-**Status:** 🔍 done, awaiting review · Owner answers (D-176): split from the queue (M12f); live connections to Claude Code and Codex, with today's way as the fallback; a question waits 15 minutes for the user, then it is refused; no other agents for now.
+**Status:** ✅ done, accepted by the owner (2026-12-31) · Owner answers (D-176): split from the queue (M12f); live connections to Claude Code and Codex, with today's way as the fallback; a question waits 15 minutes for the user, then it is refused; no other agents for now.
 
 **Deliverables**
 - [x] Live sessions for the harness's tasks: Codex through `codex app-server` (threads, turns, `turn/steer`, `turn/interrupt`, approvals), Claude Code through its stream-json input and permission tool. Where a version does not speak them, the task runs as before and the log says so.
