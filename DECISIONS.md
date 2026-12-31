@@ -2520,6 +2520,16 @@ rewrite history.
 - **Decision:** zbus 5.19.2 with zvariant 5.15.2, and at least that in `Cargo.toml`. In `Cargo.lock` only these two and their two helpers change. The exception for RUSTSEC-2026-0724 goes, as the advisory names 5.19.1 now.
 - **Alternatives:** an exception (the fix is there); zbus 6 (keyring 4 cannot take it).
 
+## D-176: M12e owner answers: talking first, live connections with a fallback, 15 minutes for a question
+- **Status:** Accepted (owner, 2026-12-31) · 2026-12-31 · amends D-111 (what M12e holds) and D-129 (changes to M12e)
+- **Context:** M12e held live sessions with the CLIs and a durable queue. Read again before it began: in Codex 0.180.0 `thread/start`, `turn/start`, `turn/steer`, `turn/interrupt` and the approval requests of its app-server are not marked experimental, and `codex exec` itself runs on them. Claude Code documents `--input-format stream-json`, `--permission-prompt-tool` and the `PermissionRequest` hook in `claude -p`; how a message on its input steers a turn, and an interrupt, are documented for its SDK only. `claude -p` with a plan's sign-in draws on the plan's limits (Anthropic, 2026-10-07).
+- **Decision:**
+  - **Two milestones.** M12e is talking with agents while they work: steering, their questions, hand-overs. The queue that survives a restart and agents that delegate to each other are M12f, with its own questions.
+  - **Live connections to both, with a fallback:** where a version does not speak what TermOS needs, the task runs as it does today, and the log says so. A daily check with the real CLIs warns when a vendor changes something.
+  - **A question of an agent in a plan waits 15 minutes** (a setting; 0: never ask), shown in the command center, while other tasks go on. Without an answer it is refused and the agent carries on. Nothing is allowed without a person's key or click.
+  - **No other agents for now.** The shared Agent Client Protocol stays possible later.
+- **Alternatives:** one long milestone; the queue first; live connections to Codex only; no fallback (a vendor's change would stop that agent in plans); waiting without an end (a plan left overnight stands still); refusing at once, as before; Gemini CLI or opencode in plans now.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

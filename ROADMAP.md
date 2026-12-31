@@ -38,7 +38,8 @@ questions (DECISIONS.md, "Open questions").
 | M12b | Agent attention and resume: "needs you" badges, jump to the waiting agent, agent panes resumed after restore, command blocks (D-111, D-115, D-116) | 🔍 |
 | M12c | Remote access: a web client with share links, remote attach with local rendering, approvals on the phone (D-111) | ⏳ |
 | M12d | Hardening: pinned Actions, seccomp, a macOS sandbox, a network allowlist for agent CLIs (D-111, D-163 to D-174) | ✅ |
-| M12e | Harness v2, from T3 Code's design: long-lived two-way sessions with the CLIs, capability-based fallbacks, per-task checkpoints (proposed) | ⏳ |
+| M12e | Talking with agents while they work: live sessions with Claude Code and Codex in plans, steering, questions that come to the user, better hand-overs (D-111, D-176) | 🚧 |
+| M12f | Queued work that survives a restart, and agents that hand tasks to each other (D-176) | ⏳ |
 | M13a | Links, hints, search and finished commands: programs' links and paths clickable, hint mode, search across panes, alerts when a long command finishes (D-117, D-118) | 🔍 |
 | M13b | Layouts and workspace tools: layout files, a drop-down terminal, typing into several panes, saved commands, SSH hosts, pane recording (D-117, D-119, D-120) | 🔍 |
 | M13c | Processes and files: a process manager; bookmarks, two panes, search, archives, git status, bulk rename and disk usage in Files (D-117, D-121, D-122) | 🔍 |
@@ -1179,19 +1180,29 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 
 ---
 
-## M12e — Harness v2 (proposed)
-**Status:** ⏳ proposed after reading T3 Code's harness (pingdotgg/t3code, MIT) · Ask first: whether to move from one-shot runs to long-lived sessions; Codex's `app-server` protocol and Claude Code's stream-json input are each vendor's, not a shared standard.
+## M12e — Talking with agents while they work
+**Status:** 🚧 in progress · Owner answers (D-176): split from the queue (M12f); live connections to Claude Code and Codex, with today's way as the fallback; a question waits 15 minutes for the user, then it is refused; no other agents for now.
 
 **Deliverables**
-- Long-lived, two-way sessions instead of one run per task: Codex through `codex app-server` (threads, turns, `turn/steer`, `turn/interrupt`, approvals as requests to TermOS), Claude Code through its stream-json input and output with a permission callback; mid-task approvals and steering in the harness window.
-- A capability record per backend (steering, approvals, plan mode, rollback) that routing and fallbacks read, instead of the backend's name; a mode a backend lacks runs stricter, never imitated.
-- Failures classified before falling back (a plan limit with its reset time, transport errors, a broken thread): wait, retry, another account, or another backend.
-- A checkpoint per task as a hidden git ref (a temporary index, `commit-tree`, `update-ref`): per-task diffs and undo without touching the branch (pairs with M12a's review window).
-- A bounded hand-off when a task moves between backends: a token-capped selection of the conversation plus what changed since that backend last took part.
-- Durable queued work (kept across restarts), interrupts with a time limit, and a `delegate_task` tool in TermOS's MCP server so the CLIs can hand sub-tasks to each other.
-- Tests that replay recorded CLI sessions through the real adapters.
+- [ ] Live sessions for the harness's tasks: Codex through `codex app-server` (threads, turns, `turn/steer`, `turn/interrupt`, approvals), Claude Code through its stream-json input and permission tool. Where a version does not speak them, the task runs as before and the log says so.
+- [ ] Steering: a message to a task at work, from the harness window and the command center, which the agent reads in the same turn.
+- [ ] What an agent asks for in a plan comes to the user in the command center and waits for a limited time (15 minutes, a setting); without an answer it is refused, as today. Nothing is allowed without a person's key or click.
+- [ ] A record of what each backend can do (steering, questions, going on in a session), which routing, fallbacks and the window read instead of the backend's name.
+- [ ] A bounded hand-over when a task moves to another backend: what was done and said, capped, and what changed since.
+- [ ] A stop with a time limit: the agent is asked to end its turn first, then it is ended.
+- [ ] Tests that replay recorded sessions through the real adapters; CI runs both with the real CLIs; the daily check names what a vendor changed.
+- [ ] Documents, demo.
 
-**Changed by D-129** ([plan](docs/plans/m14-code-and-ai.md#changes-to-planned-milestones)): Claude Code stays the user's own program (stream-json, its permission tool), Codex goes through its app-server, and the shared Agent Client Protocol is for agents whose vendor ships it. Failure kinds move to M14a and undo to M14d.
+---
+
+## M12f — Queued work and agents that delegate (proposed)
+**Status:** ⏳ planned, split from M12e by the owner (D-176) · Ask first: when queued work may start by itself after a restart; how much agents may hand to each other, and at whose cost.
+
+**Deliverables**
+- Durable queued work: plans that wait for each other, for a time or for a plan limit to reset, kept across restarts.
+- A `delegate_task` tool in TermOS's MCP server, so the CLIs can hand sub-tasks to each other.
+
+**Later, not planned:** agents whose vendor ships the shared Agent Client Protocol (Gemini CLI, opencode), once the live sessions have proven themselves (D-176).
 
 ---
 
