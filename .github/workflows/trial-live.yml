@@ -1,0 +1,79 @@
+name: "Trial: live connections to Claude Code and Codex"
+
+# What M12e rests on (D-176), tried with the real programs before it is built, and
+# again when a vendor changes something: what a message does that comes while they
+# work, how they ask for permission and how long they wait, what an interrupt
+# leaves, how a session goes on. The model is a stand-in on the runner
+# (`.github/scripts/trial-live/model.py`).
+#
+# Every answer is a line `== RESULT`, and a program that behaves otherwise than
+# hoped is an answer too: the job is green. A red job means that the trial itself
+# is broken (`== BROKEN`). Nothing here signs in, and nothing of TermOS is built.
+
+on:
+  workflow_dispatch:
+    inputs:
+      program:
+        description: "Which program"
+        type: choice
+        options: [both, claude, codex]
+        default: both
+      cases:
+        description: "Which cases (empty: all), with spaces between"
+        default: ""
+      version:
+        description: "Their version on npm"
+        default: latest
+      runners:
+        description: "Runners, as JSON"
+        default: '["ubuntu-24.04", "macos-latest", "windows-latest"]'
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+
+jobs:
+  live:
+    name: ${{ matrix.program }} on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(inputs.runners) }}
+        program: ${{ fromJSON(inputs.program == 'both' && '["claude", "codex"]' || format('["{0}"]', inputs.program)) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install
+        env:
+          PROGRAM: ${{ matrix.program }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          case "$PROGRAM" in claude) of=@anthropic-ai/claude-code;; *) of=@openai/codex;; esac
+          npm install --global --no-fund --no-audit "$of@$VERSION"
+          "$PROGRAM" --version
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          fi
+      - name: Ask
+        env:
+          PROGRAM: ${{ matrix.program }}
+          CASES: ${{ inputs.cases }}
+        run: |
+          py=$(command -v python3 || command -v python)
+          where=$(command -v "$PROGRAM")
+          # On Windows npm's own wrapper for it is a script for cmd.exe.
+          if [ "$RUNNER_OS" = Windows ]; then where=$(cygpath -w "$where.cmd"); fi
+          # shellcheck disable=SC2086
+          "$py" .github/scripts/trial-live/live.py "$where" "$PROGRAM" "$RUNNER_TEMP/live" $CASES | tee "$RUNNER_TEMP/live.txt"
+          grep -E "^== (RESULT|BROKEN)" "$RUNNER_TEMP/live.txt" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
