@@ -108,7 +108,7 @@ jobs:
           python-version: "3.12"
       - name: zig
         run: python3 -m pip install --require-hashes -r .github/requirements/zig.txt
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-zigbuild
           # Never from somewhere that the action has no checksum for.
@@ -226,7 +226,7 @@ jobs:
           pattern: release-linux-*-gnu
           path: dl
           merge-multiple: true
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-deb
           fallback: none
