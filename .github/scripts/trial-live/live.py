@@ -511,10 +511,12 @@ def x_steer(c, program):
     time.sleep(1.5)
     wrong = x.call("turn/steer", {"threadId": thread, "input": [{"type": "text", "text": "WRONG turn"}], "expectedTurnId": "none"})
     c.result("another turn's id", json.dumps(wrong)[:300])
-    right = x.call("turn/steer", {"threadId": thread, "input": [{"type": "text", "text": "STEER to the left"}], "expectedTurnId": turn})
+    right = x.call("turn/steer", {"threadId": thread, "input": [{"type": "text", "text": "STEER to the left"}], "expectedTurnId": turn,
+                                  "clientUserMessageId": "termos-7"})
     c.result("steer", json.dumps(right)[:300])
     c.result("the turn", ended(x.until("turn/completed")))
     c.result("the model sees it in request", c.model.saw("STEER"))
+    c.result("it says that it was read", any('"clientId":"termos-7"' in line for line in c.lines))
     c.result("the command went on to its end", c.waited())
     late = x.call("turn/steer", {"threadId": thread, "input": [{"type": "text", "text": "LATE"}], "expectedTurnId": turn})
     c.result("after the turn", json.dumps(late)[:300])
