@@ -2557,6 +2557,16 @@ rewrite history.
   - **A lost session is not a CLI that cannot be talked with,** and one that finds nobody to ask goes on in its session without questions.
   - **A CLI that no longer says what it has read is ended** after one more turn, instead of at the task's time limit.
 
+## D-179: M12f owner answers: waiting plans start again, limits are waited for, helpers in a copy, each with a yes
+- **Status:** Accepted (owner, 2026-12-31) · 2026-12-31 · amends D-099 (what happens at a plan's limit), D-111 and D-176 (what M12f holds)
+- **Context:** A plan lives in its window: when that closes or TermOS restarts it is lost, and when every CLI has reached its plan's limit the task fails. Both CLIs say when a limit resets. Agents in windows cannot hand anything to each other through TermOS.
+- **Decision:**
+  - **After a restart** a plan that the user approved and that only waited (for its turn or a time) starts by itself. One that was cut off in its work is kept with all it had done, and asks once before it goes on.
+  - **At a plan's limit,** when no other backend can take the task, the plan waits for the reset and goes on by itself, on the same account. When the reset is more than 24 hours away it asks first. TermOS still never switches accounts by itself (D-096).
+  - **Helpers** may read, or change files in a copy of the project of their own (a worktree). Their changes reach the user's files only by the user, in the review window. A helper cannot hand anything on.
+  - **Each hand-over is approved by the user** in the command center, who sees who asks whom for what. Helpers run on the CLIs' subscriptions only, never on a paid API. A setting can allow them without a question.
+- **Alternatives:** cut-off plans go on by themselves (an agent builds on half a change, or on what caused a crash); nothing starts without a key (a restart at night ends the night's work); telling the user of the reset, or failing as before; helpers that only read, or that work in the same folder as who asked; helpers without a question up to three at a time; helpers on paid APIs.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)
