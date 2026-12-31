@@ -140,7 +140,7 @@ class Case:
 
     def report(self):
         out = [*self.results, f"::group::{self.name}: all of it"]
-        out += [line[:1500] for line in self.lines[:400]]
+        out += [line[:20000] for line in self.lines[:400]]
         out.append("--- at the model:")
         for at, tools, said in self.model.requests():
             if tools is None:
@@ -259,9 +259,9 @@ def c_steer_text(c, program):
     c.result("its end", c.close())
 
 
-def asking(answer, delay=0, limit=SLOW):
+def asking(answer, delay=0, limit=SLOW, more=()):
     def run(c, program):
-        claude(c, program, *asker(c, answer, delay), allowed=())
+        claude(c, program, *asker(c, answer, delay), *more, allowed=())
         c.send(message("begin"))
         r = c.until(is_result, limit + delay)
         got = asked(c)
@@ -391,6 +391,11 @@ CLAUDE = {
     "ask-wait": (asking(ALLOW, 150), [("run", wait(0)), SAYS]),
     "ask-long": (asking(ALLOW, 1000), [("run", wait(0)), SAYS]),
     "ask-question": (asking(ALLOW), [QUESTION, SAYS]),
+    # As a task that only reads has it: the server's tool is taken away with the
+    # others, and it is asked all the same.
+    "ask-reading": (asking(DENY, more=("--disallowedTools", "Edit", "Write", "Bash", "mcp__*", "AskUserQuestion")),
+                    [("tool", "WebFetch", {"url": "https://example.com/", "prompt": "What is it?"}), SAYS]),
+    "ask-edit": (asking(DENY), [("tool", "Write", {"file_path": os.path.abspath(os.sep) + "termos-trial.txt", "content": "x"}), SAYS]),
     "no-asker": (c_no_asker, [("run", wait(0)), SAYS]),
     "interrupt": (interrupting("request"), [("run", wait(12)), SAYS]),
     "interrupt-asked": (interrupting("request", ALLOW), [("run", wait(0)), SAYS]),
@@ -596,6 +601,7 @@ def x_closed(c, program):
     c.result("the command went on to its end", c.waited())
 
 
+PATCH = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: ../beside.txt\n+one line\n*** End Patch\nEOF"
 OUTSIDE = {"sandbox_permissions": "require_escalated", "justification": "It needs the network."}
 CODEX = {
     "turns": (x_turns, [SAYS, ("run", wait(0)), SAYS]),
@@ -608,6 +614,7 @@ CODEX = {
     "asks-long": (x_asks("accept", 1000), [("run", wait(0), OUTSIDE), SAYS]),
     "asks-interrupt": (x_asks(None, interrupt=True), [("run", wait(0), OUTSIDE), SAYS]),
     "asks-never": (x_asks("accept", policy="never"), [("run", wait(0), OUTSIDE), SAYS]),
+    "asks-change": (x_asks("decline"), [("run", PATCH), SAYS]),
     "asks-sandboxed": (x_asks("accept"), [("run", "echo x > ../beside"), ("run", wait(0)), SAYS]),
     "resume": (x_resume, [SAYS]),
     "limit": (x_limit, [("limit",)] * 20),
