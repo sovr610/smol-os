@@ -137,7 +137,7 @@ pub fn check_made(data_dir: Option<&Path>, dir: &Path, made: &Made) -> Check {
 
 /// The scripts that a `[worktree] setup` made and the project's commands
 /// name, as it left them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Made(BTreeSet<(String, String)>);
 
 impl Made {

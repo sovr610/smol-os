@@ -1199,9 +1199,9 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 **Status:** 🚧 in progress · Owner answers (D-179): approved plans that only waited start by themselves after a restart, cut-off ones ask once; at a plan's limit the work waits for the reset and goes on, and asks when that is more than a day away; helpers read, or edit in a copy, each with the user's yes, on subscriptions only.
 
 **Deliverables**
-- [ ] Plans are kept: approved plans, what each task has done and where its work is, across a closed window and a restart.
-- [ ] A queue: plans that wait for each other, for a time, or for a plan's limit to reset, with a list to see, reorder, hold and drop them.
-- [ ] At a plan's limit the harness waits for the reset that the CLI named and goes on, on the same account.
+- [x] Plans are kept: approved plans, what each task has done and where its work is, across a closed window and a restart.
+- [x] A queue: plans that wait for each other, for a time, or for a plan's limit to reset, with a list to see, reorder, hold and drop them.
+- [x] At a plan's limit the harness waits for the reset that the CLI named and goes on, on the same account.
 - [ ] `delegate_task` in TermOS's MCP server: an agent in a window hands a sub-task to another CLI, with the user's yes in the command center; edits in a worktree, reviewed as others are; one level deep.
 - [ ] Tests, CI with the real CLIs, adversarial review, documents, demo.
 

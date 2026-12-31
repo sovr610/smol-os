@@ -2567,6 +2567,19 @@ rewrite history.
   - **Each hand-over is approved by the user** in the command center, who sees who asks whom for what. Helpers run on the CLIs' subscriptions only, never on a paid API. A setting can allow them without a question.
 - **Alternatives:** cut-off plans go on by themselves (an agent builds on half a change, or on what caused a crash); nothing starts without a key (a restart at night ends the night's work); telling the user of the reset, or failing as before; helpers that only read, or that work in the same folder as who asked; helpers without a question up to three at a time; helpers on paid APIs.
 
+## D-180: M12f: how plans are kept, queued and picked up
+- **Status:** Accepted · 2026-12-31 · carries out D-179; amends D-100 (a plan lived in its window) and D-144 (a closed window ended its run)
+- **Decision:**
+  - **One file for each approved plan** in the state folder, written when a task or the plan begins or ends, with keys masked. Who works on it holds a lock file, as for a project's checks. Best-of-N runs are not kept.
+  - **To go on is to run the plan again:** what is done stays, a task that somebody began with goes on in its worktree and conversation with the CLI, else its next agent gets the hand-over (D-177). The project's setup does not run a second time, as it could run what an agent wrote; what it made is remembered.
+  - **The time of a reset comes from the CLI only:** Claude Code's `rate_limit_event`, Codex's rate limits before its error. TermOS asks no vendor. Without a time, more than 24 hours ahead, or after three waits in a row without a finished task, the plan asks.
+  - **The queue runs one plan at a time,** in the user's order; a plan can wait for a time or for another plan, whose branch it then builds on, and only if that one finished. The first TermOS server holds the queue; other processes write a file and touch another one that it watches.
+  - **What a run would ask is asked when the plan is approved for later.**
+  - **A plan goes on when its window closes.** Without a window it tells the user by a notification when it needs them or is done.
+  - **Agents that outlive a killed TermOS** are found by a lock that their processes inherit, and ended before the plan goes on: two agents must not work in one folder. On Windows and in the Linux sandbox they end with TermOS.
+- **Alternatives:** a database (one more dependency for some dozens of files); keeping the CLIs' process alive in a daemon of its own (another program to secure and update); going on in a new conversation always (loses what the agent knew, and pays for it again); a fixed retry every hour at a limit (asks the vendor for nothing); starting TermOS by the system's scheduler (needs rights and an entry on three systems).
+- **Known limits:** TermOS has to run when a plan's time comes. A clock is looked at every ten minutes while a plan waits, as a computer that slept does not say so.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

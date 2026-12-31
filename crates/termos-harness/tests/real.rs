@@ -136,6 +136,7 @@ fn a_real_one_listens_and_asks() {
         data_dir: Some(paths.data_dir.clone()),
         sandbox: None,
         list: Some(list.clone()),
+        plans: None,
         journal: None,
         project: project.clone(),
     };

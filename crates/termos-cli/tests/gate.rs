@@ -1199,8 +1199,8 @@ fn a_socket_that_goes_does_not_keep_the_window_from_starting() {
     let said = both(&f.alone().output().expect("termos"));
     drop(open);
     assert_eq!(read(&f.env.path().join("tries")), "x\n", "{said}");
-    let socket = f.env.path().join("short.sock").display().to_string();
-    assert!(said.contains(&socket), "it did not start: {said}");
+    // Its own, or that of another test at the same time.
+    assert!(said.contains("/short.sock"), "it did not start: {said}");
     assert_eq!(f.out().matches("args").count(), 1, "{said}");
 }
 

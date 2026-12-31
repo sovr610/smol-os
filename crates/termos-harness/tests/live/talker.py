@@ -5,6 +5,7 @@ and does what `script` beside it says, a word in each line:
   say TEXT       its answer; the turn ends
   work SECONDS   a tool that runs so long
   ask COMMAND    asks for a command; "yes" or "no" goes into the answer
+  limit SECONDS  its plan's limit is reached, which resets so late; it ends
   no-asker       has nobody to ask, and ends (Claude Code)
   die SECONDS    ends after so long, without a word
   hang           reads no more, and does not end
@@ -95,6 +96,10 @@ class Claude:
         p.wait()
         return json.loads(said["content"][0]["text"])["behavior"] == "allow"
 
+    def limit(self, at):
+        out({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": at}})
+        self.result("You've hit your session limit", error=True)
+
     def result(self, text, error=False):
         out({"type": "result", "subtype": "error_during_execution" if error else "success", "is_error": error,
              "result": text, "session_id": "s-1", "usage": {"input_tokens": 10, "output_tokens": 5}})
@@ -134,6 +139,13 @@ class Codex:
             "kind": "command", "threadId": "t-1", "itemId": "c", "command": command, "cwd": os.getcwd()}})
         return answers.get()
 
+    def limit(self, at):
+        full = {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": at}
+        out({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+            "primary": full, "secondary": {**full, "usedPercent": 40, "resetsAt": at + 99999}}}})
+        out({"method": "turn/completed", "params": {"threadId": "t-1", "turn": {"id": "turn-1", "status": "failed",
+            "error": {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}}}})
+
     def result(self, text, error=False):
         self.used += 1
         out({"method": "item/completed", "params": {"threadId": "t-1", "item": {"type": "agentMessage", "id": "a", "text": text}}})
@@ -161,6 +173,10 @@ while True:
             heard.append(cli.read(m))
     elif word == "ask":
         asked.append("yes" if cli.ask(rest) else "no")
+    elif word == "limit":
+        cli.limit(int(time.time()) + int(rest))
+        got.get()
+        os._exit(1)
     elif word == "no-asker":
         cli.result("MCP tool (passed via --permission-prompt-tool) not found.", error=True)
         got.get()

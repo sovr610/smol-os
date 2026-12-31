@@ -110,6 +110,11 @@ pub(crate) fn way_to(r: &Row) -> Option<(&'static str, Button)> {
     let to = match &r.place {
         Some(place) => Button::Go(place.clone()),
         None if r.kind == Kind::Background => Button::Attach(r.key),
+        // A plan that goes on without its window gets one again.
+        None if r.kind == Kind::Plan => {
+            let id = r.conversation.as_ref()?;
+            Button::Command(format!("plans.show {id}"))
+        }
         None => return None,
     };
     Some(("Go", to))

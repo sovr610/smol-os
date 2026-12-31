@@ -3,7 +3,7 @@
 //! ([`termos_core::agents`]).
 //!
 //! The rows are made from what the window shows. They hold the run's way in
-//! only weakly: a closed window ends its run, whoever reads the list.
+//! only weakly: whoever reads the list keeps no run going.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -94,6 +94,17 @@ impl Listed {
         self.write(view);
     }
 
+    pub(super) fn place(&self) -> Option<Place> {
+        self.now.lock().ok()?.place.clone()
+    }
+
+    pub(super) fn unplaced(&self, view: &Mutex<RunView>) {
+        if let Ok(mut now) = self.now.lock() {
+            now.place = None;
+        }
+        self.write(view);
+    }
+
     pub(super) fn seen(&self, view: &Mutex<RunView>) {
         let new = self
             .now
@@ -155,7 +166,7 @@ impl Listed {
             tokens: v.tokens().total(),
             cost: (v.spent > 0.0).then_some(v.spent),
         });
-        plan.can_stop = v.phase == Phase::Running;
+        plan.can_stop = matches!(v.phase, Phase::Running | Phase::Paused { .. });
         let mut rows = vec![plan.clone()];
         let running = v.tasks.iter().filter(|t| t.state == TaskState::Running);
         if let Ok(mut keys) = self.keys.lock() {

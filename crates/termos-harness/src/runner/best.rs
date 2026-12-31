@@ -8,7 +8,7 @@
 //! are discarded.
 
 use super::{
-    Arc, BTreeSet, Check, CheckResult, Context, Instant, Mutex, Outcome, Phase, Place, RunView,
+    Arc, Check, CheckResult, Context, Instant, Limits, Mutex, Outcome, Phase, Place, RunView,
     Shared, TaskView, attempt_all, blocking, checks_policy, events, open_records, planned_routes,
     watch,
 };
@@ -177,7 +177,7 @@ pub(super) async fn run(
         );
         shared.say(&records, line);
     }
-    let exhausted = Arc::new(Mutex::new(BTreeSet::new()));
+    let exhausted = Arc::new(Mutex::new(Limits::new()));
     let mut stops: Vec<watch::Sender<bool>> =
         tasks.iter().map(|_| watch::channel(false).0).collect();
     let mut running: tokio::task::JoinSet<(usize, Outcome, Option<route::Choice>)> =
@@ -279,7 +279,7 @@ struct Attempt {
     repo: Repo,
     store: Store,
     from: Option<String>,
-    exhausted: Arc<Mutex<BTreeSet<String>>>,
+    exhausted: Arc<Mutex<Limits>>,
     records: super::Records,
 }
 
@@ -332,6 +332,7 @@ impl Attempt {
             &[],
             stop.clone(),
             Place::plain(&wt.path),
+            None,
         )
         .await;
         if !out.ok {

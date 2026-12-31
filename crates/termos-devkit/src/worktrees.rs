@@ -76,7 +76,7 @@ pub enum WorktreeError {
     Inside(String),
 }
 
-pub(crate) type Result<T> = std::result::Result<T, WorktreeError>;
+pub type Result<T> = std::result::Result<T, WorktreeError>;
 
 pub(crate) fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> WorktreeError + '_ {
     move |source| WorktreeError::Io {

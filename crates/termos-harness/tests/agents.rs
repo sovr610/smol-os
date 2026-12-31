@@ -219,6 +219,7 @@ fn attempt(name: &str, config: &Config, project: &Path) -> Attempt {
     Attempt {
         line: None,
         door: None,
+        kept: None,
         choice: route::Choice {
             backend: route::backends(config)
                 .into_iter()
@@ -1273,6 +1274,7 @@ fn context(dir: &Path, config: Config, programs: Arc<dyn Programs>) -> Context {
         data_dir: Some(dir.join("data")),
         sandbox: None,
         list: None,
+        plans: None,
         journal: None,
         project,
     }

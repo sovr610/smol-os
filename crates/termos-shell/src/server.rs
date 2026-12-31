@@ -2808,6 +2808,10 @@ impl Server {
                     Some(s) => vec![self.target(Some(&s))?],
                     None => self.sessions.keys().copied().collect(),
                 };
+                if keys.is_empty() {
+                    // For the first one that opens.
+                    self.notices.push((level, p.text.clone()));
+                }
                 for k in &keys {
                     if let Some(e) = self.sessions.get_mut(k) {
                         if p.outside {

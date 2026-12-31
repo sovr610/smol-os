@@ -1769,7 +1769,7 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
         config.center.keep_days,
     ));
     termos_center::sampler::start(std::sync::Arc::clone(&journal), config.center.sample);
-    opts.launcher = Some(std::sync::Arc::new(launcher::Windows {
+    let windows = std::sync::Arc::new(launcher::Windows {
         agents: termos_ai::ui::AgentLauncher::new(
             std::env::current_exe().ok(),
             Some(config_path.to_owned()),
@@ -1789,8 +1789,11 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
         journal,
         paths: paths.clone(),
         list: opts.agents.clone(),
+        plans: termos_harness::queue::Plans::new(&paths.state_dir),
+        config_file: config_path.to_owned(),
         downloads: termos_center::downloads::Downloads::default(),
-    }));
+    });
+    opts.launcher = Some(windows.clone());
     // Where no agent works any more, nobody else does it. Not with settings
     // that cannot be read: they may say longer.
     if config_error.is_none() {
@@ -1821,6 +1824,8 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
         .bind()
         .context("cannot listen on the session socket")
         .inspect_err(|e| tracing::error!("{e:#}"))?;
+    // Once it can be told of them.
+    windows.serve_plans(&t.socket);
     let (reload_tx, reload_rx) = mpsc::unbounded_channel();
     let watcher = match ConfigWatcher::spawn(config_path, reload_tx) {
         Ok(w) => {

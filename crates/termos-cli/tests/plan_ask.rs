@@ -138,6 +138,7 @@ fn a_question_comes_out_of_the_sandbox() {
         data_dir: Some(paths.data_dir.clone()),
         sandbox: None,
         list: Some(list.clone()),
+        plans: None,
         journal: None,
         project,
     };

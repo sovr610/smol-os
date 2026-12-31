@@ -52,6 +52,10 @@ impl Programs for StandIns {
     }
 }
 
+pub fn stand_ins(bin: PathBuf) -> Arc<dyn Programs> {
+    Arc::new(StandIns(bin))
+}
+
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .arg("-C")
@@ -108,7 +112,8 @@ pub struct Fixture {
 
 /// `claude` and `codex` run `$bin/do`, with `$task` (`t1`), `$round` (how
 /// often they were asked for that task) and `$prompt`; what that prints is
-/// the answer (`LIMIT`: the plan's limit is reached). Each turn uses 15
+/// the answer (`LIMIT`: the plan's limit is reached, which resets when `$bin/resets`
+/// says). Each turn uses 15
 /// tokens; `codex` says the sum of its conversation, as the real one does.
 pub fn fixture(work: &str, files: &[(&str, &str)], config: &str) -> Fixture {
     fixture_in(&std::env::temp_dir(), work, files, config)
@@ -139,12 +144,13 @@ turns=$(wc -l < "{b}/$task-turns" | tr -d ' ')
 echo "{name} $task $round $STAND_IN_ACCOUNT $*" >> "{b}/calls"
 printf '%s' "$prompt" > "{b}/prompt-$task-$round"
 export task round prompt
+if [ {name} = claude ]; then printf '{{"type":"system","subtype":"init","session_id":"s-%s","model":"fixture"}}\n' "$task"; fi
 said="$({b}/do | tr '\n' '~' | sed 's/~/\\n/g')"
 if [ "$said" = 'LIMIT\n' ]; then
+[ -f "{b}/resets" ] && printf '{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":%s}}}}\n' "$(cat "{b}/resets")"
 printf '{{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Claude AI usage limit reached|1800000000"}}\n'
 exit 1
 elif [ {name} = claude ]; then
-printf '{{"type":"system","subtype":"init","session_id":"s-%s","model":"fixture"}}\n' "$task"
 printf '{{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"s-%s","usage":{{"input_tokens":10,"output_tokens":5}}}}\n' "$said" "$task"
 else
 printf '{{"type":"thread.started","thread_id":"s-%s"}}\n' "$task"
@@ -180,6 +186,7 @@ fi
         data_dir: Some(dir.path().join("data")),
         sandbox: None,
         list: None,
+        plans: None,
         journal: None,
         project: project.clone(),
     };

@@ -10,10 +10,12 @@
 //! CLIs' formats, not TermOS's: only the fields needed are read, and
 //! anything else is skipped.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Tokens a task used.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Tokens {
     pub input: u64,
     pub output: u64,
@@ -78,6 +80,8 @@ pub enum Event {
     Completed,
     /// Claude Code said what kind of problem it ran into.
     Problem(Failure),
+    /// When the plan's limit that was reached resets (Unix seconds).
+    Resets(i64),
     /// A command was not run: Claude Code's sandbox did not start for it, and
     /// this is what it said. The run goes on.
     NoCommand(String),
@@ -291,7 +295,11 @@ pub fn claude_line(line: &str) -> Vec<Event> {
             let rejected =
                 v.pointer("/rate_limit_info/status").and_then(Value::as_str) == Some("rejected");
             if rejected {
-                vec![Event::Problem(Failure::Limit)]
+                let resets = v.pointer("/rate_limit_info/resetsAt");
+                let resets = resets.and_then(Value::as_i64).map(Event::Resets);
+                let mut out = vec![Event::Problem(Failure::Limit)];
+                out.extend(resets);
+                out
             } else {
                 Vec::new()
             }
@@ -593,6 +601,8 @@ mod tests {
             ))
         };
         assert_eq!(limit("rejected"), Some(Failure::Limit));
+        let line = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1800000000}}"#;
+        assert_eq!(claude_line(line)[1], Event::Resets(1_800_000_000));
         assert_eq!(limit("allowed_warning"), None);
         let error = |e: &str| {
             problem(&format!(

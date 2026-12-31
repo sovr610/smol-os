@@ -154,6 +154,8 @@ enum TosCmd {
     Usage,
     /// The coding harness, in this folder; with a goal, it plans it.
     Harness { goal: Vec<String> },
+    /// The harness's plans: at work, waiting, cut off and done.
+    Plans,
     /// Settings; `tos settings export|import` as `termos settings`.
     #[command(disable_help_flag = true)]
     Settings {
@@ -587,6 +589,7 @@ fn run(tos: Tos) -> anyhow::Result<ExitCode> {
                 format!("harness.open {goal}")
             })?;
         }
+        TosCmd::Plans => named("plans.open")?,
         TosCmd::Settings { .. } => named("settings.open")?,
         TosCmd::Clipboard => named("clipboard.open")?,
         TosCmd::Network => named("network.open")?,

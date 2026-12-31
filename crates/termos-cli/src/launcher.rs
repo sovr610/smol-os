@@ -21,6 +21,8 @@ use termos_devkit::cli_agents::Tool;
 use termos_devkit::review_app::ReviewApp;
 use termos_devkit::turns_app::TurnsApp;
 use termos_devkit::worktrees::{ProjectSettings, Repo, Store, Worktree};
+use termos_harness::plans_app::PlansApp;
+use termos_harness::queue::Plans;
 
 /// The checkout `dir` is in. The desktop waits for this, so not long: a
 /// network folder that is gone, or a pipe where git expects a file, would
@@ -72,6 +74,9 @@ pub(crate) struct Windows {
     pub(crate) list: Agents,
     pub(crate) answers: crate::answers::Answers,
     pub(crate) paths: termos_core::paths::Paths,
+    pub(crate) config_file: std::path::PathBuf,
+    /// The harness's plans, which outlive their windows (D-179).
+    pub(crate) plans: Plans,
     /// The model that is being downloaded: it outlives the start page.
     pub(crate) downloads: termos_center::downloads::Downloads,
 }
@@ -100,6 +105,11 @@ impl Windows {
     /// The harness for the window's folder (D-100), with the agents'
     /// secrets, the CLIs through their shims, and worktrees (D-113).
     fn harness(&self, ctx: &LaunchContext<'_>) -> Result<termos_harness::runner::Harness, String> {
+        termos_harness::runner::Harness::start(self.harness_context(ctx))
+            .map_err(|e| format!("cannot start the harness: {e}"))
+    }
+
+    fn harness_context(&self, ctx: &LaunchContext<'_>) -> termos_harness::runner::Context {
         let (secrets, helper, config_file, home) = self.agents.shared(ctx);
         let project = ctx
             .cwd
@@ -110,7 +120,7 @@ impl Windows {
             .clone()
             .unwrap_or_else(|| ctx.paths.config_file());
         let record_dir = ctx.config.record.folder(&settings);
-        let context = termos_harness::runner::Context {
+        termos_harness::runner::Context {
             api: Some(termos_harness::backends::ApiContext {
                 agents: ctx.config.agents.clone(),
                 secrets,
@@ -130,11 +140,46 @@ impl Windows {
             data_dir: Some(ctx.paths.data_dir.clone()),
             sandbox: None,
             list: Some(self.list.clone()),
+            plans: Some(self.plans.clone()),
             journal: Some(Arc::clone(&self.journal)),
             project,
-        };
-        termos_harness::runner::Harness::start(context)
-            .map_err(|e| format!("cannot start the harness: {e}"))
+        }
+    }
+
+    /// Plans that wait start by themselves from now on, and what needs the user
+    /// is told on `socket`'s desktops.
+    pub(crate) fn serve_plans(self: &Arc<Self>, socket: &std::path::Path) {
+        let me = Arc::downgrade(self);
+        self.plans.can_run(Arc::new(move |project| {
+            let me = me.upgrade().ok_or("TermOS is ending")?;
+            let file = me.config_file.clone();
+            let config = Config::load(&file).map_err(|e| format!("the settings: {e}"))?;
+            Ok(me.harness_context(&LaunchContext {
+                config: &config,
+                paths: &me.paths,
+                cwd: Some(project),
+                socket: None,
+                session: "",
+            }))
+        }));
+        let socket = socket.to_owned();
+        self.plans.tells(Arc::new(move |text, needed| {
+            let socket = socket.clone();
+            // The desktop may be waiting for who tells it.
+            std::thread::spawn(move || {
+                let level = if needed { "warn" } else { "info" };
+                let params = serde_json::json!({ "text": text, "level": level, "outside": needed });
+                let said = crate::runtime().map(|rt| {
+                    rt.block_on(crate::control_call(&socket, "notify.send", Some(params)))
+                });
+                if !matches!(said, Ok(Ok(_))) {
+                    tracing::warn!("harness: nobody was told of a plan");
+                }
+            });
+        }));
+        if let Err(e) = self.plans.serve() {
+            tracing::warn!("harness: no plan starts by itself: {e}");
+        }
     }
 }
 
@@ -191,6 +236,11 @@ impl Launcher for Windows {
             LaunchKind::Harness => {
                 let h = self.harness(ctx)?;
                 Ok(Box::new(termos_harness::app::HarnessApp::open(h, arg)))
+            }
+            LaunchKind::Plans => Ok(Box::new(PlansApp::open(self.plans.clone()))),
+            LaunchKind::PlanShow => {
+                let h = self.plans.get(arg).ok_or("that plan does not run here")?;
+                Ok(Box::new(termos_harness::app::HarnessApp::show(h)))
             }
             LaunchKind::HarnessBest => {
                 let (spec, prompt) = arg.trim().split_once(char::is_whitespace).ok_or(
@@ -422,6 +472,8 @@ mod tests {
             journal,
             paths: paths.clone(),
             list,
+            plans: Plans::new(&paths.state_dir),
+            config_file: at("config.toml"),
             downloads: termos_center::downloads::Downloads::default(),
         };
         let ctx = LaunchContext {

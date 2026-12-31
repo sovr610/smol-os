@@ -1250,6 +1250,7 @@ summaries = "auto"            # auto | ask | off: a full conversation goes on wi
 # [harness]
 # order = ["claude", "codex"]   # then every API backend
 # fallback = true               # try the next backend when one fails
+# wait-for-limits = true        # nobody else can take it: wait until a plan's limit resets
 # cross-review = true           # reviews go first to another backend
 # parallel = 3                  # tasks at the same time (editing ones in worktrees)
 # worktrees = true              # in git: each edit in its own worktree, result on a branch

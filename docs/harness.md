@@ -54,6 +54,7 @@ The project is the folder of the pane you open it from.
   its answer. `PgUp` `PgDn` or the wheel scroll it.
 - **While the plan waits:**
   - `r` runs it;
+  - `w` [keeps it for later](#plans-that-wait-and-go-on);
   - `e` edits the selected task's prompt;
   - `t` changes its kind;
   - `b` picks its backend by hand (once per backend, then back to automatic);
@@ -111,7 +112,8 @@ A backend is passed over when:
 
 **Fallback.** When a task fails on a backend, it goes to the next one. When
 Claude Code or Codex reaches its plan's usage limit, it is not used again in
-the plan. The harness never moves to another account of the same CLI by
+the plan until that resets. When nobody else can take the task, the plan
+[waits for the reset](#at-a-plans-limit). The harness never moves to another account of the same CLI by
 itself: switching accounts to get around a limit is your choice
 ([accounts.md](accounts.md)). Use `[harness] fallback = false` to stop at
 the first failure.
@@ -341,6 +343,55 @@ and `--permission-prompt-tool`. When a version does not speak them, the task run
 before (`codex exec`, `claude -p`), and its log says so. TermOS does not name the folder
 to Codex, because Codex would then write down that you trust the project; and it uses
 Codex so only when Codex confirms that you decide, not a model of its own.
+
+## Plans that wait and go on
+
+A plan that you approved is kept in TermOS's state folder with all it has done. It does
+not need its window: close that, and the plan goes on. **Plans** (◆ Menu → AI agents, or
+`plans.open`) shows all of them: what runs, what waits and for what, what was cut off and
+what is done. When a plan without a window needs you or is done, a notification says so.
+
+### Later
+
+`w` on a plan that waits for your approval keeps it for later, instead of `r`. Write when:
+
+| | |
+| --- | --- |
+| nothing | when it is its turn: as soon as no other plan is at work |
+| `22:30`, `tomorrow 9:00`, `mon 9:00`, `2027-01-04 09:00` | not before that time |
+| `in 2h`, `in 90 min` | so much later |
+| `after PLAN` | when that plan is done, and on top of its result (its id: `termos harness plans`) |
+
+One plan runs at a time, as they share the same limits. What the run would ask you (may
+the project's commands run without a sandbox?) is asked now, as you may be asleep then. A
+plan that waits for another starts only if that one finished all of its tasks; else it is
+held, and the list says why.
+
+In the list: `K` and `J` move a plan, `h` holds it back, `g` starts it at once, `d` drops
+it (twice). **TermOS has to run** when the time comes; it does not start your computer or
+itself.
+
+### At a plan's limit
+
+When Claude Code or Codex reaches your plan's usage limit and no other backend can take
+the task, the plan stops where it is and says until when: both name the time at which the
+limit resets. Then it goes on by itself, on the same account, in the same conversation and
+the same worktree. When the reset is more than 24 hours away (a weekly limit), when the
+CLI did not say when it is, or when it waited three times and got no further, it asks you
+instead. `[harness] wait-for-limits = false` lets the task fail, as it was before.
+
+### After a restart
+
+- A plan that **only waited**, for its turn, a time or a limit, goes on by itself when
+  TermOS starts again.
+- A plan that was **cut off in its work** asks first. What was done stays; the task that
+  was at work goes on in its conversation and its worktree. An agent that is still at work
+  from before, because TermOS was killed, is ended first.
+
+A best-of-N is not kept. Keys and passwords in goals, prompts and answers are masked in the
+file, so a prompt that has one goes on without it: name the variable instead. Finished
+plans stay in the list for 30 days, the last 50 of them; their results stay where they
+are.
 
 ## What the agents may do
 
@@ -639,6 +690,7 @@ the allowed commands.
 order = ["claude", "codex", "anthropic"]   # backends in the order they are tried
 planner = "claude"           # the backend that plans (default: the planning route's)
 fallback = true              # try the next backend when one fails
+wait-for-limits = true       # nobody else can take it: wait until the plan's limit resets
 cross-review = true          # reviews go first to another backend than the author's
 parallel = 3                 # tasks at the same time (editing ones only in worktrees)
 worktrees = true             # in git: each edit in a worktree, the result on a branch
@@ -712,12 +764,17 @@ termos harness plan --json "…" > plan.json # the same, as JSON
 termos harness run "add a --verbose flag"  # plan, show, ask, run
 termos harness run --yes --plan plan.json  # run a plan as it is, without asking
 termos harness best --with claude:2,codex "add retries"  # best-of-N
+termos harness run --later="in 2h" "…"     # plan and ask now, run then (--later: in its turn)
+termos harness plans                       # all plans and how they stand
+termos harness go-on ID                    # go on with one that waits or was cut off
+termos harness drop ID                     # forget one that nobody works on
 ```
 
 `--project DIR` works on another folder. `termos harness run` prints each
 hand-off and step as it happens, and each task's answer at the end. It
 exits with an error when a task did not finish, or when the merged work fails
-its checks. Ctrl-C stops the run.
+its checks. Ctrl-C stops the run; while it only waits for a limit, Ctrl-C leaves it
+for later.
 
 ## What is recorded
 

@@ -66,8 +66,21 @@ pub struct Talk {
     /// The files of a change and what changes in them, by the change's id.
     changes: BTreeMap<String, Vec<Change>>,
     text: String,
+    /// When the windows of the plan's limit that are used up reset.
+    resets: Option<i64>,
     stopping: bool,
     over: bool,
+}
+
+/// When the limits that `p` (`account/rateLimits/updated`) says are used up have
+/// all reset (Unix seconds).
+fn resets(p: &Value) -> Option<i64> {
+    let windows = ["primary", "secondary"].map(|w| &p["rateLimits"][w]);
+    let full = windows.iter().filter(|w| {
+        let used = w["usedPercent"].as_f64();
+        used.is_some_and(|u| u >= 100.0)
+    });
+    full.filter_map(|w| w["resetsAt"].as_i64()).max()
 }
 
 /// The most changes that are remembered: each can be asked about only while it is
@@ -118,6 +131,7 @@ impl Talk {
             open: BTreeMap::new(),
             changes: BTreeMap::new(),
             text: String::new(),
+            resets: None,
             stopping: false,
             over: false,
         }
@@ -386,6 +400,8 @@ impl Talk {
                     cache_write: 0,
                 }));
             }
+            // Of the plan, not of a thread.
+            "account/rateLimits/updated" => self.resets = resets(p),
             "turn/completed" if ours => {
                 let turn = &p["turn"];
                 // Of a turn that is not at work any more.
@@ -402,6 +418,9 @@ impl Talk {
                         Some((why.to_owned(), failure(e)))
                     }
                 };
+                if matches!(failed, Some((_, Failure::Limit))) {
+                    step.events.extend(self.resets.map(Event::Resets));
+                }
                 self.starting = false;
                 self.result(failed, step);
             }

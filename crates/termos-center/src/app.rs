@@ -1563,7 +1563,12 @@ impl App for CommandCenter {
                 AppEffect::Command(command.into())
             }
             KeyCode::Char('g') | KeyCode::Enter if in_list => {
-                self.agent_key(|b| matches!(b, Button::Go(_) | Button::Attach(_)), calm)
+                let goes = |b: &Button| match b {
+                    Button::Go(_) | Button::Attach(_) => true,
+                    Button::Command(c) => c.starts_with("plans.show "),
+                    _ => false,
+                };
+                self.agent_key(goes, calm)
             }
             KeyCode::Char('v') if in_list => {
                 let is_it =

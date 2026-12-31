@@ -133,6 +133,10 @@ pub enum Command {
     HarnessOpen(String),
     /// Best-of-N in the harness: "claude:2,codex:1 the prompt" (D-114).
     HarnessBest(String),
+    /// All plans of the harness (D-179).
+    PlansOpen,
+    /// The window of one of them, by its id.
+    PlansShow(String),
     /// Continue the focused agent window's conversation as another
     /// account (D-097).
     AgentSwap(String),
@@ -480,6 +484,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         "harness.open",
         "Harness: plan a goal over Claude Code, Codex and API models",
     ),
+    info("plans.open", "Plans: at work, waiting, cut off and done"),
     info(
         "worktree.new",
         "Worktree: a new branch and folder for a task, as a workspace",
@@ -1052,6 +1057,11 @@ impl FromStr for Command {
             },
             "agent.update" => no_arg(Command::AgentUpdate),
             "agent.days" => no_arg(Command::AgentDays),
+            "plans.open" => no_arg(Command::PlansOpen),
+            "plans.show" => match arg {
+                Some(id) => Ok(Command::PlansShow(id.to_owned())),
+                None => Err(CommandError("`plans.show` needs a plan's id".into())),
+            },
             "usage.open" => no_arg(Command::UsageOpen),
             "agent.swap" => match arg {
                 Some(a) => Ok(Command::AgentSwap(a.trim().to_owned())),
@@ -1310,6 +1320,8 @@ impl fmt::Display for Command {
             Command::WorktreeRun(a) => write!(f, "worktree.run {a}"),
             Command::WorktreeAt(a) => write!(f, "worktree.at {a}"),
             Command::AgentDays => f.write_str("agent.days"),
+            Command::PlansOpen => f.write_str("plans.open"),
+            Command::PlansShow(id) => write!(f, "plans.show {id}"),
             Command::ReviewOpen(d) if d.is_empty() => f.write_str("review.open"),
             Command::ReviewOpen(d) => write!(f, "review.open {d}"),
             Command::ReviewSince(a) => write!(f, "review.since {a}"),
@@ -1420,6 +1432,11 @@ mod tests {
             ("worktree.start fix", Command::WorktreeStart("fix".into())),
             ("worktree.review fix", Command::WorktreeReview("fix".into())),
             ("agent.days", Command::AgentDays),
+            ("plans.open", Command::PlansOpen),
+            (
+                "plans.show 20261231-1",
+                Command::PlansShow("20261231-1".into()),
+            ),
             ("mcp.login linear", Command::McpLogin("linear".into())),
             (
                 "mcp.login my tracker",

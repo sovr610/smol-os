@@ -25,11 +25,14 @@ use termos_devkit::cli_agents::Tool;
 use termos_harness::backends::{ApiContext, Program, Programs};
 use termos_harness::claude_box::{self, Around};
 use termos_harness::claude_sandbox;
+use termos_harness::kept::Start;
 use termos_harness::plan::Plan;
+use termos_harness::queue::Plans;
 use termos_harness::route;
 use termos_harness::runner::{
     Answer, CheckResult, Context, Harness, Phase, Question, RunView, TaskState, best,
 };
+use termos_harness::when;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum HarnessCmd {
@@ -64,9 +67,19 @@ pub(crate) enum HarnessCmd {
         /// agents, without asking.
         #[arg(long)]
         trust: bool,
+        /// Keep the plan for later: in its turn, or `--later=22:30`,
+        /// `--later="in 2h"`, `--later="after PLAN"`. TermOS starts it.
+        #[arg(long, value_name = "WHEN", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+        later: Option<String>,
         #[arg(trailing_var_arg = true)]
         goal: Vec<String>,
     },
+    /// All plans: at work, waiting, cut off and done.
+    Plans,
+    /// Go on with a plan that waits or was cut off (`termos harness plans`).
+    GoOn { id: String },
+    /// Drop a plan that nobody works on.
+    Drop { id: String },
     /// Best-of-N: one prompt to several backends at once, each in a
     /// worktree of its own; their changes and the project's tests side by
     /// side (D-114).
@@ -248,6 +261,7 @@ fn context(
         data_dir: Some(paths.data_dir.clone()),
         sandbox: None,
         list: None,
+        plans: Some(Plans::new(&paths.state_dir)),
         state_dir: paths.state_dir.clone(),
         journal: Some(journal),
         project,
@@ -485,8 +499,12 @@ pub(crate) fn harness_command(
             plan,
             project,
             trust,
+            later,
             goal,
         } => {
+            // Before anything is planned.
+            let when = later.as_deref().map(when::read).transpose();
+            let when = when.map_err(anyhow::Error::msg)?;
             settle(paths, config_path, project.as_ref(), *trust)?;
             let (h, rx) = start(paths, config_path, project.as_ref())?;
             match plan {
@@ -517,10 +535,72 @@ pub(crate) fn harness_command(
                     println!("Not run (`--yes` runs without asking).");
                     return Ok(ExitCode::SUCCESS);
                 }
+                if let Some(when) = when {
+                    return keep_for_later(&h, &rx, &v.id, when, paths);
+                }
                 h.run();
             }
             run_to_end(&h, &rx, v.notes.len())
         }
+        HarnessCmd::Plans => {
+            print_plans(&Plans::new(&paths.state_dir));
+            Ok(ExitCode::SUCCESS)
+        }
+        HarnessCmd::GoOn { id } => {
+            let plans = Plans::new(&paths.state_dir);
+            let project = plans.store().load(id).map_err(|e| no_plan(id, &e))?.project;
+            let ctx = context(paths, config_path, Some(&project))?;
+            plans.can_run(Arc::new(move |_| Ok(ctx.clone())));
+            let h = plans.take(id, false).map_err(anyhow::Error::msg)?;
+            let rx = listen(&h)?;
+            h.go_on();
+            run_to_end(&h, &rx, 0)
+        }
+        HarnessCmd::Drop { id } => {
+            let plans = Plans::new(&paths.state_dir);
+            plans.store().load(id).map_err(|e| no_plan(id, &e))?;
+            if !plans.store().remove(id)? {
+                bail!("a TermOS works on it: stop it there first");
+            }
+            plans.poke();
+            println!("Dropped.");
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn no_plan(id: &str, e: &termos_harness::kept::KeptError) -> anyhow::Error {
+    anyhow::anyhow!("there is no plan {id} (`termos harness plans`): {e}")
+}
+
+fn keep_for_later(
+    h: &Harness,
+    rx: &std::sync::mpsc::Receiver<()>,
+    id: &str,
+    when: Start,
+    paths: &Paths,
+) -> anyhow::Result<ExitCode> {
+    h.queue(when);
+    let mut why = None;
+    follow(h, rx, |v| {
+        why = v.notes.last().cloned();
+        v.phase == Phase::Idle || was_stopped()
+    });
+    if Plans::new(&paths.state_dir).store().load(id).is_err() {
+        bail!("it could not be kept: {}", why.unwrap_or_default());
+    }
+    println!("Kept as {id}: TermOS starts it (`termos harness plans`, plans.open).");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_plans(plans: &Plans) {
+    let all = termos_harness::plans_app::listed(plans);
+    if all.is_empty() {
+        println!("No plans yet (`termos harness run`).");
+    }
+    for p in all {
+        println!("{}  {}", p.id, visible(&p.goal));
+        println!("{:<w$}  {}", "", visible(&p.stands), w = p.id.len());
     }
 }
 
@@ -552,6 +632,12 @@ fn start(
 ) -> anyhow::Result<(Harness, std::sync::mpsc::Receiver<()>)> {
     let ctx = context(paths, config_path, project)?;
     let h = Harness::start(ctx)?;
+    let rx = listen(&h)?;
+    Ok((h, rx))
+}
+
+/// Told when it changes; Ctrl-C stops it.
+fn listen(h: &Harness) -> anyhow::Result<std::sync::mpsc::Receiver<()>> {
     let (tx, rx) = std::sync::mpsc::channel();
     h.set_waker(termos_core::app::AppWaker::new(move || {
         let _ = tx.send(());
@@ -569,7 +655,15 @@ fn start(
                     if asked_to_stop().await {
                         STOPPED.store(true, Ordering::SeqCst);
                         eprintln!("\ntermos: stopping…");
-                        stopper.stop(None);
+                        // One that only waits is kept as it is.
+                        let paused = stopper
+                            .view
+                            .lock()
+                            .is_ok_and(|v| matches!(v.phase, Phase::Paused { .. }));
+                        match paused {
+                            true => stopper.leave(),
+                            false => stopper.stop(None),
+                        }
                         if let Ok(asking) = ASKING.lock()
                             && let Some(answer) = asking.as_ref()
                         {
@@ -579,7 +673,7 @@ fn start(
                 });
             }
         })?;
-    Ok((h, rx))
+    Ok(rx)
 }
 
 /// The user stopped the run, so it did not succeed.
@@ -700,6 +794,8 @@ fn run_to_end(
     let mut end = None;
     let mut checking = false;
     let mut setting_up = None;
+    let mut pause = None;
+    let mut id = String::new();
     follow(h, rx, |v| {
         let now = Instant::now();
         if v.setting_up != setting_up {
@@ -746,7 +842,25 @@ fn run_to_end(
                 }
             }
         }
+        if !v.id.is_empty() {
+            id.clone_from(&v.id);
+        }
+        if let Phase::Paused { why, until, waits } = &v.phase
+            && pause.as_ref() != Some(&v.phase)
+        {
+            pause = Some(v.phase.clone());
+            let until = until.map(when::at);
+            match until.filter(|_| *waits) {
+                Some(t) => println!("{}: it goes on at {t} (Ctrl+C: later)", visible(why)),
+                None => println!("It stopped in the middle: {}", visible(why)),
+            }
+        }
         match v.phase {
+            // Nobody waits here for what is far away.
+            Phase::Paused { waits: false, .. } if v.question.is_none() => {
+                end = Some((usize::MAX, v.clone()));
+                true
+            }
             Phase::Finished { failed } => {
                 end = Some((failed, v.clone()));
                 true
@@ -766,6 +880,12 @@ fn run_to_end(
     let Some((failed, v)) = end else {
         bail!("the harness stopped");
     };
+    if matches!(v.phase, Phase::Paused { .. }) || (v.phase == Phase::Idle && pause.is_some()) {
+        println!(
+            "It is kept with all it has done. Go on: `termos harness go-on {id}`, or in TermOS (plans.open)."
+        );
+        return Ok(ExitCode::FAILURE);
+    }
     if matches!(v.phase, Phase::Review | Phase::Idle) {
         println!("Not run.");
         return Ok(ExitCode::FAILURE);

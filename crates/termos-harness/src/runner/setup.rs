@@ -19,8 +19,9 @@ use termos_devkit::worktrees::{self, Hooks, NewWorktree, ProjectSettings, Worktr
 use tokio::sync::watch;
 
 use super::checked::limit;
-use super::{Context, PlanTrees, Records, Shared, WorktreeError, blocking};
+use super::{Context, PlanTrees, Records, Shared, TaskState, WorktreeError, blocking};
 use crate::events;
+use crate::kept::SetUp;
 
 /// Runs the project's setup, if it has one that the user trusts. `stop`
 /// stops it, with all it started.
@@ -31,6 +32,14 @@ pub(super) async fn run(
     trees: &mut PlanTrees,
     stop: watch::Receiver<bool>,
 ) {
+    if let Some(made) = shared.set_up() {
+        // An agent's work can be there by now, which a setup would run.
+        trees.made = Some(Arc::new(made));
+        return;
+    }
+    if shared.read(|v| v.tasks.iter().any(|t| t.state == TaskState::Done)) != Some(false) {
+        return;
+    }
     let (data, plan) = (ctx.data_dir.clone(), trees.plan.clone());
     let found = tokio::task::spawn_blocking(move || {
         let trusted = trust::check(data.as_deref(), &plan.path).allowed();
@@ -74,6 +83,7 @@ pub(super) async fn run(
     let Ok((back, made)) = settled else {
         return;
     };
+    shared.keep_set_up(&made);
     trees.made = Some(Arc::new(made));
     let line = match back {
         Ok(written) if written.is_empty() => return,
@@ -84,14 +94,6 @@ pub(super) async fn run(
         Err(e) => format!("What the setup wrote in the plan's worktree is still there: {e}"),
     };
     shared.say(records, line);
-}
-
-/// What the project's setup made in the plan's worktree, as it left it.
-pub(super) struct SetUp {
-    /// The files and folders that git ignores: the other worktrees get them.
-    files: Vec<String>,
-    /// Those of them that the project's commands name.
-    pub(super) scripts: Made,
 }
 
 /// `a, b and 3 more`

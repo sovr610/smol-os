@@ -170,6 +170,8 @@ fn command_icon(c: &Command) -> Option<Icon> {
         | Command::UsageOpen
         | Command::HarnessOpen(_)
         | Command::HarnessBest(_)
+        | Command::PlansOpen
+        | Command::PlansShow(_)
         | Command::AgentSwap(_)
         | Command::AgentDays => Icon::Agent,
         Command::AuditOpen(_) => Icon::Audit,

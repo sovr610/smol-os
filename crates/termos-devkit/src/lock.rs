@@ -39,7 +39,7 @@ impl Drop for Held {
 }
 
 /// Holds `file`; `None` when somebody does already.
-pub(crate) fn hold(file: &Path) -> io::Result<Option<Held>> {
+pub fn hold(file: &Path) -> io::Result<Option<Held>> {
     termos_core::paths::ensure_private_dir(file.parent().unwrap_or(Path::new(".")))?;
     let held = std::fs::File::options()
         .create(true)
@@ -64,7 +64,7 @@ pub(crate) fn hold(file: &Path) -> io::Result<Option<Held>> {
 }
 
 /// Since when `file` is held (Unix milliseconds); `None`: nobody holds it.
-pub(crate) fn since(file: &Path) -> Option<i64> {
+pub fn since(file: &Path) -> Option<i64> {
     let file = std::fs::File::open(file).ok()?;
     match file.try_lock_shared() {
         Err(std::fs::TryLockError::WouldBlock) => {}
@@ -81,7 +81,7 @@ pub(crate) fn since(file: &Path) -> Option<i64> {
 }
 
 /// Writes `body` to `file` whole or not at all.
-pub(crate) fn write_whole(file: &Path, body: &[u8]) -> io::Result<()> {
+pub fn write_whole(file: &Path, body: &[u8]) -> io::Result<()> {
     termos_core::paths::ensure_private_dir(file.parent().unwrap_or(Path::new(".")))?;
     let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&tmp, body)?;

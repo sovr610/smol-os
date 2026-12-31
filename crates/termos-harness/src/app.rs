@@ -93,6 +93,8 @@ enum Focus {
     Prompt,
     /// Writing to the agent of a task at work (D-176).
     Tell,
+    /// Writing when the plan shall start (D-179).
+    When,
 }
 
 /// Something clickable.
@@ -100,6 +102,16 @@ enum Focus {
 enum Button {
     Plan,
     Run,
+    /// Run it later: when, is asked.
+    Later,
+    /// Keep it for then.
+    Queue,
+    /// A paused plan: now.
+    GoOn,
+    /// When its limit has reset.
+    Wait,
+    /// Not now, and it stays.
+    NotNow,
     Edit,
     Kind,
     Backend,
@@ -155,6 +167,10 @@ pub struct HarnessApp {
     /// What the user writes to the agent of this task.
     tell: Field,
     tells: String,
+    /// When the plan shall start.
+    when: Field,
+    /// The plan goes to the queue: that is said when it has.
+    queued: bool,
     focus: Focus,
     selected: usize,
     /// Lines the detail pane is scrolled down.
@@ -176,7 +192,7 @@ impl std::fmt::Debug for HarnessApp {
 }
 
 /// `s` cut to `max` columns (with `…`).
-fn fit(s: &str, max: u16) -> String {
+pub(crate) fn fit(s: &str, max: u16) -> String {
     let max = usize::from(max);
     if s.width() <= max {
         return s.to_owned();
@@ -282,6 +298,8 @@ impl HarnessApp {
             prompt: Field::default(),
             tell: Field::default(),
             tells: String::new(),
+            when: Field::default(),
+            queued: false,
             focus: Focus::Goal,
             selected: 0,
             scroll: 0,
@@ -295,6 +313,13 @@ impl HarnessApp {
         if !goal.trim().is_empty() {
             app.begin(Then::Plan(goal.trim().to_owned()));
         }
+        app
+    }
+
+    /// The window over a plan that runs or is paused.
+    pub fn show(h: Harness) -> Self {
+        let mut app = Self::open(h, "");
+        app.focus = Focus::Tasks;
         app
     }
 
@@ -370,6 +395,10 @@ impl HarnessApp {
         matches!(self.view.phase, Phase::Running | Phase::Planning(_))
     }
 
+    fn paused(&self) -> bool {
+        matches!(self.view.phase, Phase::Paused { .. })
+    }
+
     fn say(&mut self, text: impl Into<String>, error: bool) {
         self.message = Some((text.into(), error));
     }
@@ -400,6 +429,11 @@ impl HarnessApp {
                     self.say("Type what should be done, then press Enter", false);
                 } else if self.running() {
                     self.say("Wait for this one, or stop it (S)", true);
+                } else if self.paused() {
+                    self.say(
+                        "This plan is not over: open another window for a new one (harness.open)",
+                        true,
+                    );
                 } else {
                     self.selected = 0;
                     self.message = None;
@@ -409,6 +443,31 @@ impl HarnessApp {
             Button::Run if self.reviewing() => {
                 self.h.run();
                 self.message = None;
+            }
+            Button::Later if self.reviewing() => {
+                self.when = Field::default();
+                self.focus = Focus::When;
+                self.message = None;
+            }
+            Button::Queue if self.focus == Focus::When && self.reviewing() => {
+                match crate::when::read(&self.when.text) {
+                    Ok(start) => {
+                        self.focus = Focus::Tasks;
+                        self.queued = true;
+                        self.message = None;
+                        self.h.queue(start);
+                    }
+                    Err(why) => self.say(why, true),
+                }
+            }
+            Button::GoOn if self.paused() => self.h.go_on(),
+            Button::Wait if self.paused() => self.h.wait(),
+            Button::NotNow if self.paused() => {
+                self.h.leave();
+                self.say(
+                    "It stays as it is: `plans.open` shows it, and goes on with it",
+                    false,
+                );
             }
             Button::Edit if self.reviewing() => {
                 if let Some(t) = self.view.tasks.get(i) {
@@ -527,8 +586,8 @@ impl HarnessApp {
                     self.h.stop(Some(&t.task.id));
                 }
             }
-            Button::StopAll if self.running() => self.h.stop(None),
-            Button::New if !self.running() => {
+            Button::StopAll if self.running() || self.paused() => self.h.stop(None),
+            Button::New if !self.running() && !self.paused() => {
                 self.h.clear();
                 self.goal = Field::default();
                 self.focus = Focus::Goal;
@@ -626,6 +685,8 @@ impl HarnessApp {
         let tells = self.focus == Focus::Tell;
         let label = if tells {
             format!("Tell {} › ", self.tells)
+        } else if self.focus == Focus::When {
+            "Start › ".to_owned()
         } else {
             "Goal › ".to_owned()
         };
@@ -642,14 +703,17 @@ impl HarnessApp {
         let field = match self.focus {
             Focus::Prompt => &self.prompt,
             Focus::Tell => &self.tell,
+            Focus::When => &self.when,
             _ => &self.goal,
         };
-        let editing = matches!(self.focus, Focus::Goal | Focus::Prompt | Focus::Tell);
+        let editing = self.focus != Focus::Tasks;
         self.draw_field(buf, x, area.y, room, field, editing, theme);
-        if matches!(self.focus, Focus::Prompt | Focus::Tell) {
+        if !matches!(self.focus, Focus::Goal | Focus::Tasks) {
             let bx = right.saturating_sub(plan_label.width() as u16 + 10);
             let (label, b) = if tells {
                 ("[Send ⏎]", Button::Send)
+            } else if self.focus == Focus::When {
+                ("[Keep ⏎]", Button::Queue)
             } else {
                 ("[Save ⏎]", Button::Save)
             };
@@ -739,6 +803,19 @@ impl HarnessApp {
                 ),
                 c.warn,
             ),
+            Phase::Paused {
+                why,
+                until: Some(until),
+                waits: true,
+            } => (
+                format!("◷ {why}: goes on at {}", crate::when::at(*until)),
+                c.muted,
+            ),
+            Phase::Paused { why, until, .. } => {
+                let could = until.map(|t| format!(" (resets {})", crate::when::at(t)));
+                let could = could.unwrap_or_default();
+                (format!("‖ Stopped in the middle: {why}{could}"), c.warn)
+            }
             Phase::Failed(why) => (why.clone(), c.error),
         };
         let t = self.view.tokens();
@@ -1341,8 +1418,28 @@ impl HarnessApp {
             ],
             (_, Focus::Prompt) => &[("Save ⏎", Button::Save), ("Cancel Esc", Button::Cancel)],
             (_, Focus::Tell) => &[("Send ⏎", Button::Send), ("Cancel Esc", Button::Cancel)],
+            (_, Focus::When) => &[
+                ("Keep for later ⏎", Button::Queue),
+                ("Cancel Esc", Button::Cancel),
+            ],
+            (Phase::Paused { waits: true, .. }, _) => &[
+                ("Go on now g", Button::GoOn),
+                ("Stop it S", Button::StopAll),
+            ],
+            (Phase::Paused { until: Some(_), .. }, _) => &[
+                ("Go on now g", Button::GoOn),
+                ("Wait for it w", Button::Wait),
+                ("Not now n", Button::NotNow),
+                ("Stop it S", Button::StopAll),
+            ],
+            (Phase::Paused { .. }, _) => &[
+                ("Go on g", Button::GoOn),
+                ("Not now n", Button::NotNow),
+                ("Stop it S", Button::StopAll),
+            ],
             (Phase::Review, _) => &[
                 ("Run r", Button::Run),
+                ("Later w", Button::Later),
                 ("Edit e", Button::Edit),
                 ("Kind t", Button::Kind),
                 ("Backend b", Button::Backend),
@@ -1395,6 +1492,7 @@ impl HarnessApp {
         }
         let hint = match self.focus {
             _ if self.asking() => "",
+            Focus::When => "empty: when it is its turn · 22:30 · in 2h · mon 9:00",
             Focus::Goal => "Tab: tasks · q: close",
             _ => "Tab: goal · q: close",
         };
@@ -1427,6 +1525,13 @@ impl HarnessApp {
             .as_ref()
             .map(|w| format!(" · on {} (R reviews it)", w.branch))
             .unwrap_or_default()
+    }
+}
+
+/// The plan goes on without its window (D-179).
+impl Drop for HarnessApp {
+    fn drop(&mut self) {
+        self.h.unplaced();
     }
 }
 
@@ -1471,13 +1576,24 @@ impl App for HarnessApp {
     }
 
     fn catch_up(&mut self) {
-        if let Ok(v) = self.h.view.lock()
-            && v.generation != self.view.generation
-        {
+        let new = self.h.view.lock().ok().and_then(|v| {
+            let new = v.generation != self.view.generation;
+            new.then(|| v.clone())
+        });
+        if let Some(v) = new {
             if v.question != self.view.question {
                 self.calm = Calm::starts(Instant::now());
             }
-            self.view = v.clone();
+            self.view = v;
+            if self.queued && self.view.phase == Phase::Idle {
+                self.queued = false;
+                self.goal = Field::default();
+                self.focus = Focus::Goal;
+                self.say(
+                    "Kept for later: `plans.open` shows what waits, and in which order",
+                    false,
+                );
+            }
         }
         self.selected = self.selected.min(self.view.tasks.len().saturating_sub(1));
     }
@@ -1512,6 +1628,7 @@ impl App for HarnessApp {
                     .replace(['\r', '\n'], " ⏎ ");
                 self.tell.insert(&lines);
             }
+            Focus::When => self.when.insert(&one_line),
             Focus::Tasks => {
                 self.focus = Focus::Goal;
                 self.goal.insert(&one_line);
@@ -1581,6 +1698,17 @@ impl App for HarnessApp {
                     };
                 }
             },
+            Focus::When => match k.code {
+                KeyCode::Enter => return self.act(Button::Queue),
+                KeyCode::Esc => return self.act(Button::Cancel),
+                _ => {
+                    return if self.when.key(k) {
+                        AppEffect::Redraw
+                    } else {
+                        AppEffect::None
+                    };
+                }
+            },
             Focus::Tasks => {}
         }
         let n = self.view.tasks.len();
@@ -1600,6 +1728,10 @@ impl App for HarnessApp {
             KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
             KeyCode::Char('r') => return self.act(Button::Run),
+            KeyCode::Char('g') => return self.act(Button::GoOn),
+            KeyCode::Char('w') if self.paused() => return self.act(Button::Wait),
+            KeyCode::Char('w') => return self.act(Button::Later),
+            KeyCode::Char('n') if self.paused() => return self.act(Button::NotNow),
             KeyCode::Char('e') => return self.act(Button::Edit),
             KeyCode::Char('t') => return self.act(Button::Kind),
             KeyCode::Char('b') => return self.act(Button::Backend),
@@ -1726,6 +1858,7 @@ mod tests {
             data_dir: None,
             sandbox: None,
             list: None,
+            plans: None,
             journal: None,
             project: dir.to_owned(),
         })
@@ -1785,6 +1918,7 @@ mod tests {
                 data_dir: Some(dir.path().join("data")),
                 sandbox: None,
                 list: None,
+                plans: None,
                 journal: None,
                 project: project.clone(),
             })
@@ -1849,6 +1983,7 @@ mod tests {
                 data_dir: Some(dir.path().join("data")),
                 sandbox: None,
                 list: None,
+                plans: None,
                 journal: None,
                 project: project.clone(),
             })
@@ -1888,7 +2023,7 @@ mod tests {
             let mut a = open(config);
             rest(&mut a);
             a.handle_key(KeyEvent::ch('n'));
-            assert_eq!(a.ask.is_some_and(|q| q.rules), asks, "{config}");
+            assert_eq!(a.ask.as_ref().is_some_and(|q| q.rules), asks, "{config}");
             std::fs::remove_dir_all(dir.path().join("data")).expect("remove");
         }
     }

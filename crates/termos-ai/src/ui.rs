@@ -266,7 +266,9 @@ impl Launcher for AgentLauncher {
             | LaunchKind::ReviewSince
             | LaunchKind::ReviewTurn => Err("reviews are not part of this build".into()),
             LaunchKind::Undo => Err("undo is not part of this build".into()),
-            LaunchKind::HarnessBest => Err("the harness is not part of this build".into()),
+            LaunchKind::HarnessBest | LaunchKind::Plans | LaunchKind::PlanShow => {
+                Err("the harness is not part of this build".into())
+            }
         }
     }
 }

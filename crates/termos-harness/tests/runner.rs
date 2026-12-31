@@ -151,6 +151,7 @@ fn context(dir: &Path, config: Config, programs: Arc<dyn Programs>, api: bool) -
         data_dir: Some(p.data_dir.clone()),
         sandbox: None,
         list: None,
+        plans: None,
         journal: Some(Arc::new(termos_core::journal::Journal::new(
             &p.state_dir,
             7,
@@ -432,6 +433,7 @@ printf '%s\n' '{done}'
     let agents = Agents::default();
     let ctx = Context {
         list: Some(agents.clone()),
+        plans: None,
         ..context(
             dir.path(),
             config("[harness]\nparallel = 3\n"),
@@ -520,6 +522,7 @@ fn a_closed_window_ends_its_run_and_leaves_the_list() {
     let agents = Agents::default();
     let ctx = Context {
         list: Some(agents.clone()),
+        plans: None,
         ..context(
             dir.path(),
             config(""),
@@ -1388,6 +1391,7 @@ fn attempt(
     let a = backends::Attempt {
         line: None,
         door: None,
+        kept: None,
         choice: route::Choice {
             backend,
             model: None,

@@ -525,6 +525,7 @@ mod plans {
     struct World {
         dir: tempfile::TempDir,
         list: Agents,
+        plans: Option<termos_harness::queue::Plans>,
         programs: Arc<Talkers>,
         h: Option<Harness>,
     }
@@ -566,6 +567,7 @@ mod plans {
                 }),
                 dir,
                 list: Agents::default(),
+                plans: None,
                 h: None,
             }
         }
@@ -603,6 +605,7 @@ mod plans {
                 data_dir: Some(paths.data_dir),
                 sandbox: None,
                 list: Some(self.list.clone()),
+                plans: self.plans.clone(),
                 journal: None,
                 project: self.dir.path().join("project"),
             };
@@ -848,6 +851,7 @@ mod plans {
             timeout,
             line: Some(line.clone()),
             door: None,
+            kept: None,
         }
     }
 
@@ -962,6 +966,18 @@ mod plans {
         let args = w.kept("codex-args");
         assert_eq!(args.matches("app-server").count(), 4, "{args}");
         assert!(w.kept("codex-got").contains("All of the task."));
+    }
+
+    /// Both say when the limit that they reached resets.
+    #[test]
+    fn a_limit_names_its_reset() {
+        for who in ["claude", "codex"] {
+            let w = World::new("limit 3600\n");
+            let out = run(&w, &attempt(&w, who, &Line::new(None), T), |_| {});
+            assert!(out.limit && !out.ok, "{who}: {out:?}");
+            let left = out.resets.expect("a time") - termos_harness::kept::now();
+            assert!((3500..=3600).contains(&left), "{who}: {left}");
+        }
     }
 
     /// Asked to end first. One that does not listen is ended all the same.

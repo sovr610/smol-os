@@ -1,0 +1,28 @@
+---
+source: crates/termos-harness/src/plans_app.rs
+expression: screen(&mut a)
+---
+ 0 running · 2 waiting · 3 need you
+›‖ add retries to the client
+   shop · 0/1 tasks · cut off in the middle: g goes on
+
+ ‖ translate the texts
+   shop · 0/1 tasks · stopped: Codex CLI reached its plan's limit
+
+ ◷ write the documents
+   shop · 0/1 tasks · waits for its turn
+
+ ◷ then a release
+   shop · 0/1 tasks · starts after “write the documents”, on top of its result
+
+ ‖ tidy up
+   shop · 0/1 tasks · held: the plan x is gone
+
+
+
+
+
+
+
+
+ [Go on now g] [Open ⏎] [Drop d] [New n]

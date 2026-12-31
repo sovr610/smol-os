@@ -192,6 +192,8 @@ pub struct Attempt {
     pub line: Option<Line>,
     /// Where its questions come out of the sandbox ([`crate::asks`]).
     pub door: Option<PathBuf>,
+    /// The kept plan it is for, by its folder and name ([`crate::left`]).
+    pub kept: Option<(crate::kept::Store, String)>,
 }
 
 /// What came of an attempt.
@@ -205,6 +207,8 @@ pub struct Outcome {
     pub answers: Vec<String>,
     /// A plan's usage or rate limit was reached.
     pub limit: bool,
+    /// When that resets, if the CLI said so (Unix seconds).
+    pub resets: Option<i64>,
     pub stopped: bool,
     /// Used by this attempt alone.
     pub tokens: Tokens,
@@ -226,6 +230,8 @@ pub struct Outcome {
     pub account: Option<String>,
     /// What it was not allowed to do.
     pub denied: Vec<String>,
+    /// It is not over: it goes on when a plan's limit has reset (D-179).
+    pub paused: Option<crate::runner::Pause>,
     /// Its changes are not in the plan's branch: they conflicted, even on
     /// top of it (worktrees, D-113), or have credentials in them, or a
     /// repository (D-131). The plan stops for the user.
@@ -1337,6 +1343,14 @@ async fn run_cli(
         cmd.env_remove(v);
     }
     cmd.envs(boxed.iter().flat_map(|b| b.env.iter().map(|(k, v)| (k, v))));
+    // Without it the plan goes on all the same; only a hard end of TermOS
+    // leaves an agent that nobody knows of.
+    let mark = a.kept.as_ref().and_then(|(store, id)| {
+        let mark = crate::left::Mark::new(store, id);
+        mark.and_then(|m| m.with(&mut cmd).map(|()| m))
+            .inspect_err(|e| tracing::warn!("harness: no mark for an agent: {e}"))
+            .ok()
+    });
     // Its own process group (Unix) or job (Windows, started suspended
     // until it is in the job), so stopping it stops what it started.
     #[cfg(unix)]
@@ -1352,6 +1366,9 @@ async fn run_cli(
             };
         }
     };
+    if let Some(m) = &mark {
+        m.is(child.id());
+    }
     #[cfg(windows)]
     let job = match child
         .raw_handle()
@@ -1520,6 +1537,7 @@ async fn run_cli(
                             }
                             Event::Failed(m) => failures.push(m),
                             Event::Completed => completed = true,
+                            Event::Resets(at) => out.resets = Some(at),
                             Event::Problem(Failure::Sandbox) => {
                                 let why = failures.last().cloned().unwrap_or_default();
                                 ran.no_sandbox.get_or_insert(why);
@@ -1715,6 +1733,7 @@ async fn run_cli(
             Some(_) => events::is_plan_limit(&out.text),
             None => events::is_limit(&out.text),
         };
+        out.resets = out.resets.filter(|_| out.limit);
         if problem == Some(Failure::SignedOut) {
             out.text
                 .push_str(" (signed out: `termos account status` shows how to sign in)");

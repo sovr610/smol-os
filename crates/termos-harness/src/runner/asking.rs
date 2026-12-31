@@ -145,6 +145,9 @@ pub(super) async fn settle(
         return Some(Vec::new());
     };
     shared.update(|v| v.question = Some(q));
+    if let Some(p) = &ctx.plans {
+        p.changed();
+    }
     let answer = loop {
         match rx.recv().await {
             Some(Command::Answer(a)) => break a,

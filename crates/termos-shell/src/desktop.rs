@@ -1764,6 +1764,7 @@ impl Desktop {
             Command::PackagesOpen => Some((LaunchKind::Packages, "")),
             Command::StartOpen => Some((LaunchKind::Start, "")),
             Command::AgentDays => Some((LaunchKind::AgentDays, "")),
+            Command::PlansOpen => Some((LaunchKind::Plans, "")),
             Command::ReviewOpen(dir) => Some((LaunchKind::Review, dir.as_str())),
             Command::ReviewSince(arg) => Some((LaunchKind::ReviewSince, arg.as_str())),
             Command::ReviewTurn(dir) => Some((LaunchKind::ReviewTurn, dir.as_str())),
@@ -3848,6 +3849,10 @@ impl Desktop {
             Command::AccountUse(arg) => self.use_account(&arg),
             Command::UsageOpen => self.launch(termos_core::app::LaunchKind::Usage, ""),
             Command::AgentDays => self.launch(termos_core::app::LaunchKind::AgentDays, ""),
+            Command::PlansOpen => self.launch(termos_core::app::LaunchKind::Plans, ""),
+            Command::PlansShow(id) => {
+                self.launch(termos_core::app::LaunchKind::PlanShow, &id);
+            }
             Command::HarnessOpen(goal) => {
                 self.launch(termos_core::app::LaunchKind::Harness, &goal);
             }

@@ -59,7 +59,7 @@ pub mod forge;
 pub mod lang;
 pub mod langs;
 pub mod leaks;
-mod lock;
+pub mod lock;
 pub mod marks;
 pub mod mise;
 pub mod order;

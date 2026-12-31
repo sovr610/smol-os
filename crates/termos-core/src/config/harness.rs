@@ -229,6 +229,10 @@ pub struct HarnessConfig {
     pub planner: Option<String>,
     /// Try the next backend when one fails or reaches its plan limit.
     pub fallback: bool,
+    /// When a CLI's plan limit is reached and no other backend can take the
+    /// task: wait until it resets, if that is within a day, and go on (D-179).
+    /// `false`: the task fails.
+    pub wait_for_limits: bool,
     /// Reviews go first to a backend other than the one that wrote the
     /// code they review (models favour their own work; docs/model-guide.md).
     pub cross_review: bool,
@@ -307,6 +311,7 @@ impl Default for HarnessConfig {
             order: Vec::new(),
             planner: None,
             fallback: true,
+            wait_for_limits: true,
             cross_review: true,
             auto_run: 0,
             parallel: 3,

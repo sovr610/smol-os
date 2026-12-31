@@ -454,6 +454,10 @@ pub enum LaunchKind {
     /// The harness running a best-of-N: "SPEC PROMPT" (`harness.best`,
     /// D-114).
     HarnessBest,
+    /// All plans: at work, waiting, cut off and done (`plans.open`, D-179).
+    Plans,
+    /// The harness window over one of them, by its id (`plans.show`).
+    PlanShow,
 }
 
 /// What the desktop knows when it opens a launched window.

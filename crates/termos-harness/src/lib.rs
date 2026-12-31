@@ -9,6 +9,7 @@
 //! alongside. Every hand-off is shown and audited.
 //!
 //! - [`plan`]: what the planner is asked, and reading its answer;
+//! - [`queue`]: the plans of this computer, and whose turn it is;
 //! - [`route`]: backends, tiers and the order they are tried in;
 //! - [`events`]: what headless Claude Code and Codex CLI print;
 //! - [`backends`]: running one task on one backend;
@@ -19,10 +20,14 @@
 //! - [`live`]: what is said to a CLI while it works (D-176);
 //! - [`asks`]: how Claude Code's questions come out of its sandbox;
 //! - [`wants`]: what a tool of a CLI would do, for a person to judge;
+//! - [`kept`]: plans as files, which outlive their window and a restart;
+//! - [`left`]: agents that outlived TermOS, and their end;
 //! - [`own_code`]: what in a CLI's folder runs later, and whether a program in
 //!   the sandbox changed it (D-166);
 //! - [`runner`]: the [`runner::Harness`]: planning, approval and the run;
-//! - [`app`]: its window.
+//! - [`when`]: the times a user writes for a plan;
+//! - [`app`]: its window;
+//! - [`plans_app`]: the window with all plans.
 
 pub mod app;
 pub mod asks;
@@ -31,10 +36,15 @@ pub mod checks;
 pub mod claude_box;
 pub mod claude_sandbox;
 pub mod events;
+pub mod kept;
+pub mod left;
 pub mod line;
 pub mod live;
 pub mod own_code;
 pub mod plan;
+pub mod plans_app;
+pub mod queue;
 pub mod route;
 pub mod runner;
 pub mod wants;
+pub mod when;
