@@ -217,10 +217,16 @@ fn tool_detail(input: &Value) -> String {
         "description",
     ] {
         if let Some(s) = input.get(key).and_then(Value::as_str) {
-            return one_line(s, 100);
+            return masked_line(s, 100);
         }
     }
     String::new()
+}
+
+/// [`one_line`] of something that a CLI or its agent wrote. Masked before it is
+/// cut: half a key or half an address with a password is not known as one.
+pub fn masked_line(s: &str, max: usize) -> String {
+    one_line(&termos_core::redact::Redactor::new().text(s), max)
 }
 
 /// The first line of `s`, at most `max` characters.
@@ -400,7 +406,7 @@ pub fn codex_line(line: &str) -> Vec<Event> {
                     detail: item
                         .get("command")
                         .and_then(Value::as_str)
-                        .map(|c| one_line(c, 100))
+                        .map(|c| masked_line(c, 100))
                         .unwrap_or_default(),
                 }],
                 (Some("file_change"), true) => {
@@ -426,7 +432,7 @@ pub fn codex_line(line: &str) -> Vec<Event> {
                         if text(&item, "severity").as_deref() == Some("warning") {
                             vec![Event::Tool {
                                 name: "warning".into(),
-                                detail: one_line(&m, 200),
+                                detail: masked_line(&m, 200),
                             }]
                         } else {
                             vec![Event::Failed(m)]
@@ -502,6 +508,22 @@ pub fn is_limit(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Half an address does not show that a password is in it.
+    #[test]
+    fn a_password_is_masked_before_the_line_is_cut() {
+        let long = format!(
+            "{} psql postgres://app:Sup3rS3cret@db.example/x",
+            "cd www &&".repeat(7)
+        );
+        assert!(
+            !masked_line(&long, 95).contains("Sup3r"),
+            "{}",
+            masked_line(&long, 95)
+        );
+        let input = serde_json::json!({ "command": long });
+        assert!(!tool_detail(&input).contains("Sup3r"));
+    }
 
     /// Claude Code starts, and each command fails before it begins.
     #[test]

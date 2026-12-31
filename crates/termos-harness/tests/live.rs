@@ -265,7 +265,7 @@ fn codex_asks_and_gets_the_users_answer() {
             "/bin/bash -lc 'python3 wait.py 0'",
             "It needs the network.",
         ),
-        (include_str!("live/codex-asks-change.jsonl"), "change ", ""),
+        (include_str!("live/codex-asks-change.jsonl"), "create ", ""),
     ] {
         let mut p = with_codex(true);
         p.play(recorded, |_| false, "");
@@ -321,6 +321,49 @@ fn codex_that_does_not_ask_the_user_is_not_used() {
     assert_eq!(step.cannot.as_deref(), Some("no such method"));
 }
 
+/// Who says yes to a file that is deleted must have read that it is.
+#[test]
+fn what_happens_to_a_file_is_said() {
+    let asked = |kind: &str, diff: &str| {
+        let mut t = codex::Talk::new(wanted(true));
+        t.begin();
+        t.line(r#"{"id":1,"result":{}}"#);
+        t.line(r#"{"id":2,"result":{"thread":{"id":"t"},"approvalsReviewer":"user"}}"#);
+        let kind: Value = serde_json::from_str(kind).expect("JSON");
+        let changes = serde_json::json!([{ "path": "/n", "kind": kind, "diff": diff }]);
+        let item = serde_json::json!({ "type": "fileChange", "id": "c", "changes": changes });
+        let params = serde_json::json!({ "threadId": "t", "item": item });
+        let began = serde_json::json!({ "method": "item/started", "params": params });
+        t.line(&began.to_string());
+        let mut step = t.line(
+            r#"{"id":11,"method":"item/fileChange/requestApproval","params":{"itemId":"c"}}"#,
+        );
+        step.wishes.remove(0).shown.map(|s| s.text)
+    };
+    let update = r#"{"type":"update","move_path":null}"#;
+    for (kind, diff, text) in [
+        (r#"{"type":"add"}"#, "one\ntwo", "create /n\n+ one\n+ two"),
+        (r#"{"type":"add"}"#, "", "create /n"),
+        (r#"{"type":"delete"}"#, "one", "DELETE /n\n- one"),
+        (update, "-a\n+b", "change /n\n-a\n+b"),
+        (
+            r#"{"type":"update","move_path":"/m"}"#,
+            "",
+            "move /n\nto /m\n",
+        ),
+        (
+            r#"{"type":"update","movePath":"/m"}"#,
+            "",
+            "move /n\nto /m\n",
+        ),
+    ] {
+        assert_eq!(asked(kind, diff).as_deref(), Some(text), "{kind}");
+    }
+    for (kind, diff) in [(update, ""), (r#"{"type":"link"}"#, "x"), ("null", "x")] {
+        assert_eq!(asked(kind, diff), None, "{kind}");
+    }
+}
+
 /// What else it can ask for is refused, in a form that it knows.
 #[test]
 fn codex_gets_no_for_everything_else() {
@@ -339,6 +382,8 @@ fn codex_gets_no_for_everything_else() {
         r#""kind":"writeStdin","command":"x""#,
         r#""command":"  ""#,
         r#""reason":"trust me""#,
+        // As it comes for the network: without the command.
+        r#""networkApprovalContext":{"host":"x.example","protocol":"https"}"#,
     ] {
         let step = ask(&format!(
             r#"{{"id":10,"method":"item/commandExecution/requestApproval","params":{{{p}}}}}"#
@@ -347,7 +392,7 @@ fn codex_gets_no_for_everything_else() {
     }
     // A whole folder from then on is more than this change.
     ask(
-        r#"{"method":"item/started","params":{"threadId":"t","item":{"type":"fileChange","id":"c","changes":[{"path":"/x","diff":"+a"}]}}}"#,
+        r#"{"method":"item/started","params":{"threadId":"t","item":{"type":"fileChange","id":"c","changes":[{"path":"/x","kind":{"type":"update"},"diff":"+a"}]}}}"#,
     );
     let one =
         ask(r#"{"id":11,"method":"item/fileChange/requestApproval","params":{"itemId":"c"}}"#);
@@ -448,7 +493,10 @@ mod plans {
     use termos_core::config::Config;
     use termos_core::config::harness::BackendKind;
     use termos_core::paths::Paths;
-    use termos_harness::backends::{ApiContext, Program, Programs};
+    use termos_harness::backends::{
+        self, ApiContext, Attempt, Outcome, Program, Programs, Progress,
+    };
+    use termos_harness::line::Line;
     use termos_harness::plan::Plan;
     use termos_harness::runner::{Context, Harness, Phase, RunView, TaskState};
 
@@ -775,6 +823,145 @@ mod plans {
         );
         let result = v.tasks[0].result.as_deref().unwrap_or_default();
         assert!(result.contains("heard and tests"), "{result}");
+    }
+
+    /// One run without a plan, to set its time.
+    fn attempt(w: &World, who: &str, line: &Line, timeout: Duration) -> Attempt {
+        let all = termos_harness::route::backends(&Config::default());
+        let backend = all.into_iter().find(|b| b.name == who).expect("a backend");
+        Attempt {
+            choice: termos_harness::route::Choice {
+                backend,
+                model: None,
+            },
+            prompt: "Do it.".into(),
+            writes: false,
+            project: w.dir.path().join("project"),
+            commands: Vec::new(),
+            project_commands: Vec::new(),
+            unsandboxed_commands: false,
+            claude_sandbox: Default::default(),
+            claude_box: Default::default(),
+            trusted: false,
+            rules: None,
+            resume: None,
+            timeout,
+            line: Some(line.clone()),
+            door: None,
+        }
+    }
+
+    fn run(w: &World, a: &Attempt, show: impl Fn(Progress) + Send + Sync + 'static) -> Outcome {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let (_stopper, stop) = tokio::sync::watch::channel(false);
+        let at = |n: &str| w.dir.path().join(n);
+        let api = ApiContext {
+            agents: Config::default().agents,
+            secrets: Arc::new(SecretSlot::new(
+                termos_core::config::agents::SecretStoreKind::File,
+                at("secrets"),
+            )),
+            helper: Some(helper(w.dir.path())),
+            config_file: None,
+            home: None,
+            record_dir: None,
+            journal: None,
+            paths: Paths {
+                config_dir: at("c"),
+                state_dir: at("s"),
+                runtime_dir: at("r"),
+                data_dir: at("d"),
+            },
+        };
+        let run = backends::run(a, w.programs.as_ref(), Some(&api), Arc::new(show), stop);
+        rt.expect("runtime").block_on(run)
+    }
+
+    /// Half of what the user asked for in a second turn is not "done".
+    #[test]
+    fn a_second_turn_that_is_cut_off_is_not_done() {
+        for who in ["claude", "codex"] {
+            let w = World::new("say first\nwork 50\n");
+            let line = Line::new(None);
+            line.tell("no, do B instead");
+            let a = attempt(&w, who, &line, Duration::from_secs(3));
+            let out = run(&w, &a, |_| {});
+            assert!(w.kept(&format!("{who}-got")).contains("do B instead"));
+            assert!(!out.ok, "{who}: {out:?}");
+        }
+    }
+
+    /// Waiting for the user is not its time.
+    #[test]
+    fn an_answer_can_take_longer_than_the_task_may() {
+        let w = World::new("ask ls\nsay done\n");
+        let line = Line::new(Some(T));
+        let l = line.clone();
+        let mut a = attempt(&w, "codex", &line, Duration::from_secs(2));
+        a.writes = true;
+        let out = run(&w, &a, move |p| {
+            if let Progress::Asks(q) = p {
+                let l = l.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    l.reply(q.id(), true);
+                });
+            }
+        });
+        assert_eq!((out.ok, out.text.as_str()), (true, "done / yes"));
+    }
+
+    /// Its question finds nobody: it goes on, without questions.
+    #[test]
+    fn one_that_cannot_ask_goes_on_without() {
+        let w = World::new("work 0\nno-asker\n");
+        let line = Line::new(Some(T));
+        let bin = w.programs.bin.clone();
+        let a = attempt(&w, "claude", &line, T);
+        let out = run(&w, &a, move |p| {
+            if let Progress::Note(t) = p
+                && t.contains("it cannot ask you")
+            {
+                write(&bin.join("script"), "say done after all\n");
+            }
+        });
+        let answer = (out.ok, out.text.as_str());
+        assert_eq!(answer, (true, "done after all"));
+        assert_eq!(out.tokens.total(), 30, "of both runs");
+        let args = w.kept("claude-args");
+        let first = args.lines().next().expect("args");
+        assert!(first.contains("permission-prompt-tool"), "{first}");
+        let last = args.lines().last().expect("args");
+        assert!(last.contains(r#""--resume", "s-1""#), "{last}");
+        assert!(!last.contains("permission-prompt-tool"), "{last}");
+        assert!(last.contains("--input-format"), "still a talk: {last}");
+        assert!(w.kept("claude-got").contains("Go on with your task"));
+    }
+
+    /// A session that is gone is no reason to stop talking.
+    #[test]
+    fn a_lost_session_of_codex_begins_anew_and_is_talked_with() {
+        let w = World::new("say done\n");
+        let line = Line::new(None);
+        let a = Attempt {
+            resume: Some(termos_harness::backends::Resume {
+                session: "gone".into(),
+                account: None,
+                tokens: Default::default(),
+                cost: None,
+                instead: "All of the task.".into(),
+            }),
+            ..attempt(&w, "codex", &line, T)
+        };
+        for _ in 0..2 {
+            let out = run(&w, &a, |_| {});
+            assert_eq!((out.ok, out.text.as_str()), (true, "done"));
+        }
+        let args = w.kept("codex-args");
+        assert_eq!(args.matches("app-server").count(), 4, "{args}");
+        assert!(w.kept("codex-got").contains("All of the task."));
     }
 
     /// Asked to end first. One that does not listen is ended all the same.

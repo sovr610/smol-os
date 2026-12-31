@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, VecDeque};
 use serde_json::{Value, json};
 
 use super::{MessageId, Shown, Step, Wish, as_line};
-use crate::events::{Event, Failure, Tokens, one_line};
+use crate::events::{Event, Failure, Tokens, masked_line};
 
 /// What it is started with.
 pub const ARGS: &[&str] = &["app-server"];
@@ -25,7 +25,7 @@ pub const ARGS: &[&str] = &["app-server"];
 pub const CLIENT: &str = "termos_harness";
 
 /// What a session is to be like.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Wanted {
     pub prompt: String,
     pub model: Option<String>,
@@ -48,7 +48,6 @@ enum Sent {
     Interrupt,
 }
 
-#[derive(Debug)]
 pub struct Talk {
     wanted: Wanted,
     next: u64,
@@ -65,7 +64,7 @@ pub struct Talk {
     /// Requests of Codex's that wait for the user: their ids.
     open: BTreeMap<String, Value>,
     /// The files of a change and what changes in them, by the change's id.
-    changes: BTreeMap<String, Vec<(String, String)>>,
+    changes: BTreeMap<String, Vec<Change>>,
     text: String,
     stopping: bool,
     over: bool,
@@ -235,7 +234,7 @@ impl Talk {
     fn answered(&mut self, what: &Sent, v: &Value, step: &mut Step) {
         let error = v.get("error").map(|e| {
             let said = e["message"].as_str().unwrap_or("it refused");
-            one_line(said, 300)
+            masked_line(said, 300)
         });
         match (what, error) {
             (Sent::Initialize, None) => {
@@ -264,6 +263,7 @@ impl Talk {
             // begins a new one.
             (Sent::Thread, Some(why)) if self.wanted.resume.is_some() => {
                 step.events.push(Event::Failed(why));
+                step.lost = true;
                 self.end(step);
             }
             (Sent::Thread, Some(why)) => self.cannot(why, step),
@@ -415,7 +415,7 @@ impl Talk {
                 let said = p["message"].as_str().or_else(|| p["summary"].as_str());
                 step.events.extend(said.map(|m| Event::Tool {
                     name: "warning".into(),
-                    detail: one_line(m, 200),
+                    detail: masked_line(m, 200),
                 }));
             }
             _ => {}
@@ -426,7 +426,7 @@ impl Talk {
         let of = |k: &str| item[k].as_str().unwrap_or_default();
         let tool = |name: &str, detail: &str| Event::Tool {
             name: name.to_owned(),
-            detail: one_line(detail, 100),
+            detail: masked_line(detail, 100),
         };
         let event = match (of("type"), done) {
             ("userMessage", true) => {
@@ -448,8 +448,7 @@ impl Talk {
             ("commandExecution", false) => tool("command", of("command")),
             ("fileChange", false) => {
                 let all = item["changes"].as_array().into_iter().flatten();
-                let part = |c: &Value, k: &str| c[k].as_str().unwrap_or_default().to_owned();
-                let files = all.map(|c| (part(c, "path"), part(c, "diff"))).collect();
+                let files = all.map(Change::of).collect();
                 if self.changes.len() >= CHANGES {
                     self.changes.pop_first();
                 }
@@ -458,7 +457,7 @@ impl Talk {
             }
             ("fileChange", true) => {
                 let files = self.changes.remove(of("id")).unwrap_or_default();
-                let names: Vec<&str> = files.iter().map(|(f, _)| f.as_str()).collect();
+                let names: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
                 tool("edit", &names.join(", "))
             }
             ("mcpToolCall", false) => tool("mcp tool call", of("tool")),
@@ -511,19 +510,12 @@ fn name_of(id: MessageId) -> String {
 /// What it would run, `None` when that is not all of it.
 fn command(p: &Value) -> Option<Shown> {
     // Another kind (what is typed into a running program) shows less than it
-    // does.
+    // does. And one that wants the network names the host, not the command.
     if p["kind"].as_str().is_some_and(|k| k != "command") {
         return None;
     }
     let text = p["command"].as_str().filter(|c| !c.trim().is_empty())?;
     let mut more = vec![("runs outside of Codex's sandbox".to_owned(), String::new())];
-    if let Some(host) = p["networkApprovalContext"].as_object() {
-        let host = host.get("host").and_then(Value::as_str).unwrap_or("?");
-        more.push((
-            "reaches the network, says Codex".to_owned(),
-            host.to_owned(),
-        ));
-    }
     if let Some(why) = p["reason"].as_str().filter(|r| !r.trim().is_empty()) {
         more.push(("the agent says why".to_owned(), why.to_owned()));
     }
@@ -536,24 +528,85 @@ fn command(p: &Value) -> Option<Shown> {
     })
 }
 
+/// One file of a change.
+struct Change {
+    path: String,
+    diff: String,
+    kind: Option<Kind>,
+}
+
+enum Kind {
+    Create,
+    Delete,
+    Change,
+    MoveTo(String),
+}
+
+impl Change {
+    fn of(c: &Value) -> Self {
+        let part = |k: &str| c[k].as_str().unwrap_or_default().to_owned();
+        let to = |k: &str| str_of(&c["kind"], k).map(str::to_owned);
+        Self {
+            path: part("path"),
+            diff: part("diff"),
+            kind: match c["kind"]["type"].as_str() {
+                Some("add") => Some(Kind::Create),
+                Some("delete") => Some(Kind::Delete),
+                Some("update") => Some(
+                    to("/move_path")
+                        .or_else(|| to("/movePath"))
+                        .map_or(Kind::Change, Kind::MoveTo),
+                ),
+                _ => None,
+            },
+        }
+    }
+
+    /// What it does to the file; `None`: nobody could tell.
+    fn shown(&self) -> Option<String> {
+        let (path, diff) = (&self.path, &self.diff);
+        if path.is_empty() {
+            return None;
+        }
+        // Its text alone looks the same whether it comes or goes.
+        let each = |sign: char| {
+            let lines = diff.lines().map(|l| format!("\n{sign} {l}"));
+            lines.collect::<String>()
+        };
+        Some(match self.kind.as_ref()? {
+            Kind::Create => format!("create {path}{}", each('+')),
+            Kind::Delete => format!("DELETE {path}{}", each('-')),
+            Kind::Change if diff.is_empty() => return None,
+            Kind::Change => format!("change {path}\n{diff}"),
+            Kind::MoveTo(to) => format!("move {path}\nto {to}\n{diff}"),
+        })
+    }
+}
+
 /// A change that its sandbox does not allow. `None`: nobody could see all of what
 /// a yes means.
-fn change(files: &[(String, String)], p: &Value) -> Option<Shown> {
+fn change(files: &[Change], p: &Value) -> Option<Shown> {
     // A whole folder from then on, not this change.
     let more_than_this = p["grantRoot"].is_string();
-    let seen = |(file, diff): &(String, String)| !file.is_empty() && !diff.is_empty();
-    if more_than_this || files.is_empty() || !files.iter().all(seen) {
-        return None;
-    }
+    let all: Option<Vec<String>> = files.iter().map(Change::shown).collect();
+    let all = all.filter(|a| !a.is_empty() && !more_than_this)?;
     let mut more = vec![("outside of what Codex may change".to_owned(), String::new())];
     if let Some(why) = p["reason"].as_str().filter(|r| !r.trim().is_empty()) {
         more.push(("the agent says why".to_owned(), why.to_owned()));
     }
-    let all = files
-        .iter()
-        .map(|(file, diff)| format!("change {file}\n{diff}"));
     Some(Shown {
-        text: all.collect::<Vec<_>>().join("\n"),
+        text: all.join("\n"),
         more,
     })
+}
+
+/// Prompts, the user's messages and what an agent wrote: for no log.
+impl std::fmt::Debug for Talk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Talk")
+            .field("thread", &self.thread)
+            .field("turn", &self.turn)
+            .field("over", &self.over)
+            .finish_non_exhaustive()
+    }
 }

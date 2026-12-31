@@ -5,6 +5,7 @@ and does what `script` beside it says, a word in each line:
   say TEXT       its answer; the turn ends
   work SECONDS   a tool that runs so long
   ask COMMAND    asks for a command; "yes" or "no" goes into the answer
+  no-asker       has nobody to ask, and ends (Claude Code)
   die SECONDS    ends after so long, without a word
   hang           reads no more, and does not end
 Messages that come meanwhile are read after the tool, as the real ones do. All that
@@ -108,6 +109,10 @@ class Codex:
         out({"id": v["id"], "result": {"userAgent": "x"}})
         assert got.get()["method"] == "initialized"
         v = got.get()
+        if v["method"] == "thread/resume":
+            out({"id": v["id"], "error": {"code": -32600, "message": "no rollout found for thread id gone"}})
+            got.get()
+            sys.exit()
         out({"id": v["id"], "result": {"thread": {"id": "t-1"}, "model": "fixture", "approvalsReviewer": "user"}})
         return self.read(got.get())
 
@@ -156,6 +161,10 @@ while True:
             heard.append(cli.read(m))
     elif word == "ask":
         asked.append("yes" if cli.ask(rest) else "no")
+    elif word == "no-asker":
+        cli.result("MCP tool (passed via --permission-prompt-tool) not found.", error=True)
+        got.get()
+        os._exit(1)
     elif word == "die":
         time.sleep(float(rest))
         sys.stdout.flush()

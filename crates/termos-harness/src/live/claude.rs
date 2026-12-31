@@ -15,15 +15,30 @@ use crate::events::{self, Event};
 /// The options that make it listen.
 pub const LISTENS: &[&str] = &["--input-format", "stream-json", "--replay-user-messages"];
 
-#[derive(Debug)]
 pub struct Talk {
     prompt: String,
     /// Sent and not read yet: the message's own id there. The prompt has none
     /// of ours.
     waiting: Vec<(String, Option<MessageId>)>,
+    /// The turns that ended while one of the user's messages was not read.
+    unread: usize,
     /// Its input has ended.
     over: bool,
     stopping: bool,
+}
+
+/// How many turns may end before a message of the user's comes back: the one at
+/// work, and the one that it should have begun.
+const MOST_UNREAD: usize = 1;
+
+/// The task and the user's messages: for no log.
+impl std::fmt::Debug for Talk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Talk")
+            .field("waiting", &self.waiting.len())
+            .field("over", &self.over)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Talk {
@@ -31,6 +46,7 @@ impl Talk {
         Self {
             prompt,
             waiting: Vec::new(),
+            unread: 0,
             over: false,
             stopping: false,
         }
@@ -77,6 +93,7 @@ impl Talk {
             let name = v["uuid"].as_str().unwrap_or_default();
             if let Some(at) = self.waiting.iter().position(|(n, _)| n == name) {
                 step.read.extend(self.waiting.remove(at).1);
+                self.unread = 0;
             }
             return step;
         }
@@ -86,7 +103,15 @@ impl Talk {
             // Of an interrupted one it does not read what is left. Nor does one
             // that failed before it read anything: another turn would fail too.
             let failed = |e: &Event| matches!(e, Event::Result { error: true, .. });
-            self.over = self.stopping || self.waiting.is_empty() || step.events.iter().any(failed);
+            // It has answered its task, so it has read it, whether it says so or
+            // not. One that no longer says what it reads must not be waited for:
+            // of the user's messages it had another turn.
+            self.waiting.retain(|(_, id)| id.is_some());
+            self.unread += 1;
+            self.over = self.stopping
+                || self.waiting.is_empty()
+                || self.unread > MOST_UNREAD
+                || step.events.iter().any(failed);
             step.over = self.over;
         }
         step
@@ -147,6 +172,20 @@ mod tests {
         let step = t.line(RESULT);
         assert!(step.over && step.events.len() == 1);
         assert!(t.say(8, "too late").is_empty());
+    }
+
+    /// One that no longer says what it reads: its input ends all the same.
+    #[test]
+    fn it_ends_without_the_echo_too() {
+        let mut t = Talk::new("the task".into());
+        t.begin();
+        assert!(t.line(RESULT).over);
+        let mut t = Talk::new("the task".into());
+        t.begin();
+        t.say(1, "more");
+        assert!(!t.line(RESULT).over, "it can come in the next turn");
+        assert!(t.line(RESULT).over);
+        assert!(!format!("{t:?}").contains("more"));
     }
 
     #[test]

@@ -6,15 +6,18 @@
 use std::path::Path;
 
 use termos_ai::redact::Redactor;
+use termos_core::git;
 
 use super::TaskView;
-use crate::events::one_line;
+use crate::events::{masked_line, one_line};
 
 /// The most of it, in characters. The task itself matters more.
 const MOST: usize = 6000;
 /// The last things that it did.
 const STEPS: usize = 15;
 const FILES: usize = 40;
+/// The most that is read of what git says, in bytes.
+const MOST_NAMES: u64 = 256 * 1024;
 
 /// `who` began with `t` in `folder` and stopped: `why`. `None` when it did not
 /// come to anything, so there is nothing to tell.
@@ -31,23 +34,15 @@ pub(super) fn text(t: &TaskView, who: &str, why: &str, folder: &Path) -> Option<
         .filter(did)
         .map(|l| l.trim())
         .collect();
-    if steps.is_empty() && changed.is_empty() {
+    let said = said(t);
+    if steps.is_empty() && changed.is_empty() && said.is_none() {
         return None;
     }
     let mut out = format!(
         "Another agent ({who}) began with this task and stopped before it was done: {}.\n",
-        one_line(why, 300)
+        masked_line(why, 300)
     );
-    let said: Vec<String> = t
-        .told
-        .iter()
-        .filter(|m| m.read)
-        .map(|m| format!("> {}\n", m.text.replace('\n', "\n> ")))
-        .collect();
-    if !said.is_empty() {
-        out += "\nThe user told it, and means you as well:\n";
-        out.extend(said);
-    }
+    out.extend(said);
     if !changed.is_empty() {
         out += "\nThese files in your folder are changed and not committed, by it or by whoever worked before:\n";
         for f in changed.iter().take(FILES) {
@@ -71,26 +66,43 @@ pub(super) fn text(t: &TaskView, who: &str, why: &str, folder: &Path) -> Option<
     })
 }
 
+/// What the user told an agent at work on `t` and it read: whoever goes on, or
+/// does the task again, has to know it, too.
+pub(super) fn said(t: &TaskView) -> Option<String> {
+    let read = t.told.iter().filter(|m| m.read);
+    let all: String = read
+        .map(|m| {
+            let text = Redactor::new().text(&m.text);
+            format!("> {}\n", text.replace('\n', "\n> "))
+        })
+        .collect();
+    (!all.is_empty()).then(|| {
+        format!("\nThe user told the agent that worked on this, and means you as well:\n{all}")
+    })
+}
+
 /// The files that git says are changed there; none where it is no repository.
+/// An agent writes in that folder: nothing that it names may run
+/// ([`git::look`]).
 fn changed(folder: &Path) -> Vec<String> {
-    let mut git = std::process::Command::new("git");
+    let Some(git::Look { mut git, .. }) = git::look(folder) else {
+        return Vec::new();
+    };
     // `-z`: a name can have anything in it.
-    git.arg("-C").arg(folder);
     git.args([
-        "--no-optional-locks",
         "status",
         "--porcelain",
         "-z",
         "--no-renames",
+        git::NO_SUBMODULES,
     ]);
-    let limit = std::time::Duration::from_secs(10);
-    let Ok(out) = termos_devkit::cli_agents::output_within(git, limit) else {
+    let Ok(said) = git::run(git, Some(MOST_NAMES)) else {
         return Vec::new();
     };
-    if !out.status.success() {
+    if !said.status.success() {
         return Vec::new();
     }
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let text = String::from_utf8_lossy(&said.out).into_owned();
     let names = text.split('\0').filter_map(|l| l.get(3..));
     names.map(|n| one_line(n, 200)).collect()
 }
@@ -152,6 +164,47 @@ mod tests {
             "{got}"
         );
         assert!(!got.contains("command old") && !got.contains("files in your folder"));
+    }
+
+    /// An agent can write in the folder: git must run nothing that is named there.
+    #[test]
+    #[cfg(unix)]
+    fn nothing_of_the_folder_runs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            c.arg("-C").arg(dir.path()).args(args);
+            assert!(c.status().expect("git").success(), "{args:?}");
+        };
+        let ran = dir.path().join("ran");
+        let runs = format!("touch '{}'; false", ran.display());
+        git(&["init", "-q"]);
+        for key in ["core.fsmonitor", "filter.x.clean", "filter.x.process"] {
+            git(&["config", key, &runs]);
+        }
+        std::fs::write(dir.path().join(".gitattributes"), "* filter=x\n").expect("write");
+        std::fs::write(dir.path().join("a"), "x").expect("write");
+        let got = text(&view(&[]), "x", "y", dir.path()).expect("some");
+        assert!(got.contains("- a\n"), "{got}");
+        assert!(!ran.exists());
+    }
+
+    /// Also when nothing else came of it.
+    #[test]
+    fn what_the_user_said_goes_along_in_any_case() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut t = view(&["→ Codex CLI"]);
+        assert_eq!(said(&t), None);
+        t.told.push(Told {
+            id: 1,
+            text: "my key is ghp_abcdefghijklmnopqrstuvwxyz0123456789".into(),
+            read: true,
+        });
+        let got = text(&t, "Codex CLI", "limit", dir.path()).expect("some");
+        assert!(
+            got.contains("> my key is ") && !got.contains("ghp_abc"),
+            "{got}"
+        );
     }
 
     #[test]

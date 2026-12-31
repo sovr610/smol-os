@@ -2546,6 +2546,17 @@ rewrite history.
 - **Alternatives:** Anthropic's Agent SDK (its terms, D-111); Claude Code's `PermissionRequest` hook (would need the user's settings or a second set, and is not told when nobody waits any more); an HTTP server on this computer for the questions (any program could reach it); answers in the harness window, too (what guards an answer would be there twice); questions that wait for ever; a yes "for this task" (nobody can see what it would cover).
 - **Known limits:** An API model cannot be told anything while it works. In a terminal (`termos harness run`) nothing is asked. A yes to a download does not open an address: `claude-hosts` does. On Windows, where Codex's sandbox is not set up, it asks before each command. The interrupt of Claude Code is not documented for the program; when it stops working, the stop only takes longer. Nobody has tried it with an account signed in.
 
+## D-178: M12e: what the attack on the live connections changed
+- **Status:** Accepted · 2026-12-31 · adds to D-177
+- **Context:** Somebody who had not written it attacked the live connections before the review.
+- **Decision:**
+  - **A question about a file says what happens to it:** create, DELETE, change or move, with the removed or new lines marked. A kind that TermOS does not know is refused without a question. So is what Codex asks for the network, as it names only the host and not the command.
+  - **Done is only what ends with an answer.** A task whose time ends while it works on a message that came after its first answer has failed; its half work is not merged as done.
+  - **Text of an agent is masked before it is cut,** as half a key is not known as one.
+  - **What the user told a task stays with it** when it moves on, when it is done again after a merge conflict, and when its session is lost.
+  - **A lost session is not a CLI that cannot be talked with,** and one that finds nobody to ask goes on in its session without questions.
+  - **A CLI that no longer says what it has read is ended** after one more turn, instead of at the task's time limit.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

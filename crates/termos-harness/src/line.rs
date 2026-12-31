@@ -73,6 +73,8 @@ struct State {
 struct Inner {
     state: Mutex<State>,
     new: Notify,
+    /// No question is open any more.
+    none_open: Notify,
     /// How long a question is open; `None`: none is put.
     limit: Option<Duration>,
 }
@@ -103,6 +105,7 @@ impl Drop for Open<'_> {
             && let Some(since) = s.since.take()
         {
             s.waited += since.elapsed();
+            self.line.0.none_open.notify_waiters();
         }
         drop(s);
         (self.show)(Progress::Settled(self.id));
@@ -115,6 +118,7 @@ impl Line {
         Self(Arc::new(Inner {
             state: Mutex::default(),
             new: Notify::new(),
+            none_open: Notify::new(),
             limit: limit.filter(|l| !l.is_zero()),
         }))
     }
@@ -180,6 +184,20 @@ impl Line {
     pub fn waited(&self) -> Duration {
         let s = self.state();
         s.waited + s.since.map_or(Duration::ZERO, |t| t.elapsed())
+    }
+
+    /// Ends as soon as no question is open.
+    pub async fn is_answered(&self) {
+        loop {
+            let none = self.0.none_open.notified();
+            tokio::pin!(none);
+            // Before the look: what ends in between is not missed.
+            none.as_mut().enable();
+            if self.state().since.is_none() {
+                return;
+            }
+            none.await;
+        }
     }
 
     /// Puts a question and waits for its answer. When this is dropped, the
@@ -294,6 +312,20 @@ mod tests {
             Settled::NotAsked(NEVER)
         );
         assert!(all.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_waits_for_an_answer_is_told_when_there_is_none_open() {
+        let line = Line::new(Some(Duration::from_secs(60)));
+        line.is_answered().await;
+        let (_, show) = seen();
+        let s = shown("ls");
+        let began = tokio::time::Instant::now();
+        let (_, ()) = tokio::join!(line.ask(Some(&s), &show), async {
+            tokio::task::yield_now().await;
+            line.is_answered().await;
+            assert_eq!(began.elapsed(), Duration::from_secs(60));
+        });
     }
 
     #[tokio::test]

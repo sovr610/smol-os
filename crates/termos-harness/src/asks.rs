@@ -32,6 +32,8 @@ const SERVER: &str = "permission";
 
 /// The longest request. What is longer nobody could read.
 const LONGEST: u64 = 4 * termos_core::agents::LONGEST as u64;
+/// How long a request may take to be there. It is written at once.
+const TO_ASK: std::time::Duration = std::time::Duration::from_secs(5);
 /// Requests at the same time: one for each of its agents is enough.
 const AT_ONCE: usize = 16;
 
@@ -111,8 +113,11 @@ async fn one(stream: LocalStream, line: &Line, show: &Show, about: &[(String, St
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let mut text = Vec::new();
-    let got = (&mut read).take(LONGEST).read_until(b'\n', &mut text).await;
-    if got.is_err() || text.is_empty() {
+    // Whoever only holds the line must not keep others from asking.
+    let got = tokio::time::timeout(TO_ASK, async {
+        (&mut read).take(LONGEST).read_until(b'\n', &mut text).await
+    });
+    if !matches!(got.await, Ok(Ok(n)) if n > 0) {
         return;
     }
     let whole = text.ends_with(b"\n");
@@ -303,6 +308,37 @@ mod tests {
         ] {
             assert_eq!(shown(tool, input(i), &about), None, "{tool}");
         }
+    }
+
+    /// Programs in the sandbox that take every place and say nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_line_cannot_be_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = |n: &str| dir.path().join(n);
+        let paths = Paths {
+            config_dir: at("c"),
+            state_dir: at("s"),
+            runtime_dir: at("r"),
+            data_dir: at("d"),
+        };
+        let line = Line::new(Some(Duration::from_secs(60)));
+        let l = line.clone();
+        let show: Show = Arc::new(move |p| {
+            if let Progress::Asks(q) = p {
+                l.reply(q.id(), true);
+            }
+        });
+        let door = Door::open(&paths).expect("door");
+        let endpoint = door.endpoint().to_owned();
+        let _served = door.serve(line, show, Vec::new());
+        let mut held = Vec::new();
+        for _ in 0..AT_ONCE {
+            held.push(LocalStream::connect(&endpoint).await.expect("connect"));
+        }
+        let ask = json!({ "tool_name": "Bash", "input": { "command": "ls" } });
+        let answer = tokio::time::timeout(3 * TO_ASK, decide(&endpoint, &ask)).await;
+        assert_eq!(answer.expect("in time")["behavior"], "allow");
     }
 
     /// From the helper's end to the user's answer, and back.

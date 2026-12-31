@@ -778,8 +778,8 @@ async fn with_cli(
         rules = as_text(&found.rules);
         why_not.into_iter().for_each(note);
     }
-    let mut resume = a.resume.as_ref();
-    if let Some(r) = resume.filter(|r| !is_session(&r.session)) {
+    let mut resume = a.resume.clone();
+    if let Some(r) = resume.as_ref().filter(|r| !is_session(&r.session)) {
         note(new_session(&format!("{:?} is no session's id", r.session)));
         resume = None;
     }
@@ -804,6 +804,10 @@ async fn with_cli(
         }
     }
     let mut tried_without = false;
+    // It goes on with the work of a run here: with these words, and what that
+    // used.
+    let mut goes_on: Option<&str> = None;
+    let mut here = Outcome::default();
     let mut asks_it = a.line.as_ref().is_some_and(Line::asks);
     let mut ran = loop {
         let live = matches!(talks, Talks::Yes);
@@ -823,7 +827,7 @@ async fn with_cli(
             door: door.as_ref().map(|d| d.endpoint().to_owned()),
             ..a.clone()
         };
-        let id = resume.map(|r| r.session.as_str());
+        let id = resume.as_ref().map(|r| r.session.as_str());
         let settings = how.as_ref().and_then(|h| h.settings.as_deref());
         // For each run anew: what it hides can have changed.
         let mut around = match in_box {
@@ -843,7 +847,7 @@ async fn with_cli(
         }
         let trusted = a.trusted && how.as_ref().is_none_or(|h| h.project_settings);
         let prompt = if resume.is_some() {
-            a.prompt.clone()
+            goes_on.map_or_else(|| a.prompt.clone(), str::to_owned)
         } else {
             let left_out = if trusted { "" } else { rules.as_str() };
             whole_prompt(a, left_out, settings.is_some(), around.as_ref())
@@ -950,6 +954,35 @@ async fn with_cli(
             in_box = InBox::No;
             continue;
         }
+        // It could not ask. First of all, as it can say so before it begins, and
+        // in the middle of its work.
+        if a.door.is_some() && !ran.out.ok && !ran.cut && ran.out.text.contains(NO_ASKER) {
+            note(format!(
+                "it cannot ask you, and refuses what you have not allowed ({})",
+                events::masked_line(&ran.out.text, 200)
+            ));
+            asks_it = false;
+            if let Some(session) = ran.out.session.clone().filter(|_| ran.worked) {
+                // What it has done is there.
+                let (tokens, cost) = resume
+                    .as_ref()
+                    .map(|r| (r.tokens, r.cost))
+                    .unwrap_or_default();
+                let mut all = tokens;
+                all.add(ran.out.tokens);
+                let instead = resume.as_ref().map(|r| r.instead.clone());
+                resume = Some(Resume {
+                    session,
+                    account: program.account.clone(),
+                    tokens: all,
+                    cost: ran.out.estimate.or(cost),
+                    instead: instead.unwrap_or_else(|| a.prompt.clone()),
+                });
+                goes_on = Some(GO_ON);
+                here.add(&ran.out);
+            }
+            continue;
+        }
         // Before the box is given up: to be talked with is less than to be held.
         if let Some(why) = ran.not_heard(live).filter(|_| !tried_without) {
             // Whether it was for that, the run without tells; once.
@@ -958,7 +991,7 @@ async fn with_cli(
             continue;
         }
         if let Talks::Tell(why) = &talks {
-            if ran.began {
+            if ran.began && !ran.other_session {
                 note(not_heard(&format!("this version does not do that ({why})")));
                 never_heard(program);
                 talks = Talks::No;
@@ -966,18 +999,10 @@ async fn with_cli(
                 talks = Talks::Yes;
             }
         }
-        if live && asks_it && ran.nothing_done() && ran.out.text.contains(NO_ASKER) {
-            note(format!(
-                "it cannot ask you, and refuses what you have not allowed ({})",
-                events::one_line(&ran.out.text, 200)
-            ));
-            asks_it = false;
-            continue;
-        }
         if is_boxed && ran.began_nothing() {
             let why = format!(
                 "Claude Code did not start in it ({})",
-                events::one_line(&ran.out.text, 200)
+                events::masked_line(&ran.out.text, 200)
             );
             if let Some(text) = cannot(&why) {
                 ran.out.text = text;
@@ -1045,6 +1070,9 @@ async fn with_cli(
                 &ran.out.text
             }));
             resume = None;
+            goes_on = None;
+            // Of a new one it is not known yet.
+            tried_without = false;
             if matches!(in_box, InBox::Tell(_)) {
                 // It failed for the session, without the box as well.
                 in_box = InBox::Yes { failed: 0 };
@@ -1053,7 +1081,10 @@ async fn with_cli(
         }
         break ran;
     };
-    let earlier = resume.map(|r| (r.tokens, r.cost)).unwrap_or_default();
+    let earlier = resume
+        .as_ref()
+        .map(|r| (r.tokens, r.cost))
+        .unwrap_or_default();
     if claude {
         // Tokens are of this run, the estimate is of the whole session.
         ran.out.session_tokens = earlier.0;
@@ -1065,8 +1096,11 @@ async fn with_cli(
         ran.out.session_tokens = total;
     }
     if ran.out.session.is_none() {
-        ran.out.session = resume.map(|r| r.session.clone());
+        ran.out.session = resume.as_ref().map(|r| r.session.clone());
     }
+    // What runs before this one used, whose work it went on with.
+    ran.out.tokens.add(here.tokens);
+    ran.out.denied.splice(0..0, here.denied);
     if let Some(before) = before {
         let project = a.project.clone();
         let gone = aside(move || claude_sandbox::remove_placeholders(&project, &before)).await;
@@ -1078,6 +1112,9 @@ async fn with_cli(
     }
     ran.out
 }
+
+/// To a session that ended in the middle, as it could not ask.
+const GO_ON: &str = "Go on with your task from where you were. What you just asked for is not allowed here: go on without it, and say at the end what is missing.";
 
 /// Whether the next run of a CLI is talked with while it works.
 enum Talks {
@@ -1162,7 +1199,7 @@ fn not_without(why: &str, stays: &str) -> String {
 fn new_session(why: &str) -> String {
     format!(
         "its earlier session cannot be continued ({}): a new one",
-        events::one_line(why, 200)
+        events::masked_line(why, 200)
     )
 }
 
@@ -1192,15 +1229,18 @@ struct Ran {
     errors: Vec<String>,
     /// It does not speak what [`Talk`] does: why.
     cannot: Option<String>,
+    /// The session it was to go on in is not there.
+    lost: bool,
 }
 
 impl Ran {
     /// Why a run that was to be talked with did not begin, if it did not.
     fn not_heard(&self, live: bool) -> Option<String> {
-        let nothing = live && (self.cannot.is_some() || self.began_nothing());
+        // A session that is not there is another matter.
+        let nothing = live && !self.lost && (self.cannot.is_some() || self.began_nothing());
         nothing.then(|| {
             let why = self.cannot.as_ref().unwrap_or(&self.out.text);
-            events::one_line(why, 200)
+            events::masked_line(why, 200)
         })
     }
 
@@ -1376,6 +1416,8 @@ async fn run_cli(
     // Claude Code's results, one for each turn, and whether it failed.
     let mut results: Vec<(String, bool)> = Vec::new();
     let mut completed = false;
+    // Whether it does something after its last answer.
+    let mut goes_on = false;
     let mut problem: Option<Failure> = None;
     let mut failures: Vec<String> = Vec::new();
     // Commands that Claude Code's sandbox did not start for.
@@ -1412,6 +1454,7 @@ async fn run_cli(
                         }
                     }
                     for id in step.read {
+                        goes_on = true;
                         unread.retain(|(i, _)| *i != id);
                         progress(Progress::Read(id));
                     }
@@ -1427,6 +1470,7 @@ async fn run_cli(
                         progress(Progress::Listens(false));
                     }
                     ran.cannot = step.cannot.or(ran.cannot);
+                    ran.lost |= step.lost;
                     for e in step.events {
                         match e {
                             Event::Started { session, .. } => {
@@ -1448,11 +1492,13 @@ async fn run_cli(
                             }
                             Event::Text(t) => {
                                 ran.worked = true;
-                                progress(Progress::Text(events::one_line(&t, 200)));
+                                goes_on = true;
+                                progress(Progress::Text(events::masked_line(&t, 200)));
                                 last_text = t;
                             }
                             Event::Tool { name, detail } => {
                                 ran.worked |= name != "warning";
+                                goes_on |= name != "warning";
                                 progress(Progress::Tool { name, detail });
                             }
                             // The last one has the others in it.
@@ -1463,6 +1509,7 @@ async fn run_cli(
                                 out.estimate = cost.or(out.estimate);
                                 out.denied.extend(denied);
                                 results.push((text, error));
+                                goes_on = false;
                             }
                             Event::NoCommand(why) => refused.push(why),
                             // Without the box it is not TermOS's to say.
@@ -1520,6 +1567,10 @@ async fn run_cli(
             let ends = async {
                 while let Ok(Some(line)) = lines.next_line().await {
                     let step = talk.line(&line);
+                    // The turn can have begun only now: the interrupt goes to it.
+                    for text in step.send {
+                        let _ = input.send(text);
+                    }
                     for e in step.events {
                         match e {
                             Event::Usage(t) => ran.total = Some(t),
@@ -1592,7 +1643,7 @@ async fn run_cli(
         ran.cut = true;
         // It answered, and only something it left running (a dev server)
         // kept it open.
-        if why == "timed out" && !out.answers.is_empty() {
+        if why == "timed out" && !out.answers.is_empty() && !goes_on {
             progress(Progress::Text(
                 "it was done; what it left running was stopped".into(),
             ));
@@ -1691,6 +1742,9 @@ async fn time_is_over(a: &Attempt) {
     let mut end = began + a.timeout;
     loop {
         tokio::time::sleep_until(end).await;
+        if let Some(l) = &a.line {
+            l.is_answered().await;
+        }
         let new = began + a.timeout + waited().saturating_sub(before);
         if new <= end {
             return;

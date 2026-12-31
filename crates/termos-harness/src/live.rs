@@ -54,7 +54,7 @@ impl Shown {
 }
 
 /// What came of a line.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Default, PartialEq)]
 pub struct Step {
     pub events: Vec<Event>,
     /// Lines to write to it.
@@ -68,15 +68,41 @@ pub struct Step {
     pub over: bool,
     /// It does not speak this: why. Nothing was done.
     pub cannot: Option<String>,
+    /// The session to go on in is not there. It speaks, but not of that.
+    pub lost: bool,
+}
+
+/// It has what is sent, the user's words among it: for no log.
+impl std::fmt::Debug for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Step")
+            .field("events", &self.events.len())
+            .field("sends", &self.send.len())
+            .field("wishes", &self.wishes)
+            .field("read", &self.read)
+            .field("over", &self.over)
+            .field("cannot", &self.cannot)
+            .field("lost", &self.lost)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One conversation with a CLI.
-#[derive(Debug)]
 pub enum Talk {
     /// The text, and how its lines are read.
     Once(String, fn(&str) -> Vec<Event>),
     Claude(claude::Talk),
     Codex(Box<codex::Talk>),
+}
+
+impl std::fmt::Debug for Talk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Once(..) => "Once",
+            Self::Claude(_) => "Claude",
+            Self::Codex(_) => "Codex",
+        })
+    }
 }
 
 impl Talk {

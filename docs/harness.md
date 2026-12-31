@@ -322,7 +322,9 @@ harness window). There you say **Allow** or **Deny**, to this one thing, this on
   or agent can.
 - **Read-only tasks** of Claude Code can ask to read a page on the web; those of Codex ask
   nothing.
-- **What cannot be shown whole** is refused without a question.
+- **For a file** it says what happens to it: create, DELETE, change or move.
+- **What cannot be shown whole** is refused without a question. That is also so when Codex
+  asks for the network, as it does not say for which command.
 - `termos harness run` in a terminal has no command center: there nothing is asked, and
   the rest is refused as before.
 

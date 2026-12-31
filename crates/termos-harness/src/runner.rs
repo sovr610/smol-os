@@ -1872,6 +1872,14 @@ struct TreeRun<'a> {
     go_on: Option<&'a Author>,
 }
 
+impl TreeRun<'_> {
+    /// What the user said meanwhile, for a conversation that begins anew.
+    fn said(&self) -> String {
+        let said = self.shared.read(|v| handover::said(&v.tasks[self.index]));
+        said.flatten().unwrap_or_default()
+    }
+}
+
 /// The agent that did a task's work, to go on with it.
 #[derive(Debug, Clone)]
 struct Author {
@@ -1984,7 +1992,8 @@ async fn rounds(
         note(format!("→ back to {}", author.choice.describe()));
         let message = checked::send_back(&failing, round, most);
         let instead = format!(
-            "{prompt}\n\nAnother agent has done this already, in the folder you are in. {message}"
+            "{prompt}\n\nAnother agent has done this already, in the folder you are in. {message}\n{}",
+            r.said()
         );
         let go = Go {
             index: Some(r.index),
@@ -2102,7 +2111,7 @@ async fn run_in_tree(
             .unwrap_or_default()
             + &again;
         // All that a new conversation has to know.
-        let whole = task_prompt(r.goal, &wt.path, r.task, r.inputs) + &now;
+        let whole = task_prompt(r.goal, &wt.path, r.task, r.inputs) + &now + &r.said();
         let (mut out, choice) = match &author {
             Some(author) => {
                 note(format!("→ {}", author.choice.describe()));
