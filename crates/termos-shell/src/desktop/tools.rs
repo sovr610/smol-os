@@ -953,7 +953,9 @@ impl Desktop {
             .take(40)
             .collect();
         let dir = self.recordings_dir();
-        let stamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
+        let stamp = jiff::ZonedDateTime::now()
+            .strftime("%Y%m%d-%H%M%S")
+            .to_string();
         let path = dir.join(format!("{slug}-{stamp}.cast"));
         let opened = termos_core::paths::ensure_private_dir(&dir).and_then(|()| {
             let mut o = std::fs::OpenOptions::new();

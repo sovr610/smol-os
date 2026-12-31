@@ -77,13 +77,26 @@ pub(crate) enum Body<'a> {
     Link(&'a Path),
 }
 
+/// Hashes all of `from`.
+pub(crate) fn feed(h: &mut impl sha2::Digest, mut from: impl Read) -> io::Result<()> {
+    let mut buf = [0; 16 * 1024];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => h.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Git's id of a file with this content, by the kind of id `like` is.
 pub(crate) fn blob_id(len: u64, from: impl Read, like: &str) -> io::Result<String> {
     use sha2::Digest as _;
-    fn hashed<D: sha2::Digest + io::Write>(len: u64, mut from: impl Read) -> io::Result<String> {
+    fn hashed<D: sha2::Digest>(len: u64, from: impl Read) -> io::Result<String> {
         let mut h = D::new();
-        write!(h, "blob {len}\0")?;
-        io::copy(&mut from, &mut h)?;
+        h.update(format!("blob {len}\0"));
+        feed(&mut h, from)?;
         Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
     if like.len() == sha2::Sha256::output_size() * 2 {

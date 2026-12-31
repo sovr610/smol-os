@@ -4,7 +4,7 @@
 
 use jiff::civil::{Date, Time, Weekday};
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, ToSpan as _, Zoned};
+use jiff::{Timestamp, ToSpan as _, ZonedDateTime};
 
 use crate::kept::{Start, is_id};
 
@@ -15,7 +15,7 @@ pub const HOW: &str = "a time is 22:30, `in 2h`, `tomorrow 9:00`, `mon 9:00` or 
 const MOST_DAYS: i64 = 366;
 
 /// Reads `text`, as of `now`.
-pub fn parse(text: &str, now: &Zoned) -> Result<Start, String> {
+pub fn parse(text: &str, now: &ZonedDateTime) -> Result<Start, String> {
     let text = text.trim().to_lowercase();
     if text.is_empty() {
         return Ok(Start::Turn);
@@ -92,8 +92,12 @@ fn weekday(text: &str) -> Option<Weekday> {
     Some(one.1)
 }
 
-fn date(text: &str, now: &Zoned) -> Option<Zoned> {
-    let on = |d: Date, t: Time| d.to_datetime(t).to_zoned(now.time_zone().clone()).ok();
+fn date(text: &str, now: &ZonedDateTime) -> Option<ZonedDateTime> {
+    let on = |d: Date, t: Time| {
+        d.to_datetime(t)
+            .to_zoned_datetime(now.time_zone().clone())
+            .ok()
+    };
     let today = now.date();
     let Some((day, clock)) = text.rsplit_once(' ') else {
         // Today, or tomorrow when that has passed.
@@ -126,14 +130,14 @@ fn date(text: &str, now: &Zoned) -> Option<Zoned> {
 
 /// `at` as a person says it: `22:30`, `Mon 09:00`, `2027-01-04 09:00`.
 pub fn at(at: i64) -> String {
-    say(at, &Zoned::now())
+    say(at, &ZonedDateTime::now())
 }
 
-fn say(at: i64, now: &Zoned) -> String {
+fn say(at: i64, now: &ZonedDateTime) -> String {
     let Ok(at) = Timestamp::from_second(at) else {
         return "?".into();
     };
-    let at = at.to_zoned(now.time_zone().clone());
+    let at = at.to_zoned_datetime(now.time_zone().clone());
     let format = match at.date().since(now.date()).map(|s| s.get_days()) {
         Ok(0) => "%H:%M",
         Ok(1..=6) => "%a %H:%M",
@@ -144,7 +148,10 @@ fn say(at: i64, now: &Zoned) -> String {
 
 /// [`parse`] on this computer, now.
 pub fn read(text: &str) -> Result<Start, String> {
-    parse(text, &Timestamp::now().to_zoned(TimeZone::system()))
+    parse(
+        text,
+        &Timestamp::now().to_zoned_datetime(TimeZone::system()),
+    )
 }
 
 #[cfg(test)]
@@ -152,7 +159,7 @@ mod tests {
     use super::*;
 
     /// A Thursday.
-    fn now() -> Zoned {
+    fn now() -> ZonedDateTime {
         "2026-12-31T22:00:00+01:00[Europe/Berlin]"
             .parse()
             .expect("a time")

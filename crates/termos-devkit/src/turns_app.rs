@@ -141,8 +141,8 @@ pub fn when(ms: i64) -> String {
     let Ok(at) = jiff::Timestamp::from_millisecond(ms) else {
         return String::new();
     };
-    let at = at.to_zoned(zone.clone());
-    let today = jiff::Timestamp::now().to_zoned(zone).date();
+    let at = at.to_zoned_datetime(zone.clone());
+    let today = jiff::Timestamp::now().to_zoned_datetime(zone).date();
     if at.date() == today {
         at.strftime("%H:%M").to_string()
     } else {

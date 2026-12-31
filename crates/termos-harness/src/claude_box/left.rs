@@ -98,7 +98,8 @@ fn servers(v: &Value) -> Option<Value> {
 }
 
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    let hash = Sha256::digest(bytes);
+    hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Of where `file` leads, when it is a link.

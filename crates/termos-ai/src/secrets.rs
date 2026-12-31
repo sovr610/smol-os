@@ -738,6 +738,26 @@ pub(crate) mod tests {
         assert!(st.create(s("x")).is_err(), "never replaces a file");
     }
 
+    /// Written with age 0.11: what the user has stored must open for ever.
+    #[test]
+    fn a_file_of_an_older_termos_opens() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = include_bytes!("../tests/fixtures/secrets-age-0.11.age");
+        std::fs::write(dir.path().join("secrets.age"), old).expect("write");
+        let st = store(dir.path());
+        st.unlock(s("an old pass phrase")).expect("unlock");
+        let value = |st: &SecretStore| {
+            let v = st.get("fixture").expect("get");
+            v.expose_secret().to_owned()
+        };
+        assert_eq!(value(&st), "kept-since-0.11");
+        // And stays when another one is added.
+        st.set("new", s("1")).expect("set");
+        let again = store(dir.path());
+        again.unlock(s("an old pass phrase")).expect("unlock");
+        assert_eq!(value(&again), "kept-since-0.11");
+    }
+
     /// The server has the file open while a key is stored in a pane.
     #[test]
     fn a_key_stored_elsewhere_is_there_at_once_and_stays() {

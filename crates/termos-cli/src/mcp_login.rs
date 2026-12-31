@@ -362,7 +362,7 @@ fn day(seconds: u64) -> String {
     let at = i64::try_from(seconds).ok();
     let at = at.and_then(|s| jiff::Timestamp::from_second(s).ok());
     at.map(|t| {
-        let here = t.to_zoned(jiff::tz::TimeZone::system());
+        let here = t.to_zoned_datetime(jiff::tz::TimeZone::system());
         here.strftime("%Y-%m-%d %H:%M").to_string()
     })
     .unwrap_or_default()

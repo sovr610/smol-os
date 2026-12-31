@@ -36,7 +36,7 @@ pub struct Notifications {
 }
 
 fn local_time() -> String {
-    jiff::Zoned::now().strftime("%H:%M:%S").to_string()
+    jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string()
 }
 
 impl Notifications {

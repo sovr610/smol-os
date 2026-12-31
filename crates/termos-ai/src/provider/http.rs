@@ -102,7 +102,9 @@ impl Clients {
         #[cfg(feature = "tls")]
         {
             // Fails only if another provider is already installed,
-            // which is just as good.
+            // which is just as good. Deprecated for having no post-quantum
+            // key exchange; the other one has OpenSSL's license (D-183).
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
         let all = reqwest::Client::builder()

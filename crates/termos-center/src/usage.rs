@@ -80,7 +80,7 @@ impl std::fmt::Debug for UsageApp {
 fn day_start(now: i64, tz: &jiff::tz::TimeZone) -> i64 {
     jiff::Timestamp::from_second(now)
         .ok()
-        .and_then(|t| t.to_zoned(tz.clone()).start_of_day().ok())
+        .and_then(|t| t.to_zoned_datetime(tz.clone()).start_of_day().ok())
         .map_or(now - now.rem_euclid(86_400), |z| z.timestamp().as_second())
 }
 
@@ -225,7 +225,7 @@ impl UsageApp {
         let Ok(ts) = jiff::Timestamp::from_second(t) else {
             return String::new();
         };
-        let z = ts.to_zoned(self.tz.clone());
+        let z = ts.to_zoned_datetime(self.tz.clone());
         if (t - now).abs() < 20 * 3_600 {
             z.strftime("%H:%M").to_string()
         } else {

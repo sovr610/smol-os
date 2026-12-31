@@ -6,16 +6,16 @@
 //! watcher thread blocks in the OS (inotify/FSEvents), so it costs nothing
 //! while idle.
 //!
-//! inotify also reports a file being opened, which is not a change: only
-//! a new identity, size or modification time counts. (Otherwise anything
-//! reading the config, the server's own reload included, would trigger a
-//! reload again, every debounce period, for ever.)
+//! Not every event is a change: only a new identity, size or modification
+//! time counts. (Otherwise anything reading the config, the server's own
+//! reload included, could trigger a reload again, every debounce period, for
+//! ever.)
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use notify::RecursiveMode;
-use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
+use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer};
 use tokio::sync::mpsc;
 
 /// Keeps the watcher alive; dropping it stops watching.
@@ -46,9 +46,15 @@ impl ConfigWatcher {
         let mut debouncer = new_debouncer(
             Duration::from_millis(150),
             move |res: DebounceEventResult| {
-                if let Ok(events) = res
-                    && events.iter().any(|e| e.path.file_name() == name.as_deref())
-                {
+                let maybe = match res {
+                    Ok(DebouncedEventBatch::Events(events)) => {
+                        events.iter().any(|e| e.path.file_name() == name.as_deref())
+                    }
+                    // Some events were lost: it may have been among them.
+                    Ok(_) => true,
+                    Err(_) => false,
+                };
+                if maybe {
                     // `stat` is not an event, so this cannot feed itself.
                     let now = stamp(&watched);
                     if now != last {

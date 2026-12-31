@@ -326,7 +326,7 @@ impl Console {
     /// desktop's stay as they are, out of sight.
     pub(super) fn draw_lock(&mut self) {
         let Some(lock) = &self.lock else { return };
-        let now = jiff::Zoned::now();
+        let now = jiff::ZonedDateTime::now();
         let time = now
             .strftime(self.settings.time_format.pattern())
             .to_string();

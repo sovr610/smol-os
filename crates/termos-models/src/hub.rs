@@ -100,6 +100,8 @@ pub fn client() -> Result<&'static reqwest::Client, HubError> {
             }
             #[cfg(feature = "tls")]
             {
+                // As in termos-ai (D-183).
+                #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
             }
             reqwest::Client::builder()

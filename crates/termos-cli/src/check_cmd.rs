@@ -367,7 +367,7 @@ fn head(top: &Path) -> Option<String> {
 /// ` (since 14:32)`
 fn clock(at: i64) -> String {
     jiff::Timestamp::from_millisecond(at)
-        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()))
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()))
         .map(|t| format!(" (since {})", t.strftime("%H:%M")))
         .unwrap_or_default()
 }

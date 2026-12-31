@@ -101,7 +101,7 @@ fn day_name(day: i64) -> String {
     jiff::Timestamp::from_second(day * 86_400).map_or_else(
         |_| format!("day-{day}"),
         |t| {
-            t.to_zoned(jiff::tz::TimeZone::UTC)
+            t.to_zoned_datetime(jiff::tz::TimeZone::UTC)
                 .date()
                 .strftime("%Y-%m-%d")
                 .to_string()
@@ -112,7 +112,10 @@ fn day_name(day: i64) -> String {
 /// The day a file is for, from its name.
 fn file_day(name: &str) -> Option<i64> {
     let date: jiff::civil::Date = name.strip_suffix(".jsonl")?.parse().ok()?;
-    let t = date.to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp();
+    let t = date
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .ok()?
+        .timestamp();
     Some(day(t.as_second()))
 }
 

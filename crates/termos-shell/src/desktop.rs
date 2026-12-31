@@ -784,7 +784,7 @@ fn default_term_colors(bg: Option<Rgb>) -> (Rgb, Rgb) {
 
 /// Time until the next wall-clock minute.
 fn next_minute(now: Instant) -> Instant {
-    let z = jiff::Zoned::now();
+    let z = jiff::ZonedDateTime::now();
     let into = u64::try_from(z.second()).unwrap_or(0);
     let nanos = u64::try_from(z.subsec_nanosecond()).unwrap_or(0);
     let wait = Duration::from_secs(60 - into.min(59)).saturating_sub(Duration::from_nanos(nanos));
@@ -3704,7 +3704,7 @@ impl Desktop {
             Command::SettingsExport => {
                 let name = format!(
                     "termos-settings-{}.tar.gz",
-                    jiff::Zoned::now().strftime("%Y-%m-%d")
+                    jiff::ZonedDateTime::now().strftime("%Y-%m-%d")
                 );
                 let file = home_dir().unwrap_or_default().join(name);
                 let args = vec![
@@ -5088,7 +5088,7 @@ impl Desktop {
             message: self.notes.toast(),
             message_reveal: None,
             clock: self.config.status.clock.then(|| {
-                jiff::Zoned::now()
+                jiff::ZonedDateTime::now()
                     .strftime(self.config.clock.time_format.pattern())
                     .to_string()
             }),

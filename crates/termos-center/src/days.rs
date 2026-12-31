@@ -95,7 +95,7 @@ struct Active {
 }
 
 fn seconds(date: Date, tz: &TimeZone) -> Option<i64> {
-    date.to_zoned(tz.clone())
+    date.to_zoned_datetime(tz.clone())
         .ok()
         .map(|z| z.timestamp().as_second())
 }
@@ -162,7 +162,7 @@ fn by_day(all: Vec<Active>, since: i64, until: i64, tz: &TimeZone) -> Vec<Day> {
                 continue;
             };
             let e = on
-                .entry(stamp.to_zoned(tz.clone()).date())
+                .entry(stamp.to_zoned_datetime(tz.clone()).date())
                 .or_insert((t, t + SLOT));
             e.1 = t + SLOT;
         }
@@ -415,7 +415,9 @@ pub(crate) mod tests {
     fn lines(d: &Days, tz: &TimeZone) -> Vec<String> {
         let clock = |t: i64| {
             let t = jiff::Timestamp::from_second(t).expect("a time");
-            t.to_zoned(tz.clone()).strftime("%H:%M").to_string()
+            t.to_zoned_datetime(tz.clone())
+                .strftime("%H:%M")
+                .to_string()
         };
         d.days
             .iter()

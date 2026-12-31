@@ -971,7 +971,11 @@ impl CommandCenter {
     fn clock(&self, at: i64) -> String {
         jiff::Timestamp::from_second(at).map_or_else(
             |_| String::new(),
-            |t| t.to_zoned(self.tz.clone()).strftime("%H:%M:%S").to_string(),
+            |t| {
+                t.to_zoned_datetime(self.tz.clone())
+                    .strftime("%H:%M:%S")
+                    .to_string()
+            },
         )
     }
 
@@ -1396,7 +1400,11 @@ impl CommandCenter {
             }
             let when = jiff::Timestamp::from_second(*t).map_or_else(
                 |_| String::new(),
-                |t| t.to_zoned(self.tz.clone()).strftime("%a %H:%M").to_string(),
+                |t| {
+                    t.to_zoned_datetime(self.tz.clone())
+                        .strftime("%a %H:%M")
+                        .to_string()
+                },
             );
             ui.text(x + 2, y, &format!("{when}  {what}"), muted);
             y += 1;

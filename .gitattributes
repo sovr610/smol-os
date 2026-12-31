@@ -13,3 +13,4 @@
 *.bin binary
 *.six -text -diff
 *.wasm binary
+*.age binary

@@ -2605,6 +2605,17 @@ rewrite history.
   - **Agents in the sandbox do not see the plans' folder,** and cannot write whom TermOS ends after a crash.
   - **A conversation counts once,** whoever takes it up; a review never gets the author's.
 
+## D-183: Updating dependencies: a week old, and one of each
+- **Status:** Accepted · 2026-12-31 · the owner: "Work in the updates" · adds to D-165
+- **Context:** Dependabot proposed 42 crates and `setup-rust-toolchain` 2. Its cooldown of 7 days holds for what `Cargo.toml` names; the rest of its `Cargo.lock` was up to one day old. A bad release is mostly found within days.
+- **Decision:**
+  - **Nothing younger than 7 days,** also not what comes in through others. Security fixes do not wait.
+  - **Held back:** `zbus` 6 until `keyring` uses it (else there are two in the program), `sse-stream` 0.3 until `rmcp` does (its types meet ours). Dependabot leaves both out.
+  - **TLS stays with `ring`** (D-058), which `rustls` now marks as deprecated because it has no post-quantum key exchange. The other provider carries code under OpenSSL's license. Today's connections are as safe as before; to be looked at again when `rustls` has a provider whose license fits.
+  - **The secrets file** has a test with a file written by the version before: what the user has stored must open after each update.
+  - **Warnings:** version 2 of the action has cargo refuse them; on macOS it does not, as Apple's linker remarks on the size of the tests' programs. Clippy refuses them everywhere, as before.
+  - **All seven exceptions in `deny.toml` are gone:** none applies any more.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

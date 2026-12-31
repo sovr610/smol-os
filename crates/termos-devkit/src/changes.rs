@@ -1002,8 +1002,7 @@ pub fn print(top: &Path, c: &Change) -> Option<String> {
             } else {
                 b"\0file"
             });
-            let mut f = std::fs::File::open(&path).ok()?;
-            std::io::copy(&mut f, &mut h).ok()?;
+            crate::place::feed(&mut h, std::fs::File::open(&path).ok()?).ok()?;
         }
     }
     Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())

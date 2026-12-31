@@ -507,7 +507,7 @@ fn days_command(
     use jiff::ToSpan as _;
     use std::fmt::Write as _;
     use termos_core::trust::visible;
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
     let last = match day {
         "today" => today,
         "yesterday" => today.yesterday()?,
@@ -533,7 +533,7 @@ fn days_command(
     let time = |t: i64, how: &str| {
         jiff::Timestamp::from_second(t).map_or_else(
             |_| String::new(),
-            |t| t.to_zoned(tz.clone()).strftime(how).to_string(),
+            |t| t.to_zoned_datetime(tz.clone()).strftime(how).to_string(),
         )
     };
     let clock = |t: i64| time(t, "%H:%M");

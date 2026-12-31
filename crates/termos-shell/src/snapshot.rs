@@ -358,8 +358,8 @@ pub fn describe_time(secs: u64) -> String {
         return "an unknown time".into();
     };
     let tz = jiff::tz::TimeZone::system();
-    let then = ts.to_zoned(tz.clone());
-    let today = jiff::Timestamp::now().to_zoned(tz);
+    let then = ts.to_zoned_datetime(tz.clone());
+    let today = jiff::Timestamp::now().to_zoned_datetime(tz);
     if then.date() == today.date() {
         then.strftime("%H:%M").to_string()
     } else {

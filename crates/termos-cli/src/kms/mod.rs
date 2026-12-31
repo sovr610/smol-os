@@ -274,7 +274,7 @@ enum Next {
 
 /// The start of the next wall-clock minute.
 fn next_minute() -> Instant {
-    let z = jiff::Zoned::now();
+    let z = jiff::ZonedDateTime::now();
     let into = u64::try_from(z.second()).unwrap_or(0);
     let nanos = u64::try_from(z.subsec_nanosecond()).unwrap_or(0);
     let wait = Duration::from_secs(60 - into.min(59)).saturating_sub(Duration::from_nanos(nanos));

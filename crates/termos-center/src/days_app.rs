@@ -111,7 +111,7 @@ impl DaysApp {
         Self::with(
             read,
             config,
-            Box::new(|| jiff::Zoned::now().date()),
+            Box::new(|| jiff::ZonedDateTime::now().date()),
             tz,
             false,
         )
@@ -317,7 +317,11 @@ impl DaysApp {
     fn clock(&self, t: i64) -> String {
         jiff::Timestamp::from_second(t).map_or_else(
             |_| String::new(),
-            |t| t.to_zoned(self.tz.clone()).strftime("%H:%M").to_string(),
+            |t| {
+                t.to_zoned_datetime(self.tz.clone())
+                    .strftime("%H:%M")
+                    .to_string()
+            },
         )
     }
 }
@@ -614,7 +618,7 @@ mod tests {
             let day = |date: Date, items| Day { date, items };
             let noon = |d: Date| {
                 d.at(12, 0, 0, 0)
-                    .to_zoned(TimeZone::UTC)
+                    .to_zoned_datetime(TimeZone::UTC)
                     .expect("a time")
                     .timestamp()
                     .as_second()

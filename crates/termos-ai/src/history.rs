@@ -166,7 +166,7 @@ pub fn valid_id(id: &str) -> bool {
 
 /// A fresh session id: the time and six random hex digits.
 pub fn new_id() -> String {
-    let now = jiff::Zoned::now();
+    let now = jiff::ZonedDateTime::now();
     let mut rnd = [0u8; 3];
     let _ = getrandom::fill(&mut rnd);
     format!(

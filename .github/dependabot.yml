@@ -9,6 +9,15 @@ updates:
     # Bad releases are mostly found within days. Security updates do not wait.
     cooldown:
       default-days: 7
+    # The cooldown is only for what is named in Cargo.toml: before a merge, the
+    # rest of Cargo.lock is held to it by hand (D-183).
+    ignore:
+      # As old as keyring's, or there are two of them in the program.
+      - dependency-name: zbus
+        versions: [">=6"]
+      # Its types meet rmcp's: the version that rmcp uses.
+      - dependency-name: sse-stream
+        versions: [">=0.3"]
     groups:
       cargo:
         patterns: ["*"]
@@ -28,6 +37,3 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
-        # Its v2 turns every warning of the compiler into an error, and
-        # macOS's linker warns: on its own, so that it holds up nothing else.
-        exclude-patterns: ["actions-rust-lang/*"]

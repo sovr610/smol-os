@@ -9,7 +9,7 @@ use termos_harness::when;
 
 fuzz_target!(|data: &[u8]| {
     let text = String::from_utf8_lossy(data);
-    let now: jiff::Zoned = "2026-10-24T22:00:00+02:00[Europe/Berlin]"
+    let now: jiff::ZonedDateTime = "2026-10-24T22:00:00+02:00[Europe/Berlin]"
         .parse()
         .expect("a time");
     if let Ok(Start::At(at)) = when::parse(&text, &now) {
