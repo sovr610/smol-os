@@ -97,6 +97,7 @@ agents and models. A frontend is only a *client* of the server (D-007).
 | `termos-devkit` | mise-backed toolchains, Neovim/Helix + LSP/DAP, dev rootfs, the package manager app, Git/build panels | M5 |
 | `termos-ai` | Providers, agent loop, tools, permission engine, sandbox, audit, MCP, secrets | M6 |
 | `termos-models` | HF adapter, fit estimation, inference backends, OpenAI-compatible router | M7 |
+| `termos-web` | TermOS in a browser: the listeners, devices that sign in, the page, links to look, notifications, and the window for them (D-184) | M12 |
 | `termos-image` | Buildroot external tree, image build driver, QEMU boot tests (std-only, used by `xtask`) | M8 |
 | `termos-cli` | The `termos` binary: server, clients, every subcommand | M0 |
 | `termos-plugin` | Plugin protocol types and a blocking Rust SDK (D-034); WIT definitions for widgets later (M4) | M3 |
@@ -118,6 +119,7 @@ crate never depends on one listed above it.
 | `termos-devkit` | term, core, render |
 | `termos-apps` | hw, core, render |
 | `termos-models` | hw, core |
+| `termos-web` | core, render. It sees the server through its `Desk` trait, which the binary implements, and opens its window through the launcher. |
 | `termos-wm`, `termos-term` | core, render |
 | `termos-hw` | (system crates only) |
 | `termos-core` | render |
@@ -319,7 +321,12 @@ Window = { id, title, source: Pty | App | Plugin | Agent, state: normal | minimi
 - **Plugin stream:** JSON-RPC as well; see §9 and D-034.
 - **Inside panes:** `TERMOS=<socket>,<server pid>,$<session id>` lets CLI commands run in a pane find their server and session, and `TERMOS_PANE` names the pane.
 - **`tos` (D-084, D-085):** the `termos` binary answers to the name `tos` as well. The server keeps a `tos` link to itself in `<data>/bin` (a symbolic link on Unix; a hard link, else a copy, on Windows, remade when the executable changes) and puts that folder first on every pane's `PATH`, so one command works in every shell on every OS. Its verbs act on the calling pane through the methods above; anything else is a `termos` subcommand. Guide: [docs/tos.md](docs/tos.md).
-- **Over SSH:** `ssh -t host termos` runs a client on the remote host and attaches to (or starts) that host's server; detaching leaves everything running there. Later, a local client could attach to a remote server through a forwarded socket so that local capabilities such as Kitty graphics apply; the protocol is transport-agnostic.
+- **Over SSH:** `ssh -t host termos` runs a client on the remote host and attaches to (or starts) that host's server; detaching leaves everything running there.
+- **`termos remote HOST` (D-184)** runs the client here and the server there. It starts the user's `ssh`, which runs `termos stream` there: that starts the server if need be, says a line of its own (what a shell's files print before it is skipped), and joins its input and output to the socket. Then the frontend protocol runs over it unchanged (`transport::connect_over`). `ssh` ends after 15 seconds of silence; the client then starts it again, without questions, until it gets through to the same session, and is drawn anew as a new client.
+- **In a browser (D-184):** `termos-web` runs in the server and attaches each page as a client (`Connector::frontend`), which says itself when a frame is on the screen: the next one comes only then. Listeners exist only with `[web] enabled`: HTTP on 127.0.0.1 for what stands in front of it, and with `home-network` HTTPS on a second port, for peers with private addresses.
+  - **Page and server** talk over a WebSocket: cells come as runs with numbered styles, each style sent once (`wire::Frames`), pictures as PNG. The page is three files without anything from elsewhere, behind a policy that allows only its own.
+  - **Clients that watch:** a page without the right to type, and a link. They get the session's whole screen in its size and nothing else, count neither for that size nor as the user's eyes, see `App::private` windows blank, and leave when their session ends. Only the server's own code can attach one; on the socket there is no such thing, nor a need: who gets there may do all.
+  - **Agents** come from the one list (§11), for devices that may answer; notifications (`alerts`) wait on the same list, with a timer only while something is open and a phone wants to know.
 
 ---
 
@@ -637,6 +644,14 @@ termos-ai holds all of it; the CLI hands the server a launcher for its windows (
   - What an archive brings stays in the folder it is extracted into, replaces nothing, and does not reach a `.git` there.
   - Lines an agent adds are searched for credentials before TermOS commits, merges or pushes them.
 - **Addresses (D-168):** on Linux the harness's Claude Code, with its hooks and servers, reaches listed hosts only, and the log names the others. Windows of agent CLIs ask the user for each new one, when that is switched on (D-171). That means fewer places, not that nothing leaks: nobody looks at what is sent to a host that is allowed.
+- **Remote access (D-184):** off by default.
+  - **Signing in:** a code of 8 letters, once, for 5 minutes and 10 wrong tries from each address; then two secrets of 256 bits, of which only hashes are kept, for 30 days: one in an `HttpOnly`, `SameSite=Strict` cookie, one that the page keeps and sends itself. Browsers take a cookie to every port of a computer, so the cookie alone opens nothing. Links have such a secret too, in memory only, and the browser keeps both out of the address.
+  - **Names:** `Host` must be this computer's (an address, `localhost`, `.ts.net`, `.local`, `[web] names`), and what changes something or opens the screen must come from the page's own origin, with TLS unless on this computer itself.
+  - **Rights** (look; answer agents; everything) are checked in the server when a page attaches and again at each change: signing out, and fewer rights, close an open page.
+  - **Who takes up room:** each listener has its own 64 connections, 12 for one address at home; a connection that is no open page lasts a minute; only a page that may type sends more than 4 KiB at once, and no faster than the server works it off.
+  - **The code is in a private window:** not in `pane.read`, not for who watches, and the control socket types nothing there. An agent that could make a code could answer itself.
+  - **Answers from a page** need the right to, half a second in which neither the list of agents moved nor another answer came, and, as everywhere, one whose whole text is there (D-144).
+  - **Notifications** go only to the browser makers' services, encrypted for that browser (RFC 8291), and name the agent and the folder, never the question.
 - **Listeners:** nothing listens on the network by default. The model router (D-068) binds 127.0.0.1 or a 0600 Unix socket and needs a per-start token, which only the 0600 endpoint file in the runtime folder holds (hidden from agents' commands). Each llama-server gets its own key through its environment, not its command line, and is stopped if it does not check it.
 - **Supply chain:** cargo-deny checks licenses, advisories and sources (crates.io only, plus patched copies of crates in `third_party/`, each listed with its change in its README, D-070); `Cargo.lock` is committed; Actions are pinned to major versions (SHA pinning to be reconsidered in M9).
 - **Agent CLIs (D-094, D-095):** Claude Code and Codex CLI are downloaded over HTTPS only and checked against the SHA-256 their vendors publish (Claude Code's release manifest, GitHub's asset digest) before anything is kept; a mismatch installs nothing, and a release without a digest is refused. TermOS's MCP server acts only as the agent's pane, never types into that pane, is limited by `[agents.termos-mcp]`, masks keys in pane text it returns, and audits every call (where it cannot, as in the sandbox, its tools only read, D-137). Reading their usage logs keeps numbers only; the daily list shows titles, masked, and keeps nothing (D-139). TermOS's skills (D-098) are text built into the binary, written only into folders the CLIs read and only over TermOS's own unchanged copies; `tos read` masks keys as `read_pane` does. `termos agent ask` cannot write, run commands, fetch or reach MCP servers, refuses anything that would need approval, and is audited like a window. The harness's headless CLIs edit only within the project and run only the project's build, test and lint tasks and `[harness] allow-commands` (Claude Code's permission rules; Codex's own workspace-write sandbox, without network), refusals reported; TermOS's agent under it never asks and refuses what it would ask; every hand-off is audited.
@@ -690,6 +705,7 @@ termos-ai holds all of it; the CLI hands the server a launcher for its windows (
   - markdown layout (`markdown_layout`);
   - provider event streams (`sse_parse`), replies of OpenAI's Responses API and what is sent back of them (`responses_events`), the same API between Codex CLI and a local model (`codex_responses`), and what providers say went wrong (`provider_errors`);
   - GGUF headers (`gguf_parse`), with the fit estimate over whatever they claim;
+  - what a page in a browser sends, and the names it asks for (`web_message`);
   - QEMU screenshots for the boot tests (`ppm_parse`).
   
   CI runs a timed smoke pass on every push and longer scheduled runs.

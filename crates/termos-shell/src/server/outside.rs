@@ -78,7 +78,7 @@ impl Server {
         let ids: Vec<ClientId> = self
             .clients
             .iter()
-            .filter(|(_, c)| c.ready && (c.caps.program_status || is_console(c)))
+            .filter(|(_, c)| c.ready && !c.watches && (c.caps.program_status || is_console(c)))
             .map(|(id, _)| *id)
             .collect();
         if ids.is_empty() {
@@ -133,7 +133,7 @@ impl Server {
         let shown: HashSet<SessionKey> = self
             .clients
             .iter()
-            .filter(|(id, _)| **id != client)
+            .filter(|(id, c)| **id != client && !c.watches)
             .map(|(_, c)| c.session)
             .collect();
         self.sessions

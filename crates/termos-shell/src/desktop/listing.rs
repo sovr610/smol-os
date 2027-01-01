@@ -526,6 +526,12 @@ impl Desktop {
         if !self.by_control {
             return false;
         }
+        if let Some(PaneKind::App(app)) = self.panes.get(&id).map(|p| &p.kind)
+            && app.private()
+        {
+            self.refused = Some(by_hand::PRIVATE.to_owned());
+            return true;
+        }
         if self.driven_by_hand(id) {
             self.refused = Some(by_hand::REFUSED.to_owned());
             return true;

@@ -2616,6 +2616,41 @@ rewrite history.
   - **Warnings:** version 2 of the action has cargo refuse them; on macOS it does not, as Apple's linker remarks on the size of the tests' programs. Clippy refuses them everywhere, as before.
   - **All seven exceptions in `deny.toml` are gone:** none applies any more.
 
+## D-184: M12c owner answers and design: TermOS from a browser, a phone and another computer
+- **Status:** Accepted (owner, 2027-01-01) · 2027-01-01 · builds on D-111, D-129 (phone approvals), D-144 (who answers an agent), D-166 (gates)
+- **Context:** M12c brings a web client with share links, remote attach with local drawing, and alerts and approvals on the phone. Browsers give passkeys, notifications and installed pages only to an address with a valid certificate. Notifications of web pages always travel through the browser maker's service (Apple, Google, Mozilla, Microsoft), encrypted for the page (RFC 8291). The vendors' own remote control leaves out API keys, TermOS's agent and the harness. The owner was asked four questions.
+- **Decision (owner):**
+  - **Reaching it:** through the user's own private network (Tailscale or the like), an SSH tunnel or their own web server, which bring the name and the certificate; **and directly on the home network,** where browsers warn of TermOS's own certificate and notifications do not work. No relay of ours.
+  - **Signing in:** a one-time code, also as a QR picture, good for a few minutes; then the device is signed in for 30 days, and can be signed out in TermOS at any time.
+  - **Rights, chosen for each device:** look; look and answer agents (suggested); everything, typing included.
+  - **Share links:** one session, to look at only, for those who can reach the address; they expire and can be stopped. Nothing public.
+- **Decision (design):**
+  - **A crate of its own, `termos-web`** (depends on core and render), which the binary joins to the server. It listens only with `[web] enabled = true`: on 127.0.0.1 without TLS, for what stands in front of it; with `home-network = true` also on a second port with TLS, for peers with private addresses only.
+  - **It runs in the server,** as the list of agents does: what a device may do is decided there, when it attaches, and no frontend on the socket can claim it.
+  - **Who may not type watches:** such a client gets the session's whole screen and nothing else (no clipboard, links, notices), never changes its size, and does not count as the user looking.
+  - **The code is shown in a window of TermOS only,** never on the control socket, in a pane's text or to a device that watches: an agent that could make a code could allow itself everything (D-144).
+  - **Agents' questions** come to devices that may answer from the one list of agents (D-144) and are answered there by the same rules: the whole text was on the page, and was there for half a second.
+  - **Kept:** only hashes of what signs a device in. The page's own keys (its certificate on the home network, the one that signs notifications) lie in the state folder, readable by the user only, as a machine's SSH host keys do: they open nothing of the user's.
+  - **Notifications** say which agent and where, never what it asks, and only when the question is still open after a while.
+  - **Remote attach** is the local client over the user's own `ssh`, which runs `termos` there; it connects again by itself.
+- **Alternatives:** our own relay (a service to run, pay for and answer for); passkeys on top of the code, or Tailscale's word for who it is (owner: the code alone); public links through Tailscale Funnel (owner: not public); a web server as a process of its own (one more protocol for rights, and the same user all the same).
+
+## D-185: M12c: what the attack on remote access found
+- **Status:** Accepted · 2027-01-01 · amends D-184
+- **Context:** before M12c was pushed, somebody who had not built it attacked it with real programs. What follows was found and fixed then, each with a test.
+- **Decision:**
+  - **Who watches stays in its session.** A command from the control socket acted as the session's newest client, which could be one that watches, and moved it to another session as a full client. Commands never act as one now, and nothing moves one.
+  - **Two secrets for a device.** A browser takes a cookie to every port of a computer, so a page on another port (a dev server, an agent's) got it. The page now keeps a second one where only its own origin reads it. The price: Safari forgets that after a week without a visit, unless the page is on the Home Screen.
+  - **Half a second of calm for the whole page,** not for each question: after an answer, or when the list moves, nothing is taken. A double tap allowed the next question.
+  - **An origin counts with its scheme and port.** A page without TLS is anybody's in between.
+  - **Room and speed have limits** for each listener, each address and each page, and a picture for a client is never scaled beyond a 4K screen.
+  - **The window asks before it opens a door** (`y`), and takes no key in the half second after the keys came to it: `web.open` from the socket could catch what was typed elsewhere.
+  - **The sandbox of agent CLIs hides** the folder with the page's keys.
+  - **From another computer** (`termos remote`) nothing is opened here, its words are printed without control characters, and a host's name has no letters a shell acts on.
+  - **A link is for a session, not for its name,** is copied past the clipboard history, and the library for live connections writes nothing into the log.
+  - **Commands read from left to right** on the page, whatever letters are in them.
+- **Known limits:** public networks use the same addresses as homes, so the window says not to switch it on there. Somebody at home can fill the places there. Not tried: real phones, Safari, Firefox, Tailscale, a real notification service.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

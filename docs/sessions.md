@@ -22,6 +22,7 @@ termos            # attach to the session "main" (creating it if needed)
 | `termos` | Attach to `main`, creating it if needed |
 | `termos new [-s NAME] [-d]` | New session, started in the current directory. `-d` creates it without attaching |
 | `termos attach [-t NAME]` (`a`) | Attach to a session; without `-t`, the one used most recently |
+| `termos remote HOST [-t NAME]` | The TermOS of another computer, over your ssh ([remote.md](remote.md#from-another-computer)) |
 | `termos detach [-s NAME]` | Detach the clients of a session (inside a pane: this session) |
 | `termos ls` | List sessions, and saved sessions that can be restored |
 | `termos kill-session [-t NAME]` | End a session and everything in it (inside a pane: this session) |
@@ -61,7 +62,10 @@ key makes everything fit and the next one counts; with `largest`, answer in the
 
 ## Over SSH
 
-Run TermOS on the remote machine and attach to it there:
+`termos remote myserver` shows the TermOS of another computer in this
+terminal and comes back by itself when the connection was lost:
+[remote.md](remote.md#from-another-computer). Or run TermOS on the remote
+machine and attach to it there:
 
 ```bash
 ssh -t myserver termos

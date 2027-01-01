@@ -93,6 +93,19 @@ pub struct ServerOptions {
     pub plugin_sandbox: Option<PluginSandbox>,
     /// Something here opens web pages (see [`DesktopOptions::browser`]).
     pub browser: bool,
+    /// Told of the settings when they were loaded again: who works beside the
+    /// desktops and follows them (D-184).
+    pub on_config: Option<OnConfig>,
+}
+
+/// See [`ServerOptions::on_config`].
+#[derive(Clone)]
+pub struct OnConfig(pub Arc<dyn Fn(&Config) + Send + Sync>);
+
+impl std::fmt::Debug for OnConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnConfig(..)")
+    }
 }
 
 impl ServerOptions {
@@ -116,6 +129,7 @@ impl ServerOptions {
             launcher: None,
             plugin_sandbox: None,
             browser: true,
+            on_config: None,
         }
     }
 }
@@ -125,6 +139,8 @@ impl ServerOptions {
 enum Event {
     FrontendHello {
         hello: Hello,
+        /// It only looks (D-184).
+        watches: bool,
         reply: oneshot::Sender<Result<Attached, RpcError>>,
     },
     FrontendMsg {
@@ -204,6 +220,8 @@ type SessionKey = u64;
 /// Server-side state of one attached frontend.
 struct Conn {
     session: SessionKey,
+    /// It only looks: it gets the screen, and nothing it sends counts.
+    watches: bool,
     tx: mpsc::UnboundedSender<ServerMsg>,
     caps: Caps,
     cols: u16,
@@ -252,6 +270,22 @@ struct VariantCache {
 
 const VARIANT_CACHE: usize = 32;
 
+/// The most pixels a picture is scaled to: a whole screen in 4K.
+const MOST_PIXELS: u64 = 3840 * 2160;
+/// The same for a client that only looks.
+const MOST_WATCHED: u64 = 1920 * 1080;
+
+/// By how much a picture of `size` has to be made smaller to have `most`
+/// pixels at most.
+fn smaller((w, h): (u32, u32), most: u64) -> f64 {
+    let all = u64::from(w) * u64::from(h);
+    if all <= most {
+        1.0
+    } else {
+        (most as f64 / all as f64).sqrt()
+    }
+}
+
 impl VariantCache {
     fn png(&mut self, key: u64, picture: &Picture, w: u32, h: u32) -> Arc<Vec<u8>> {
         let k = (key, w, h);
@@ -291,6 +325,20 @@ fn update_images(
             u32::from(img.place.cols) * cell.width,
             u32::from(img.place.rows) * cell.height,
         );
+        // Kitty's protocol scales itself, and so does a page in a browser.
+        // What a client says of its cells must not cost the others time.
+        let most = if conn.watches {
+            MOST_WATCHED
+        } else {
+            MOST_PIXELS
+        };
+        let part = match img.protocol {
+            ImageProtocol::Kitty => smaller((w, h), most),
+            _ => 1.0,
+        };
+        let sized = |n: u32| ((f64::from(n) * part) as u32).max(1);
+        let scaled = |n: u32| (f64::from(n) * part) as u32;
+        let (w, h) = (sized(w), sized(h));
         let id = match conn.images.sent.get(&(img.key, w, h)) {
             Some(id) => *id,
             None => {
@@ -327,10 +375,10 @@ fn update_images(
                         rows: p.h,
                         src: [
                             // Non-negative: pieces lie within the image.
-                            (i32::from(p.x) - img.place.x).unsigned_abs() * cell.width,
-                            (i32::from(p.y) - img.place.y).unsigned_abs() * cell.height,
-                            u32::from(p.w) * cell.width,
-                            u32::from(p.h) * cell.height,
+                            scaled((i32::from(p.x) - img.place.x).unsigned_abs() * cell.width),
+                            scaled((i32::from(p.y) - img.place.y).unsigned_abs() * cell.height),
+                            sized(u32::from(p.w) * cell.width),
+                            sized(u32::from(p.h) * cell.height),
                         ],
                     });
                 }
@@ -422,6 +470,36 @@ fn hello_reply(kind: ConnKind, session: Option<String>) -> HelloReply {
     }
 }
 
+/// A client of [`Connector::frontend`]. Dropped, it is detached.
+#[derive(Debug)]
+pub struct Frontend {
+    pub session: String,
+    /// What the server sends. The next frame comes after [`Frontend::shown`].
+    pub rx: mpsc::UnboundedReceiver<ServerMsg>,
+    client: ClientId,
+    events: mpsc::UnboundedSender<Event>,
+}
+
+impl Frontend {
+    pub fn send(&self, msg: ClientMsg) {
+        let client = self.client;
+        let _ = self.events.send(Event::FrontendMsg { client, msg });
+    }
+
+    /// The last frame is on the screen.
+    pub fn shown(&self) {
+        let client = self.client;
+        let _ = self.events.send(Event::FrameWritten { client });
+    }
+}
+
+impl Drop for Frontend {
+    fn drop(&mut self) {
+        let client = self.client;
+        let _ = self.events.send(Event::Disconnected { client });
+    }
+}
+
 /// Lets connection tasks, tests and embedders talk to a running server.
 #[derive(Debug, Clone)]
 pub struct Connector {
@@ -431,10 +509,14 @@ pub struct Connector {
 }
 
 impl Connector {
-    async fn attach_raw(&self, hello: Hello) -> Result<Attached, RpcError> {
+    async fn attach_raw(&self, hello: Hello, watches: bool) -> Result<Attached, RpcError> {
         let (tx, rx) = oneshot::channel();
         self.events
-            .send(Event::FrontendHello { hello, reply: tx })
+            .send(Event::FrontendHello {
+                hello,
+                watches,
+                reply: tx,
+            })
             .map_err(|_| stopping())?;
         rx.await.map_err(|_| stopping())?
     }
@@ -443,7 +525,7 @@ impl Connector {
     /// returned [`ClientEnd`] behaves like a socket connection, including
     /// frame backpressure.
     pub async fn attach(&self, hello: Hello) -> Result<(HelloReply, ClientEnd), RpcError> {
-        let att = self.attach_raw(hello).await?;
+        let att = self.attach_raw(hello, false).await?;
         let client = att.client;
         let reply = hello_reply(ConnKind::Frontend, Some(att.session));
         let (user_tx, mut user_rx) = mpsc::unbounded_channel::<ClientMsg>();
@@ -477,6 +559,19 @@ impl Connector {
                 rx: to_user_rx,
             },
         ))
+    }
+
+    /// Attaches a frontend that says itself when it has shown a frame: one
+    /// across a network (D-184). `watches`: it only looks. Nobody on the
+    /// socket can ask for that, nor need to: who gets there may do all.
+    pub async fn frontend(&self, hello: Hello, watches: bool) -> Result<Frontend, RpcError> {
+        let att = self.attach_raw(hello, watches).await?;
+        Ok(Frontend {
+            session: att.session,
+            rx: att.rx,
+            client: att.client,
+            events: self.events.clone(),
+        })
     }
 
     /// Handles one JSON-RPC request; `None` for notifications.
@@ -1087,7 +1182,8 @@ impl Server {
 
     /// Moves a client to another session.
     fn move_client(&mut self, client: ClientId, to: SessionKey) {
-        let Some(conn) = self.clients.get_mut(&client) else {
+        // Who looks was let in to this session, and no other.
+        let Some(conn) = self.clients.get_mut(&client).filter(|c| !c.watches) else {
             return;
         };
         let from = conn.session;
@@ -1122,7 +1218,7 @@ impl Server {
         }
         // The restore question left with its last viewer: ask the next
         // client instead, and let the session be saved meanwhile.
-        if self.ask == Ask::Asked(conn.session) && self.clients_of(conn.session).is_empty() {
+        if self.ask == Ask::Asked(conn.session) && !self.is_used(conn.session) {
             self.ask = Ask::Pending;
         }
     }
@@ -1130,12 +1226,31 @@ impl Server {
     /// Sends a message; `Detached` and `Exit` also drop the client.
     fn send(&mut self, client: ClientId, msg: ServerMsg) {
         let ends = matches!(msg, ServerMsg::Detached { .. } | ServerMsg::Exit { .. });
-        if let Some(conn) = self.clients.get(&client) {
+        // A notice, a link or the clipboard is the user's.
+        if let Some(conn) = self.clients.get(&client)
+            && (ends || !conn.watches)
+        {
             let _ = conn.tx.send(msg);
         }
         if ends {
             self.remove_client(client);
         }
+    }
+
+    /// Whether somebody who can answer is in this session.
+    fn is_used(&self, key: SessionKey) -> bool {
+        self.clients
+            .values()
+            .any(|c| c.session == key && !c.watches)
+    }
+
+    /// Who a command from the control socket acts as: never one that only
+    /// looks (D-184).
+    fn newest_client(&self, key: SessionKey) -> Option<ClientId> {
+        let all = self.clients.iter();
+        all.filter(|(_, c)| c.session == key && !c.watches)
+            .map(|(id, _)| *id)
+            .max()
     }
 
     fn clients_of(&self, key: SessionKey) -> Vec<ClientId> {
@@ -1302,6 +1417,9 @@ impl Server {
     fn reload_config(&mut self) {
         if let Ok(c) = Config::load(&self.opts.config_path) {
             self.config = c;
+            if let Some(OnConfig(f)) = &self.opts.on_config {
+                f(&self.config);
+            }
         }
         for e in self.sessions.values_mut() {
             e.desktop.reload_config();
@@ -1845,8 +1963,13 @@ impl Server {
 
     fn on_event(&mut self, ev: Event) {
         match ev {
-            Event::FrontendHello { hello, reply } => {
-                let result = self.resolve_frontend(&hello).map(|key| self.admit(key));
+            Event::FrontendHello {
+                hello,
+                watches,
+                reply,
+            } => {
+                let result = self.resolve_frontend(&hello);
+                let result = result.map(|key| self.admit(key, watches));
                 if let Err(Ok(att)) = reply.send(result) {
                     // The connection went away before the reply.
                     self.remove_client(att.client);
@@ -1856,6 +1979,18 @@ impl Server {
                 let Some(conn) = self.clients.get_mut(&client) else {
                     return;
                 };
+                if conn.watches {
+                    // It says what it can show, and nothing else of it counts.
+                    if let ClientMsg::Hello { caps, .. } = msg {
+                        conn.caps = caps.clone();
+                        conn.ready = true;
+                        conn.redraw();
+                        if let Some(e) = self.sessions.get_mut(&conn.session) {
+                            e.desktop.watch(client, &caps);
+                        }
+                    }
+                    return;
+                }
                 match &msg {
                     ClientMsg::Hello {
                         caps, cols, rows, ..
@@ -2004,7 +2139,7 @@ impl Server {
     }
 
     /// Registers a frontend on session `key`.
-    fn admit(&mut self, key: SessionKey) -> Attached {
+    fn admit(&mut self, key: SessionKey, watches: bool) -> Attached {
         let client = ClientId(self.next_client);
         self.next_client += 1;
         let (tx, rx) = mpsc::unbounded_channel();
@@ -2012,6 +2147,7 @@ impl Server {
             client,
             Conn {
                 session: key,
+                watches,
                 tx,
                 caps: Caps::default(),
                 cols: 80,
@@ -2031,7 +2167,9 @@ impl Server {
         );
         let session = match self.sessions.get_mut(&key) {
             Some(e) => {
-                e.last_used = Instant::now();
+                if !watches {
+                    e.last_used = Instant::now();
+                }
                 e.desktop.name().to_owned()
             }
             None => String::new(),
@@ -2308,7 +2446,9 @@ impl Server {
         }
         let fallback = self.most_recent();
         for c in self.clients_of(key) {
-            match fallback {
+            // Who looks at a session does not get to see another one.
+            let watches = self.clients.get(&c).is_some_and(|c| c.watches);
+            match fallback.filter(|_| !watches) {
                 Some(k) => {
                     self.move_client(c, k);
                     if let Some(e) = self.sessions.get_mut(&k) {
@@ -2355,7 +2495,11 @@ impl Server {
         }
         let cursor = entry.desktop.render(client, &mut conn.cur);
         let (grid_cols, grid_rows) = (conn.cur.cols(), conn.cur.rows());
-        let visible = (grid_cols.min(conn.cols), grid_rows.min(conn.rows));
+        let visible = if conn.watches {
+            (grid_cols, grid_rows)
+        } else {
+            (grid_cols.min(conn.cols), grid_rows.min(conn.rows))
+        };
         let incremental = conn.sent_size == visible
             && conn
                 .prev
@@ -2821,6 +2965,7 @@ impl Server {
                             "session": self.session_name(c.session),
                             "cols": c.cols,
                             "rows": c.rows,
+                            "watches": c.watches,
                         })
                     })
                     .collect(),
@@ -3080,7 +3225,7 @@ impl Server {
                     .parse()
                     .map_err(|e: CommandError| RpcError::invalid_params(e.0))?;
                 let key = self.session_with(p.session.as_deref(), p.pane)?;
-                let client = self.clients_of(key).into_iter().max();
+                let client = self.newest_client(key);
                 let text = cmd.to_string();
                 let e = self
                     .sessions
@@ -3341,7 +3486,7 @@ impl Server {
         let key = self.target(session)?;
         // Act as the session's newest client when there is one, so session
         // commands (switch, new, detach) have someone to act on.
-        let client = self.clients_of(key).into_iter().max();
+        let client = self.newest_client(key);
         let text = cmd.to_string();
         if let Some(e) = self.sessions.get_mut(&key) {
             e.desktop
@@ -3506,7 +3651,7 @@ async fn handle_conn(stream: LocalStream, connector: Connector, allowed: PeerId)
         return;
     }
     match hello.kind {
-        ConnKind::Frontend => match connector.attach_raw(hello).await {
+        ConnKind::Frontend => match connector.attach_raw(hello, false).await {
             Ok(att) => {
                 let reply = serde_json::to_value(hello_reply(
                     ConnKind::Frontend,

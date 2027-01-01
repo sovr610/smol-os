@@ -18,6 +18,7 @@ move, resize, minimize or tile like any other. Open them from the palette
 | Updates (a window running `termos update install`) | "Updates: install a newer TermOS" | `update.open` | |
 | Settings | "Settings" | `settings.open` | |
 | Packages ([packages.md](packages.md)) | "Packages" | `packages.open` | |
+| Remote access ([remote.md](remote.md)) | "Remote access" | `web.open` | |
 | Markdown viewer | | `markdown.open FILE` | |
 | Image viewer | | `image.open FILE` | |
 

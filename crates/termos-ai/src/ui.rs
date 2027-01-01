@@ -258,6 +258,7 @@ impl Launcher for AgentLauncher {
             LaunchKind::Start => Err("the start page is not part of this build".into()),
             LaunchKind::Harness => Err("the harness is not part of this build".into()),
             LaunchKind::Packages => Err("the package manager is not part of this build".into()),
+            LaunchKind::Remote => Err("remote access is not part of this build".into()),
             LaunchKind::AgentDays => {
                 Err("the list of what the agents did is not part of this build".into())
             }

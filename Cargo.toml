@@ -35,6 +35,8 @@ termos-ai = { path = "crates/termos-ai", default-features = false }
 termos-models = { path = "crates/termos-models", default-features = false }
 termos-devkit = { path = "crates/termos-devkit" }
 termos-image = { path = "crates/termos-image" }
+# Its `tls` feature is chosen by termos-cli.
+termos-web = { path = "crates/termos-web", default-features = false }
 termos-hw = { path = "crates/termos-hw" }
 termos-plugin = { path = "crates/termos-plugin" }
 
@@ -145,6 +147,14 @@ landlock = "0.4.7"
 rmcp = { version = "3.17.0", default-features = false, features = ["client", "auth", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
 # Types in what rmcp has other clients do.
 http = "1.5.0"
+# TermOS in a browser (D-184): TLS and WebSocket for termos-web's listener, its
+# own certificate for the home network, and the picture of a sign-in code. ring
+# is rustls's provider already; termos-web encrypts notifications with it.
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+ring = "0.17.14"
+qrcode = { version = "0.15.0", default-features = false }
 # The version that rmcp uses.
 sse-stream = "0.2.6"
 
@@ -165,6 +175,8 @@ criterion = "0.8.2"
 insta = "1.49.0"
 proptest = "1.12.0"
 tempfile = "3.27.0"
+# Reads what termos-web encrypts as a browser does (age brings it in anyway).
+p256 = { version = "0.14.0", default-features = false, features = ["ecdh"] }
 vt100 = "0.18.1"
 
 [workspace.lints.rust]

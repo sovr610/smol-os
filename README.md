@@ -59,6 +59,7 @@ That checks the latency, idle-CPU and memory budgets on a release build
 
 - [docs/getting-started.md](docs/getting-started.md): using TermOS.
 - [docs/sessions.md](docs/sessions.md): detaching, SSH, restoring sessions, scripting with `termos msg`, waiting for a pane.
+- [docs/remote.md](docs/remote.md): TermOS in a browser or on a phone, links to look at a session, another computer's TermOS over SSH.
 - [docs/tos.md](docs/tos.md): the `tos` command in every pane.
 - [docs/ai-start.md](docs/ai-start.md): the first AI agent: an agent CLI, an API key or a model on your computer.
 - [docs/agents.md](docs/agents.md): AI agents: providers, keys, permissions, the sandbox, audit logs; Claude Code and Codex in TermOS's windows.

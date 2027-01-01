@@ -1,0 +1,14 @@
+---
+source: crates/termos-web/src/window.rs
+expression: "text(&mut w, 70, 10)"
+---
+ What may the new device do?
+
+  look
+  look and answer agents
+  everything, typing too
+
+ Who may type can run any command on this computer.
+
+
+ ↑↓ choose · Enter take it · Esc back

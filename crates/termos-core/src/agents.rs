@@ -66,6 +66,13 @@ impl Key {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QuestionId(u64);
 
+impl QuestionId {
+    /// For a page in a browser, which names it when the user answers.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
 /// What kind of agent a row is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

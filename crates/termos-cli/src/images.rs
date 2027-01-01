@@ -25,9 +25,18 @@ pub(crate) struct ImageStore {
     kitty_used: bool,
 }
 
+/// The most of pictures that are not whole yet.
+const MOST_PARTIAL: usize = 128 * 1024 * 1024;
+
 impl ImageStore {
     /// A piece of image data.
     pub(crate) fn data(&mut self, id: u32, chunk: Vec<u8>, last: bool) {
+        // A server on another computer (D-184) gets no more room than that.
+        let held: usize = self.partial.values().map(Vec::len).sum();
+        if held + chunk.len() > MOST_PARTIAL {
+            self.partial.clear();
+            return;
+        }
         let buf = self.partial.entry(id).or_default();
         buf.extend_from_slice(&chunk);
         if last {

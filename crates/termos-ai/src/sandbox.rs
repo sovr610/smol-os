@@ -970,6 +970,9 @@ pub fn private_from_clis(
         // Comments and logs of other projects' pull requests, and who is
         // signed in where.
         paths.state_dir.join("follows"),
+        // The keys of the page for browsers, and where its notices go
+        // (D-184).
+        paths.state_dir.join("web"),
         // What plugins keep, their keys too.
         paths.state_dir.join("plugins"),
         crate::mcp::tokens::folder(&paths.state_dir),
@@ -1572,6 +1575,7 @@ mod tests {
             "/s/log/a",
             "/h/rec/a",
             "/s/follows/a",
+            "/s/web/default.keys.json",
             "/s/mcp/a",
             "/s/plugins/clock/key",
             "/r/claude-box/1-a/state.json",

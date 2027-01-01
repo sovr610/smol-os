@@ -77,6 +77,8 @@ pub(crate) struct Windows {
     pub(crate) config_file: std::path::PathBuf,
     /// The harness's plans, which outlive their windows (D-179).
     pub(crate) plans: Plans,
+    /// The page for browsers (D-184).
+    pub(crate) web: termos_web::Web,
     /// The model that is being downloaded: it outlives the start page.
     pub(crate) downloads: termos_center::downloads::Downloads,
 }
@@ -233,6 +235,11 @@ impl Launcher for Windows {
                     None,
                 )))
             }
+            LaunchKind::Remote => Ok(Box::new(termos_web::window::RemoteWindow::new(
+                self.web.clone(),
+                self.config_file.clone(),
+                Arc::new(termos_web::window::ask_tailscale),
+            ))),
             LaunchKind::Harness => {
                 let h = self.harness(ctx)?;
                 Ok(Box::new(termos_harness::app::HarnessApp::open(h, arg)))
@@ -497,6 +504,7 @@ mod tests {
             journal,
             paths: paths.clone(),
             list,
+            web: termos_web::Web::new(dir.path().join("web"), "test", Agents::default()),
             plans: Plans::new(&paths.state_dir),
             config_file: at("config.toml"),
             downloads: termos_center::downloads::Downloads::default(),

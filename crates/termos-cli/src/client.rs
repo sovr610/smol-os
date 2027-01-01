@@ -151,7 +151,34 @@ pub(crate) enum Ended {
     Exited(String),
 }
 
+/// How a connection that was lost is made again (`termos remote`, D-184).
+pub(crate) trait Again {
+    /// Another connection to the same session, as soon as there is one; what
+    /// stands in the way for now goes to `say`. An error: there will be none.
+    fn connect(
+        &self,
+        say: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ClientEnd, String>>>>;
+}
+
+/// The notice over the first line while the connection is lost.
+fn lost_notice(text: &str, cols: u16) -> Vec<u8> {
+    let line: String = text.chars().filter(|c| !c.is_control()).collect();
+    let line = format!(" {line}  Ctrl+C leaves. ");
+    let cut: String = line.chars().take(usize::from(cols)).collect();
+    format!("\x1b7\x1b[H\x1b[0;30;43m{cut}\x1b[K\x1b[0m\x1b8").into_bytes()
+}
+
+/// Whether the user gives the connection up.
+fn leaves(msg: &ClientMsg) -> bool {
+    let (ClientMsg::Key(key) | ClientMsg::KeyDetail { key, .. }) = msg else {
+        return false;
+    };
+    *key == termos_core::input::KeyEvent::ctrl('c')
+}
+
 /// Runs the frontend until the server detaches it or the session ends.
+/// `again`: a connection that is lost is made again.
 /// `kitty_keyboard`: the terminal speaks the Kitty keyboard protocol (the
 /// client pushed flag 1 on entering), so the flags a pane's program asks
 /// for can be set there too.
@@ -160,14 +187,19 @@ pub(crate) async fn run(
     caps: Caps,
     kitty_keyboard: bool,
     typeahead: Vec<ClientMsg>,
+    again: Option<&dyn Again>,
     out: &mut impl Write,
 ) -> io::Result<Ended> {
     let (cols, rows) = terminal::size()?;
     let send = |end: &ClientEnd, msg: ClientMsg| {
-        end.tx
-            .send(msg)
-            .map_err(|_| io::Error::other("the desktop server stopped"))
+        let sent = end.tx.send(msg).is_ok();
+        // One that can be made again is seen to end below.
+        (sent || again.is_some())
+            .then_some(())
+            .ok_or_else(|| io::Error::other("the desktop server stopped"))
     };
+    let mut lost = None;
+    let (say, mut said) = tokio::sync::mpsc::unbounded_channel::<String>();
     send(
         &end,
         ClientMsg::Hello {
@@ -210,7 +242,11 @@ pub(crate) async fn run(
             incoming = input.next() => match incoming {
                 Some(Incoming::Input(i)) => {
                     if let Some(msg) = term_input::to_msg(i) {
-                        send(&end, msg)?;
+                        if lost.is_none() {
+                            send(&end, msg)?;
+                        } else if leaves(&msg) {
+                            return Ok(Ended::Exited("the connection was lost".into()));
+                        }
                     }
                 }
                 Some(Incoming::Resized) => resized(&end, &mut size)?,
@@ -221,7 +257,34 @@ pub(crate) async fn run(
                 }
             },
             () = resizes.next() => resized(&end, &mut size)?,
-            msg = end.rx.recv() => match msg {
+            Some(text) = said.recv() => if lost.is_some() {
+                out.write_all(&lost_notice(&text, size.0))?;
+                out.flush()?;
+            },
+            new = async {
+                match lost.as_mut() {
+                    Some(new) => new.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                lost = None;
+                match new {
+                    Ok(new) => end = new,
+                    Err(why) => return Ok(Ended::Exited(why)),
+                }
+                // As a new client: it gets the whole screen.
+                size = terminal::size()?;
+                encoder = Encoder::new(&caps);
+                leave(&images, out);
+                images = crate::images::ImageStore::default();
+                send(&end, ClientMsg::Hello {
+                    version: PROTOCOL_VERSION,
+                    caps: caps.clone(),
+                    cols: size.0,
+                    rows: size.1,
+                })?;
+            }
+            msg = end.rx.recv(), if lost.is_none() => match msg {
                 Some(ServerMsg::Frame(f)) => {
                     if let Some(links) = f.links {
                         encoder.set_links(links);
@@ -262,7 +325,9 @@ pub(crate) async fn run(
                         out.flush()?;
                     }
                 }
-                Some(ServerMsg::Open { url }) => crate::opener::open(&url),
+                // Not for another computer, which could open any page here.
+                Some(ServerMsg::Open { url }) if again.is_none() => crate::opener::open(&url),
+                Some(ServerMsg::Open { .. }) => {}
                 // The host system locks and sleeps a terminal's machine
                 // (D-123); the desktop sends these only to a console.
                 Some(
@@ -288,6 +353,11 @@ pub(crate) async fn run(
                 Some(ServerMsg::Detached { session }) => {
                     leave(&images, out);
                     return Ok(Ended::Detached(session));
+                }
+                None if let Some(again) = again => {
+                    out.write_all(&lost_notice("The connection was lost. Trying again…", size.0))?;
+                    out.flush()?;
+                    lost = Some(again.connect(say.clone()));
                 }
                 None => {
                     leave(&images, out);

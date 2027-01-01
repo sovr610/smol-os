@@ -32,6 +32,7 @@ fn base_config() -> String {
 
 struct TestServer {
     socket: PathBuf,
+    connector: termos_shell::server::Connector,
     handle: JoinHandle<String>,
     _dir: Option<tempfile::TempDir>,
 }
@@ -59,9 +60,11 @@ fn start_in(dir: &Path, extra_config: &str, tweak: impl FnOnce(&mut ServerOption
     let server = Server::new(opts, config);
     let socket = server.options().socket_path.clone();
     let listener = server.bind().expect("bind");
+    let connector = server.connector();
     let handle = tokio::spawn(server.run(Some(listener)));
     TestServer {
         socket,
+        connector,
         handle,
         _dir: None,
     }
@@ -1752,4 +1755,112 @@ async fn no_method_answers_a_question() {
     assert!(asks(&agents), "still open");
     assert!(done.lock().expect("lock").is_empty());
     assert_eq!(agents.answer(id, Answer::Allow), Ok(()));
+}
+
+/// A client that only looks gets the whole screen and nothing else, and
+/// leaves everything as it was (D-184).
+#[tokio::test]
+async fn who_watches_changes_nothing() {
+    let srv = start().await;
+    let mut user = Screen::attach(&srv.socket, frontend(None, true), 100, 30).await;
+    user.ready().await;
+    let mut watch = srv
+        .connector
+        .frontend(frontend(None, false), true)
+        .await
+        .expect("attach");
+    assert_eq!(watch.session, user.session);
+    watch.send(ClientMsg::Hello {
+        version: PROTOCOL_VERSION,
+        caps: Caps::default(),
+        cols: 20,
+        rows: 5,
+    });
+    user.until("the mark", |s| s.contains("1 watching")).await;
+    // Nothing it sends gets anywhere.
+    let typed = "echo from-the-watcher\r";
+    watch.send(ClientMsg::Paste(typed.into()));
+    for c in typed.chars() {
+        watch.send(ClientMsg::Key(KeyEvent::ch(c)));
+    }
+    watch.send(ClientMsg::Command("workspace.new".into()));
+    watch.send(ClientMsg::Resize { cols: 10, rows: 4 });
+    // The whole screen, in the user's size.
+    let mut grid = Grid::new(1, 1);
+    run_shell(&mut user, "echo see''n", "seen").await;
+    call(&srv.socket, "clipboard.copy", json!({ "text": "mine" })).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !grid.to_text().contains("seen") {
+        let msg = tokio::time::timeout_at(deadline, watch.rx.recv()).await;
+        match msg.expect("in time").expect("open") {
+            ServerMsg::Frame(f) => {
+                assert_eq!((f.cols, f.rows), (100, 30));
+                if f.clear {
+                    grid.resize(f.cols, f.rows);
+                }
+                apply(&mut grid, &f.spans);
+                // The next frame comes only now.
+                watch.shown();
+            }
+            other => panic!("only the screen: {other:?}"),
+        }
+    }
+    assert!(!user.text().contains("from-the-watcher"), "{}", user.text());
+    let clients = call(&srv.socket, "client.list", json!({})).await;
+    let watching: Vec<&Value> = clients.as_array().into_iter().flatten().collect();
+    assert_eq!(watching.len(), 2, "{clients}");
+    assert_eq!(watching[1]["watches"], true);
+    // Its session ends: it does not get to see another one. Nor by a command
+    // from outside, which acts as the user's client, the older one.
+    call(&srv.socket, "session.new", json!({ "name": "other" })).await;
+    let name = user.session.clone();
+    for (method, params) in [
+        (
+            "pane.command",
+            json!({ "command": "session.switch other", "session": name }),
+        ),
+        (
+            "command.run",
+            json!({ "command": "session.switch other", "session": name }),
+        ),
+    ] {
+        call(&srv.socket, method, params).await;
+        user.until("the other session", |s| s.contains("[other]"))
+            .await;
+        let all = call(&srv.socket, "client.list", json!({})).await;
+        let of = |w: bool| {
+            let mut all = all.as_array().into_iter().flatten();
+            all.find(|c| c["watches"] == w)
+                .map(|c| c["session"].clone())
+        };
+        assert_eq!(
+            (of(true), of(false)),
+            (Some(json!(name)), Some(json!("other")))
+        );
+        let back = json!({ "command": format!("session.switch {name}"), "session": "other" });
+        call(&srv.socket, "command.run", back).await;
+        user.until("the first one", |s| s.contains(&format!("[{name}]")))
+            .await;
+    }
+    // With nobody else there, it is nobody's command.
+    user.client.tx.send(ClientMsg::Bye).expect("alive");
+    let alone = json!({ "command": "session.switch other", "session": name });
+    let _ = control_call(&srv.socket, "command.run", Some(alone)).await;
+    let all = call(&srv.socket, "client.list", json!({})).await;
+    assert_eq!(all.as_array().map(Vec::len), Some(1), "{all}");
+    assert_eq!(all[0]["session"], json!(name));
+    let mut user = Screen::attach(&srv.socket, frontend(Some(&name), false), 100, 30).await;
+    call(&srv.socket, "session.kill", json!({ "session": name })).await;
+    loop {
+        let msg = tokio::time::timeout_at(deadline, watch.rx.recv()).await;
+        match msg.expect("in time") {
+            Some(ServerMsg::Frame(_)) => watch.shown(),
+            Some(ServerMsg::Exit { .. }) | None => break,
+            other => panic!("only the end: {other:?}"),
+        }
+    }
+    user.until("the other session", |s| s.contains("[other]"))
+        .await;
+    assert!(!user.text().contains("watching"), "{}", user.text());
+    kill(srv).await;
 }

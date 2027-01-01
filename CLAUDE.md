@@ -19,6 +19,7 @@ crates/termos-hw       CPU/GPU/memory/temperature/disk/network readings (sysinfo
 crates/termos-plugin   plugin protocol and Rust SDK; wit/ holds the WASM widget world
 crates/termos-devkit   mise toolchains, Neovim/Helix + LSP/DAP, dev rootfs, panels
 crates/termos-ai       providers, agent loop, tools, permissions, sandbox, audit, MCP
+crates/termos-web      TermOS in a browser: devices, the page, share links, notifications
 crates/termos-models   HF adapter, hardware fit, inference backends, OpenAI-compatible router
 crates/termos-image    Buildroot external tree, image builds, QEMU boot tests
 crates/termos-cli      the `termos` binary (only binary in the product)
@@ -36,7 +37,7 @@ Dependency direction is fixed in ARCHITECTURE.md §4. Never add an edge that poi
 - `termos lang check <lang>`: one language from install to the DAP handshake (D-056). It downloads mise and the language's tools, so CI runs it (`.github/workflows/languages.yml`, run on demand with workflow_dispatch); local tests use a stand-in mise through `TERMOS_MISE`.
 - `cargo xtask image list|build <target>|boot <target>`: bare-metal images with Buildroot and their QEMU boot test (Linux; docs/bare-metal.md). Builds take about an hour, so the `images` workflow runs them in CI; `build` needs Buildroot's host tools and the Rust target for the board.
 - `cargo xtask widgets`: rebuild the sample WASM widget and refresh `crates/termos-shell/tests/fixtures/pomodoro.wasm` (needs `rustup target add wasm32-wasip2`). Commit the fixture with the source change; CI rebuilds it and tests the fresh build.
-- `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60`: fuzz a parser. The targets are `vt_advance`, `config_parse`, `keyspec_parse`, `input_decode`, `proto_decode`, `caps_reply`, `sixel_decode`, `apc_dcs_intercept`, `osc_signals`, `program_status`, `markdown_layout`, `sse_parse`, `gguf_parse`, `ppm_parse`, `mcp_message`, `plan_parse`, `cli_events`, `live_talk`, `link_detect`, `layout_parse`, `ssh_config`, `uevent_parse`, `gallery_index`, `wpctl_parse`, `command_line`, `repo_text`, `skill_file`, `task_files`, `talks`, `git_changes`, `snapshots`, `check_failures`, `provider_errors`, `responses_events`, `codex_responses`, `forge_replies`, `oauth_replies`, `proxy_request`, `host_rule`, `kept_plan` and `when_parse`.
+- `cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=60`: fuzz a parser. The targets are `vt_advance`, `config_parse`, `keyspec_parse`, `input_decode`, `proto_decode`, `caps_reply`, `sixel_decode`, `apc_dcs_intercept`, `osc_signals`, `program_status`, `markdown_layout`, `sse_parse`, `gguf_parse`, `ppm_parse`, `mcp_message`, `plan_parse`, `cli_events`, `live_talk`, `link_detect`, `layout_parse`, `ssh_config`, `uevent_parse`, `gallery_index`, `wpctl_parse`, `command_line`, `repo_text`, `skill_file`, `task_files`, `talks`, `git_changes`, `snapshots`, `check_failures`, `provider_errors`, `responses_events`, `codex_responses`, `forge_replies`, `oauth_replies`, `proxy_request`, `host_rule`, `kept_plan`, `when_parse` and `web_message`.
 - `INSTA_UPDATE=always cargo test -p <crate>`: write new snapshots; review the `.snap` files before committing.
 - `cargo zigbuild --release -p termos-cli --target aarch64-unknown-linux-gnu.2.31`: cross-build. Needs zig and cargo-zigbuild.
 - `cargo deny check`: licenses, advisories, sources.

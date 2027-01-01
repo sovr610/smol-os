@@ -40,14 +40,16 @@ pub fn init_file_logging(
 /// The MCP library's lines are left out (D-161). At the lower levels they have
 /// the codes and tokens of a sign-in in them, and in its errors is what a
 /// server answered, which can be the token it was sent. What went wrong is in
-/// TermOS's own words where it matters. A directive in `TERMOS_LOG` would be
+/// TermOS's own words where it matters. So are those of the library for live
+/// connections, which writes down every message: links, keys, pastes (D-184). A directive in `TERMOS_LOG` would be
 /// more specific than any that forbids it there.
 pub fn may_be_logged(about: &Metadata<'_>) -> bool {
     let of = |name: &str| {
         let rest = about.target().strip_prefix(name);
         rest.is_some_and(|r| r.is_empty() || r.starts_with("::"))
     };
-    !(of("rmcp") || of("oauth2"))
+    let secret = ["rmcp", "oauth2", "tungstenite", "tokio_tungstenite"];
+    !secret.into_iter().any(of)
 }
 
 #[cfg(test)]
@@ -62,6 +64,7 @@ mod tests {
             init_file_logging(Path::new(&dir), "test").expect("a log");
             tracing::debug!(target: "rmcp::transport::auth", "canary code");
             tracing::trace!(target: "oauth2", "canary token");
+            tracing::trace!(target: "tungstenite::protocol", "canary paste");
             tracing::error!(target: "rmcp::transport::worker", "canary answer");
             tracing::debug!(target: "termos_core", "TermOS speaks");
             tracing::debug!(target: "rmcpish", "another speaks");

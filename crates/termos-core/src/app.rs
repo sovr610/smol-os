@@ -38,6 +38,9 @@ pub enum AppEffect {
     /// Put text on the clipboard (every client's terminal, through OSC
     /// 52) and in the clipboard history.
     Copy(String),
+    /// The same for what opens something: nothing remembers it, and no
+    /// program gets it from TermOS (D-184).
+    CopyOnce(String),
     /// Close the app's window, then paste text into the pane that gets
     /// the focus (as if typed with bracketed paste).
     PasteAndClose(String),
@@ -173,6 +176,12 @@ pub trait App: Send {
     /// before each [`App::render`]: what cannot be seen must not be answered.
     fn covered(&mut self, covered: bool) {
         let _ = covered;
+    }
+    /// What it shows is for who sits here only: not for a device that
+    /// watches the session, and nothing but the user's own keys get in
+    /// (D-184).
+    fn private(&self) -> bool {
+        false
     }
     /// The folder an agent's window works in; `None` for everything else.
     /// Text for the agent can then be pasted into it (`pane.ask-agent`).
@@ -483,6 +492,9 @@ pub enum LaunchKind {
     /// The package manager: mise, the dev rootfs, the host, Podman
     /// (`packages.open`, D-110).
     Packages,
+    /// Remote access: devices that may use this TermOS from a browser
+    /// (`web.open`, D-184).
+    Remote,
     /// A worktree's review window (`worktree.review [name]`, D-114).
     WorktreeReview,
     /// The review window of the checkout a folder is in, against its last

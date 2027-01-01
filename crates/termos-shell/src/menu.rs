@@ -176,6 +176,7 @@ fn command_icon(c: &Command) -> Option<Icon> {
         | Command::AgentDays => Icon::Agent,
         Command::AuditOpen(_) => Icon::Audit,
         Command::CenterOpen => Icon::Center,
+        Command::WebOpen => Icon::Network,
         Command::PackagesOpen | Command::PkgRun(_) | Command::DevrootCreate => Icon::Archive,
         Command::DevrootEnter => Icon::Terminal,
         _ => return None,

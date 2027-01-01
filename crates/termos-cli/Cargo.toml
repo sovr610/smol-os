@@ -21,7 +21,7 @@ default = ["wasm-widgets", "tls", "candle"]
 wasm-widgets = ["termos-shell/wasm-widgets"]
 # HTTPS for agents' providers, fetch_url and MCP (D-058); left out only
 # where ring cannot be built (clippy for Windows from Linux).
-tls = ["termos-ai/tls", "termos-models/tls", "termos-harness/tls"]
+tls = ["termos-ai/tls", "termos-models/tls", "termos-harness/tls", "termos-web/tls"]
 # Embedding models in-process (D-067). Like the others, left out by the
 # clippy check for Windows run from Linux, which builds no default features.
 candle = ["termos-models/candle"]
@@ -53,6 +53,7 @@ termos-models.workspace = true
 termos-render.workspace = true
 termos-shell.workspace = true
 termos-term.workspace = true
+termos-web.workspace = true
 signal-hook.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "net", "io-std"] }
 toml.workspace = true

@@ -224,6 +224,8 @@ impl Desktop {
             Some("no terminal is attached")
         } else if self.ui.caps.term == CONSOLE_TERM {
             Some("there is no browser on the console")
+        } else if self.ui.caps.term == termos_core::proto::WEB_TERM {
+            None
         } else if self.ui.caps.remote {
             Some("your terminal is over SSH: open it from there")
         } else if !self.opts.browser {

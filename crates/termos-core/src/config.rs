@@ -101,6 +101,8 @@ pub struct Config {
     pub harness: HarnessConfig,
     /// A git worktree per task (M12a, D-113).
     pub worktrees: WorktreesConfig,
+    /// TermOS in a browser (M12c, D-184).
+    pub web: WebConfig,
 }
 
 impl Default for Config {
@@ -144,6 +146,7 @@ impl Default for Config {
             gallery: GalleryConfig::default(),
             harness: HarnessConfig::default(),
             worktrees: WorktreesConfig::default(),
+            web: WebConfig::default(),
         }
     }
 }
@@ -624,6 +627,51 @@ impl Default for QuickConfig {
             height: 40,
             key: None,
         }
+    }
+}
+
+/// TermOS in a browser (`[web]`, D-184). Nothing listens unless it is
+/// enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct WebConfig {
+    pub enabled: bool,
+    /// On this computer's own address, without TLS: for what stands in front
+    /// of it (a private network's proxy, an SSH tunnel, a web server).
+    pub port: u16,
+    /// Also for devices on the home network, with TermOS's own certificate.
+    pub home_network: bool,
+    pub home_port: u16,
+    /// Further names it is reached by: of a web server in front of it.
+    pub names: Vec<String>,
+    /// How long a device stays signed in, in days.
+    #[serde(deserialize_with = "de_days")]
+    pub days: u16,
+    /// Seconds an agent's question is open before signed-in phones are
+    /// told; 0: never.
+    pub alert_after: u32,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 8722,
+            home_network: false,
+            home_port: 8723,
+            names: Vec::new(),
+            days: 30,
+            alert_after: 20,
+        }
+    }
+}
+
+fn de_days<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    match u16::deserialize(d)? {
+        n @ 1..=365 => Ok(n),
+        n => Err(serde::de::Error::custom(format!(
+            "{n} is not between 1 and 365 days"
+        ))),
     }
 }
 
@@ -1116,6 +1164,15 @@ height = "40%"           # the drop-down terminal (prefix `), from the top
 
 [record]
 # dir = "~/recordings"   # pane recordings (prefix R); default ~/.local/state/termos/recordings
+
+[web]
+enabled = false          # TermOS in a browser or on a phone, for devices you sign in (docs/remote.md)
+port = 8722              # on this computer's own address: put Tailscale, an SSH tunnel or a web server in front
+home-network = false     # also directly for devices at home; browsers warn of TermOS's own certificate
+home-port = 8723
+names = []               # further names it is reached by, such as "termos.example.org"
+days = 30                # how long a device stays signed in
+alert-after = 20         # seconds an agent's question is open before phones are told (0: never)
 
 [files]
 bookmarks = []           # folders in Files' sidebar (b adds the one shown, ' lists them)

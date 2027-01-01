@@ -11,7 +11,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::sync::mpsc;
 
 use crate::local::{LocalRead, LocalStream, LocalWrite};
@@ -103,17 +105,25 @@ pub async fn handshake(
     };
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
+    let reply = greet(&mut reader, &mut write, hello).await?;
+    Ok((reply, reader, write))
+}
+
+/// Says `hello` on an open connection.
+async fn greet(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    write: &mut (impl AsyncWrite + Unpin),
+    hello: &Hello,
+) -> Result<HelloReply, ConnectError> {
     let req = Request::new(0, "hello", serde_json::to_value(hello).ok());
     write.write_all(wire::to_line(&req).as_bytes()).await?;
-    let line = read_line(&mut reader)
+    let line = read_line(reader)
         .await?
         .ok_or_else(|| ConnectError::Protocol("the server closed the connection".into()))?;
     match wire::parse_message(&line) {
         Ok(Message::Response(resp)) => {
             let value = resp.into_result().map_err(ConnectError::Rpc)?;
-            let reply: HelloReply =
-                serde_json::from_value(value).map_err(|e| ConnectError::Protocol(e.to_string()))?;
-            Ok((reply, reader, write))
+            serde_json::from_value(value).map_err(|e| ConnectError::Protocol(e.to_string()))
         }
         Ok(Message::Request(r)) => Err(ConnectError::Protocol(format!(
             "expected a reply to hello, got `{}`",
@@ -130,7 +140,30 @@ pub async fn connect_frontend(
     path: &Path,
     hello: &Hello,
 ) -> Result<(HelloReply, ClientEnd), ConnectError> {
-    let (reply, mut reader, mut write) = handshake(path, hello).await?;
+    let (reply, reader, write) = handshake(path, hello).await?;
+    Ok((reply, bridge(reader, write)))
+}
+
+/// The same over any two streams that lead to a server: `ssh` to another
+/// computer (D-184).
+pub async fn connect_over<R, W>(
+    mut reader: BufReader<R>,
+    mut write: W,
+    hello: &Hello,
+) -> Result<(HelloReply, ClientEnd), ConnectError>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    let reply = greet(&mut reader, &mut write, hello).await?;
+    Ok((reply, bridge(reader, write)))
+}
+
+fn bridge<R, W>(mut reader: BufReader<R>, mut write: W) -> ClientEnd
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
     let (client_tx, mut server_rx) = mpsc::unbounded_channel::<ClientMsg>();
     let (server_tx, client_rx) = mpsc::unbounded_channel::<ServerMsg>();
     tokio::spawn(async move {
@@ -164,18 +197,15 @@ pub async fn connect_frontend(
             let Ok(bytes) = wire::encode_frame(&msg) else {
                 continue;
             };
-            if write.write_all(&bytes).await.is_err() {
+            if write.write_all(&bytes).await.is_err() || write.flush().await.is_err() {
                 return;
             }
         }
     });
-    Ok((
-        reply,
-        ClientEnd {
-            tx: client_tx,
-            rx: client_rx,
-        },
-    ))
+    ClientEnd {
+        tx: client_tx,
+        rx: client_rx,
+    }
 }
 
 /// A control client's connection, for who has to know that the server is

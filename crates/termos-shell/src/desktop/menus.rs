@@ -164,6 +164,7 @@ impl Desktop {
             Entry::item("Clipboard history", Command::ClipboardOpen),
             Entry::item("Packages", Command::PackagesOpen),
             Entry::item("Network", Command::NetworkOpen),
+            Entry::item("Remote access", Command::WebOpen),
         ];
         // The machine's hardware is the host system's in a terminal.
         if power::on_image() {

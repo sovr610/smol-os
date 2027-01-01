@@ -106,6 +106,8 @@ pub struct StatusInfo<'a> {
     pub pointer: Option<u16>,
     /// Keys go to several panes at once (D-120).
     pub sync: Option<&'static str>,
+    /// How many devices look at this session from elsewhere (D-184).
+    pub watchers: usize,
 }
 
 /// Clickable regions of the drawn status line.
@@ -238,6 +240,14 @@ pub fn draw(
     }
     if info.prefix {
         right.push((" PREFIX ".into(), theme.status_prefix));
+    }
+    if info.watchers > 0 {
+        right.push((
+            format!(" {} watching ", info.watchers),
+            termos_render::cell::Style::new()
+                .fg(theme.colors.status_bg)
+                .bg(theme.colors.warn),
+        ));
     }
     if let Some(mark) = info.sync {
         right.push((

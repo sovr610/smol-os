@@ -1,0 +1,18 @@
+---
+source: crates/termos-web/src/window.rs
+expression: shown
+---
+ Remote access is off
+ Switch it on (o) to use TermOS from a browser or a phone. Only
+ devices you add get in.
+
+ Devices
+  iPhone, Safari · everything, typing too · 30 days left
+
+ iPhone, Safari signed in: everything, typing too
+
+
+
+
+
+ a add a device · s share a link · Enter rights · x sign out · o on ·

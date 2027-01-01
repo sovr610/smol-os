@@ -22,6 +22,9 @@ const BY_HAND: &str = "antigravity";
 pub(super) const REFUSED: &str =
     "only the user types into Antigravity CLI, so nothing was typed there";
 
+/// The same for a window of TermOS that is the user's alone (D-184).
+pub(super) const PRIVATE: &str = "only the user's own keys work in that window";
+
 /// Whether only the user types into the CLI that TermOS calls so.
 pub(super) fn is_by_hand(preset: &str) -> bool {
     preset == BY_HAND

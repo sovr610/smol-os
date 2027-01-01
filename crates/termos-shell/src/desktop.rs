@@ -519,6 +519,9 @@ enum Hover {
 #[derive(Debug)]
 struct ClientUi {
     caps: Caps,
+    /// It only looks (D-184): the size of the session, what the user has
+    /// seen and where the keys go are not its affair.
+    watches: bool,
     /// The workspace this client shows, when it has one of its own (a
     /// display in extend mode, D-128); `None`: the session's.
     own: Option<usize>,
@@ -577,6 +580,7 @@ impl Default for ClientUi {
     fn default() -> Self {
         Self {
             caps: Caps::default(),
+            watches: false,
             own: None,
             theme: Theme::default(),
             theme_pick: None,
@@ -1762,6 +1766,7 @@ impl Desktop {
             Command::CenterOpen => Some((LaunchKind::Center, "")),
             Command::UsageOpen => Some((LaunchKind::Usage, "")),
             Command::PackagesOpen => Some((LaunchKind::Packages, "")),
+            Command::WebOpen => Some((LaunchKind::Remote, "")),
             Command::StartOpen => Some((LaunchKind::Start, "")),
             Command::AgentDays => Some((LaunchKind::AgentDays, "")),
             Command::PlansOpen => Some((LaunchKind::Plans, "")),
@@ -2734,7 +2739,8 @@ impl Desktop {
         }
         self.clients.remove(&client);
         if self.last_active == Some(client) {
-            self.last_active = self.clients.keys().next_back().copied();
+            let mut others = self.clients.iter().rev().filter(|(_, u)| !u.watches);
+            self.last_active = others.next().map(|(id, _)| *id);
         }
         self.recompute_size();
     }
@@ -2802,11 +2808,12 @@ impl Desktop {
         // session's follows the others (or, with none, the largest).
         let shared: Vec<(u16, u16)> = all
             .iter()
-            .filter(|u| u.own.is_none())
+            .filter(|u| u.own.is_none() && !u.watches)
             .map(|u| (u.cols, u.rows))
             .collect();
         if shared.is_empty() {
-            let largest = all.iter().map(|u| (u.cols, u.rows)).max();
+            let real = all.iter().filter(|u| !u.watches);
+            let largest = real.map(|u| (u.cols, u.rows)).max();
             if let Some((cols, rows)) = largest
                 && (cols.max(2), rows.max(2)) != (self.cols, self.rows)
             {
@@ -2833,6 +2840,28 @@ impl Desktop {
         if (cols.max(2), rows.max(2)) != (self.cols, self.rows) {
             self.resize(cols, rows);
         }
+    }
+
+    /// Attaches a client that only looks (D-184): it is shown the whole
+    /// session as it is, and nothing it sends gets here.
+    pub fn watch(&mut self, client: ClientId, caps: &Caps) {
+        self.leave();
+        let ui = self.clients.entry(client).or_default();
+        ui.watches = true;
+        ui.focused = false;
+        ui.caps = Caps {
+            own_workspace: false,
+            ..caps.clone()
+        };
+        ui.theme = client_theme(&self.config, ui.theme_pick, &ui.caps);
+        self.dirty = true;
+    }
+
+    /// How many clients only look.
+    pub fn watchers(&self) -> usize {
+        let served = self.current.map(|_| &self.ui);
+        let all = self.clients.values().chain(served);
+        all.filter(|u| u.watches).count()
     }
 
     /// Handles a message from `client`. A `Hello` attaches it.
@@ -3225,6 +3254,10 @@ impl Desktop {
                     .map(Pane::display_name)
                     .unwrap_or_default();
                 self.copy_text(text, ClipSource::App(title));
+            }
+            AppEffect::CopyOnce(text) => {
+                self.outbox.push((self.current, ServerMsg::Clipboard(text)));
+                self.notify(Level::Info, "copied, and not kept in the history");
             }
             AppEffect::PasteAndClose(text) => {
                 self.close_pane(id);
@@ -3741,6 +3774,7 @@ impl Desktop {
             Command::AuditOpen(arg) => self.launch(termos_core::app::LaunchKind::Audit, &arg),
             Command::CenterOpen => self.launch(termos_core::app::LaunchKind::Center, ""),
             Command::PackagesOpen => self.launch(termos_core::app::LaunchKind::Packages, ""),
+            Command::WebOpen => self.launch(termos_core::app::LaunchKind::Remote, ""),
             Command::PkgRun(args) => {
                 let mut a = vec!["pkg"];
                 a.extend(args.split_whitespace());
@@ -5102,6 +5136,7 @@ impl Desktop {
                 .map(|p| (p.label.as_str(), p.input.as_str())),
             start_button: true,
             pointer: self.status_pointer(),
+            watchers: self.watchers(),
             sync: self.sync_mark(),
         }
     }
@@ -5138,7 +5173,10 @@ impl Desktop {
         }
         grid.clear(Style::new());
         self.output_since_render = 0;
-        self.tell_focus(false);
+        let watches = self.ui.watches;
+        if !watches {
+            self.tell_focus(false);
+        }
         self.refresh_names();
         let area = self.layout_area();
         let placement = self.placement();
@@ -5340,7 +5378,16 @@ impl Desktop {
                             let above = floats.iter().position(|(p, _)| *p == id);
                             let mut above = floats.iter().skip(above.map_or(0, |i| i + 1));
                             let under = above.any(|(_, r)| !r.intersect(&rect).is_empty());
-                            app.covered(popup || under);
+                            if watches && app.private() {
+                                let style = Style::new().fg(theme.colors.muted);
+                                g.put_str(rect.x, rect.y, " hidden here", style, rect.right());
+                                return;
+                            }
+                            // What a client covers that only looks says
+                            // nothing of the user's screen.
+                            if !watches {
+                                app.covered(popup || under);
+                            }
                             render_app(app.as_mut(), theme, g, rect);
                             for img in app.images() {
                                 // The box may start above the app (a

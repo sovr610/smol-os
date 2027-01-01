@@ -105,6 +105,11 @@ jobs:
         run: |
           brew install --quiet bash
           echo "TERMOS_REQUIRE_SHELLS=bash,zsh" >> "$GITHUB_ENV"
+      # The page for browsers is tested in the Chrome that GitHub installs
+      # (D-184); there is none for Linux on Arm.
+      - name: Chrome must be there (Linux on x86_64)
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: echo "TERMOS_REQUIRE_CHROME=1" >> "$GITHUB_ENV"
       # Clippy runs on every platform so cfg-gated (Linux-only / macOS-only
       # / Windows-only) code is linted where it compiles.
       - name: clippy
@@ -392,7 +397,7 @@ jobs:
             fi
           }
           export -f one
-          for name in vt_advance config_parse keyspec_parse input_decode proto_decode caps_reply sixel_decode apc_dcs_intercept osc_signals program_status markdown_layout sse_parse provider_errors responses_events codex_responses gguf_parse ppm_parse mcp_message plan_parse cli_events live_talk link_detect layout_parse ssh_config uevent_parse gallery_index wpctl_parse command_line repo_text skill_file task_files talks git_changes snapshots check_failures forge_replies oauth_replies proxy_request host_rule kept_plan when_parse; do
+          for name in vt_advance config_parse keyspec_parse input_decode proto_decode caps_reply sixel_decode apc_dcs_intercept osc_signals program_status markdown_layout sse_parse provider_errors responses_events codex_responses gguf_parse ppm_parse mcp_message plan_parse cli_events live_talk link_detect layout_parse ssh_config uevent_parse gallery_index wpctl_parse command_line repo_text skill_file task_files talks git_changes snapshots check_failures forge_replies oauth_replies proxy_request host_rule kept_plan when_parse web_message; do
             echo "$name"
           done | xargs -P "$(nproc)" -I{} bash -c 'one {}'
 

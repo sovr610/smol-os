@@ -1,0 +1,72 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TermOS</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#14161c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="TermOS">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<noscript>This page needs JavaScript.</noscript>
+
+<main id="door" hidden>
+  <form id="sign-in">
+    <img src="/icon-192.png" alt="" width="72" height="72">
+    <h1>TermOS</h1>
+    <p>In TermOS, open <b>Remote access</b> from the menu and choose <b>Add a device</b>. Type the code it shows.</p>
+    <label for="code">Code</label>
+    <input id="code" name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="12" placeholder="XXXX-XXXX" required>
+    <button type="submit">Sign in</button>
+    <p id="door-says" role="alert"></p>
+  </form>
+</main>
+
+<div id="desk" hidden>
+  <header>
+    <nav role="tablist" aria-label="Views">
+      <button id="tab-screen" role="tab" aria-controls="screen" aria-selected="true">Screen</button>
+      <button id="tab-agents" role="tab" aria-controls="agents" aria-selected="false">Agents <span id="asking" hidden></span></button>
+    </nav>
+    <select id="sessions" aria-label="Session" hidden></select>
+    <span id="rights"></span>
+    <button id="smaller" aria-label="Smaller text">A&#8722;</button>
+    <button id="larger" aria-label="Larger text">A+</button>
+    <button id="more" aria-label="More" aria-expanded="false" aria-controls="menu">&#8942;</button>
+  </header>
+  <div id="menu" hidden>
+    <button id="alerts">Tell me when an agent needs me</button>
+    <p id="alerts-say"></p>
+    <button id="sign-out">Sign this device out</button>
+  </div>
+  <section id="screen" role="tabpanel" aria-labelledby="tab-screen">
+    <div id="paper"><canvas id="canvas" aria-label="The screen of TermOS"></canvas></div>
+    <textarea id="keys" aria-label="Type here" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" hidden></textarea>
+  </section>
+  <section id="agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
+    <p id="no-agents">No agent runs now.</p>
+    <div id="cards"></div>
+  </section>
+  <div id="bar" hidden>
+    <button data-key="Escape">Esc</button>
+    <button data-key="Tab">Tab</button>
+    <button data-mod="2" aria-pressed="false">Ctrl</button>
+    <button data-mod="4" aria-pressed="false">Alt</button>
+    <button data-key="ArrowLeft" aria-label="Left">&#8592;</button>
+    <button data-key="ArrowDown" aria-label="Down">&#8595;</button>
+    <button data-key="ArrowUp" aria-label="Up">&#8593;</button>
+    <button data-key="ArrowRight" aria-label="Right">&#8594;</button>
+    <button data-key="Enter" aria-label="Enter">&#9166;</button>
+  </div>
+</div>
+<div id="line" role="status" hidden></div>
+<div id="toast" role="status" hidden><span></span><button hidden></button></div>
+</body>
+</html>

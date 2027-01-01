@@ -23,6 +23,7 @@ termos-image = { path = "../crates/termos-image" }
 termos-models = { path = "../crates/termos-models", default-features = false }
 termos-render = { path = "../crates/termos-render" }
 termos-term = { path = "../crates/termos-term" }
+termos-web = { path = "../crates/termos-web", default-features = false }
 
 # Not part of the main workspace: fuzzing needs nightly.
 [workspace]
@@ -311,6 +312,13 @@ bench = false
 [[bin]]
 name = "when_parse"
 path = "fuzz_targets/when_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "web_message"
+path = "fuzz_targets/web_message.rs"
 test = false
 doc = false
 bench = false

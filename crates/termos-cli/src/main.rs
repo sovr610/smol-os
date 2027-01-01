@@ -39,6 +39,8 @@ mod permission;
 mod pkg_cmd;
 mod pr_cmd;
 mod probe;
+mod remote;
+mod remote_desk;
 mod review_cmd;
 #[cfg(any(windows, test))]
 mod shadow;
@@ -137,6 +139,24 @@ enum Cmd {
         #[arg(short = 't', value_name = "SESSION")]
         target: Option<String>,
     },
+    /// Use the TermOS on another computer from here, over your own ssh: drawn
+    /// by this terminal, and connected again by itself when the connection is
+    /// lost.
+    Remote {
+        /// As ssh takes it: a name from ~/.ssh/config, or user@host.
+        host: String,
+        /// Session name there (default: the most recently used one, or a new one).
+        #[arg(short = 't', value_name = "SESSION")]
+        target: Option<String>,
+        /// Put this program there first (`~/.local/bin/termos`), when that
+        /// computer has the same system as this one.
+        #[arg(long)]
+        install: bool,
+    },
+    /// The other end of `termos remote`: joins its input and output to the
+    /// server.
+    #[command(hide = true)]
+    Stream,
     /// Detach the clients of a session (default: this one, inside TermOS).
     #[command(alias = "detach-client")]
     Detach {
@@ -692,6 +712,15 @@ fn run(cli: &Cli, paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Resu
             let mut hello = Hello::new(ConnKind::Frontend);
             hello.session.clone_from(target);
             attach(cli, paths, config_path, t, hello, false)
+        }
+        Some(Cmd::Remote {
+            host,
+            target,
+            install,
+        }) => remote::run(cli, paths, t, host, target.as_deref(), *install),
+        Some(Cmd::Stream) => {
+            ensure_server(paths, t, config_path)?;
+            remote::stream(t)
         }
         Some(Cmd::Detach { session }) => {
             let session = session.clone().or_else(|| t.session.clone()).context(
@@ -1603,8 +1632,19 @@ fn attach(
     let (_, end) = runtime
         .block_on(connect_frontend(&t.socket, &hello))
         .map_err(|e| explain(t, e))?;
+    let caps = Caps::from_env(|k: &str| std::env::var(k).ok());
+    show(&runtime, t, end, caps, None)
+}
+
+/// Runs the client in this terminal on a connection that is there.
+fn show(
+    runtime: &tokio::runtime::Runtime,
+    t: &Target,
+    end: termos_core::transport::ClientEnd,
+    mut caps: Caps,
+    again: Option<&dyn client::Again>,
+) -> anyhow::Result<ExitCode> {
     let env = |k: &str| std::env::var(k).ok();
-    let mut caps = Caps::from_env(env);
     let probe = probe::enabled(env).then(|| probe::timeout(caps.remote));
 
     let mut stdout = std::io::stdout();
@@ -1632,16 +1672,20 @@ fn attach(
     }));
     let ended = {
         let mut out = stdout.lock();
-        runtime.block_on(client::run(end, caps, kitty, typeahead, &mut out))
+        runtime.block_on(client::run(end, caps, kitty, typeahead, again, &mut out))
     };
     drop(guard);
     let mut stdout = std::io::stdout();
     match ended.context("terminal I/O failed")? {
         client::Ended::Detached(session) => {
-            let _ = writeln!(stdout, "[detached (from session {session})]");
+            let _ = writeln!(
+                stdout,
+                "[detached (from session {})]",
+                remote::plain(&session)
+            );
         }
         client::Ended::Exited(reason) => {
-            let _ = writeln!(stdout, "[exited: {reason}]");
+            let _ = writeln!(stdout, "[exited: {}]", remote::plain(&reason));
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1769,6 +1813,11 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
         config.center.keep_days,
     ));
     termos_center::sampler::start(std::sync::Arc::clone(&journal), config.center.sample);
+    let web = termos_web::Web::new(paths.state_dir.join("web"), &t.name, opts.agents.clone());
+    let follows = web.clone();
+    opts.on_config = Some(termos_shell::server::OnConfig(std::sync::Arc::new(
+        move |c: &Config| follows.apply(&c.web),
+    )));
     let windows = std::sync::Arc::new(launcher::Windows {
         agents: termos_ai::ui::AgentLauncher::new(
             std::env::current_exe().ok(),
@@ -1791,6 +1840,7 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
         list: opts.agents.clone(),
         plans: termos_harness::queue::Plans::new(&paths.state_dir),
         config_file: config_path.to_owned(),
+        web: web.clone(),
         downloads: termos_center::downloads::Downloads::default(),
     });
     opts.launcher = Some(windows.clone());
@@ -1814,6 +1864,7 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
             take_back,
         });
     }
+    let page = config.web.clone();
     let mut server = Server::new(opts, config);
     if let Some(e) = config_error {
         server.notice(Level::Error, format!("using default settings: {e}"));
@@ -1826,6 +1877,9 @@ fn run_server(paths: &Paths, config_path: &Path, t: &Target) -> anyhow::Result<E
         .inspect_err(|e| tracing::error!("{e:#}"))?;
     // Once it can be told of them.
     windows.serve_plans(&t.socket);
+    let desk = std::sync::Arc::new(remote_desk::ServerDesk(server.connector()));
+    web.join(desk, runtime.handle().clone());
+    web.apply(&page);
     let (reload_tx, reload_rx) = mpsc::unbounded_channel();
     let watcher = match ConfigWatcher::spawn(config_path, reload_tx) {
         Ok(w) => {

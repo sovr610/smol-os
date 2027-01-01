@@ -185,6 +185,8 @@ pub enum Command {
     ProcessesOpen(String),
     /// The package manager app (D-110).
     PackagesOpen,
+    /// Devices that may use this TermOS from a browser (D-184).
+    WebOpen,
     /// `termos pkg ARGS` in a window: "install devroot gcc" (D-110).
     PkgRun(String),
     /// A window making the dev rootfs (`termos devroot create`).
@@ -402,6 +404,10 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(
         "packages.open",
         "Packages: mise, the dev rootfs, the system, Podman",
+    ),
+    info(
+        "web.open",
+        "Remote access: TermOS in a browser or on a phone, links to look",
     ),
     CommandInfo {
         name: "pkg.run",
@@ -1031,6 +1037,7 @@ impl FromStr for Command {
             },
             "git.open" => no_arg(Command::GitOpen),
             "packages.open" => no_arg(Command::PackagesOpen),
+            "web.open" => no_arg(Command::WebOpen),
             "devroot.create" => no_arg(Command::DevrootCreate),
             "devroot.enter" => no_arg(Command::DevrootEnter),
             "worktree.open" => Ok(Command::WorktreeOpen(arg.unwrap_or("").to_owned())),
@@ -1307,6 +1314,7 @@ impl fmt::Display for Command {
             Command::ProcessesOpen(a) if a.is_empty() => f.write_str("processes.open"),
             Command::ProcessesOpen(a) => write!(f, "processes.open {a}"),
             Command::PackagesOpen => f.write_str("packages.open"),
+            Command::WebOpen => f.write_str("web.open"),
             Command::PkgRun(a) => write!(f, "pkg.run {a}"),
             Command::DevrootCreate => f.write_str("devroot.create"),
             Command::DevrootEnter => f.write_str("devroot.enter"),

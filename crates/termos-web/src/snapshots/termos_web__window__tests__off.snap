@@ -1,0 +1,16 @@
+---
+source: crates/termos-web/src/window.rs
+expression: "text(&mut w, 90, 12)"
+---
+ Remote access is off
+ Switch it on (o) to use TermOS from a browser or a phone. Only devices you add get in.
+
+ Devices
+ None yet
+
+
+
+
+
+
+ a add a device · s share a link · Enter rights · x sign out · o on · h at home too

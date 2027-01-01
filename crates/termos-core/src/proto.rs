@@ -30,6 +30,9 @@ use crate::status::Status;
 /// - 8: `Caps::program_status`, `ServerMsg::Status` and `KeepAwake`.
 pub const PROTOCOL_VERSION: u32 = 8;
 
+/// What a page in a browser calls its terminal (`Caps::term`, D-184).
+pub const WEB_TERM: &str = "termos-web";
+
 /// A frame for one client: the cells that changed since the last frame this
 /// client received, plus where the cursor goes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
