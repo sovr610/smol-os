@@ -411,7 +411,7 @@ async fn a_long_list_is_read_and_an_endless_one_is_not() {
 }
 
 /// Somebody waits for the list.
-#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[tokio::test(flavor = "current_thread")]
 async fn a_server_that_says_nothing_is_not_waited_for_long() {
     let deaf = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -420,6 +420,11 @@ async fn a_server_that_says_nothing_is_not_waited_for_long() {
     let _held = tokio::spawn(async move {
         let mut open = Vec::new();
         while let Ok((sock, _)) = deaf.accept().await {
+            // From here on nobody has to wait for the time to pass. Not
+            // before: the connection is a real one, and takes real time.
+            if open.is_empty() {
+                tokio::time::pause();
+            }
             open.push(sock);
         }
     });

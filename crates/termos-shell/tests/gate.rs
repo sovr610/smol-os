@@ -531,6 +531,11 @@ async fn sockets_of_a_killed_server_are_swept() {
     };
     let (dead, gone) = old("1-1.sock");
     drop(gone);
+    // A program that another test starts at this moment has it for as long as
+    // it takes to start.
+    while std::os::unix::net::UnixStream::connect(&dead).is_ok() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let (live, _listener) = old("1-2.sock");
     let new = gates.join("1-3.sock");
     drop(std::os::unix::net::UnixListener::bind(&new).expect("bind"));
