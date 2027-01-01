@@ -116,6 +116,10 @@ pub(crate) fn upgrade(
         let end = async {
             let _ = ws.send(Message::text(bye)).await;
             let _ = ws.close(None).await;
+            // What the page still says is read until it hangs up too. To close
+            // with something unread breaks the connection, and the page may
+            // never hear why.
+            while let Some(Ok(_)) = ws.next().await {}
         };
         let _ = tokio::time::timeout(Duration::from_secs(2), end).await;
         drop(place);

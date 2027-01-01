@@ -494,7 +494,8 @@ async fn nobody_keeps_the_others_out() {
     // Nor does it say as much as one that may type.
     let long = json!({ "t": "paste", "text": "x".repeat(8 * 1024) });
     p.say(long).await;
-    p.bye().await;
+    // The end, with a word or without.
+    while p.next().await.is_some_and(|v| v["t"] != "bye") {}
 }
 
 /// A link is for the session it was made for, not for its name.

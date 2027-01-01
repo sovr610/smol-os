@@ -1787,7 +1787,7 @@ async fn who_watches_changes_nothing() {
     watch.send(ClientMsg::Resize { cols: 10, rows: 4 });
     // The whole screen, in the user's size.
     let mut grid = Grid::new(1, 1);
-    run_shell(&mut user, "echo see''n", "seen").await;
+    run_shell(&mut user, &common::echo_split("see", "n"), "seen").await;
     call(&srv.socket, "clipboard.copy", json!({ "text": "mine" })).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while !grid.to_text().contains("seen") {

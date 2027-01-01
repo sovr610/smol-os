@@ -106,7 +106,8 @@ impl Drop for Other {
 }
 
 fn is_prompt(s: &str) -> bool {
-    s.lines().any(|l| l.contains("there$"))
+    // macOS's `sh` has a prompt of its own.
+    s.lines().any(|l| l.trim_end().ends_with('$'))
 }
 
 #[test]
