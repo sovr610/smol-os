@@ -53,7 +53,9 @@ fn asked(list: &Agents, h: &Harness) -> Row {
     let start = Instant::now();
     loop {
         let rows = list.rows();
-        let of_a_task = |r: &&Row| r.question.is_some() && matches!(r.kind, Kind::Task { .. });
+        // One that was answered stays in the list until its row is told.
+        let open = |r: &&Row| r.question.as_ref().is_some_and(|q| q.can_answer());
+        let of_a_task = |r: &&Row| open(r) && matches!(r.kind, Kind::Task { .. });
         if let Some(r) = rows.iter().find(of_a_task) {
             return r.clone();
         }

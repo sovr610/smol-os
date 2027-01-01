@@ -184,22 +184,6 @@ impl Harness {
     }
 }
 
-/// `name`'s path when installed. CI names the shells that must be
-/// (`TERMOS_REQUIRE_SHELLS=bash,zsh,fish`): there a missing one fails.
-#[cfg(unix)]
-fn installed(name: &str) -> Option<PathBuf> {
-    let found = std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file());
-    let required = std::env::var("TERMOS_REQUIRE_SHELLS")
-        .is_ok_and(|v| v.split(',').any(|s| s.trim() == name));
-    assert!(
-        found.is_some() || !required,
-        "{name} must be installed here"
-    );
-    found
-}
-
 /// Runs two commands in `shell` and reads them back as blocks.
 #[cfg(unix)]
 async fn marks_commands(shell: &Path, home: impl FnOnce(&Path), prompt: &str) {
@@ -277,23 +261,10 @@ async fn marks_commands(shell: &Path, home: impl FnOnce(&Path), prompt: &str) {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn bash_marks_its_commands_after_the_users_bashrc() {
-    let Some(bash) = installed("bash") else {
+    let Some(bash) = common::installed("bash") else {
         eprintln!("skipped: bash is not installed");
         return;
     };
-    // PS0 (the output's start) needs bash 4.4.
-    let version = std::process::Command::new(&bash)
-        .args(["-c", "echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))"])
-        .output()
-        .expect("bash runs");
-    let v: u32 = String::from_utf8_lossy(&version.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0);
-    if v < 404 {
-        eprintln!("skipped: bash {v} is older than 4.4");
-        return;
-    }
     // The user's own prompt command reads `$?`: it must still see it.
     marks_commands(
         &bash,
@@ -312,7 +283,7 @@ async fn bash_marks_its_commands_after_the_users_bashrc() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn zsh_marks_its_commands_after_the_users_zshrc() {
-    let Some(zsh) = installed("zsh") else {
+    let Some(zsh) = common::installed("zsh") else {
         eprintln!("skipped: zsh is not installed");
         return;
     };
@@ -333,7 +304,7 @@ async fn zsh_marks_its_commands_after_the_users_zshrc() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn fish_marks_its_commands() {
-    let Some(fish) = installed("fish") else {
+    let Some(fish) = common::installed("fish") else {
         eprintln!("skipped: fish is not installed");
         return;
     };

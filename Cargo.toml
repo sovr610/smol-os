@@ -80,7 +80,7 @@ sysinfo = { version = "0.40.1", default-features = false, features = ["system", 
 nvml-wrapper = "0.13.0"
 # Batteries on macOS and Windows (D-124).
 starship-battery = { version = "0.12.0", default-features = false }
-rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "stdio", "termios"] }
+rustix = { version = "1.1.7", features = ["event", "fs", "net", "process", "stdio", "termios"] }
 libc = "0.2.191"
 signal-hook = { version = "0.4.6", default-features = false }
 getrandom = "0.4.3"
@@ -91,7 +91,7 @@ ratatui-widgets = { version = "0.3.2", default-features = false, features = ["st
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # Checking downloads (the pinned mise, D-053).
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 # The lock screen's password check against /etc/shadow (sha512crypt, D-124).
 sha-crypt = { version = "0.6.0", features = ["getrandom"] }
 # The gallery's signed index (D-126).

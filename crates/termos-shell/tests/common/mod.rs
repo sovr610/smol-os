@@ -54,3 +54,35 @@ pub fn print_lines(n: u32) -> String {
 
 /// The interpreter for the Python test plugin.
 pub const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
+/// `name`'s path when installed. A bash before 4.4 (macOS's own is 3.2) does
+/// not count: it does not say when a command starts. CI names the shells that
+/// must be here (`TERMOS_REQUIRE_SHELLS=bash,zsh,fish`): there a missing one
+/// fails.
+#[cfg(unix)]
+pub fn installed(name: &str) -> Option<std::path::PathBuf> {
+    let found = std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+        .filter(|p| name != "bash" || marks_starts(p));
+    let required = std::env::var("TERMOS_REQUIRE_SHELLS")
+        .is_ok_and(|v| v.split(',').any(|s| s.trim() == name));
+    assert!(
+        found.is_some() || !required,
+        "{name} must be installed here (bash: 4.4 or later)"
+    );
+    if found.is_none() {
+        eprintln!("skipped: no {name} here (bash: 4.4 or later)");
+    }
+    found
+}
+
+/// Whether this bash knows `PS0`, which marks where the output starts.
+#[cfg(unix)]
+fn marks_starts(bash: &std::path::Path) -> bool {
+    let old = "exit $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 404))";
+    std::process::Command::new(bash)
+        .args(["-c", old])
+        .status()
+        .is_ok_and(|s| s.success())
+}

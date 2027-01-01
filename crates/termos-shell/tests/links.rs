@@ -297,25 +297,10 @@ async fn the_search_lands_on_the_match_in_copy_mode() {
     );
 }
 
-/// `name`'s path when installed, as the attention tests find it.
-#[cfg(unix)]
-fn installed(name: &str) -> Option<std::path::PathBuf> {
-    let found = std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file());
-    let required = std::env::var("TERMOS_REQUIRE_SHELLS")
-        .is_ok_and(|v| v.split(',').any(|s| s.trim() == name));
-    assert!(
-        found.is_some() || !required,
-        "{name} must be installed here"
-    );
-    found
-}
-
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn long_commands_say_so_where_no_one_looks() {
-    let Some(bash) = installed("bash") else {
+    let Some(bash) = common::installed("bash") else {
         return;
     };
     let shell = bash.display().to_string();

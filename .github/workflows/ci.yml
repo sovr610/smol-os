@@ -33,7 +33,7 @@ jobs:
         run: cargo fmt --all --check
       - name: Work markers, ROADMAP sync, SPDX headers, pinned actions
         run: cargo xtask check-todos
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-deny
           # Never from somewhere that the action has no checksum for.
@@ -98,6 +98,13 @@ jobs:
           grep -q "^$(id -un):" /etc/subuid || sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$(id -un)"
           echo "TERMOS_REQUIRE_SANDBOX=1" >> "$GITHUB_ENV"
           echo "TERMOS_REQUIRE_DEVROOT=1" >> "$GITHUB_ENV"
+      # macOS's own bash is 3.2, which does not say when a command starts: the
+      # shell integration's tests need a later one.
+      - name: A current bash (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install --quiet bash
+          echo "TERMOS_REQUIRE_SHELLS=bash,zsh" >> "$GITHUB_ENV"
       # Clippy runs on every platform so cfg-gated (Linux-only / macOS-only
       # / Windows-only) code is linted where it compiles.
       - name: clippy
@@ -202,7 +209,7 @@ jobs:
           python-version: "3.12"
       - name: Install zig
         run: python3 -m pip install --require-hashes -r .github/requirements/zig.txt
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-zigbuild
           fallback: none
