@@ -12,6 +12,7 @@
 
 use std::io;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// The default output, as `wpctl` names it.
 pub const DEFAULT_SINK: &str = "@DEFAULT_AUDIO_SINK@";
@@ -229,9 +230,39 @@ pub fn toggle_mute_of(sink: &str) -> io::Result<Volume> {
     volume_of(sink)
 }
 
+/// How long [`start`] waits between its tries: half a minute in all.
+const START: [Duration; 7] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+];
+
 /// At start: makes the output `[sound] device` names the default, if it
 /// is there, and returns the default output's volume.
+///
+/// The image starts PipeWire beside the desktop, and it knows its outputs a
+/// moment later: until then there is none to ask for.
 pub fn start(device: &str) -> io::Result<Volume> {
+    patiently(&START, || start_now(device))
+}
+
+/// `job`, tried again after each of `waits` while it fails; not without the
+/// program it runs.
+fn patiently<T>(waits: &[Duration], mut job: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for wait in waits {
+        match job() {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => std::thread::sleep(*wait),
+            done => return done,
+        }
+    }
+    job()
+}
+
+fn start_now(device: &str) -> io::Result<Volume> {
     if !device.is_empty() {
         let all = sinks()?;
         match find_sink(&all, device) {
@@ -339,6 +370,28 @@ fn play_beep() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_that_is_not_ready_yet_is_asked_again() {
+        let waits = [Duration::from_millis(1); 3];
+        let tries = |ready_at: u32, kind: io::ErrorKind| {
+            let mut n = 0;
+            let got = patiently(&waits, || {
+                n += 1;
+                if n == ready_at {
+                    Ok(n)
+                } else {
+                    Err(io::Error::new(kind, "no output"))
+                }
+            });
+            (got.ok(), n)
+        };
+        assert_eq!(tries(1, io::ErrorKind::Other), (Some(1), 1));
+        assert_eq!(tries(3, io::ErrorKind::Other), (Some(3), 3));
+        // Not for ever, and not at all without the program.
+        assert_eq!(tries(9, io::ErrorKind::Other), (None, 4));
+        assert_eq!(tries(2, io::ErrorKind::NotFound), (None, 1));
+    }
 
     #[test]
     fn volumes_are_read() {

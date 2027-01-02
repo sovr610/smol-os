@@ -85,6 +85,17 @@ pub fn sound(log: &str) -> Option<String> {
     report(log, "TERMOS-SOUND ")
 }
 
+/// How often the boot test had to ask again before there was sound, and what
+/// it was told at last.
+pub fn sound_waits(log: &str) -> (usize, Option<&str>) {
+    let waits: Vec<&str> = log
+        .lines()
+        .filter_map(|l| l.split_once("TERMOS-SOUND-WAITS "))
+        .map(|(_, said)| said.trim())
+        .collect();
+    (waits.len(), waits.last().copied())
+}
+
 /// Whether BlueZ answered the desktop's user (`ok`).
 pub fn bluetooth(log: &str) -> Option<String> {
     report(log, "TERMOS-BLUETOOTH ")
@@ -250,6 +261,11 @@ mod tests {
         );
         assert_eq!(displays("TERMOS-READY\n"), None);
         assert_eq!(sound(log).as_deref(), Some("volume=40 muted=yes"));
+        assert_eq!(sound_waits(log), (0, None));
+        let late = "TERMOS-READY\nTERMOS-SOUND-WAITS no sink\r\n\
+                    TERMOS-SOUND-WAITS '0' is no ID\r\nTERMOS-SOUND volume=40 muted=yes\r\n";
+        assert_eq!(sound(late).as_deref(), Some("volume=40 muted=yes"));
+        assert_eq!(sound_waits(late), (2, Some("'0' is no ID")));
         assert_eq!(bluetooth(log).as_deref(), Some("ok"));
         assert_eq!(
             sound("TERMOS-SOUND volume=40 muted=yes\nTERMOS-READY\n"),

@@ -468,6 +468,9 @@ pub fn boot(images: &Path, t: &Target, firmware: Firmware, dir: &Path) -> Result
     // before the reports above.
     let log = run.log();
     run.quit(dir);
+    if let (tries, Some(said)) = serial::sound_waits(&log) {
+        println!("image: the first {tries} tries found no sound: {said}");
+    }
     Ok(Report {
         firmware,
         ready_after,

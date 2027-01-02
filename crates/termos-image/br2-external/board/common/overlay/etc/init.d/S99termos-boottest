@@ -24,9 +24,22 @@ mkdir -p /run/termos
 	echo "TERMOS-CURL $(curl --version 2>&1 | head -n 1)" >/dev/console
 	# Sound (D-128): the desktop's user sets the volume and mutes through
 	# PipeWire, then reads them back (QEMU gives an HD Audio card).
-	out=$(su -s /bin/sh -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u)
-		s=@DEFAULT_AUDIO_SINK@
-		wpctl set-volume $s 0.40 && wpctl set-mute $s 1 && wpctl get-volume $s' termos 2>&1 | tail -n 1)
+	# PipeWire may not know the card yet: asked again for 20 s, and what it
+	# said until then is in the log. wpctl ends an error with an empty line.
+	sound() {
+		su -s /bin/sh -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u)
+			s=@DEFAULT_AUDIO_SINK@
+			wpctl set-volume $s 0.40 && wpctl set-mute $s 1 && wpctl get-volume $s' termos 2>&1 |
+			grep . | tail -n 1
+	}
+	out=$(sound)
+	i=0
+	while [ "${out#Volume:}" = "$out" ] && [ "$i" -lt 10 ]; do
+		echo "TERMOS-SOUND-WAITS $out" >/dev/console
+		sleep 2
+		i=$((i + 1))
+		out=$(sound)
+	done
 	echo "TERMOS-SOUND $(echo "$out" | awk '/^Volume:/ { printf "volume=%d muted=%s", $2 * 100 + 0.5, (/MUTED/ ? "yes" : "no"); next } { print }')" >/dev/console
 	# Bluetooth (D-128): BlueZ answers the desktop's user (QEMU has no
 	# adapter, so this is the daemon and its D-Bus policy).
