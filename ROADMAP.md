@@ -36,7 +36,7 @@ questions (DECISIONS.md, "Open questions").
 | M11d | AI accounts: sign-in from TermOS through each vendor's own flow, API keys per account, Gemini CLI (D-111, D-112) | 🔍 |
 | M12a | Parallel agents in git worktrees, a review window that answers the agent, best-of-N (D-111, D-113, D-114) | 🔍 |
 | M12b | Agent attention and resume: "needs you" badges, jump to the waiting agent, agent panes resumed after restore, command blocks (D-111, D-115, D-116) | 🔍 |
-| M12c | Remote access: a web client with share links, remote attach with local rendering, approvals on the phone (D-111, D-184, D-185) | 🔍 |
+| M12c | Remote access: a web client with share links, remote attach with local rendering, approvals on the phone (D-111, D-184, D-185) | ✅ |
 | M12d | Hardening: pinned Actions, seccomp, a macOS sandbox, a network allowlist for agent CLIs (D-111, D-163 to D-174) | ✅ |
 | M12e | Talking with agents while they work: live sessions with Claude Code and Codex in plans, steering, questions that come to the user, better hand-overs (D-111, D-176 to D-178) | ✅ |
 | M12f | Queued work that survives a restart, and agents that hand tasks to each other (D-176, D-179) | ✅ |
@@ -1157,7 +1157,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 ---
 
 ## M12c — Remote access
-**Status:** 🔍 ready for the owner's review · Owner answers (D-184): through the user's own private network and also directly on the home network, no relay; a one-time code, then 30 days; rights chosen for each device; share links inside the network only.
+**Status:** ✅ done, accepted by the owner (2027-01-02) · Owner answers (D-184): through the user's own private network and also directly on the home network, no relay; a one-time code, then 30 days; rights chosen for each device; share links inside the network only.
 
 **Deliverables**
 - [x] A web client: sessions over HTTPS, a phone-sized layout, devices that sign in with a code and have the rights the user gave them.
@@ -1165,7 +1165,7 @@ Nothing M11a adds runs while idle: the shims run only when `claude` or `codex` s
 - [x] Remote attach with local rendering (`termos remote`): a local client to a remote server over SSH, surviving sleep and network changes, TermOS put on the remote host when asked. (Its terminfo needs nothing: windows use `xterm-256color`; `tos` the server sets up itself.)
 - [x] Approvals and "done" or "needs you" alerts on the phone for agents' tool calls. (D-129: for what the vendors' own remote control does not cover, over M14e's methods.)
 - [x] All parts attacked together (D-185); documents ([remote.md](docs/remote.md)), demo.
-- [ ] Tried by the owner with a real phone and Tailscale: not possible in the sandbox this was built in.
+- [ ] Still to try with a real phone, Tailscale and a real notification service: not possible in the sandbox this was built in.
 
 ---
 
