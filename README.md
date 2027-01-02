@@ -13,12 +13,14 @@ TermOS runs in two modes:
 
 ## Status
 
-Most of the plan up to milestone M14e is built. You get:
+The first release, 0.2.0, is being prepared. Most of the plan up to milestone
+M14g is built. You get:
 - panes, floating windows, workspaces and layouts, with keys or the mouse;
 - sessions that go on when you detach, and come back after a restart;
 - a command palette, key hints, copy mode, and settings that apply at once;
 - Claude Code, Codex, Gemini CLI, Antigravity CLI and TermOS's own agent in
-  windows, and one list that says which of them needs you.
+  windows, and one list that says which of them needs you;
+- the same desktop in a browser, on a phone, or from another computer.
 
 [ROADMAP.md](ROADMAP.md) says what is done and what comes next.
 

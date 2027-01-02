@@ -2651,6 +2651,15 @@ rewrite history.
   - **Commands read from left to right** on the page, whatever letters are in them.
 - **Known limits:** public networks use the same addresses as homes, so the window says not to switch it on there. Somebody at home can fill the places there. Not tried: real phones, Safari, Firefox, Tailscale, a real notification service.
 
+## D-186: The first version is 0.2.0-rc.1
+- **Status:** Accepted · 2027-01-02 · the owner: "Prepare test release" · adds to D-077, D-078
+- **Context:** there has been no release. The jobs that sign and publish run for a tag only, and nothing has tried them.
+- **Decision:**
+  - **The first tag is a candidate,** `v0.2.0-rc.1`. The owner makes the keys and the tag.
+  - **A candidate is older than its release,** for `termos update` too. It compared only the numbers, so a system with the candidate would never have been offered 0.2.0.
+  - **In packages no `-` stays in a version:** a candidate is `0.2.0~rc.1`, its rehearsal `0.2.0~rc.1~rehearsal`, as rpm allows no other way.
+  - **What is new for users** is in `docs/release-notes/<version>.md`, and the owner puts it into the draft.
+
 ---
 
 ## Open questions (the owner will be asked before the milestone that needs each one)

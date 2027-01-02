@@ -170,16 +170,33 @@ pub(crate) fn booted_slot(cmdline: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The numeric parts of a version (`v0.10.2+test` → `[0, 10, 2]`).
-fn version_parts(v: &str) -> Vec<u64> {
+/// A version as it is compared: its numbers; whether it is a release, which
+/// comes after its candidates; and the parts of a candidate's name, where
+/// numbers count as numbers and come before words (`rc.2` before `rc.10`).
+type Order = (Vec<u64>, bool, Vec<(u64, String)>);
+
+/// `v0.10.2-rc.1+test` by its numbers and its candidate. What is behind a `+`
+/// says how it was built, and makes it neither newer nor older.
+fn version_order(v: &str) -> Order {
     let v = v.trim().trim_start_matches('v');
-    let core = v.split(['+', '-']).next().unwrap_or("");
-    core.split('.').map_while(|p| p.parse().ok()).collect()
+    let v = v.split('+').next().unwrap_or("");
+    let (core, candidate) = match v.split_once('-') {
+        Some((core, c)) => (core, Some(c)),
+        None => (v, None),
+    };
+    let numbers = core.split('.').map_while(|p| p.parse().ok()).collect();
+    let part = |p: &str| match p.parse() {
+        Ok(n) => (n, String::new()),
+        // After every number.
+        Err(_) => (u64::MAX, p.to_owned()),
+    };
+    let parts = candidate.map(|c| c.split('.').map(part).collect());
+    (numbers, candidate.is_none(), parts.unwrap_or_default())
 }
 
 /// Whether `candidate` is newer than `current`.
 pub(crate) fn newer(candidate: &str, current: &str) -> bool {
-    version_parts(candidate) > version_parts(current)
+    version_order(candidate) > version_order(current)
 }
 
 /// A release's bundle for one board.
@@ -656,6 +673,21 @@ mod tests {
         assert!(newer("1.0", "0.99.99"));
         assert!(!newer("0.1.0", "0.1.0+test-update"));
         assert!(!newer("0.1.0", "0.2.0"));
+        // Who tries a candidate gets the next one, and the release itself.
+        assert!(newer("0.2.0", "0.2.0-rc.1"));
+        assert!(newer("v0.2.0", "0.2.0-rc.1-rehearsal"));
+        assert!(newer("0.2.0-rc.2", "0.2.0-rc.1"));
+        assert!(newer("0.2.0-rc.10", "0.2.0-rc.9"));
+        assert!(newer("0.2.0-rc.1", "0.1.9"));
+        for (a, b) in [
+            ("0.2.0-rc.1", "0.2.0"),
+            ("0.2.0-rc.1", "0.2.0-rc.1"),
+            ("0.2.0-rc.1", "0.2.0-rc.2"),
+            ("0.2.0", "0.2.0"),
+            ("0.2.0+b", "0.2.0"),
+        ] {
+            assert!(!newer(a, b), "{a} {b}");
+        }
     }
 
     #[test]

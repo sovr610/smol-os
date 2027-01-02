@@ -237,8 +237,9 @@ jobs:
         env:
           V: ${{ needs.version.outputs.version }}
         run: |
-          # Package versions take no `-rehearsal`: a rehearsal is ~rehearsal.
-          pv=$(echo "$V" | sed 's/-/~/')
+          # In a package's version no `-` may stay: a candidate is ~rc.1,
+          # which is older than its release, and its rehearsal ~rc.1~rehearsal.
+          pv=$(echo "$V" | tr - '~')
           for arch in x86_64 aarch64; do
             tar -C dl -xzf "dl/termos-$V-linux-$arch.tar.gz"
             mkdir -p "target/$arch-unknown-linux-gnu/release"

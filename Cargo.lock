@@ -5935,7 +5935,7 @@ dependencies = [
 
 [[package]]
 name = "termos-ai"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "age",
  "futures-util",
@@ -5978,7 +5978,7 @@ dependencies = [
 
 [[package]]
 name = "termos-apps"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -6014,7 +6014,7 @@ dependencies = [
 
 [[package]]
 name = "termos-center"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "insta",
  "jiff",
@@ -6036,7 +6036,7 @@ dependencies = [
 
 [[package]]
 name = "termos-cli"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -6086,7 +6086,7 @@ dependencies = [
 
 [[package]]
 name = "termos-core"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "bitflags 2.13.2",
  "insta",
@@ -6116,7 +6116,7 @@ dependencies = [
 
 [[package]]
 name = "termos-devkit"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "flate2",
  "globset",
@@ -6146,7 +6146,7 @@ dependencies = [
 
 [[package]]
 name = "termos-harness"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "getrandom 0.4.4",
  "insta",
@@ -6171,7 +6171,7 @@ dependencies = [
 
 [[package]]
 name = "termos-hw"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "nvml-wrapper",
  "rustix",
@@ -6183,11 +6183,11 @@ dependencies = [
 
 [[package]]
 name = "termos-image"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 
 [[package]]
 name = "termos-models"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "bytes",
  "candle-core",
@@ -6218,7 +6218,7 @@ dependencies = [
 
 [[package]]
 name = "termos-plugin"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -6228,7 +6228,7 @@ dependencies = [
 
 [[package]]
 name = "termos-render"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",
@@ -6248,7 +6248,7 @@ dependencies = [
 
 [[package]]
 name = "termos-shell"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -6280,7 +6280,7 @@ dependencies = [
 
 [[package]]
 name = "termos-term"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",
@@ -6298,7 +6298,7 @@ dependencies = [
 
 [[package]]
 name = "termos-web"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -6335,7 +6335,7 @@ dependencies = [
 
 [[package]]
 name = "termos-wm"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "insta",
  "proptest",
@@ -8070,7 +8070,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "termos-image",
 ]

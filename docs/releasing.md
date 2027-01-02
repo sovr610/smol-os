@@ -346,8 +346,9 @@ the package channels do not get it.
 4. When everything is built and tested, it waits for you: **Review
    deployments** on the run's page, `release`, **Approve and deploy**. Then it
    signs the update bundles and makes the draft.
-5. Read the draft on GitHub's releases page. Its text says only how to install: write
-   above it what changes for users, and what may stop working. Then publish it. TermOS
+5. Read the draft on GitHub's releases page. Its text says only how to install: put
+   above it what changes for users, and what may stop working, from
+   `docs/release-notes/<version>.md`. Then publish it. TermOS
    machines see it the next time someone runs `termos update check`.
 
 If a job fails for a reason outside (the network, a missing secret): **Re-run

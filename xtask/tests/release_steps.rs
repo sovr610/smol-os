@@ -108,7 +108,11 @@ impl Place {
 #[test]
 fn packages_keep_their_names_on_github() {
     let package = script("release.yml", "linux-packages", "Package");
-    for (version, file) in [("0.2.0", "0.2.0"), ("0.2.0-rc.1", "0.2.0.rc.1")] {
+    for (version, file) in [
+        ("0.2.0", "0.2.0"),
+        ("0.2.0-rc.1", "0.2.0.rc.1"),
+        ("0.2.0-rc.1-rehearsal", "0.2.0.rc.1.rehearsal"),
+    ] {
         let p = Place::new();
         for arch in ["x86_64", "aarch64"] {
             let name = format!("termos-{version}-linux-{arch}");
